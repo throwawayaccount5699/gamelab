@@ -7,9 +7,10 @@ game's servers and everything that draws.
 Transport is macOS File Sharing (SMB) on the LAN; the run-only PC session does not
 load REA (AGENTS.md section 3); the PC's battles are logged into the history store.
 
-The PC needs no agent of its own: the Mac can operate it headless over SSH, through Tailscale
+The PC needs no agent of its own: the Mac operates it headless over SSH, through Tailscale
 ([Over SSH](#over-ssh-env-8)). Code and files go over SSH too, and the SMB route below is then the fallback. Which
-simulations the PC runs stays the maintainer's decision.
+simulations the PC runs stays the maintainer's decision. Runs and gates go through `scripts/pc.py`, inside WSL; the
+sections on the native Windows root and the share describe the fallback.
 
 ## Rules
 
@@ -25,7 +26,7 @@ simulations the PC runs stays the maintainer's decision.
 
 ## PC setup (once)
 
-Over SSH, use the commands of [Over SSH](#over-ssh-env-8) for steps 3 to 5.
+This sets up the native Windows root, the fallback. For WSL see "Set up WSL" in [Over SSH](#over-ssh-env-8).
 
 1. Install Git for Windows and `uv` (not older than the version CI uses). Set `PYTHONUTF8=1` for the user. `gh` is
    not needed: the PC fetches code with git's credential manager and never commits or pushes (its hooks refuse a commit:
@@ -59,155 +60,454 @@ Over SSH, use the commands of [Over SSH](#over-ssh-env-8) for steps 3 to 5.
 
 ## Over SSH (ENV-8)
 
-MEASURED on Windows 11, except where it says ASSUMED. Replace the placeholders: `<user>` and
-`<pc>` are the PC's Windows user and its Tailscale name, PCROOT is the folder of setup step 2 (`scp` wants it with
-forward slashes), PCPY is explained under the code step. Never commit their real values.
+The Mac drives the PC with `scripts/pc.py`; its other half, `scripts/pc_remote.py`, runs inside the PC's WSL distro.
+Every question about the PC is one verb. No agent, scheduler or service of ours runs there. This section is procedure
+and contract. "Real run" below means that it was also run on a real PC. A test name is a test of `tests/test_pc.py`, or
+of `tests/test_pc_remote.py` where that is said.
+
+`<user>` and `<pc>` stand for the PC's Windows user and its Tailscale name, PCROOT for the run root. Their real values
+are in the work folder; never commit them.
+
+### What of an account goes to the PC
+
+- **Sent:** the recorded streams of `captures/streams`, both directions, `request.key`, the key that decrypts the client's
+  requests, and the `*.uid` files. A search needs them: it takes the battle request from the client's stream (`*_up.bin`)
+  and decodes the two directions with the key (READ IN CODE `tools/lineup.py` `scan_captures`). A capture's account is
+  read from the first request of each `*_up.bin` (READ IN CODE `tools/accounts.py`).
+- **Never sent:** a password or e-mail, the account registry (`accounts.json`), the signing key and the asset key. No
+  manifest holds them (`test_private_files_are_in_no_manifest`), and R12 refuses a commit with a key file.
+- **Treat the PC as you treat the Mac.** The streams go as they were captured. One that begins with a login holds the
+  login request, which carries the platform's login token, and anybody who can read the PC's files can read it.
+- No module with a row opens a connection to the game, and R2 refuses every other module. That is a rule of `pc.py`; it
+  does not make a file unreadable.
 
 ### Turn SSH on (once, on the PC, as administrator)
 
-Run this block in PowerShell opened as Administrator:
+In PowerShell opened as Administrator. Not tested on Windows in this form: the order (firewall before the server), the
+`-InterfaceAlias`, the SIDs in `icacls`, and the second block.
 
 ```powershell
 Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0
+Set-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -Profile Any -RemoteAddress '<tailscale-range>' -InterfaceAlias 'Tailscale'
+Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' | Get-NetFirewallInterfaceFilter
 Set-Service sshd -StartupType Automatic; Start-Service sshd
-Set-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -Profile Any -RemoteAddress '<tailscale-range>'
 $k = 'C:\ProgramData\ssh\administrators_authorized_keys'
 Add-Content $k '<public key of the Mac>'
-icacls $k /inheritance:r /grant 'Administrators:F' /grant 'SYSTEM:F'
+icacls $k /inheritance:r /grant '*S-1-5-32-544:F' /grant '*S-1-5-18:F'
 whoami
 ```
 
-- The first two lines install Windows' built-in SSH server and start it, now and at every boot.
-- The firewall line lets only Tailscale addresses reach it, on any network profile. `<tailscale-range>` is the IPv4
-  range Tailscale gives its devices, in CIDR form (Tailscale's documentation names it).
+- The first line installs Windows' built-in SSH server; the installation makes the firewall rule. The rule is narrowed
+  **before** the server starts, so that the server is never open to the local network. If the firewall line fails, stop
+  there. The `Set-Service` line starts the server, now and at every boot.
+- The rule lets in what comes from a Tailscale address, on any network profile. `<tailscale-range>` is the IPv4 range
+  Tailscale gives its devices, in CIDR form (Tailscale's documentation names it). An address alone does not prove
+  Tailscale: that range is shared carrier-NAT space, which an internet provider may use too. `-InterfaceAlias` therefore
+  also ties the rule to Tailscale's network adapter; `Get-NetAdapter` shows its name, and the third line prints what the
+  rule holds.
 - The key lines put the Mac's public key in the file Windows reads for an administrator account, and `icacls` leaves
-  only administrators and the system with access to that file.
+  only administrators (`S-1-5-32-544`) and the system (`S-1-5-18`) with access to that file. The SIDs are the same in every
+  language of Windows; the group's name is not.
+- **Whoever holds the Mac's private key is administrator on the PC.** Keep it under a passphrase, held by the SSH
+  agent (`pc.py` cannot type one), and take its line out of `$k` when the Mac is lost.
 - `whoami` prints the user name for `<user>`.
 
-### Send a command, start a long run, read it back
+Once `ssh -o BatchMode=yes <user>@<pc> whoami` works from the Mac, turn passwords off:
 
-Shell functions for the Mac (paste them; the remote shell is cmd, so scripts go encoded and need no quoting):
-
-```sh
-PC='<user>@<pc>'
-pc() {   # run the PowerShell script on standard input on the PC
-  ssh -o BatchMode=yes "$PC" powershell -NoProfile -EncodedCommand \
-    "$( (echo '$ProgressPreference="SilentlyContinue"'; cat) | iconv -t UTF-16LE | base64 | tr -d '\n')"
-}
-pcrun() {   # pcrun NAME MODULE [ARG...]: start a module detached on the PC
-  local name=$1; shift
-  pc <<E
-\$n = '$name'; \$r = 'PCROOT\runs'
-if (Test-Path "\$r\\\$n.cmd") { 'name already used'; exit 1 }
-New-Item -ItemType Directory -Force \$r | Out-Null
-@"
-@echo off
-cd /d PCROOT\gamelab
-set PYTHONUTF8=1
-.venv\Scripts\python -u -m $* > \$r\\\$n.log 2>&1
-echo %ERRORLEVEL% > \$r\\\$n.exit
-"@ | Set-Content -Encoding ascii "\$r\\\$n.cmd"
-\$p = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{CommandLine = "cmd /c \$r\\\$n.cmd"}
-"started, pid \$(\$p.ProcessId), return \$(\$p.ReturnValue)"
-E
-}
-pclook() {   # pclook NAME: the last lines and the exit code
-  pc <<E
-Get-Content 'PCROOT\runs\\$1.log' -Tail 5 -Encoding utf8
-if (Test-Path 'PCROOT\runs\\$1.exit') { "exit " + (Get-Content 'PCROOT\runs\\$1.exit') } else { 'still running' }
-E
-}
+```powershell
+$c = 'C:\ProgramData\ssh\sshd_config'
+(Get-Content $c) -replace '^\s*#?\s*PasswordAuthentication\s.*', 'PasswordAuthentication no' | Set-Content -Encoding ascii $c
+Select-String '^PasswordAuthentication no' $c
+Restart-Service sshd
 ```
 
-- One short command: `pc <<'E'`, then `Set-Location PCROOT\gamelab` and
-  `.venv\Scripts\python -m tools.history stats`, then `E`.
-- A long run: `pcrun NAME tools.<module> ARGS`, later `pclook NAME`. The process is created by the Windows management
-  service, not by the SSH session, so it goes on when the session ends and leaves its exit code (MEASURED).
-- To stop a run: `taskkill /T /F /PID <pid>` with the pid `pcrun` printed; it ends the whole process tree.
-- Idle sleep must be off on the PC (setup step 6); nothing here holds it off.
+`Select-String` must print the line; if it prints nothing, write `PasswordAuthentication no` above the first `Match` line by
+hand. Then `ssh -o BatchMode=yes -o PubkeyAuthentication=no <user>@<pc>` from the Mac must be refused, and the refusal must
+not name `password`. Keep the PowerShell window open until the key has worked once more.
 
-### Code: a git bundle
+### Set up WSL (once)
 
-The PC needs no GitHub login this way: the Mac sends the commits. The same commands update the PC later.
+1. One WSL 2 distro of the release CI runs on (`runs-on` in `.github/workflows/ci.yml`), with an ordinary user.
+   Everything of ours belongs to that user.
+2. In it: `git`, `python3` (3.11 to 3.13), and `uv` for that user. `uv` installs to `~/.local/bin`, which is not on
+   PATH in the shell that SSH reaches; `pc.py` calls it by its path (the config's `uv`). `uv python install 3.11` gives
+   the gate its second compile line.
+3. PCROOT: a folder **inside the WSL file system**, not under `/mnt`: reading many files across that border is slow.
+4. WSL's memory share decides what is left for the Windows side. A start needs 12 GB free inside WSL and 20 GB of disk
+   (R11). If somebody wants the desktop during a run, give the run fewer workers (`start --workers N`).
+5. Idle sleep off in Windows, and mains power. Nothing here holds sleep off.
+6. On the Mac, `WORK/pc-sync/pc.json` (`GAMELAB_PC_CONFIG` names another file):
 
-```sh
-git fetch origin && git bundle create gamelab.bundle origin/main
-scp -q gamelab.bundle "$PC:PCROOT/staging/"
-pc <<'E'
-if (-not (Test-Path PCROOT\gamelab)) { git init -q -b main PCROOT\gamelab }
-Set-Location PCROOT\gamelab
-git fetch -q PCROOT\staging\gamelab.bundle refs/remotes/origin/main
-git switch -q --detach FETCH_HEAD
-git rev-parse HEAD
-$env:UV_CACHE_DIR = 'PCROOT\uv-cache'; $env:UV_PYTHON_INSTALL_DIR = 'PCROOT\uv-python'
-cmd /c "uv sync --locked --python PCPY 2>&1"
-E
-```
+   | Key | Value |
+   |---|---|
+   | `ssh` | the destination, `<user>@<pc>` |
+   | `distro`, `user` | the WSL distro and its user |
+   | `wsl_root` | PCROOT, an absolute path |
+   | `wsl_python`, `uv` | optional: `python3` and `~/.local/bin/uv` |
 
-`git clone` of this bundle gives an empty clone, because it holds only the remote-tracking name; hence init and fetch.
-**PCPY is the real folder of a Python 3.12 that `uv` installed** (`cpython-3.12.<n>-...\python.exe`), not the
-`cpython-3.12-...` link beside it. Windows refuses to follow that link in an SSH session (`untrusted mount point`, os
-error 448), and a `.venv` built on it fails with `uv trampoline failed to spawn Python child process`.
-`UV_PYTHON_INSTALL_DIR` set to another folder makes `uv` keep the real path. If `.venv` was already built on the link,
-run `uv venv --clear --python PCPY` first, with the same two variables.
+   A value may hold only letters, digits and `_.@/~-`, and no dash at its start, else exit 2: these values, a run's
+   name and its attempt number are all that goes on a command line.
+7. `pc.py init` (the folders and the `SPOOL_ONLY` marker; changes nothing that exists), `pc.py code` (the first call
+   makes the clone), `pc.py inputs --push --limit MB` (the first push is far over the default limit), then
+   `pc.py check` and `pc.py parity`.
+
+### The verbs
+
+All are `.venv/bin/python scripts/pc.py VERB`. A long one (`parity`, `gate`, `wait`) goes under `scripts/q.py`.
+
+| Verb | What it does |
+|---|---|
+| `init` | Make the run folders and the `SPOOL_ONLY` marker on the PC |
+| `check [--link]` | Reachable, processors, free memory and disk, inputs in step, runs. `--link` times 4 MB each way and says whether Tailscale's path is direct or relayed |
+| `code [--tree PATH]` | Send the commit of a clean tree as a git bundle. `start`, `parity` and `gate` do it themselves |
+| `inputs [--push [--limit MB]] [--prune]` | Compare the files a run reads, by sha256. `--push` sends what is missing or differs (over the limit, 200 MB by default, nothing is sent: exit 4). Files only the PC has are named: the first five on the line, all of them in the log. Look, then `--prune`: it moves them to `PCROOT/trash/<n>/`. `--scope gate`, `--needs PATTERN`, `--rehash` |
+| `start NAME [options] -- MODULE [ARG...]` | Check the rules, make a run tree at the commit with its own `.venv`, start the run detached |
+| `look NAME`, `wait NAME [--every S] [--max S]` | State, processes, new files, the last five log lines; now, or when the run is over |
+| `stop NAME`, `resume NAME` | End a run with everything it started; one more attempt of a run that did not end well |
+| `runs [--local]` | Every run with its state (`fetched, partial (exit C)`, `(stopped)` or `(died)` for one that was taken unfinished; `fetched, check failed` for any other whose fetch on this Mac did not exit 0), the words it was decided with, and the gap before it. `--local` lists what is not fetched without asking the PC; `scripts/session_start.py` prints that count |
+| `fetch NAME [--tree PATH] [--partial]` | Bring back what a run wrote, verified, and put it in its place. `--partial` takes what a search finished that did not end with exit 0 |
+| `spool NAME [--plan]` | Bring its battles into the Mac's history store; again after a `resume`, for the new attempt's, and to replay what was not replayed before it. With nothing new on the PC it repeats its last lines. `--plan` only says how much it is |
+| `drop NAME` | Be done with a run without its results |
+| `parity [--tree PATH] [--after RUN]` | `tools.replay_all` on both machines, compared line by line; writes the record R13 asks for |
+| `gate [--tree PATH] [--base BRANCH] [--after RUN] [--beside] [--busy-ok] [--scope sim\|gate]` | `scripts/pr_gate.py --sim --base` on the PC, and its verdict. `--scope` names the inputs that must be in step (default `gate`) |
+
+Exit codes:
+
+| Code | Meaning |
+|---|---|
+| 0 | done |
+| 1 | a run did not end with exit 0, or a count is not full: a file held, broken, not verified or not allowed to leave the PC; the tree is not at the run's code; the run was resumed during its fetch; a battle or a field differs; a gate line fails or a test is missing |
+| 2 | bad use, no usable config, or no such run |
+| 3 | the PC did not answer, or the helper failed |
+| 4 | refused by a rule |
+| 5 | busy: a run is queued, live or not fetched, or another start, push, prune or drop is at work on the PC |
+| 6 | out of step: a tree with changes, a run tree that cannot be used, inputs that differ (`check` and `inputs` too), no record that the machines agree |
+| 10, 11, 12 | `look`, `wait`: running or queued; ended with another code than 0; no exit code (died or stopped). An unfinished gate also says 10 or 12 |
+
+In every printed line, and in the detail of a failure (`WORK/logs/pc-*.log`), the SSH destination and each part of it
+print as `<pc>`, the root as `PCROOT`, and the WSL user's home path as `HOME`. The bare name of the WSL user and the
+distro's name are not replaced: the name may be part of any word. (`test_every_printed_line_is_scrubbed`,
+`test_the_home_path_is_scrubbed_and_the_user_word_is_not`)
+
+### A search, step by step
+
+1. `pc.py check`. Files to send: `pc.py inputs --push`. Files only the PC has (`N pc-only`): look at the
+   names it prints, then `pc.py inputs --prune`. Both may be given at once.
+2. `pc.py parity --tree TREE` once for each state of the code. TREE is the clean tree the results are for; the same
+   `--tree` goes to `start` and `fetch`.
+3. The first unit as the canary:
+
+   ```sh
+   .venv/bin/python scripts/pc.py start NAME --tree TREE --decided "<the maintainer's words>" --decided-on YYYY-MM-DD \
+     --canary spool --audit -- tools.stage_pngs <one stage> --acct ACCOUNT --effort quick --top 3 --min-wins 99 \
+     --buff-date auto@YYYY-MM-DD
+   ```
+
+   Write options inline: zsh does not split an unquoted variable into words. Name files of the work folders as the Mac's
+   shell names them; `pc.py` rewrites them to the PC's, in the same order. Leave `--captures` out when the stage tool
+   should see every capture.
+4. `pc.py wait NAME`, `pc.py fetch NAME`. A canary that did not end with exit 0 is not fetched:
+   `pc.py resume NAME`, or `pc.py drop NAME`.
+5. **Check the first adopted unit in its consumer before queueing a chain behind it**: the frontier report's count of
+   fresh verdicts, the stage's page. The canary shows that the two machines agree, not that the arguments are right.
+6. The batch, and what the maintainer named after it, with `--after`. Then `wait`, `fetch` and `spool` for each.
+7. The tool's own `--plan` on the Mac shows the units as saved. The Mac draws.
+
+### Allowed runs
+
+The table is `MODULES` in `scripts/pc.py`; any other module is refused (R2).
+
+| Module | Kind | Canary | Pack it plays | Argument rules, and why | Confirmed by |
+|---|---|---|---|---|---|
+| `tools.replay_all` | check | none | its own: it sets the pack of each battle's version | no arguments | `test_r2_only_what_the_table_allows`, `test_what_a_run_gets`; real run (parity) |
+| `scripts/pr_gate.py` | gate | none | its own | only through `pc.py gate` | `test_r2_only_what_the_table_allows`, `test_all_pass`; real run |
+| `tools.stage_pngs` | search | `spool` or `overlap=FILE` | hot-update | `--acct`; `--plan` or `--min-wins 99`, because the PC does not draw; `--buff-date auto@YYYY-MM-DD`; no `--fit` without `--plan` | `test_r2_only_what_the_table_allows`, `test_r2_the_buff_date_is_the_tools_own_rule`, `test_battle_runs_and_fit`, `test_what_a_run_gets`; real run |
+| `tools.lineup` | search | `spool` or `overlap=FILE` | hot-update | `--buff-date auto@YYYY-MM-DD`, but none with `--battle`; no `--fit` without `--plan` | `test_r2_the_buff_date_is_the_tools_own_rule`, `test_battle_runs_and_fit`, `test_what_a_run_gets` |
+| `tools.raid` | search | `overlap=FILE` (it logs no battles) | hot-update | subcommand `search` only; `--date YYYY-MM-DD` | `test_raid_needs_a_date`, `test_r2_only_what_the_table_allows`, `test_what_a_run_gets` |
+
+- **`--buff-date auto@DATE`.** `auto` is the tool's own rule for each line: no daily buff on the regular lines, the day's
+  buff on the others. `@DATE` puts a fixed day in place of the clock, so a run that waits in a chain or is resumed plays
+  the same day. A plain date or `now` forces the phase's daily buff on regular lines too, which is a what-if and not
+  the stage as the account meets it (READ IN CODE `tools/phase_buff.py` `resolve`). `now` and a bare `auto` also follow
+  the clock. All of these are refused, `template` too.
+- **`--battle`** (`tools.lineup`) plays a recorded battle's side with no daily buff, and the tool refuses a date with it.
+- **`--date`** (`tools.raid search`): its default is the last day of the open phase and so follows the clock; the day
+  sets the standard level. Today is not that day. Read it from `python -m tools.raid show CAPTURES` on the Mac.
+- **`--fit`** picks the effort from the speed of the machine it runs on, so it would be another search than the Mac's.
+  Name `--effort`. With `--plan` nothing is played and `--fit` is allowed.
+- **`--plan`** makes any of the three a check: no words, no records needed and none written. The other argument rules
+  still hold.
+- **A canary is one unit**, checked from the argument list before the start (`one_unit()`; exit 4). Without `--canary`
+  the same module takes several units, as a batch. (`test_r2_a_canary_is_one_unit`,
+  `test_a_stage_after_an_option_does_not_parse`)
+
+  | Module | The form of one unit |
+  |---|---|
+  | `tools.stage_pngs` | the arguments begin with one whole number, and an option or nothing follows it |
+  | `tools.lineup` | one `--stage N` or one `--battle GROUP`, not both, and an option or nothing after the value |
+  | `tools.raid search` | one `--floors N`, N a whole number and no range |
+- **The pack.** Of `GAMELAB_*` a run gets only what its ticket says: `GAMELAB_WORKERS` with `--workers`, and
+  `GAMELAB_WORK_DIR` on the hot-update folder for a hot-update row. R9 asks the run tree which pack that is.
+- Options are written in full, and `--` is not one of the arguments.
+
+**How a module gets a row.** Read its source for: what it connects to (nothing online may run), what it writes and
+where, whether it logs battles, which fields of its results name the machine, which defaults follow the clock or the
+machine's speed, and which pack it plays with `GAMELAB_WORK_DIR` unset and on the hot-update folder. Add the row to
+`MODULES`, its argument rules to `module_kind()`, a test for each, and the row here. Its first run has `--audit`.
+
+### What is refused
+
+| # | Refused | Exit | Confirmed by |
+|---|---|---|---|
+| R1 | a search without `--decided TEXT` (10 characters or more) and `--decided-on YYYY-MM-DD`. A `spool` canary needs them too; a `--plan` run does not. Nor does `--canary overlap=FILE` without `--unchecked` that computes again what FILE holds: overlap canaries run without asking (maintainer decision), and the ticket and `runs` say `standing decision`. Any other overlap canary needs them, and the line says which parts do not match ("What the standing decision covers", below) | 4 | `test_r1_a_search_needs_words_and_a_day`, `test_r1_an_overlap_canary_runs_under_the_standing_decision`, `test_r1_what_the_standing_decision_does_not_cover`, `test_an_overlap_of_a_stage`, `test_an_overlap_of_a_battle`, `test_an_overlap_of_a_floor` |
+| R2 | a module or an argument that "Allowed runs" does not allow, or a canary of more than one unit | 4 | `test_r2_only_what_the_table_allows`, `test_r2_a_canary_is_one_unit` and the tests of that table |
+| R3 | an argument that leads out of the run tree and the work folders | 4 | `test_r3_no_argument_leads_out`, `test_what_is_rewritten` |
+| R4 | a name that is used on either side, or is not 3 to 41 of `a-z`, `0-9` and `-` | 4 | `test_r4_a_name_is_used_once` |
+| R5 | a run while another is queued or live, unless `--after` names the last of the chain, or it is a gate with `--beside` and there is no other gate; a `resume` while another run is queued or live. The lock below makes it hold for two starts at once | 5 | `test_r5_one_run_at_a_time`, `test_two_starts_at_once`, `test_resume_while_another_run_is_active`, `test_one_search_and_one_gate`, `test_beside_another_gate` |
+| R6 | `inputs --push` or `--prune` while a run is queued, live or not fetched | 5 | `test_r6_inputs_stay_while_a_run_is_open` |
+| R7 | a start or a gate while the PC's load is above 8 and no run of ours is active (`--busy-ok` starts anyway) | 5 | `test_r7_a_busy_pc`, `test_a_busy_pc` |
+| R8 | a tree on the Mac with changes, or whose HEAD moves during the checks | 6 | `test_r8_the_tree_is_the_commit` |
+| R9 | a run tree that cannot be used: `uv sync --locked` or the import fails, a digest is not the Mac's, no hot-update pack, or the run's environment plays another pack | 6 | `test_r9_the_run_tree_is_not_usable`, `test_no_hot_update_pack`, `test_a_tree_that_plays_another_pack` |
+| R10 | a scope with files to send or files only the PC has, for a start and a gate (the line names `inputs --push`, `--prune` or both), or an argument that names an existing file of the work folders outside the scope (`--needs PATTERN` adds it). Compared again when the run is made; and a link of the scope that leads outside the work folders, to what never travels or in a loop (both: see Inputs) | 6 | `test_r10_inputs_out_of_step`, `test_r10_a_file_that_only_the_pc_has`, `test_a_file_that_only_the_pc_has` (gate), `test_what_is_named_must_be_in_step`, `test_the_inputs_are_compared_again_under_the_lock`, `test_r10_links_that_a_run_here_reads_through`, `test_r10_links_to_what_never_travels`, `test_a_gate_with_a_link_out_of_the_work_folders`; real run |
+| R11 | no `SPOOL_ONLY` marker, less than 20 GB of disk or 12 GB of memory free | 6 | `test_r11_marker_disk_and_memory` |
+| R12 | a key file in the commit. No manifest holds a key other than `request.key` and `*.uid` | 4 | `test_r12_no_key_file_in_the_commit`, `test_private_files_are_in_no_manifest` |
+| R13 | a search, a canary too, with no parity record for its state of the code; a batch with no canary record of its module for it (not with `--unchecked`) | 6 | `test_r13_a_search_needs_its_records`, `test_r13_records` |
+| R14 | at `fetch`: the tree is no longer at the run's code. Nothing is adopted, all is in the inbox; fetch again with `--tree` | 1 | `test_r14_the_tree_has_other_code` |
+
+`pc.py` cannot know whether the maintainer said the words of `--decided`. It keeps the claim, and `runs` prints it.
+
+**The lock.** What changes the runs or the inputs on the PC holds one lock there from its first check to its last write:
+the helper's `prepare` (a start or a gate), `resume`, `apply` (`inputs --push`), `prune`, `drop` and `shipped` (the end of
+a fetch). A second caller waits up to 30 s and is then refused (exit 5); give the command again. The kernel frees the lock
+when its holder dies, so a lock file that is there means nothing. Looking, comparing and `stop` take no lock.
+(`test_every_writer_takes_the_lock_and_no_reader`, `test_inputs_wait_for_a_start`, `test_a_start_waits_for_a_push`,
+`test_the_wait_ends`, `test_a_holder_that_was_killed`)
+
+### Equality checks
+
+A record holds for one state of the code: the three digests (code, engine, pack) and `uv.lock`. The records are in
+`WORK/pc-runs/records/`.
+
+| When | Check | Confirmed by |
+|---|---|---|
+| every start and gate | digests of the Mac's tree and the PC's run tree; the inputs, file by file, both ways: none to send, none that only the PC has, before the code is sent and again when the run is made | `test_r9_the_run_tree_is_not_usable`, `test_r10_inputs_out_of_step`, `test_r10_a_file_that_only_the_pc_has`, `test_the_inputs_are_compared_again_under_the_lock`; real run |
+| once per state of the code | `parity`: every recorded battle exact on both, and the two outputs identical | `test_parity`, `test_parity_with_one_other_line`, `test_parity_that_is_not_full`; real run |
+| once per module and state of the code | `--canary spool`: the first unit's battles are merged, and up to 32 that are new to the Mac are replayed there before anything is adopted | `test_canary_spool`, `test_canary_spool_with_a_difference`; real run |
+| the same, for any search module | `--canary overlap=FILE`: the PC computes a unit again that the Mac holds; every field but the machine's must be equal. Nothing is adopted, and `spool` refuses it (exit 4): its battles are never merged | `test_overlap`, `test_overlap_with_one_other_field`, `test_the_battles_of_an_overlap_canary_are_not_kept` |
+| every fetch | sha256 of each piece and file, each `.json` parses, R14 | `test_a_member_with_another_sha256`, `test_classes`, `test_r14_the_tree_has_other_code`; real run |
+| every `spool` | up to 32 of its new battles replayed on the Mac; a difference marks the run `suspect`. A suspect run never passes, not after a `resume` either: no record, and its battles are replayed again with the new ones | `test_spool_replays_too`, `test_a_spool_that_differs_is_suspect`, `test_a_suspect_canary_never_passes`; real run |
+
+- The machine's fields, left out of the comparison: `inputs/captures` and `inputs/cost` for the lineup modules,
+  `inputs/captures` for `tools.raid`.
+- A battle that `tools.history_replay` cannot rebuild is counted and is no difference.
+- The canary record is written only when the run ended with exit 0 and there was something to compare: for `spool` at
+  least one result file of the unit, at least one replayed battle the same, none different and none of another pack; for
+  `overlap` exactly one file of that name, equal in every field. It keeps the exit code and the number of files.
+  (`test_a_canary_that_did_not_end_well`, `test_a_canary_without_a_result`, `test_a_canary_with_battles_of_another_pack`,
+  `test_canary_spool_with_nothing_to_compare`, `test_overlap_with_no_file_or_two`)
+- An overlap canary of `tools.raid` writes to a scratch folder: `--out-dir WORK/canary/NAME` (not existing on the Mac),
+  `--date` the date in the Mac file's name, `--floors N`. A canary whose comparison fails stays open: `fetch` compares
+  again, `drop` ends it; a suspect one can only be dropped. One that did not end with exit 0 is not compared: `resume` or `drop`.
+- **What the standing decision covers** (`not_covered()`, R1): a unit that the Mac holds, computed again. FILE must be a
+  finished result of the module for the same unit, account, captures (by folder name) and pack, and every setting must
+  be the one FILE has; a setting left out counts with the tool's default. An option or an input of FILE without a rule,
+  and a setting that FILE does not have, need the words. So write out:
+  - all: `--acct` or `--uid`, and the captures (`--captures` for `tools.stage_pngs`);
+  - `tools.lineup --battle`: `--ults`;
+  - `tools.raid`: `--pool`, and `--artifacts` (`none`, or the ones in FILE without the template's own).
+
+  A stage with a daily buff always needs the words: FILE has the buff, not the date that `--buff-date` gives. So does
+  a file from before a setting was written down, and a tree in which a file that the defaults come from
+  (`DEFAULTS_FROM`) differs from the checkout of the `pc.py` that is run.
+  (`test_r1_the_tree_has_other_defaults_than_this_checkout`)
+
+  FILE is believed: one that somebody edited passes at the start and fails at the comparison. So does one from before
+  the account's last login. There is no limit on how many held units are compared one after another.
+- When `parity` differs only because battles were recorded since the Mac's kept output, delete the file it names.
+
+### Inputs
+
+- **The rule for the scope `sim`** (`SIM_INPUTS`): what a module with a row reads, and nothing that only the Mac's
+  reports write. The reports of `tools.frontier` stay on the Mac: they are in the scope `gate` (`GATE_INPUTS`), whose
+  tests read them, and hold no start.
+- `battles.db` is in no scope: a search writes spool files and does not read the store.
+- What a run not yet fetched has written is left out of the comparison: it is a result on its way back, not an old input.
+  So the earlier runs of a chain do not block the next. (`test_what_an_unfetched_run_wrote_is_in_no_list`,
+  `test_r10_what_a_run_of_the_chain_wrote`)
+- **Compared twice.** A start and a gate compare the inputs first, and once more under the lock when the run is made,
+  because another session may have dropped a run or pushed files in between. Then the line is `the inputs changed since
+  they were compared: M to send, P pc-only (R10)` (exit 6) and nothing was made: run `inputs`, do what its line asks
+  for, and give the command again. A start that was cut after its run was made does not compare again: the run freezes
+  the inputs (R6). (`test_the_inputs_are_compared_again_under_the_lock`,
+  `test_a_start_that_was_cut_does_not_compare_again`, `test_prepare_needs_the_manifest_of_its_patterns`)
+- **Files only the PC has block a start**, because a run reads whole folders: an old capture there could choose the
+  account's state, and an old result would count as saved. The PC's own files of the class `local` (a lock file, a
+  rates file) are not counted and not pruned. What stays counted is a held file, a file that does not parse, a key
+  file: `inputs` names it; look, then `--prune`. (`test_the_names_of_what_only_the_pc_has`,
+  `test_r10_the_pcs_own_files_hold_nothing`, `test_a_held_result_is_pruned_before_the_next_start`; real run: none left
+  in either scope)
+- **Links.** A path must lie inside `afk-work` or `afk-work-hotupdate` once its links are followed, on both machines; a
+  link from one of the two into the other is fine. On the Mac, a link that leads elsewhere is not sent: `inputs` says
+  how many were left out, with their names in the log. A start and a gate are refused while there is one that leads
+  outside, to a place or a file that never travels, or in a loop (R10): a run on the Mac reads through it and the PC cannot. Bring the folder into the work
+  folder, or remove the link. A link that nobody can follow does not count. On the PC, a file whose folder leads
+  elsewhere, or to a place that never travels (`keys`, `env7`), is not written and `--push` names it; the other files
+  are placed, and the exit code is 6. On the way back such a result is held.
+  (`test_a_link_to_a_folder_beside_the_work_folders`, `test_a_link_on_the_pc_to_a_folder_beside_the_work_folders`,
+  `test_a_result_that_would_leave_the_work_folders_is_held`, `test_r10_links_that_a_run_here_reads_through`,
+  `test_r10_links_to_what_never_travels`, `test_a_link_on_the_pc_to_a_folder_that_never_travels`,
+  `test_a_result_behind_a_link_to_a_folder_that_never_travels_is_held`; real run: the rule left the number of inputs as
+  it was)
+- **`--audit`** notes every file of the work folders that the run opens. `fetch` prints
+  `inputs read: R files, S in scope, X outside`, and with X above 0 writes the names (at most 200) to
+  `WORK/pc-runs/NAME/read-outside.txt`. The run's own files, spool files and local files are not counted as outside.
+  Each name there needs an answer: a file that decides results joins `SIM_INPUTS`; a file that belongs to the machine
+  joins the class `local`. Until then the run's results may rest on an old or missing file. (`test_what_a_run_read_outside`)
+
+### Result paths
+
+What a run wrote falls into the first class that names it (`CLASSES` in `scripts/pc_remote.py`).
+
+| Class | Paths | What happens | Confirmed by |
+|---|---|---|---|
+| spool | `afk-work/history/spool/*.jsonl` | stays, counted with its size; `spool NAME` brings it, and a spool canary's `fetch` does | `test_classes`, `test_spool`; real run |
+| local | `run_cost`, `logs`, `__pycache__` and `.pytest_cache` folders, `*.lock`, the `SPOOL_ONLY` marker, `history/outbox-*`, and `share/**/index.json` (it lists what this machine drew; the Mac writes its own) | stays, not counted | `test_classes`, `test_the_share_index_stays_on_the_pc`; real run |
+| never | anything in a `keys` folder, `*.db`, `*.db-wal`, `*.db-shm` | stays, named; exit 1 | `test_classes` |
+| adopt | the row's paths (`afk-work*/lineup/*.json`; for `tools.raid` `afk-work*/modes/**/*.json`) and each `--adopt GLOB` | to the same place on the Mac if nothing is there; `same` when the bytes are equal; else held | `test_classes`; real run |
+| held | everything else | to `WORK/pc-runs/NAME/inbox/`; exit 1 | `test_classes`, `test_the_share_index_stays_on_the_pc`; real run |
+
+- **`fetch` asks first how the run ended.** A search that did not end with exit 0 (another code, `died`, `stopped`) is not
+  fetched and not closed: exit 1, and the line names `resume` or `fetch --partial` (`resume` or `drop` for a canary). A
+  check or a gate is fetched however it ended, because its log is its result; a check that failed exits 1.
+  (`test_a_run_that_failed_is_not_fetched`, `test_a_check_that_failed_is_fetched`)
+- **`fetch` exits 0** when the run ended with exit 0 and every file is verified and adopted or the same. It exits 1 when
+  one is held, broken (a `.json` that does not parse), never, or not verified, when a canary fails, or at R14; 5 while the
+  run is not over; 4 when it was dropped; for a gate see below.
+- **`fetch --partial`** ends a search that will not be resumed. It adopts the units that were finished by the usual
+  rules and counts a file that was cut as broken. Its first line begins `fetch NAME (partial, ended with exit C)`,
+  `(partial, stopped)` or `(partial, died)`, and it always exits 1. When every file is verified and the tree is at the
+  run's code it closes the run, which cannot be resumed after that; otherwise the run stays open for another fetch.
+  Exit 2 for a canary and for a run that ended with exit 0; 5 for one that is queued or live. (`test_fetch_partial`,
+  `test_fetch_partial_of_a_run_that_was_cut`, `test_partial_is_for_a_run_that_did_not_end_well`)
+- **Resumed during its fetch.** When another session resumes the run while it is fetched, the fetch keeps what it
+  adopted and does not close the run: `NAME: resumed since this fetch began: not closed; fetch again when it has
+  ended`, exit 1. The next fetch counts those files as the same. (`test_a_run_that_is_resumed_during_its_fetch`,
+  `test_a_run_that_is_resumed_and_not_over_when_its_fetch_ends`)
+- **`spool` after a resume** brings and merges what the new attempt logged; with nothing new on the PC it prints its
+  last lines again. It asks the PC each time. Battles whose cross-check was not finished before the `resume` are
+  replayed with the new ones, by `spool` and by a spool canary's `fetch`, so there may be more than 32.
+  (`test_spool_after_a_resume`, `test_a_spool_canary_after_a_resume`, `test_a_cross_check_that_was_not_done_before_a_resume`,
+  `test_a_canary_replays_what_was_not_replayed_before_a_resume`, `test_spool_after_a_resume_that_logged_nothing`)
+- **What a run owns**: what changed since its first attempt began, up to the end of its last attempt that really ran, and
+  not what other runs wrote in between. An attempt that was only queued or reserved does not count. A run that never ran
+  owns nothing: `look` says 0 new files and `drop` moves nothing. (`test_an_attempt_that_never_ran_does_not_widen_the_run`,
+  `test_three_attempts_and_the_last_never_ran`, `test_a_run_that_never_ran_owns_nothing`,
+  `test_a_run_found_dead_after_another_ran`)
+- **A held file means the row is incomplete**: it does not say yet where something the module writes belongs. Decide
+  the class, and do not get used to the 1.
+- A `tools.raid` run with an `--out-dir` outside `modes` needs `--adopt` for it, or its files are held.
+- A download that is cut goes on after the last piece that arrived when `fetch` or `spool` is given again. The way from
+  the PC to the Mac can be slow: `spool --plan` says how long at the rate of the last `check --link`.
+- **`drop NAME`** moves what the run wrote (spool, adopt, held) to `PCROOT/trash/<n>/` and removes its tree. Local files
+  stay; a file written again since stays and is counted (`K kept: changed since`). `fetch X first` (exit 5) means that
+  the run was resumed after X ran, and which files are whose is only known once X is fetched or dropped. A dropped run
+  may have replaced a file of the scope, so run `inputs` afterwards, and what its line asks for.
+  (`test_drop_moves_what_the_run_wrote`, `test_drop_keeps_what_changed_since`,
+  `test_a_run_resumed_after_another_waits_for_it`, `test_a_dropped_rerun_is_sent_again`; real run)
+
+### Chains, and a gate beside a search
+
+- `start NAME --after PREV` passes every check now, waits on the PC as `queued`, and begins when PREV is over, whatever
+  PREV's exit code was. PREV must be the last of the chain. Every run of a chain is one the maintainer named (R1).
+  The inputs stay frozen until the chain is fetched (R6). (`test_chain_of_three`, `test_stop_of_a_queued_run`)
+- `gate --beside` begins next to one live search; one gate at a time. It is off by default, and its effect on the
+  search is not measured. (`test_beside_a_search`, `test_one_search_and_one_gate`)
+
+### When WSL or the PC stops
+
+- WSL stops its machine when the last session ends. Each run is therefore held by a `wsl.exe` that Windows itself
+  creates, which outlives the SSH connection and keeps the machine up (`test_anchor_asks_windows_for_the_process`;
+  real run). A program started over SSH by hand has no such protection.
+- After a Windows restart, or when WSL stops anyway, a run shows as `died` (exit 12), and the queued ones behind it
+  too. `.json` files cut in the middle are set aside in the run's folder. `resume NAME` starts one more attempt with the
+  same ticket; the tools skip the units that are saved. `resume` cannot chain: resume the first, wait, then the next.
+  (`test_killed_from_outside`, `test_exit_3_and_resume`)
+- `resume` reserves its attempt under the lock: the run shows as `queued` from then on, and no other start or push comes
+  between. If the command was cut before a runner took the attempt, the run stays `queued`: give `resume` again (it is the
+  same attempt), or end it with `stop`. (`test_a_start_between_the_answer_and_the_anchor`,
+  `test_a_resume_that_was_cut_goes_on`, `test_stop_of_a_reserved_attempt`)
+- Whether the PC comes back by itself after a restart with nobody logged on is not known.
+
+### The gate on the PC
+
+`pc.py inputs --scope gate --push` (and `--prune`, see R10), then `pc.py gate --tree TREE`. It is a run `gate-<n>`; when the Mac's side is cut,
+`wait` and `fetch` do the rest. It ends with
+`gate: L of N lines PASS on the PC; tests P passed, S skipped of M collected`. M is counted on the Mac. Exit 0 needs no
+FAIL line and P + S = M. L counts the lines that say PASS only: a SKIPPED line is among the lines and not among the passes.
+
+**The personal check on the PC.** `pc.py gate` starts `scripts/pr_gate.py` with `--on-pc`; nothing else passes that option.
+The check always runs. Exit 0 is PASS, and a finding (exit 1) or an error (exit 2) is FAIL, with the option as without it.
+Exit 3 means that the check has nothing to compare with: the PC holds account ids and by design no private list. With the
+option that line reads `personal check: SKIPPED, left for the Mac` and does not fail the gate; without it, it is FAIL.
+Run the check on the Mac before the change goes out. A `--tree` whose `pr_gate.py` lacks the option is refused (exit 6)
+before the PC is asked. (`test_a_personal_check_that_is_left_for_the_mac_is_no_pass`,
+`test_a_tree_whose_gate_lacks_the_option`, and in `tests/test_pr_gate.py` `test_on_the_pc_only_exit_3_is_left_for_the_mac`)
+
+Gate lines by machine:
+
+| Line | Where | Confirmed by |
+|---|---|---|
+| `compileall`, `compileall 3.11` | PC | real run |
+| `data check` | PC, and again on the Mac: it looks for every key of `WORK/keys/`, and the PC has only `request.key` and the `*.uid` files | real run; `test_all_pass` |
+| `pytest` | PC; the tests skipped there on the Mac, with the command the gate prints (their ids are in `WORK/pc-runs/gate-<n>/skipped.txt`) | `test_skipped_tests`, `test_pytest_reads_the_file_of_skipped_tests`; real run |
+| `coverage` | PC | real run |
+| `replay_battles`, branch and base | PC | real run |
+| `personal check` | PC: `SKIPPED, left for the Mac` when it has no private list. With the list: Mac, which it never leaves | `test_a_personal_check_that_is_left_for_the_mac_is_no_pass`, `test_all_pass`; not run on a real PC |
+| the report lines (`pr_gate.py --report`) | Mac | `test_all_pass` |
+
+- `--base` takes the name of a branch (default `origin/main`), not a commit: a bundle carries refs. (`test_the_base`)
+- `pr_gate.py` fetches `origin` by itself. On the PC `origin` is therefore the clone itself, with one refspec that can
+  only write the gate's base again; a gate cannot fetch from anywhere else. (`test_the_gates_own_fetch_keeps_the_base`)
+- `drop` of a gate that began beside a search moves nothing: the files may be the search's
+  (`test_dropping_a_gate_leaves_the_files_of_the_search`). A gate that ran alone writes no file in the work folders
+  (real run), so its `drop` has nothing to move; a file that a test leaked would go to the trash.
+
+### The fallback: the native Windows root
+
+A second root on a Windows drive, from before WSL. `pc.py` does not touch it. It gives the Mac's results too, but
+spends much longer per stage, because Windows starts its worker processes anew where Linux forks them. Use it only when WSL is not available, by hand, with "PC setup" above and:
+
+- Code: a git bundle of `origin/main` sent with `scp`, then `git init`, `git fetch <bundle> refs/remotes/origin/main` and
+  `git switch --detach FETCH_HEAD`. `git clone` of such a bundle gives an empty clone.
+- `uv sync --locked --python PCPY`, where PCPY is the real folder of a Python 3.12 that `uv` installed
+  (`cpython-3.12.<n>-...\python.exe`), not the `cpython-3.12-...` link beside it, and `UV_PYTHON_INSTALL_DIR` is set to
+  another folder. Windows does not follow that link in an SSH session, and a `.venv` built on it does not start
+  (`uv venv --clear --python PCPY` first, if one was).
+- A long run needs a process created by the Windows management service (`Invoke-CimMethod -ClassName Win32_Process
+  -MethodName Create`), not by the SSH session, which would take it along when it ends.
 
 ### Files: single archives with checksums
 
-On the Mac, into the snapshot folder ("Snapshot on the Mac" below), from the folder that holds `afk-work`:
-`COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata --exclude .DS_Store -L -cf <snapshot>/NAME.tar PATHS`. `-L` archives what a link
-points to. The paths start at `afk-work/` or `afk-work-hotupdate/`, so every archive extracts in PCROOT.
+For the native root, and to fill a new root without the slow first push. On the Mac, in the snapshot folder
+("Snapshot on the Mac" below), from the folder that holds `afk-work`:
+`COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata --exclude .DS_Store -L -cf <snapshot>/NAME.tar PATHS`. `-L`
+archives what a link points to. The paths start at `afk-work/` or `afk-work-hotupdate/`, so every archive extracts in
+the root.
 
 | Archive | Holds |
 |---|---|
 | `igame-hotupdate.tar` | `afk-work-hotupdate/igame` |
 | `igame.tar` | `afk-work/igame`, and `Pb` of each `afk-work/igame-hotupdate-*` |
-| `pack-<version>.tar` | `afk-work/packs/<version>/igame`, one per older pack that recorded battles need |
+| `pack-<version>.tar` | `afk-work/packs/<version>/igame`, for recorded battles of an older server version |
 | `work.tar` | `afk-work`: `protos`, `captures/streams`, `records/sessions`, `modes`, `ladder`, `arena`, `learn/examples`, `frontier`, `stage_lines.json`; `afk-work-hotupdate`: `run_cost`, `frontier`; in both: `hero_names.json`, `artifact_names.json`, the English language table (`gamelab.names.LANG_FILE`) |
 | `lineup.tar` | `lineup` of both folders (saved results) |
-| `keys.tar` | `keys/request.key` and `keys/*.uid`, for both folders and the packs |
-| `history/battles.db` | the history store, through the backup API |
+| `keys.tar` | `keys/request.key` and `keys/*.uid`, for both folders and the pack |
+| `history/battles.db` | the history store, through the backup API; only `tools.history_replay` on the PC needs it |
 
-The set comes from the files that `tools.replay_all` and `stage_pngs --plan` open (MEASURED with an audit hook)
-and from the paths the other simulation tools name (READ IN CODE). An account's e-mail, password, signing key,
-asset key and emulator list are left out: no simulation reads them, and the PC never logs in.
-
-```sh
-scp -q *.tar *.txt SHA256SUMS history/battles.db "$PC:PCROOT/staging/"
-pc <<'E'
-Set-Location PCROOT\staging
-$ok = 0; $n = 0
-foreach ($l in Get-Content SHA256SUMS) { $h, $f = $l -split '  ', 2; $n++; $p = Split-Path $f -Leaf
-  if ((Get-FileHash -Algorithm SHA256 $p).Hash.ToLower() -eq $h) { $ok++ } else { "BAD $f" } }
-"$ok of $n files verified"
-E
-```
-
-Only when all are verified: `C:\Windows\System32\tar.exe -xf staging\NAME.tar -C PCROOT` for each archive, move
-`battles.db` to `afk-work\history\`, create `afk-work\history\SPOOL_ONLY` (setup step 5) and delete
-`staging\keys.tar`.
-
-### Smoke check over SSH
-
-Run each line on both machines, on the same commit (on the PC through `pc`, the long ones through `pcrun`). The PC is
-ready when it prints what the Mac prints:
-
-| Command | What must be the same |
-|---|---|
-| `python -c "from tools import stage_pngs, history; print(stage_pngs.code_digest(), history.engine_digest())"` | both digests |
-| `python -c "from tools import lineup; print(lineup.pack_hash())"` | the hash of the pack |
-| `python -m tools.replay_all` | the whole output, with its line `M of N recorded battles reproduce exactly` |
-| `python -m tools.stage_pngs --plan --effort quick --top 3 --min-wins 99 <stage>` | the line `1 stages: S saved, T to search` and the battle counts; workers and times differ |
-
-`tools.replay_all` is what `scripts/pr_gate.py --sim` runs; the gate itself does not run on Windows. With more than
-one account registered, `stage_pngs` needs `--acct NAME`.
-
-To measure the PC's speed, run one stage without `--plan` and with `--history off`, then move its output out of the
-folders the hand-back reads (for example to `afk-work\pc-smoke\`).
-
-### Results back
-
-ASSUMED (not run over SSH): "Hand-back" and "Spool shipping" below hold, with `scp` of one archive and its sha256 in
-place of the share.
+An account's e-mail, password, signing key, asset key and emulator list are left out: no simulation reads them. What the
+streams in `work.tar` hold is said in "What of an account goes to the PC". Send the archives with `SHA256SUMS`, check
+every hash on the PC, extract only when all are right, create `afk-work/history/SPOOL_ONLY` and delete the copy of `keys.tar`. For the WSL root, `pc.py inputs` then says what
+is still missing or differs.
 
 ## Snapshot on the Mac
 
@@ -297,6 +597,7 @@ there is no `fcntl`, so runs are lockless: live only when the header's host is t
 
 ## What does not work on Windows
 
-- `scripts/pr_gate.py` and the git hooks (they assume a POSIX shell and macOS paths): run the pytest suite by hand.
+- `scripts/pr_gate.py` and the git hooks on native Windows (they assume a POSIX shell). The gate runs on the PC
+  under WSL, through `scripts/pc.py gate` ([Over SSH](#over-ssh-env-8)).
 - `.mcp.json` (it starts REA through `sh`) and `scripts/setup_machine.sh`.
 - Drawing: the fonts the drawings use are the Mac's. That is why the Mac draws.

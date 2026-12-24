@@ -39,7 +39,7 @@ labels of a private work list: read them as opaque names.
 |---|---|
 | [sim/rules.md](sim/rules.md) | Battle rules contract: each formula and how it was confirmed; each recorded battle is replayed on the pack of its battle-server version, and `tools.replay_all` prints how many reproduce. |
 | [sim/optimizer.md](sim/optimizer.md) | Formation optimizer (OPT): team search over the hosted engine, method and measured quality. |
-| [second-machine.md](second-machine.md) | Run-only second machine (Windows PC, OPT-37): setup, snapshot, smoke check, batches, hand-back, spool shipping, what does not work on Windows. |
+| [second-machine.md](second-machine.md) | Run-only second machine (Windows PC): searches and gates driven from the Mac by `scripts/pc.py` under WSL (ENV-8: verbs, allowed runs, refusals, equality checks, result paths, the gate); the native Windows root and the SMB share as the fallback (OPT-37). |
 
 ## Local browser (WEB)
 

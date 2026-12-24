@@ -139,6 +139,25 @@ class PersonalCheckTest(unittest.TestCase):
         tree = self.tree("import sys\nprint('personal list, line 3: bad', file=sys.stderr)\nsys.exit(2)\n")
         self.assertEqual(pr_gate.personal_check(tree), (False, "personal check: FAIL personal list, line 3: bad"))
 
+    def test_on_the_pc_only_exit_3_is_left_for_the_mac(self):
+        for code, on_pc, want in ((0, True, (True, "personal check: PASS said")), (1, True, (False, "personal check: FAIL said")),
+                                  (2, True, (False, "personal check: FAIL said")),
+                                  (3, True, (True, "personal check: SKIPPED, left for the Mac")),
+                                  (3, False, (False, "personal check: FAIL said"))):
+            with self.subTest(code=code, on_pc=on_pc):
+                tree = self.tree(f"print('said')\nraise SystemExit({code})\n")
+                self.assertEqual(pr_gate.personal_check(tree, on_pc=on_pc), want)
+
+    def test_the_option_reaches_the_check_and_is_off_by_default(self):
+        for argv, on_pc in (([], False), (["--on-pc"], True)):
+            with mock.patch.object(pr_gate, "step", return_value=(True, "x: PASS")), \
+                    mock.patch.object(pr_gate, "compile_oldest", return_value=(True, "c")), \
+                    mock.patch.object(pr_gate, "coverage", return_value=(True, "coverage")), \
+                    mock.patch.object(pr_gate, "personal_check", return_value=(True, "p")) as check, \
+                    contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit):
+                pr_gate.main(argv)
+            check.assert_called_once_with(on_pc=on_pc)
+
     def test_the_line_comes_after_the_data_check(self):
         with mock.patch.object(pr_gate, "step", side_effect=lambda name, *a, **k: (True, f"{name}: PASS")), \
                 mock.patch.object(pr_gate, "compile_oldest", return_value=(True, "c")), \

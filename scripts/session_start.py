@@ -231,6 +231,13 @@ def print_issue(comments_shown, outside):
         print(f"  [{c['createdAt'][:16]}] {first}")
 
 
+def pc_line():
+    """The runs on the PC whose results are not back, from this machine's tickets (no call to the PC), or None. Without
+    a PC config scripts/pc.py says so, and that is not a line for here."""
+    first = run(sys.executable, "scripts/pc.py", "runs", "--local").partition("\n")[0]
+    return f"{first} (scripts/pc.py runs)" if re.fullmatch(r"pc runs not fetched: [1-9]\d*", first) else None
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--comments", type=int, default=3, help="how many of the issue's last comments to show")
@@ -271,6 +278,10 @@ def main(argv=None):
         print(f"  #{p['number']} {p['headRefName']}: {p['title'][:100]}")
     if issue_row.outside_line(outside):
         print("\n" + issue_row.outside_line(outside))
+
+    pc = pc_line()
+    if pc:
+        print(f"\n{pc}")
 
     if notes:
         print("\nnewest journal sections: " + " | ".join(journal_heads(notes)))

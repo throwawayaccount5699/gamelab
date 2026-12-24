@@ -20,6 +20,9 @@ nothing is downloaded (`uv python install 3.11` installs one; scripts/setup_mach
 
 The `personal check` line (scripts/check_personal.py, ENV-7) covers the tracked files and says whether this machine's
 local list was used or the generic patterns only. In a tree without the script it says SKIPPED and does not pass.
+--on-pc is passed by scripts/pc.py and by nobody else (ENV-8): the run-only PC holds account ids and by design no private
+list, so the check stops there with exit 3. With --on-pc that line says `SKIPPED, left for the Mac` and does not fail the
+gate. The check runs all the same, and a finding (exit 1) or an error (exit 2) fails with the option as without it.
 
 The `coverage` line (tools.capture_coverage, PROTO-8) runs after pytest, with or without --no-tests, and fails the gate
 when a capture frame has an unknown field; it says SKIPPED, and passes, when the captures or the request key are missing.
@@ -112,8 +115,9 @@ def report_lines(git=git, read=count_lines, read_text=None):
     return lines
 
 
-def step(name, cmd, cwd=ROOT, env=None, pick=None):
-    """Run cmd; return (ok, one-line result). pick(stdout) chooses the line(s) to keep."""
+def step(name, cmd, cwd=ROOT, env=None, pick=None, skipped=None):
+    """Run cmd; return (ok, one-line result). pick(stdout) chooses the line(s) to keep. `skipped`: {exit code: why it is no
+    failure here}, which reads SKIPPED."""
     p = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True)
     out = (p.stdout + p.stderr).strip()
     if p.returncode < 0:  # ended by a signal (a pkill, a timeout): say so instead of quoting the last output line
@@ -122,6 +126,8 @@ def step(name, cmd, cwd=ROOT, env=None, pick=None):
         except ValueError:
             sig = f"signal {-p.returncode}"
         return False, f"{name}: FAIL killed by {sig}"
+    if skipped and p.returncode in skipped:
+        return True, f"{name}: SKIPPED, {skipped[p.returncode]}"
     if pick:
         detail = pick(out)
     else:
@@ -165,11 +171,13 @@ def personal_detail(out):
     return f"{count.group(1)} ({'generic patterns only' if generic else 'with the local list'})"
 
 
-def personal_check(cwd=ROOT):
-    """The personal check of the tree at `cwd`; a tree older than the script (`--base`) reads SKIPPED, never PASS."""
+def personal_check(cwd=ROOT, on_pc=False):
+    """The personal check of the tree at `cwd`; a tree older than the script (`--base`) reads SKIPPED, never PASS. `on_pc`:
+    exit 3, nothing to compare with, is left for the Mac."""
     if not (Path(cwd) / "scripts" / "check_personal.py").is_file():
         return False, "personal check: SKIPPED, no scripts/check_personal.py in this tree"
-    return step("personal check", ["python3", "-I", "scripts/check_personal.py"], cwd=cwd, pick=personal_detail)
+    return step("personal check", ["python3", "-I", "scripts/check_personal.py"], cwd=cwd, pick=personal_detail,
+                skipped={3: "left for the Mac"} if on_pc else None)
 
 
 def coverage_line(out):
@@ -215,13 +223,15 @@ def main(argv=None):
     ap.add_argument("--base", action="store_true", help="with --sim: also replay on origin/main")
     ap.add_argument("--report", action="store_true", help="also print the branch, changed-files and tests-added lines")
     ap.add_argument("--no-tests", action="store_true", help="skip pytest (only with --sim, for a quick recount)")
+    ap.add_argument("--on-pc", action="store_true", help="only scripts/pc.py passes this: the personal check still runs, "
+                    "but where it has no private list to compare with (exit 3) it is left for the Mac")
     a = ap.parse_args(argv)
 
     results = [
         step("compileall", [PY, "-m", "compileall", "-q", *SOURCES]),
         compile_oldest(),
         step("data check", ["python3", "-I", "scripts/check_no_game_data.py"]),
-        personal_check(),
+        personal_check(on_pc=a.on_pc),
     ]
     if not a.no_tests:
         results.append(step("pytest", PYTEST, pick=pytest_detail))

@@ -42,6 +42,23 @@ class SessionScripts(unittest.TestCase):
         self.assertIn("SIM-1", rows[0])
         self.assertIn("in progress", rows[0])
 
+    def test_pc_line_counts_the_runs_not_fetched(self):
+        with tempfile.TemporaryDirectory() as d:
+            work, config = Path(d).resolve() / "afk-work", Path(d) / "pc.json"
+            work.mkdir()
+            env = {"GAMELAB_WORK_DIR": str(work), "GAMELAB_PC_CONFIG": str(config), "PATH": ""}  # no ssh to be found
+            with mock.patch.dict(os.environ, env):
+                self.assertIsNone(session_start.pc_line())  # no config
+                config.write_text(json.dumps({"ssh": "someone@pc.example", "distro": "Distro-1", "user": "worker",
+                                              "wsl_root": "/srv/root"}), encoding="utf-8")
+                self.assertIsNone(session_start.pc_line())  # no folder of runs
+                for name in ("one", "two", "three"):
+                    (work / "pc-runs" / name).mkdir(parents=True)
+                    ticket = {"name": name, "kind": "check", "decided": None, "decided_on": None, "unchecked": False}
+                    (work / "pc-runs" / name / "ticket.json").write_text(json.dumps(ticket), encoding="utf-8")
+                (work / "pc-runs" / "one" / "fetched").touch()
+                self.assertEqual(session_start.pc_line(), "pc runs not fetched: 2 (scripts/pc.py runs)")
+
     def test_replay_counts_total_and_current_version(self):
         self.assertEqual(pr_gate.replay_counts(REPLAY), "9 of 30 exact (current 200008: 8 of 12)")
 

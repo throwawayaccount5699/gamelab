@@ -367,6 +367,11 @@ is built and counts as missing until its file exists.
 | Record check progress | `python -m tools.record_deep summary` |
 | Arena advice | `python -m tools.arena advise DIR --acct NAME` |
 | Arena back-test | `python -m tools.arena advise --backtest --acct NAME` |
+| PC status | `scripts/pc.py check` |
+| PC inputs | `scripts/pc.py inputs --push` |
+| PC parity | `scripts/pc.py parity` |
+| PC run (then `scripts/pc.py wait NAME`, `scripts/pc.py fetch NAME`) | `scripts/pc.py start NAME` |
+| PC gate | `scripts/pc.py gate` |
 
 ## Analysis contract
 

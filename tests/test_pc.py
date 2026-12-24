@@ -1,0 +1,4242 @@
+"""scripts/pc.py: the Mac's half of the PC transport (ENV-8). `Local` runs the real helper on a temporary root; a
+fake `ssh` on PATH stands in for a connection. No test opens one, and every config value is made up."""
+import argparse
+import base64
+import contextlib
+import gzip
+import hashlib
+import io
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts"))
+import pc  # noqa: E402
+import pc_remote  # noqa: E402
+from tools import raid  # noqa: E402
+
+CONFIG = {"ssh": "someone@pc.example", "distro": "Distro-1", "user": "worker", "wsl_root": "/srv/root"}
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name).resolve()
+        self.work, self.root = self.tmp / "afk-work", self.tmp / "pcroot"
+        self.work.mkdir()
+        self.root.mkdir()
+        env = mock.patch.dict(os.environ, {"GAMELAB_WORK_DIR": str(self.work),
+                                           "GAMELAB_PC_CONFIG": str(self.tmp / "pc.json")})
+        env.start()
+        self.addCleanup(env.stop)
+        app = mock.patch.object(pc, "TAILSCALE_APP", str(self.tmp / "no-tailscale"))
+        app.start()
+        self.addCleanup(app.stop)
+        self.config = {**CONFIG, "wsl_root": str(self.root), "wsl_python": sys.executable}
+        self.write_config(self.config)
+
+    def write_config(self, value):
+        (self.tmp / "pc.json").write_text(json.dumps(value), encoding="utf-8")
+
+    def main(self, *args, transport=pc.Local):
+        out = io.StringIO()
+        code = pc.main(["pc.py", *args], transport=transport, out=out)
+        return code, out.getvalue().splitlines()
+
+    def logs(self):
+        return "".join(p.read_text(encoding="utf-8") for p in (self.work / "logs").glob("pc-*.log"))
+
+    def fake_ssh(self, body):
+        """Put an `ssh` on PATH that runs `body` (Python) and records the arguments of each call."""
+        self.calls = self.tmp / "calls.jsonl"
+        self.fake("ssh", body)
+
+    def fake(self, program, body):
+        folder = self.tmp / "bin"
+        folder.mkdir(exist_ok=True)
+        self.calls = self.tmp / "calls.jsonl"
+        script = folder / program
+        script.write_text(f"#!{sys.executable}\nimport json, os, subprocess, sys, time\n"
+                          f"with open({str(self.calls)!r}, 'a') as f:\n    f.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+                          f"{body}\n", encoding="utf-8")
+        script.chmod(0o755)
+        p = mock.patch.dict(os.environ, {"PATH": f"{folder}{os.pathsep}{os.environ['PATH']}"})
+        p.start()
+        self.addCleanup(p.stop)
+
+
+class ConfigTest(Base):
+    def test_no_config_exits_2_and_names_the_variable(self):
+        (self.tmp / "pc.json").unlink()
+        code, lines = self.main("check")
+        self.assertEqual((code, len(lines)), (2, 1))
+        self.assertIn("GAMELAB_PC_CONFIG", lines[0])
+
+    def test_default_config_is_in_the_work_folder(self):
+        (self.work / "pc-sync").mkdir()
+        (self.tmp / "pc.json").rename(self.work / "pc-sync" / "pc.json")
+        del os.environ["GAMELAB_PC_CONFIG"]
+        self.assertEqual(pc.load_config()["distro"], "Distro-1")
+
+    def test_missing_key_exits_2_and_names_it(self):
+        for key in pc.REQUIRED:
+            self.write_config({k: v for k, v in self.config.items() if k != key})
+            code, lines = self.main("check")
+            self.assertEqual((code, len(lines)), (2, 1))
+            self.assertIn(f"`{key}`", lines[0])
+
+    def test_bad_value_exits_2_and_does_not_print_it(self):
+        for key in (*pc.REQUIRED, *pc.DEFAULTS):
+            for bad in ("/zebra x", "/zebra'x", '/zebra"x', "/zebra;x", "/zebra\n", "-zebra", "", 5):
+                self.write_config({**self.config, key: bad})
+                code, lines = self.main("check")
+                self.assertEqual((code, len(lines)), (2, 1), (key, bad))
+                self.assertIn(f"`{key}`", lines[0])
+                self.assertNotIn("zebra", lines[0])
+
+    def test_relative_root_exits_2(self):
+        self.write_config({**self.config, "wsl_root": "~/root"})
+        code, lines = self.main("check")
+        self.assertEqual(code, 2)
+        self.assertIn("`wsl_root`", lines[0])
+
+    def test_config_that_is_not_json_exits_2(self):
+        for text in ("{", "[]"):
+            (self.tmp / "pc.json").write_text(text, encoding="utf-8")
+            self.assertEqual(self.main("check")[0], 2)
+
+    def test_other_keys_are_ignored_and_defaults_filled(self):
+        self.write_config({**CONFIG, "root": "X:\\a b", "python": "X:\\c d"})
+        self.assertEqual(pc.load_config(), {**CONFIG, **pc.DEFAULTS})
+
+
+class SshTest(Base):
+    """The real `Ssh` class against a fake `ssh` program."""
+
+    def check_fails(self, body, timeout=60):
+        self.fake_ssh(body)
+        with mock.patch.object(pc.Ssh.call, "__defaults__", (None, timeout)):
+            code, lines = self.main("check", transport=pc.Ssh)
+        self.assertEqual((code, len(lines)), (3, 1), lines)
+        return lines[0]
+
+    def test_ssh_non_zero_exits_3(self):
+        line = self.check_fails("sys.stderr.write('connect to host pc.example: refused'); sys.exit(255)")
+        self.assertIn("exit 255", line)
+        self.assertIn("connect to host <pc>: refused", self.logs())
+        self.assertNotIn("pc.example", self.logs())
+
+    def test_ssh_timeout_exits_3(self):
+        self.assertIn("did not answer within", self.check_fails("time.sleep(60)", timeout=0.5))
+
+    def test_no_reply_line_exits_3(self):
+        self.assertIn("no answer (exit 0)", self.check_fails("print('hello')"))
+
+    def test_reply_line_that_is_cut_exits_3(self):
+        self.assertIn("cannot be read", self.check_fails("print('@@pc {\"ok\": tr')"))
+
+    def test_reply_that_is_not_an_object_exits_3(self):
+        self.assertIn("cannot be read", self.check_fails("print('@@pc 5')"))
+
+    def test_no_ssh_program_exits_3(self):
+        with mock.patch.object(pc, "SSH", [str(self.tmp / "no-ssh")]):
+            code, lines = self.main("check", transport=pc.Ssh)
+        self.assertEqual((code, len(lines)), (3, 1))
+
+    def test_text_and_carriage_returns_around_the_reply(self):
+        reply = {"ok": True, "data": {"x": 1}, "bytes": 5, "sha256": hashlib.sha256(b"hello").hexdigest()}
+        out = b"Welcome\r\n@@pc not the last\r\n\r\n@@pc " + json.dumps(reply).encode() + b"\r\n" \
+            + base64.encodebytes(b"hello").replace(b"\n", b"\r\n")
+        self.fake_ssh(f"sys.stdin.read(); sys.stdout.buffer.write({out!r}); sys.exit(7)")
+        self.assertEqual(pc.Ssh(pc.load_config()).call("info"), ({"x": 1}, b"hello"))
+
+    def test_whole_path_through_ssh_and_a_remote_shell(self):
+        self.fake_ssh("command = sys.argv[-1].partition(' -- ')[2]\n"
+                      "sys.exit(subprocess.run(['bash', '-c', command]).returncode)")
+        code, lines = self.main("check", transport=pc.Ssh)
+        self.assertEqual(code, 0, lines)
+        calls = [json.loads(line) for line in self.calls.read_text().splitlines()]
+        self.assertEqual(len(calls), 4)  # the call, the install, the call again, the comparison
+        for call in calls:
+            self.assertEqual(call[:-1], [*pc.SSH[1:], "someone@pc.example"])
+            self.assertTrue(call[-1].startswith("wsl.exe -d Distro-1 -u worker --cd / -- "))
+        self.assertTrue(calls[1][-1].endswith(" -- bash -s"))
+        self.assertLess(max(len(c[-1]) for c in calls), 1000)
+
+    def test_anchor_asks_windows_for_the_process(self):
+        self.fake_ssh("print('@@pc {\"ProcessId\":12,\"ReturnValue\":0}\\r')")
+        far = pc.Ssh({**CONFIG, **pc.DEFAULTS})
+        far.anchor("smoke-1", 2)
+        call = json.loads(self.calls.read_text())
+        self.assertEqual(call[-2], "someone@pc.example")
+        command, encoded = call[-1].rsplit(" ", 1)
+        self.assertEqual(command, "powershell -NoProfile -NonInteractive -EncodedCommand")
+        self.assertIn("'wsl.exe -d Distro-1 -u worker --cd /srv/root -- python3 -I -X utf8 "
+                      "/srv/root/runs/smoke-1/pc_remote.py run smoke-1 2'", base64.b64decode(encoded).decode("utf-16-le"))
+        with self.assertRaises(ValueError):
+            far.anchor("x'; y", 1)
+
+    def test_anchor_refused_by_windows(self):
+        self.fake_ssh("print('@@pc {\"ProcessId\":null,\"ReturnValue\":9}')")
+        with self.assertRaises(pc.PcError) as e:
+            pc.Ssh({**CONFIG, **pc.DEFAULTS}).anchor("smoke-1", 1)
+        self.assertEqual(e.exception.code, 3)
+
+
+class LocalTest(Base):
+    """The whole protocol with the real helper."""
+
+    def setUp(self):
+        super().setUp()
+        self.pc = pc.Local(pc.load_config())
+
+    def test_check(self):
+        code, lines = self.main("check")
+        self.assertEqual((code, len(lines)), (0, 1))
+        self.assertRegex(lines[0], r"^pc: reachable; \d+ processors; (\d+ GB memory free|memory free unknown); "
+                                   r"\d+ GB disk free; inputs 0 of 0 files in step, 0 pc-only; "
+                                   r"runs: 0 live, 0 queued, 0 to fetch$")
+
+    def test_unknown_memory_is_said(self):
+        info = {"processors": 4, "memory_free": None, "disk_free": 5 * 10**9,
+                "runs": {"live": 1, "queued": 2, "to_fetch": 3}}
+        with mock.patch.object(pc.Local, "call", return_value=(info, b"")), mock.patch.object(pc, "Inputs") as inputs:
+            inputs.return_value.line.return_value = "inputs: 7 of 7 files in step, 0 pc-only"
+            inputs.return_value.send = []
+            _, lines = self.main("check")
+        self.assertEqual(lines, ["pc: reachable; 4 processors; memory free unknown; 5 GB disk free; "
+                                 "inputs 7 of 7 files in step, 0 pc-only; runs: 1 live, 2 queued, 3 to fetch"])
+
+    def test_check_link(self):
+        code, lines = self.main("check", "--link")
+        self.assertEqual((code, len(lines)), (0, 2))
+        self.assertRegex(lines[1], r"^link: up [\d.]+ MB/s, down [\d.]+ MB/s, path unknown$")
+        saved = json.loads((self.work / "pc-runs" / "link.json").read_text(encoding="utf-8"))
+        self.assertGreater(saved["up_mb_s"], 0)
+        self.assertGreater(saved["down_mb_s"], 0)
+        self.assertEqual(saved["path"], "unknown")
+
+    def test_reply_of_200_kb(self):
+        text = "x" * 200_000
+        self.assertEqual(self.pc.call("echo", text=text)[0]["args"]["text"], text)
+
+    def test_5_mb_each_way(self):
+        data = os.urandom(5_000_000)
+        self.assertEqual(self.pc.call("echo", data)[1], data)
+        self.assertEqual(self.pc.call("blob", n=5_000_000)[1], bytes(5_000_000))
+
+    def test_damaged_upload_exits_3(self):
+        class Damaged(pc.Local):
+            def run(self, argv, stdin, timeout):
+                return super().run(argv, stdin.replace(b"\nAAAA", b"\nAAAB", 1), timeout)
+        with mock.patch.object(pc.os, "urandom", bytes):
+            code, lines = self.main("check", "--link", transport=Damaged)
+        self.assertEqual((code, len(lines)), (3, 2))
+        self.assertIn("upload arrived damaged", lines[1])
+
+    def test_damaged_download_exits_3(self):
+        class Damaged(pc.Local):
+            def run(self, *a):
+                code, out, err = super().run(*a)
+                return code, out.replace(b"\nAAAA", b"\nAAAB", 1), err
+        code, lines = self.main("check", "--link", transport=Damaged)
+        self.assertEqual((code, len(lines)), (3, 2))
+        self.assertIn("download arrived damaged", lines[1])
+
+    def counting(self, install=None):
+        seen = []
+
+        class Counting(pc.Local):
+            def run(self, argv, stdin, timeout):
+                seen.append("install" if argv == ["bash", "-s"] else "call")
+                if install and seen[-1] == "install":
+                    return install(super().run, argv, stdin, timeout)
+                return super().run(argv, stdin, timeout)
+        return Counting, seen
+
+    def test_missing_helper_is_installed_once(self):
+        transport, seen = self.counting()
+        self.assertEqual(self.main("check", transport=transport)[0], 0)
+        self.assertEqual(seen, ["call", "install", "call", "call"])
+        self.assertEqual(self.main("check", transport=transport)[0], 0)
+        self.assertEqual(seen, ["call", "install", "call", "call", "call", "call"])
+        self.assertEqual(Path(self.pc.helper).read_bytes(), pc.HELPER.read_bytes())
+
+    def test_failed_install_exits_3(self):
+        def cut(run, argv, stdin, timeout):  # the connection ends in the middle of the helper
+            return run(argv, stdin[:len(stdin) // 2], timeout)
+
+        def changed(run, argv, stdin, timeout):
+            return run(argv, stdin.replace(b"import json", b"import  json", 1), timeout)
+
+        def nothing(run, argv, stdin, timeout):
+            return 0, b"", b""
+        for install in (cut, changed, nothing):
+            transport, seen = self.counting(install)
+            code, lines = self.main("check", transport=transport)
+            self.assertEqual((code, len(lines)), (3, 1), install)
+            self.assertIn("could not be installed", lines[0])
+            self.assertEqual(seen, ["call", "install"])
+            self.assertFalse(Path(self.pc.helper).exists())
+
+    def test_what_is_not_ours_in_staging_stays(self):
+        staging = self.root / "staging"
+        (staging / "folder").mkdir(parents=True)
+        old = staging / "helper-0123456789ab.py"
+        old.write_text("raise SystemExit('the old helper ran')\n", encoding="utf-8")
+        (staging / "folder" / "a.txt").write_text("a", encoding="utf-8")
+        (staging / "b.txt").write_text("b", encoding="utf-8")
+        (self.work / "modes").mkdir()
+        (self.work / "modes" / "a").write_text("a", encoding="utf-8")
+        for args in (["init"], ["inputs", "--push", "--prune"], ["check"], ["check", "--link"], ["init"]):
+            self.assertEqual(self.main(*args)[0], 0)
+        self.assertEqual({str(p.relative_to(staging)) for p in staging.rglob("*")},
+                         {old.name, "folder", "folder/a.txt", "b.txt", Path(self.pc.helper).name, "manifest-cache.json",
+                          "pc.lock"})
+        self.assertIn("the old helper ran", old.read_text(encoding="utf-8"))
+
+    def test_helper_raising_exits_3_with_the_traceback_in_the_log(self):
+        class Raising(pc.Local):
+            def call(self, verb, *a, **k):
+                return super().call("blob", n="many " + self.root)
+        code, lines = self.main("check", transport=Raising)
+        self.assertEqual((code, len(lines)), (3, 1))
+        self.assertIn("TypeError", lines[0])
+        self.assertIn("Traceback (most recent call last)", self.logs())
+        self.assertNotIn(str(self.root), lines[0] + self.logs())
+
+    def test_every_printed_line_is_scrubbed(self):
+        host = "SOMEONE at PC.example, someone@pc.example, "
+
+        class Leaking(pc.Local):
+            def call(self, verb, *a, **k):
+                if self.config["distro"] == "Fail":
+                    raise pc.PcError(host + self.root + "/x", detail=host + self.root)
+                return {"made": [host + self.root + "/runs"]}, b""
+        code, lines = self.main("init", transport=Leaking)
+        self.assertEqual((code, lines), (0, ["init: made <pc> at <pc>, <pc>, PCROOT/runs"]))
+        self.write_config({**self.config, "distro": "Fail"})
+        code, lines = self.main("init", transport=Leaking)
+        self.assertEqual(code, 3)
+        self.assertTrue(lines[0].startswith("init: <pc> at <pc>, <pc>, PCROOT/x; log: logs/pc-"), lines)
+        for word in ("someone", "pc.example", str(self.root)):
+            self.assertNotIn(word, (lines[0] + self.logs()).lower())
+
+    def test_the_home_path_is_scrubbed_and_the_user_word_is_not(self):
+        def scrub(text, **more):
+            return pc.Local({**self.config, "ssh": "pc.example", **more}).scrub(text)
+        home, short = ("/".join(("", "home", user)) for user in ("worker", "work"))
+        self.assertEqual(scrub(f"in {home}/x, {home}: worker, Distro-1, {home}s/x"),
+                         f"in HOME/x, HOME: worker, Distro-1, {home}s/x")
+        self.assertEqual(scrub(f"afk-work/lineup of {short}/x", user="work"), "afk-work/lineup of HOME/x")
+        self.assertEqual(scrub(f"{short}/runs/a, {short}/b", user="work", wsl_root=f"{short}/runs"), "PCROOT/a, HOME/b")
+        self.assertEqual(scrub(f"{short}/b", user="work", wsl_root=short), "PCROOT/b")
+
+    def test_init_twice(self):
+        code, lines = self.main("init")
+        self.assertEqual((code, lines), (0, ["init: made runs, trash, afk-work/history/SPOOL_ONLY"]))
+        before = {p: p.stat().st_mtime_ns for p in self.root.rglob("*")}
+        self.assertEqual(self.main("init"), (0, ["init: everything was there; nothing changed"]))
+        self.assertEqual({p: p.stat().st_mtime_ns for p in self.root.rglob("*")}, before)
+
+    def test_init_keeps_an_existing_marker(self):
+        marker = self.root / "afk-work" / "history" / "SPOOL_ONLY"
+        marker.parent.mkdir(parents=True)
+        marker.write_text("kept", encoding="utf-8")
+        self.assertEqual(self.main("init"), (0, ["init: made runs, trash"]))
+        self.assertEqual(marker.read_text(encoding="utf-8"), "kept")
+
+    def test_argument_with_quotes_arrives_unchanged(self):
+        value = "a 'b' \"c\" \\ $HOME `x` %PATH%\nd\r\n\u00e9 @@pc "
+        self.assertEqual(self.pc.call("echo", value=value)[0]["args"], {"value": value})
+
+    def test_anchor_starts_a_process_of_its_own(self):
+        run = self.root / "runs" / "smoke-1"
+        run.mkdir(parents=True)
+        (run / "pc_remote.py").write_text(
+            "import os, sys\nfrom pathlib import Path\nout = Path(__file__).with_name('out')\n"
+            "out.with_name('new').write_text(f'{sys.argv[1:]} {os.getsid(0) == os.getpid()}')\n"
+            "os.replace(out.with_name('new'), out)\n", encoding="utf-8")
+        self.pc.anchor("smoke-1", 1)
+        deadline = time.monotonic() + 30
+        while not (run / "out").exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual((run / "out").read_text(encoding="utf-8"), "['run', 'smoke-1', '1'] True")
+
+    def test_work_folder_inside_the_repository_exits_2(self):
+        os.environ["GAMELAB_WORK_DIR"] = str(ROOT / "never")
+        self.assertEqual(self.main("check", "--link")[0], 2)
+        self.assertFalse((ROOT / "never").exists())
+
+
+FAKE_TREE = {
+    ".gitignore": ".venv/\n__pycache__/\n", ".analysis-root": "", "uv.lock": "lock 1\n",
+    "tools/mode_smoke.py": "import os\ndef use_hotupdate_pack():\n    os.environ.setdefault('GAMELAB_WORK_DIR', 'afk-work-hotupdate')\n",
+    "tools/stage_pngs.py": "print('noise')\ndef code_digest():\n    return 'code-1'\n",
+    "tools/history.py": "def engine_digest():\n    return 'engine-1'\n",
+    "tools/lineup.py": "import os\ndef pack_hash():\n"
+                       "    return 'hot' if os.environ.get('GAMELAB_WORK_DIR', '').endswith('hotupdate') else 'the wrong pack'\n"}
+
+
+class CodeBase(Base):
+    """Temporary git repositories, a fake `uv` and fake digest modules."""
+
+    def setUp(self):
+        super().setUp()
+        env = mock.patch.dict(os.environ, {"GIT_AUTHOR_NAME": "a", "GIT_AUTHOR_EMAIL": "a@example.com",
+                                           "GIT_COMMITTER_NAME": "a", "GIT_COMMITTER_EMAIL": "a@example.com"})
+        env.start()
+        self.addCleanup(env.stop)
+        self.uv = self.write_uv()
+        self.write_config({**self.config, "uv": str(self.uv)})
+        self.clone = self.root / "afk-simulator"
+        self.mac = self.repository("mac")
+        self.sent = sent = []
+
+        class Recording(pc.Local):
+            def call(self, verb, payload=None, *a, **k):
+                sent.append(verb)
+                return super().call(verb, payload, *a, **k)
+        self.transport = Recording
+        self.pc = Recording(pc.load_config())
+
+    def write_uv(self, python=f'exec "{sys.executable}" "$@"', then=""):
+        """A `uv` whose .venv/bin/python is a script; it insists on `sync --locked` and its own folder on PATH."""
+        uv = self.tmp / "tools" / "uv"
+        uv.parent.mkdir(exist_ok=True)
+        uv.write_text("#!/bin/sh\n[ \"$*\" = 'sync --locked' ] || exit 9\n"
+                      f"case \":$PATH:\" in *\":{uv.parent}:\"*) ;; *) exit 8;; esac\nmkdir -p .venv/bin\n"
+                      f"cat > .venv/bin/python <<'END'\n#!/bin/sh\n{python}\nEND\nchmod +x .venv/bin/python\n{then}\n",
+                      encoding="utf-8")
+        uv.chmod(0o755)
+        return uv
+
+    def git(self, folder, *args):
+        return subprocess.run(["git", "-C", str(folder), *args], check=True, capture_output=True,
+                              text=True).stdout.strip()
+
+    def commit(self, repo, files):
+        for name, text in files.items():
+            (repo / name).parent.mkdir(parents=True, exist_ok=True)
+            (repo / name).write_text(text, encoding="utf-8")
+        self.git(repo, "add", "-A")
+        self.git(repo, "commit", "-q", "-m", "c")
+        return self.git(repo, "rev-parse", "HEAD")
+
+    def repository(self, name, files=FAKE_TREE):
+        repo = self.tmp / name
+        repo.mkdir()
+        self.git(repo, "init", "-q", "-b", "main")
+        self.commit(repo, files)
+        return repo
+
+    def refs(self):
+        return self.git(self.clone, "for-each-ref", "--format=%(refname) %(objectname)").splitlines()
+
+    def code(self, tree=None):
+        self.sent.clear()
+        return self.main("code", "--tree", str(tree or self.mac), transport=self.transport)
+
+    def head(self, repo=None):
+        return self.git(repo or self.mac, "rev-parse", "HEAD")
+
+    def refused(self, *args, **k):
+        with self.assertRaises(pc.PcError) as e:
+            pc.make_tree(self.pc, *args, **k)
+        self.assertEqual(e.exception.code, 6)
+        return str(e.exception)
+
+
+class CodeTest(CodeBase):
+    """Code and run trees."""
+
+    def test_first_use_makes_the_clone(self):
+        head = self.head()
+        self.assertEqual(self.code(), (0, [f"code: {head[:8]} present"]))
+        self.assertEqual(self.sent, ["have", "receive"])
+        self.assertEqual(self.refs(), [f"refs/mac/{head[:12]} {head}"])
+        self.assertTrue((self.clone / ".analysis-root").exists())  # gamelab.paths looks for it from a run tree
+        self.assertEqual(list((self.work / "pc-sync" / "out").iterdir()), [])
+        self.assertEqual([p.name for p in (self.root / "staging").iterdir()], [Path(self.pc.helper).name])
+
+    def test_commit_already_there_sends_nothing(self):
+        self.code()
+        self.assertEqual(self.code(), (0, [f"code: {self.head()[:8]} present"]))
+        self.assertEqual(self.sent, ["have"])
+
+    def test_commit_held_only_by_a_branch_there_is_pinned(self):
+        subprocess.run(["git", "clone", "-q", str(self.mac), str(self.clone)], check=True, capture_output=True)
+        self.assertEqual(self.code()[0], 0)
+        self.assertEqual(self.sent, ["have"])
+        self.assertIn(f"refs/mac/{self.head()[:12]} {self.head()}", self.refs())
+
+    def test_only_what_is_missing_is_sent(self):
+        self.commit(self.mac, {"big.txt": os.urandom(200_000).hex()})
+        self.code()
+        checkout = self.head(self.clone)
+        self.commit(self.mac, {"small.txt": "x"})
+        with mock.patch.object(self.transport, "run", autospec=True, side_effect=pc.Local.run) as run:
+            self.assertEqual(self.code()[0], 0)
+        self.assertEqual(self.sent, ["have", "receive"])
+        self.assertLess(max(len(c.args[2]) for c in run.call_args_list), 100_000)
+        self.assertEqual(self.head(self.clone), checkout)  # only a new clone gets a checkout
+
+    def test_dirty_tree_exits_6_and_sends_nothing(self):
+        for name in ("uv.lock", "untracked.txt"):
+            (self.mac / name).write_text("changed", encoding="utf-8")
+            code, lines = self.code()
+            self.assertEqual((code, len(lines), self.sent), (6, 1, []))
+            self.git(self.mac, "checkout", "-q", ".")
+
+    def test_detached_head(self):
+        self.commit(self.mac, {"a.txt": "a"})
+        self.git(self.mac, "checkout", "-q", "--detach", "HEAD~1")
+        self.assertEqual(self.code(), (0, [f"code: {self.head()[:8]} present"]))
+        self.assertEqual(self.refs(), [f"refs/mac/{self.head()[:12]} {self.head()}"])
+
+    def test_not_a_repository_exits_2(self):
+        self.assertEqual(self.code(self.work)[0], 2)
+
+    def test_failed_fetch_exits_3_and_leaves_the_refs(self):
+        self.code()
+        before = self.refs()
+        self.commit(self.mac, {"a.txt": "a"})
+        real = pc.git
+
+        def damaged(tree, *args, **k):
+            out = real(tree, *args, **k)
+            if args[0] == "bundle":
+                data = Path(args[3]).read_bytes()
+                Path(args[3]).write_bytes(data[:-30])
+            return out
+        with mock.patch.object(pc, "git", damaged):
+            code, lines = self.code()
+        self.assertEqual((code, len(lines)), (3, 1))
+        self.assertIn("git fetch ended with", lines[0])
+        self.assertEqual(self.refs(), before)
+        self.assertEqual(self.code()[0], 0)
+
+    def test_base_comes_too(self):
+        self.git(self.mac, "checkout", "-q", "-b", "topic")
+        self.commit(self.mac, {"topic.txt": "t"})
+        self.git(self.mac, "checkout", "-q", "main")
+        base = self.commit(self.mac, {"main.txt": "m"})
+        self.git(self.mac, "update-ref", "refs/remotes/origin/main", base)
+        self.git(self.mac, "checkout", "-q", "topic")
+        head = self.head()
+        self.assertEqual(self.code()[0], 0)  # the commit is there, the base is not
+        self.assertEqual(pc.send_code(self.pc, self.mac, "origin/main"), head)
+        self.assertEqual(set(self.refs()), {f"refs/mac/{c[:12]} {c}" for c in (head, base)})
+        with self.assertRaises(pc.PcError) as e:
+            pc.send_code(self.pc, self.mac, base)
+        self.assertEqual(e.exception.code, 2)
+
+    def test_unrelated_histories_in_one_clone(self):
+        other = self.repository("other", {**FAKE_TREE, "other.txt": "o"})
+        self.assertEqual(self.code()[0], 0)
+        self.assertEqual(self.code(other)[0], 0)
+        for repo in (self.mac, other):
+            self.git(self.clone, "cat-file", "-e", self.head(repo) + "^{commit}")
+            pc.make_tree(self.pc, "of-" + repo.name, self.head(repo))
+        self.assertNotEqual(self.git(self.clone, "rev-list", "--max-parents=0", "--all").count("\n"), 0)
+
+    def test_tree_and_its_digests(self):
+        self.code()
+        reply = pc.make_tree(self.pc, "smoke-1", self.head())
+        self.assertTrue(reply["made"])
+        tree = self.clone / ".claude" / "worktrees" / "run-smoke-1"
+        self.assertEqual(self.head(tree), self.head())
+        self.assertEqual(reply["digests"], {"code": "code-1", "engine": "engine-1", "pack": "hot",
+                                            "lock": hashlib.sha256(b"lock 1\n").hexdigest()})
+        self.assertEqual(self.git(tree, "status", "--porcelain"), "")
+        with self.assertRaises(pc.PcError) as e:  # the twin on the Mac: no .venv yet, then the same answer
+            pc.mac_digests(self.mac)
+        self.assertEqual(e.exception.code, 6)
+        subprocess.run([str(self.uv), "sync", "--locked"], cwd=self.mac, check=True,
+                       env={**os.environ, "PATH": f"{self.uv.parent}{os.pathsep}{os.environ['PATH']}"})
+        self.assertEqual(pc_remote.unequal(pc.mac_digests(self.mac), reply["digests"]), [])
+
+    def test_missing_digest_function_is_not_comparable(self):
+        (self.mac / "tools" / "stage_pngs.py").write_text("", encoding="utf-8")
+        (self.mac / "tools" / "mode_smoke.py").unlink()
+        self.commit(self.mac, {})
+        self.code()
+        found = pc.make_tree(self.pc, "smoke-1", self.head())["digests"]
+        self.assertEqual((found["code"], found["engine"], found["pack"]),
+                         ("not comparable", "engine-1", "not comparable"))
+        self.assertEqual(pc_remote.unequal(found, dict(found)), ["code", "pack"])
+        self.assertEqual(pc_remote.unequal({"engine": "a", "lock": "b"}, {"engine": "a", "lock": "c"}), ["lock"])
+
+    def test_no_uv_exits_6_and_names_the_key(self):
+        self.code()
+        self.uv.unlink()
+        self.assertIn("`uv`", self.refused("smoke-1", self.head()))
+        self.assertFalse((self.clone / ".claude" / "worktrees" / "run-smoke-1").exists())
+
+    def test_unusable_tree_exits_6_and_is_removed(self):
+        self.code()
+        for uv, line in (({"python": "exit 1"}, "cannot be imported"), ({"then": "exit 2"}, "exit 2"),
+                         ({"then": "rm .venv/bin/python"}, "made no python")):
+            self.write_uv(**uv)
+            self.assertIn(line, self.refused("smoke-1", self.head()))
+            self.assertFalse((self.clone / ".claude" / "worktrees" / "run-smoke-1").exists())
+            self.assertEqual(self.git(self.clone, "worktree", "list").count("\n"), 0)
+
+    def test_tree_already_there(self):
+        self.code()
+        first = self.head()
+        pc.make_tree(self.pc, "smoke-1", first)
+        tree = self.clone / ".claude" / "worktrees" / "run-smoke-1"
+        (tree / "kept.txt").write_text("k", encoding="utf-8")
+        self.assertFalse(pc.make_tree(self.pc, "smoke-1", first)["made"])
+        second = self.commit(self.mac, {"a.txt": "a"})
+        self.code()
+        self.assertIn("another commit", self.refused("smoke-1", second))
+        self.write_uv(python="exit 1")
+        self.refused("smoke-1", first)
+        self.assertTrue((tree / "kept.txt").exists())  # a tree this call did not make stays
+
+    def test_a_folder_that_is_not_a_tree_is_refused(self):
+        self.code()
+        folder = self.clone / ".claude" / "worktrees" / "run-smoke-1"
+        folder.mkdir(parents=True)
+        self.refused("smoke-1", self.head())
+        with self.assertRaises(pc.PcError):
+            self.pc.call("untree", name="smoke-1")
+        self.assertTrue(folder.exists())
+
+    def test_commit_not_there(self):
+        self.code()
+        self.assertIn("does not have the commit", self.refused("smoke-1", "0" * 40))
+
+    def test_untree_leaves_other_worktrees(self):
+        self.code()
+        others = self.clone / ".claude" / "worktrees"
+        self.git(self.clone, "worktree", "add", "-q", "-b", "other-work", str(others / "other-work"))
+        self.git(self.clone, "worktree", "add", "-q", "--detach", str(others / "tree-2"))
+        pc.make_tree(self.pc, "smoke-1", self.head())
+        tree = others / "run-smoke-1"
+        (tree / "left.txt").write_text("l", encoding="utf-8")
+        self.assertTrue((tree / ".venv").exists())
+        self.assertEqual(self.pc.call("untree", name="smoke-1")[0], {"removed": True})
+        self.assertEqual(self.pc.call("untree", name="smoke-1")[0], {"removed": False})
+        self.assertEqual(sorted(p.name for p in others.iterdir()), ["other-work", "tree-2"])
+        self.assertEqual(self.git(self.clone, "worktree", "list").count("\n"), 2)
+
+    def test_names_cannot_leave_the_run_trees(self):
+        for name in ("../x1", "X1", "x1", "", "a b c"):
+            with self.assertRaises(ValueError):
+                pc_remote.tree_path(self.root, name)
+
+
+
+class PathWordTest(Base):
+    """`check --link` says how Tailscale reaches the PC, from a fake `tailscale` program."""
+
+    PEER = {"HostName": "PC-Example", "DNSName": "pc-label.net.example.", "TailscaleIPs": ["192.0.2.7", "2001:db8::7"],
+            "CurAddr": "", "Relay": "r"}
+    OTHER = {"HostName": "other", "DNSName": "other.net.example.", "TailscaleIPs": None, "CurAddr": "x", "Relay": ""}
+
+    def word(self, host, *peers, body=None):
+        status = json.dumps({"Peer": {str(i): p for i, p in enumerate(peers)}})
+        self.fake("tailscale", body or f"assert sys.argv[1:] == ['status', '--json']\nprint({status!r})")
+        return pc.path_word(host)
+
+    def test_found_by_name_label_or_address(self):
+        for host in ("pc-example", "PC-Label", "192.0.2.7"):
+            self.assertEqual(self.word(host, self.PEER, self.OTHER), "relayed")
+            self.assertEqual(self.word(host, {**self.PEER, "CurAddr": "198.51.100.1:1"}, self.OTHER), "direct")
+
+    def test_unknown(self):
+        self.assertEqual(pc.path_word("pc-example"), "unknown")  # no program
+        self.assertEqual(self.word("an-alias", self.PEER, self.OTHER), "unknown")
+        self.assertEqual(self.word("pc-example", self.PEER, self.PEER), "unknown")
+        for body in ("print('not json')", "print('[]')", "print('{\"Peer\": null}')", "sys.exit(1)",
+                     "print('{\"Peer\": {\"a\": {}}}')"):
+            self.assertEqual(self.word("pc-example", body=body), "unknown", body)
+
+    def test_check_link_with_and_without_a_user(self):
+        for ssh in ("someone@pc-example", "pc-example"):
+            self.write_config({**self.config, "ssh": ssh})
+            self.word("", self.PEER, self.OTHER)
+            with mock.patch.object(pc, "LINK_BYTES", 1000):
+                code, lines = self.main("check", "--link")
+            self.assertEqual(code, 0)
+            self.assertTrue(lines[1].endswith(", path relayed"), lines)
+            saved = (self.work / "pc-runs" / "link.json").read_text(encoding="utf-8")
+            self.assertEqual(json.loads(saved)["path"], "relayed")
+            for word in ("example", "label", "192.0.2.7"):
+                self.assertNotIn(word, (saved + lines[1]).lower())
+
+
+class InputsTest(Base):
+    """`pc.py inputs` through the real helper, on made-up work folders."""
+
+    def setUp(self):
+        super().setUp()
+        self.calls_seen = seen = []
+
+        class Recording(pc.Local):
+            def call(self, verb, payload=None, *a, **k):
+                seen.append(verb)
+                return super().call(verb, payload, *a, **k)
+        self.transport = Recording
+        self.pc = Recording(pc.load_config())
+
+    def put(self, rel, data=b"x", base=None):
+        path = (base or self.tmp) / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        return path
+
+    def inputs(self, *args, transport=None):
+        self.calls_seen.clear()
+        return self.main("inputs", *args, transport=transport or self.transport)
+
+    def step(self, n, only=0):
+        return f"inputs: {n} of {n} files in step, {only} pc-only"
+
+    def far(self):
+        """The files of the PC's work folders."""
+        return {p.relative_to(self.root).as_posix(): p.read_bytes()
+                for w in pc_remote.WORK_FOLDERS for p in (self.root / w).rglob("*") if p.is_file()}
+
+    def usage_error(self, *args):
+        with self.assertRaises(SystemExit) as e, contextlib.redirect_stderr(io.StringIO()):
+            self.inputs(*args)
+        self.assertEqual(e.exception.code, 2)
+
+    def test_push_then_nothing_to_send(self):
+        names = ("afk-work/modes/a b.json", "afk-work/modes/\u00e9.json", "afk-work/igame/x/y.luae",
+                 "afk-work/stage_lines.json", "afk-work/packs/v1/igame/z.luae", "afk-work/igame-hotupdate-1/Pb/a.pbe",
+                 "afk-work-hotupdate/lineup/1.json", "afk-work/keys/request.key", "afk-work/keys/one.uid",
+                 f"afk-work/{pc.LANG}")
+        for name in names:
+            self.put(name, name.encode())
+        self.put("afk-work/arena/empty.json", b"")
+        (self.work / "ladder" / "nothing").mkdir(parents=True)
+        self.put("afk-work/igame-hotupdate-1/Src/not-in-scope.luae")
+        os.utime(self.tmp / names[0], (1_000_000_000, 1_000_000_000))
+        code, lines = self.inputs()
+        self.assertEqual((code, lines), (6, ["inputs: 0 of 11 files in step, 11 to send (0.0 MB), 0 pc-only"]))
+        self.assertEqual(self.far(), {})
+        self.assertEqual(self.inputs("--push"), (0, [self.step(11)]))
+        self.assertEqual(self.far(), {**{n: n.encode() for n in names}, "afk-work/arena/empty.json": b""})
+        self.assertEqual((self.root / names[0]).stat().st_mtime, 1_000_000_000)
+        self.assertEqual(self.inputs("--push"), (0, [self.step(11)]))
+        self.assertNotIn("apply", self.calls_seen)
+
+    def test_language_file_is_the_one_the_code_reads(self):
+        from gamelab import names
+        self.assertEqual(pc.LANG, names.LANG_FILE)
+
+    def test_changed_while_packing(self):
+        for name in "abc":
+            self.put(f"afk-work/modes/{name}", b"old")
+        self.inputs("--push")
+        for name in "abc":
+            self.put(f"afk-work/modes/{name}", b"new 1")
+        real = pc.Inputs.pack
+
+        def pack(inputs, part):
+            self.put("afk-work/modes/c", b"new 2")
+            return real(inputs, part)
+        with mock.patch.object(pc.Inputs, "pack", pack):
+            code, lines = self.inputs("--push")
+        self.assertEqual(code, 6)
+        self.assertEqual(lines, ["1 changed while packing",
+                                 "inputs: 2 of 3 files in step, 1 to send (0.0 MB), 0 pc-only"])
+        self.assertEqual(self.far(), {"afk-work/modes/a": b"new 1", "afk-work/modes/b": b"new 1",
+                                      "afk-work/modes/c": b"old"})
+        self.assertEqual(self.inputs("--push"), (0, [self.step(3)]))
+
+    def test_deleted_while_packing(self):
+        self.put("afk-work/modes/a")
+        gone = self.put("afk-work/modes/b")
+        real = pc.Inputs.pack
+
+        def pack(inputs, part):
+            gone.unlink(missing_ok=True)
+            return real(inputs, part)
+        with mock.patch.object(pc.Inputs, "pack", pack):
+            self.assertEqual(self.inputs("--push"), (6, ["1 changed while packing", self.step(1)]))
+
+    def sizes(self, sizes):
+        """The parts for files of these sizes in MB, without writing the files."""
+        inputs = object.__new__(pc.Inputs)
+        inputs.files = {str(i): [int(mb * 10**6), ""] for i, mb in enumerate(sizes)}
+        inputs.send = list(inputs.files)
+        return [[int(r) for r in part] for part in inputs.parts()]
+
+    def test_parts(self):
+        self.assertEqual(self.sizes([8]), [[0]])
+        self.assertEqual(self.sizes([5, 3]), [[0, 1]])
+        self.assertEqual(self.sizes([5, 3, 0.1]), [[0, 1], [2]])
+        self.assertEqual(self.sizes([1, 9, 1, 1]), [[0], [1], [2, 3]])
+        self.assertEqual(self.sizes([9]), [[0]])
+        self.assertEqual(self.sizes([]), [])
+
+    def test_file_over_a_part_arrives(self):
+        data = os.urandom(9_000_000)
+        self.put("afk-work/modes/big", data)
+        self.put("afk-work/modes/small")
+        self.assertEqual(self.inputs("--push"), (0, [self.step(2)]))
+        self.assertEqual(self.calls_seen.count("apply"), 2)
+        self.assertEqual(self.far()["afk-work/modes/big"], data)
+
+    def test_push_cut_between_parts(self):
+        for name in "abcd":
+            self.put(f"afk-work/modes/{name}", b"12345678")
+        seen = self.calls_seen
+
+        class Cut(self.transport):
+            def run(self, argv, stdin, timeout):
+                if seen.count("apply") == 3:
+                    raise pc.PcError("the PC gave no answer (exit 255)")
+                return super().run(argv, stdin, timeout)
+        with mock.patch.object(pc, "PART", 8):
+            self.assertEqual(self.inputs("--push", transport=Cut)[0], 3)
+            self.assertEqual(sorted(self.far()), ["afk-work/modes/a", "afk-work/modes/b"])
+            self.assertEqual(self.inputs("--push"), (0, [self.step(4)]))
+        self.assertEqual(self.calls_seen.count("apply"), 2)
+
+    def test_time_estimate(self):
+        self.put("afk-work/modes/a", bytes(3_000_000))
+        link = self.work / "pc-runs" / "link.json"
+        link.parent.mkdir()
+        for text, shown in (("{\"up_mb_s\": 0.04}", "3.0 MB, at most 2 min"), ("{\"up_mb_s\": 0}", "3.0 MB"),
+                            ("{", "3.0 MB"), ("{}", "3.0 MB"), ("[]", "3.0 MB"), ("{\"up_mb_s\": null}", "3.0 MB")):
+            link.write_text(text, encoding="utf-8")
+            self.assertEqual(self.inputs(),
+                             (6, [f"inputs: 0 of 1 files in step, 1 to send ({shown}), 0 pc-only"]), text)
+
+    def test_limit(self):
+        path = self.put("afk-work/modes/a", bytes(3_000_000))
+        code, lines = self.inputs("--push", "--limit", "2")
+        self.assertEqual((code, len(lines)), (4, 1))
+        for word in ("3.0 MB", "2 MB", "--limit"):
+            self.assertIn(word, lines[0])
+        self.assertEqual(self.far(), {})
+        self.assertNotIn("apply", self.calls_seen)
+        self.assertEqual(self.inputs("--push", "--limit", "3"), (0, [self.step(1)]))
+        self.assertEqual(self.far(), {"afk-work/modes/a": path.read_bytes()})
+
+    def test_default_limit(self):
+        self.put("afk-work/modes/a", bytes(2_000_000))
+        with mock.patch.object(pc, "LIMIT_MB", 1):
+            self.assertEqual(self.inputs("--push")[0], 4)
+
+    def test_bad_use(self):
+        for args in (["--push", "--limit", "0"], ["--push", "--limit", "-1"], ["--limit", "5"], ["--db"],
+                     ["--needs", "/etc"], ["--needs", "afk-work/../x"], ["--needs", "~/x"], ["--needs", "afk-work"],
+                     ["--needs", "afk-work/**/x"], ["--needs", "elsewhere/x"], ["--scope", "all"]):
+            self.usage_error(*args)
+
+    def test_needs_adds_a_pattern(self):
+        self.put("afk-work/opt-9/a")
+        self.put("afk-work/opt-9/sub/b")
+        self.assertEqual(self.inputs(), (0, [self.step(0)]))
+        self.assertEqual(self.inputs("--needs", "afk-work/opt-*", "--push"), (0, [self.step(2)]))
+
+    def test_private_files_are_in_no_manifest(self):
+        """Login keys, private notes, the store and the PC's own config, wherever they are and whatever is asked."""
+        private = ("keys/sign.key", "keys/asset.key", "keys/nobody.password", "keys/nobody.email", "keys/accounts.json",
+                   "keys/personal.list", "keys/account-values.txt", "keys/other.txt", "keys/request.key.old",
+                   "env7/notes.md", "env7/deep/list-with-seeds", "pc-sync/pc.json", "history/battles.db",
+                   "history/battles.db-wal", "modes/battles.db", "modes/sign.key", "modes/nobody.password",
+                   "modes/personal.list", "modes/pc.json", "modes/KEYS/sign.key", "modes/.DS_Store")
+        for name in private:
+            self.put(f"afk-work/{name}")
+            self.put(f"afk-work-hotupdate/{name}")
+        (self.work / "modes" / "innocent.json").symlink_to(self.work / "keys" / "sign.key")
+        (self.work / "modes" / "folder").symlink_to(self.work / "env7")
+        (self.tmp / "afk-work-hotupdate" / "lineup").symlink_to(self.work / "keys")
+        self.put("afk-work/keys/request.key")
+        self.put("afk-work/keys/one.uid")
+        wide = ["afk-work/*", "afk-work-hotupdate/*", "afk-work/env7", "afk-work/history/battles.db",
+                "afk-work/keys/sign.key"]
+        for patterns in (*pc.SCOPES.values(), wide):
+            files, _ = pc_remote.manifest(self.tmp, patterns)
+            self.assertEqual({f.rsplit("/", 1)[1] for f in files}, {"request.key", "one.uid"}, files)
+
+    def test_links(self):
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        (Path(outside.name) / "secret.txt").write_text("s", encoding="utf-8")
+        self.put("afk-work/modes/a", b"a")
+        self.put("afk-work/other/real.json", b"r")
+        modes = self.work / "modes"
+        (modes / "out-file").symlink_to(Path(outside.name) / "secret.txt")
+        (modes / "out-folder").symlink_to(outside.name)
+        (modes / "in-file").symlink_to("../other/real.json")
+        (modes / "in-folder").symlink_to("../other")
+        (modes / "loop").symlink_to("../modes")
+        (modes / "itself").symlink_to("itself")
+        (modes / "nowhere").symlink_to("not-there")
+        code, lines = self.inputs("--push")
+        self.assertEqual((code, len(lines)), (0, 2), lines)
+        self.assertTrue(lines[0].startswith("left out: 5 links; log: logs/pc-"), lines)
+        self.assertEqual(lines[1], self.step(3))
+        for name in ("out-file", "out-folder", "loop", "itself", "nowhere"):
+            self.assertIn(f"afk-work/modes/{name}: ", self.logs())
+        self.assertEqual(self.far(), {"afk-work/modes/a": b"a", "afk-work/modes/in-file": b"r",
+                                      "afk-work/modes/in-folder/real.json": b"r"})
+
+    def test_a_link_to_a_folder_beside_the_work_folders(self):
+        self.put("other-project/.ssh/id_rsa", b"secret")
+        self.put("other-project/a.json", b"{}")
+        self.put("afk-game/x/b", b"b")
+        self.put("afk-work/modes/a", b"a")
+        self.put("afk-work/igame-x/c", b"c")
+        links = {"afk-work/modes/l": "../../other-project", "afk-work/modes/file": "../../other-project/a.json",
+                 "afk-work/modes/top": "../..", "afk-work/ladder": "../afk-game/x",
+                 "afk-work-hotupdate/igame": "../afk-work/igame-x"}
+        for name, to in links.items():
+            (self.tmp / name).parent.mkdir(exist_ok=True)
+            (self.tmp / name).symlink_to(to)
+        code, lines = self.inputs("--push")
+        self.assertEqual((code, len(lines), lines[1]), (0, 2, self.step(2)), lines)
+        self.assertTrue(lines[0].startswith("left out: 4 links; log: logs/pc-"), lines)
+        for name in list(links)[:4]:
+            self.assertIn(f"{name}: points outside the work folders\n", self.logs())
+        self.assertEqual(self.far(), {"afk-work/modes/a": b"a", "afk-work-hotupdate/igame/c": b"c"})
+        self.assertEqual([p.name for p in self.root.rglob("id_rsa")], [])
+
+    def test_prune(self):
+        self.put("afk-work/modes/a")
+        self.inputs("--push")
+        self.assertEqual(self.inputs("--prune"), (0, ["pruned: 0 files", self.step(1)]))
+        self.assertNotIn("prune", self.calls_seen)
+        self.put("afk-work/modes/old/b", b"b", self.root)
+        for rel in ("afk-work/elsewhere/c", "afk-work/history/battles.db", "afk-work/keys/sign.key"):
+            self.put(rel, base=self.root)
+        self.assertEqual(self.inputs()[1][0], self.step(1, only=1))
+        self.assertEqual(self.inputs("--prune"), (0, ["pruned: 1 files, now in trash/1", self.step(1)]))
+        self.assertEqual((self.root / "trash/1/afk-work/modes/old/b").read_bytes(), b"b")
+        self.assertEqual(set(self.far()), {"afk-work/modes/a", "afk-work/elsewhere/c", "afk-work/history/battles.db",
+                                           "afk-work/keys/sign.key"})
+        self.put("afk-work/modes/d", base=self.root)
+        self.assertEqual(self.inputs("--prune")[1][0], "pruned: 1 files, now in trash/2")
+
+    def test_nothing_on_the_mac_prunes_nothing(self):
+        self.put("afk-work/modes/a", base=self.root)
+        self.assertEqual(self.inputs("--prune")[0], 6)
+        self.assertIn("afk-work/modes/a", self.far())
+
+    def run_folder(self, attempt=None, before=None):
+        run = self.root / "runs" / "smoke-1"
+        run.mkdir(parents=True, exist_ok=True)
+        (run / "ticket.json").write_text("{}", encoding="utf-8")
+        if attempt:
+            (run / "attempt-1.json").write_text(json.dumps(attempt), encoding="utf-8")
+        if before is not None:
+            (run / "before.json.gz").write_bytes(gzip.compress(json.dumps(before).encode()))
+        return run
+
+    def test_r6_inputs_stay_while_a_run_is_open(self):
+        self.put("afk-work/modes/a")
+        me = {"pid": os.getpid(), "start": pc_remote.pid_start(os.getpid())}
+        for attempt in (None, me, {**me, "exit": 0}):
+            run = self.run_folder(attempt)
+            for args in (["--push"], ["--prune"]):
+                code, lines = self.inputs(*args)
+                self.assertEqual((code, len(lines)), (5, 1))
+                self.assertEqual(self.calls_seen, ["compare"])
+            self.assertEqual(self.inputs()[0], 6)  # the comparison alone is always allowed
+            for verb, args in (("apply", {"members": {}}), ("prune", {"paths": []})):  # the PC refuses by itself too
+                with self.assertRaises(pc.PcError) as e:
+                    self.pc.call(verb, patterns=[], **args)
+                self.assertEqual(e.exception.code, 5)
+        (run / "fetched").touch()
+        self.assertEqual(self.inputs("--push")[0], 0)
+
+    def test_what_an_unfetched_run_wrote_is_in_no_list(self):
+        for name in ("a", "b"):
+            self.put(f"afk-work/modes/{name}", b"1")
+        self.inputs("--push")
+        self.put("afk-work/modes/left-over", b"1", self.root)
+        before = {}
+        for rel in self.far():
+            s = (self.root / rel).stat()
+            before[rel] = [s.st_size, s.st_mtime_ns]
+        run = self.run_folder({"pid": 1, "start": "never"}, before)
+        self.put("afk-work/modes/a", b"changed by the run", self.root)
+        self.put("afk-work/modes/new", b"written by the run", self.root)
+        code, lines = self.inputs()
+        self.assertEqual((code, lines[0], len(lines)), (0, self.step(1, only=1), 2))
+        self.assertIn("pc-only: afk-work/modes/left-over; ", lines[1])
+        (run / "fetched").touch()
+        code, lines = self.inputs()
+        self.assertEqual((code, lines[0]), (6, "inputs: 1 of 2 files in step, 1 to send (0.0 MB), 2 pc-only"))
+
+    def test_work_folder_of_another_name_exits_2(self):
+        os.environ["GAMELAB_WORK_DIR"] = str(self.tmp / "afk-work-hotupdate")
+        self.assertEqual(self.inputs()[0], 2)
+
+    def apply(self, *members, patterns=("afk-work/modes",), announced=None):
+        """Send a hand-made archive to the helper's `apply`."""
+        out = io.BytesIO()
+        with tarfile.open(fileobj=out, mode="w:gz") as tar:
+            for m in members:
+                m = tarfile.TarInfo(m) if isinstance(m, str) else m
+                tar.addfile(m, io.BytesIO(b""))
+        names = [m if isinstance(m, str) else m.name for m in members] if announced is None else announced
+        return self.pc.call("apply", out.getvalue(), patterns=patterns,
+                            members={n: [0, hashlib.sha256().hexdigest()] for n in names})[0]
+
+    def test_bad_members_are_refused_and_nothing_is_written(self):
+        link, hard, folder = (tarfile.TarInfo(f"afk-work/modes/{n}") for n in ("link", "hard", "folder"))
+        link.type, link.linkname = tarfile.SYMTYPE, "/etc/hosts"
+        hard.type, hard.linkname = tarfile.LNKTYPE, "afk-work/modes/good"
+        folder.type = tarfile.DIRTYPE
+        for bad in ("/tmp/x", "afk-work/modes/../../x", "../x", "afk-work//modes/x", "afk-work/other/x", "runs/x",
+                    "afk-work/modes/sign.key", link, hard, folder):
+            with self.assertRaises(pc.PcError) as e:
+                self.apply("afk-work/modes/good", bad)
+            self.assertEqual(e.exception.code, 3, bad)
+            self.assertEqual(self.far(), {}, bad)
+        with self.assertRaises(pc.PcError):
+            self.apply("afk-work/modes/good", "afk-work/modes/x", announced=["afk-work/modes/good"])
+        with self.assertRaises(pc.PcError):
+            self.apply(patterns=["afk-work/*"], announced=["afk-work/keys/sign.key"])
+        self.assertEqual(self.far(), {})
+        self.assertEqual(self.apply("afk-work/modes/good"), {"placed": 1, "failed": [], "outside": []})
+
+    def test_a_link_on_the_pc_is_not_followed_out_of_the_root(self):
+        away = self.tmp / "away"
+        away.mkdir()
+        (self.root / "afk-work").mkdir()
+        (self.root / "afk-work" / "modes").symlink_to(away)
+        self.assertEqual(self.apply("afk-work/modes/x"),
+                         {"placed": 0, "failed": ["afk-work/modes/x"], "outside": ["afk-work/modes/x"]})
+        self.assertEqual(list(away.iterdir()), [])
+
+    def test_a_link_on_the_pc_to_a_folder_beside_the_work_folders(self):
+        beside = self.root / "other-project"
+        beside.mkdir()
+        (self.root / "afk-work").mkdir()
+        (self.root / "afk-work" / "modes").symlink_to("../other-project")
+        self.put("afk-work/modes/x", b"x")
+        self.put("afk-work/arena/y", b"y")
+        code, lines = self.inputs("--push")
+        self.assertEqual((code, len(lines)), (6, 2), lines)
+        self.assertEqual(lines[0],
+                         "1 failed: a link on the PC leads to a place where no input may go: afk-work/modes/x")
+        self.assertIn("1 of 2 files in step, 1 to send", lines[1])
+        self.assertEqual(list(beside.iterdir()), [])
+        self.assertEqual((self.root / "afk-work" / "arena" / "y").read_bytes(), b"y")
+
+    def test_a_link_on_the_pc_to_a_folder_that_never_travels(self):
+        self.put("afk-work/modes/n.json", b"{}")
+        self.put("afk-work/arena/n.json", b"{}")
+        for name, to in (("modes", "keys"), ("arena", "env7")):
+            (self.root / "afk-work" / to).mkdir(parents=True)
+            (self.root / "afk-work" / name).symlink_to(to)
+        code, lines = self.inputs("--push")
+        self.assertEqual((code, len(lines)), (6, 2), lines)
+        self.assertTrue(lines[0].startswith("2 failed: a link on the PC leads to a place"), lines)
+        self.assertEqual(self.far(), {})
+
+    def test_the_exit_code_with_links_only(self):
+        self.put("afk-work/modes/a")
+        (self.work / "modes" / "l").symlink_to(self.tmp)
+        self.assertEqual(self.inputs("--push")[0], 0)  # one left out here, and nothing to send
+        self.assertEqual((self.inputs()[0], self.inputs()[1][0][:18]), (0, "left out: 1 links;"))
+        self.put("afk-work/arena/y", b"y")
+        link = self.root / "afk-work" / "arena"
+        link.symlink_to(self.root / "runs")
+
+        class Mended(self.transport):  # the file was refused, and is there when the two sides are compared again
+            def call(transport, verb, *a, **k):
+                reply = super().call(verb, *a, **k)
+                if verb == "apply":
+                    link.unlink()
+                    self.put("afk-work/arena/y", b"y", self.root)
+                return reply
+        code, lines = self.inputs("--push", transport=Mended)
+        self.assertEqual((code, lines[-1]), (6, self.step(2)), lines)
+
+    def test_the_names_of_what_only_the_pc_has(self):
+        self.put("afk-work/modes/a")
+        self.inputs("--push")
+        self.assertEqual(len(self.inputs()[1]), 1)
+        self.put("afk-work/modes/run_cost/rates.json", base=self.root)
+        self.put("afk-work/modes/b \u00e9", base=self.root)
+        code, lines = self.inputs()
+        self.assertEqual((code, lines[0], len(lines)), (0, self.step(1, only=1), 2))
+        self.assertRegex(lines[1], "^pc-only: afk-work/modes/b \u00e9; log: logs/pc-")
+        names = [f"afk-work/modes/c{n}" for n in range(6)]
+        for name in names:
+            self.put(name, base=self.root)
+        lines = self.inputs()[1]
+        self.assertRegex(lines[1], f"^pc-only: afk-work/modes/b \u00e9, {', '.join(names[:4])} and 2 more; log: ")
+        log = (self.work / "logs" / re.search(r"logs/(pc-\S+\.log)", lines[1])[1]).read_text(encoding="utf-8")
+        self.assertEqual(log.splitlines(), ["afk-work/modes/b \u00e9", *names])
+        self.assertEqual(len(self.inputs("--prune")[1]), 2)
+
+    def test_upload_timeout(self):
+        seen = []
+
+        class Timed(pc.Local):
+            def run(self, argv, stdin, timeout):
+                seen.append(timeout)
+                raise pc.PcError("stop")
+        far = Timed(pc.load_config())
+        for payload, k in ((bytes(20_000_000), {}), (None, {}), (b"x", {"timeout": 5})):
+            with self.assertRaises(pc.PcError):
+                far.call("echo", payload, **k)
+        self.assertEqual(seen, [460, 60, 5])
+        with self.assertRaises(pc.PcError):
+            pc.Inputs(far, [])
+        self.assertEqual(seen[-1], 600)
+
+
+# The modules of the fake tree: replay_all does what `<root>/do/<run>.py` says, the others print their arguments.
+SHOW = "import json, sys\nprint(json.dumps(sys.argv[1:]))\n"
+DO = "do = Path.cwd().parents[3] / 'do' / (Path.cwd().name[4:] + '.py')\n"
+RUN_TREE = {**FAKE_TREE, "docs/a.md": "a", "tools/raid.py": "import sys\nfrom pathlib import Path\n" + DO
+            + "work = Path.cwd().parents[3] / 'afk-work'\nif do.exists():\n    exec(do.read_text())\n" + SHOW, "tools/stage_pngs.py": FAKE_TREE["tools/stage_pngs.py"]
+            + "if __name__ == '__main__':\n    import json, sys\n    print(json.dumps(sys.argv[1:]))\n",
+            "tools/lineup.py": FAKE_TREE["tools/lineup.py"] + "if __name__ == '__main__':\n    import json, sys\n"
+            "    print(json.dumps(sys.argv[1:]))\n",
+            "tools/replay_all.py": "import os, sys\nfrom pathlib import Path\nhere = Path.cwd()\n"
+                                   "far = here.name.startswith('run-')\nroot = here.parents[3] if far else here.parent\n"
+                                   "work = root / 'afk-work'\n"
+                                   "exec((root / 'do' / f'{here.name[4:] if far else \"mac\"}.py').read_text())\n",
+            "tools/history_replay.py": "import json, os, sys\nfrom pathlib import Path\n"
+                                       "root = Path.cwd().parent\nwith open(root / 'replays.txt', 'a') as f:\n"
+                                       "    f.write(json.dumps([os.environ.get('GAMELAB_WORK_DIR'), *sys.argv[1:]]) + '\\n')\n"
+                                       "print((root / 'replay.txt').read_text())\nsys.exit(1)\n"}
+WORDS = "made-up words that name a search"
+DATE = ["--date", "2026-12-20"]
+IDLE = {"load": 0.0, "disk_free": 10**12, "memory_free": None}
+SEARCH = ["--decided", WORDS, "--decided-on", "2026-12-20"]
+STAGE = ["tools.stage_pngs", "1", "--acct", "nobody", "--min-wins", "99", "--buff-date", "auto@2026-12-20"]
+FLOOR = ["tools.raid", "search", *DATE, "--floors", "3"]
+
+
+class RunBase(CodeBase):
+    def setUp(self):
+        super().setUp()
+        self.mac = self.repository("mac-runs", RUN_TREE)
+        subprocess.run([str(self.uv), "sync", "--locked"], cwd=self.mac, check=True,
+                       env={**os.environ, "PATH": f"{self.uv.parent}{os.pathsep}{os.environ['PATH']}"})
+        for side in (self.tmp, self.root):
+            (side / "afk-work-hotupdate" / "igame").mkdir(parents=True)
+            (side / "afk-work-hotupdate" / "igame" / "manifest.json").write_text("{}", encoding="utf-8")
+        self.facts = facts = dict(IDLE)
+        sent, self.anchors = self.sent, []
+        anchors = self.anchors
+
+        class Idle(pc.Local):
+            """The helper's facts with the load, disk and memory of the test machine taken out."""
+            def call(self, verb, payload=None, *a, **k):
+                sent.append(verb)
+                data, download = super().call(verb, payload, *a, **k)
+                return ({**data, **facts} if verb == "info" else data), download
+
+            def anchor(self, name, attempt):
+                anchors.append((name, attempt))
+                super().anchor(name, attempt)
+        self.transport = Idle
+        self.pc = Idle(pc.load_config())
+        self.assertEqual(self.main("init", transport=Idle)[0], 0)
+        self.addCleanup(self.kill_all)
+
+    def kill_all(self):
+        for p in self.root.glob("runs/*/attempt-*.json"):
+            pid = json.loads(p.read_text(encoding="utf-8")).get("pid")
+            if pid and pc_remote.group_size(pid):
+                try:
+                    os.killpg(pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):  # it ended meanwhile (macOS: PermissionError)
+                    pass
+
+    def do(self, name, script):
+        (self.root / "do").mkdir(exist_ok=True)
+        (self.root / "do" / f"{name}.py").write_text(script, encoding="utf-8")
+
+    def pcpy(self, *args):
+        return self.main(*args, transport=self.transport)
+
+    def start(self, name, *options, command=("tools.replay_all",)):
+        return self.pcpy("start", name, "--tree", str(self.mac), *options, "--", *command)
+
+    def begin(self, name, script="", *options):
+        self.do(name, script)
+        code, lines = self.start(name, *options)
+        self.assertEqual((code, len(lines)), (0, 1), lines)
+        return lines[0]
+
+    def wait(self, name, code=0):
+        got, lines = self.pcpy("wait", name, "--every", "0.2", "--max", "60")
+        self.assertEqual(got, code, lines)
+        return lines
+
+    def until(self, test, seconds=30):
+        end = time.monotonic() + seconds
+        while not test():
+            self.assertLess(time.monotonic(), end, "did not happen")
+            time.sleep(0.05)
+
+    def record(self, name, n=1):
+        return json.loads((self.root / "runs" / name / f"attempt-{n}.json").read_text(encoding="utf-8"))
+
+    def state(self, name):
+        return pc_remote.run_state(self.root / "runs" / name)
+
+    def digests(self):
+        return pc.mac_digests(self.mac)
+
+    def give_record(self, stem):
+        folder = self.work / "pc-runs" / "records"
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / f"{stem}-{pc.state_key(self.digests())}.json").write_text("{}", encoding="utf-8")
+
+    def refuse(self, code, *options, name="smoke-1", command=("tools.replay_all",), word=None):
+        """A start that ends with `code`, one line, and nothing left: no ticket, no tree, no process."""
+        def left():
+            return (sorted(str(p) for p in self.root.glob("runs/*")), sorted(self.clone.glob(".claude/worktrees/*")),
+                    sorted(self.work.glob("pc-runs/*/ticket.json")), len(self.anchors))
+        before = left()
+        got, lines = self.start(name, *options, command=command)
+        self.assertEqual((got, len(lines)), (code, 1), (command, options, lines))
+        self.assertEqual(left(), before)
+        if word:
+            self.assertIn(word, lines[0])
+        return lines[0]
+
+
+class RefusalTest(RunBase):
+    """R1 to R13: the exit code, one line, and no ticket, no tree and no process. (R6 is InputsTest.test_r6_...)"""
+
+    def test_r1_a_search_needs_words_and_a_day(self):
+        for options in ([], ["--decided", WORDS], ["--decided-on", "2026-12-20"],
+                        ["--decided", "yes do it", "--decided-on", "2026-12-20"],
+                        ["--decided", WORDS, "--decided-on", "2026-13-20"],
+                        ["--decided", WORDS, "--decided-on", "20261220"],
+                        ["--decided", WORDS, "--decided-on", "today"]):
+            self.refuse(4, *options, command=STAGE, word="(R1)")
+
+    # A finished result of each kind, as the tools write it, and the command line that computes it again.
+    PACK = hashlib.sha256(b"{}").hexdigest()[:16]
+    SHARED = {"captures": ["/there/streams/cap-a", "C:\\there\\cap-b"], "account": {"uid": 7, "login_ms": 1},
+              "pack_hash": PACK, "key": "time", "pets": False}
+    RAID_DOC = {"inputs": {**SHARED, "battle": {"kind": "stellar-ascent"}, "seed_list": raid.seed_list(77, 5), "seeds": 5,
+                           "size": 3, "ults": "auto",
+                           "raid": {"date": "2026-12-20", "floor": 3, "group": 900, "pool": [1, 2, 3, 4], "screen": 12,
+                                    "link_screen": 1, "top": 8, "place_max": 1000, "final": 8}},
+                "stages": {"900": {"ranking": [{"team": [1, 2, 3], "wins": 5}],
+                                   "artifacts": [{"ranking": [{"artifact": 50}, {"artifact": 51}, {"artifact": 52}]}]}}}
+    RAID_RUN = ["search", "x/cap-a", "x/cap-b", *DATE, "--floors", "3", "--acct", "nobody", "--pool", "1,2,3,4",
+                "--artifacts", "51,52"]
+    STAGE_DOC = {"inputs": {**SHARED, "stages": [700], "ults": "backstage", "seeds": 3, "phase1_seeds": 1, "top": 3,
+                            "size": 5, "place": 1, "place_search": "squares", "place_when": "needed", "effort": "quick",
+                            "fit_minutes": None, "place_top": 2, "place_moves": 20, "pet_search": "squares", "pet_top": 2,
+                            "artifacts": None, "extra": 0, "seed_list": [77, 5, 6], "what_if": [], "regular_line": True,
+                            "records": {"from": "records", "max": 3}, "buff": {"mode": "none"}, "template_hash": "t",
+                            "cost": {}},
+                 "stages": {"700": {"rule": 9, "ranking": [{"team": [1, 2, 3, 4, 5], "wins": 3}]}}}
+    SETTINGS = ["--acct", "nobody", "--effort", "quick", "--top", "3"]
+    DAY = ["--buff-date", "auto@2026-12-20"]
+    STAGE_RUN = ["700", *SETTINGS, *DAY, "--min-wins", "99", "--captures", "x/cap-b", "x/cap-a"]
+    LINEUP_RUN = ["x/cap-a", "x/cap-b", "--stage", "700", *SETTINGS, *DAY]
+
+    def finished(self, doc, name="unit.json"):
+        self.work.joinpath("keys").mkdir(exist_ok=True)
+        (self.work / "keys" / "nobody.uid").write_text("7", encoding="ascii")
+        (self.work / "lineup").mkdir(exist_ok=True)
+        mine = self.work / "lineup" / name
+        mine.write_text(doc if isinstance(doc, str) else json.dumps(doc), encoding="utf-8")
+        return mine
+
+    def test_r1_an_overlap_canary_runs_under_the_standing_decision(self):
+        mine = self.finished(self.RAID_DOC)
+        self.assertEqual(self.pcpy("inputs", "--push")[0], 0)
+        overlap, command = ["--canary", f"overlap={mine}"], ["tools.raid", *self.RAID_RUN]
+        here = mock.patch.object(pc, "ROOT", self.mac)  # this script's checkout is the tree that is sent
+        here.start()
+        self.addCleanup(here.stop)
+        self.refuse(6, *overlap, command=command, word="no parity record")
+        self.give_record("parity")
+        for name, options, words in (("smoke-1", [], list(pc.OVERLAP_DECIDED)), ("smoke-2", SEARCH, [WORDS, "2026-12-20"])):
+            code, lines = self.start(name, *overlap, *options, command=command)
+            self.assertEqual(code, 0, lines)
+            for folder in (self.root / "runs", self.work / "pc-runs"):
+                ticket = json.loads((folder / name / "ticket.json").read_text(encoding="utf-8"))
+                self.assertEqual([ticket["decided"], ticket["decided_on"]], words)
+            self.wait(name)
+        self.assertIn("smoke-1: search; decided any day: standing decision: overlap canaries need no words (R1);",
+                      self.pcpy("runs")[1][0])
+
+    def test_r1_the_tree_has_other_defaults_than_this_checkout(self):
+        mine = self.finished(self.RAID_DOC)
+        self.assertEqual(self.pcpy("inputs", "--push")[0], 0)
+        self.give_record("parity")
+        overlap, command = ["--canary", f"overlap={mine}"], ["tools.raid", *self.RAID_RUN]
+        shutil.copytree(self.mac, self.tmp / "checkout", symlinks=True)
+        with mock.patch.object(pc, "ROOT", self.tmp / "checkout"):
+            file = self.mac / "tools" / "raid.py"
+            self.commit(self.mac, {"tools/raid.py": "TOP = 999\n" + file.read_text(encoding="utf-8")})
+            line = self.refuse(4, *overlap, command=command, word="(R1)")
+            self.assertIn("this run: tools/raid.py of the tree differ from this checkout", line)
+            self.assertNotIn("receive", self.sent)
+            code, lines = self.start("smoke-1", *overlap, *SEARCH, command=command)  # with the words
+            self.assertEqual(code, 0, lines)
+            self.wait("smoke-1")
+        for rel in pc.DEFAULTS_FROM:
+            self.assertTrue((ROOT / rel).is_file(), rel)
+
+    def test_r1_what_the_standing_decision_does_not_cover(self):
+        mine = self.finished(self.RAID_DOC)
+        self.give_record("parity")
+        self.refuse(4, "--canary", "spool", command=STAGE, word="(R1)")
+        self.refuse(4, "--unchecked", command=STAGE, word="(R1)")
+        overlap, command = ["--canary", f"overlap={mine}"], ["tools.raid", *self.RAID_RUN]
+        self.refuse(4, *overlap, "--unchecked", command=command, word="(R1)")
+        for half in (["--decided", WORDS], ["--decided-on", "2026-12-20"], ["--decided", "", "--decided-on", ""]):
+            self.refuse(4, *overlap, *half, command=command, word="(R1)")
+        many = [STAGE[0], *STAGE[2:], *map(str, range(1, 301))]
+        self.refuse(4, "--canary", f"overlap={mine}", command=many, word="a canary is one unit: tools.stage_pngs STAGE")
+        self.refuse(4, *SEARCH, "--canary", "spool", command=many, word="(R2)")
+        self.sent.clear()
+        for doc, more, why in (({"unrelated": 1}, [], "FILE is not a result of tools.raid"), ("{", [], "FILE is not JSON"),
+                               ("[]", [], "FILE is not a result"), (self.STAGE_DOC, [], "FILE is not a result"),
+                               (self.RAID_DOC, ["--top", "999"], "run: --top. It needs --decided"),
+                               (self.RAID_DOC, ["--pool-size", "60"], "--pool-size: no rule for it")):
+            self.finished(doc)
+            self.assertIn(why, self.refuse(4, *overlap, command=[*command, *more], word="(R1)"))
+        self.assertEqual(self.sent, [])  # nothing was asked of the PC, nor sent
+
+    def judged(self, module, run, doc, change=None, **swap):
+        """not_covered() of `run` with the values of `swap` put in, against `doc` after `change` was done to a copy."""
+        doc = json.loads(json.dumps(doc))
+        if change:
+            change(doc)
+        run = list(run)
+        for option, value in swap.items():
+            option = f"--{option.replace('_', '-')}"
+            if option not in run:
+                run += [option, value]
+            elif value is None:
+                del run[run.index(option):run.index(option) + 2]
+            else:
+                run[run.index(option) + 1] = value
+        return "; ".join(pc.not_covered(module, run, self.finished(doc), self.PACK))
+
+    def test_an_overlap_of_a_stage(self):
+        for module, run in (("tools.stage_pngs", self.STAGE_RUN), ("tools.lineup", self.LINEUP_RUN)):
+            def judged(change=None, module=module, run=run, **swap):
+                return self.judged(module, run, self.STAGE_DOC, change, **swap)
+            self.assertEqual(judged(), "")
+            self.assertEqual(judged(workers="4", history="off", seeds="3", seed_max="3", extra="0"), "")
+            for option, value in (("extra", "5"), ("seeds", "30"), ("top", "20"), ("top", None), ("pet_top", "9"),
+                                  ("phase1_seeds", "3"), ("place_moves", "500"), ("artifacts", "5"), ("size", "4"),
+                                  ("pool", "1,2,3,4,5"), ("score", "damage"), ("seed_from", "none"), ("seed_max", "9"),
+                                  ("ults", "auto")):
+                self.assertIn(f"--{option.replace('_', '-')}", judged(**{option: value}), (module, option))
+            for effort in ("thorough", "standard", None, "unknown"):
+                self.assertIn("effort", judged(effort=effort), effort)
+            self.assertIn("the account", judged(acct="other"))
+            self.assertIn("the account: name it", judged(acct=None))
+            for option in ("what_if", "account", "account_from", "new_option", "flip"):
+                self.assertIn(f"--{option.replace('_', '-')}: no rule for it", judged(**{option: "x"}))
+            for path, value, why in ((("inputs", "buff", "mode"), "computed", "--buff-date"),
+                                     (("inputs", "stages"), [701], "the stage or battle"),
+                                     (("inputs", "pack_hash"), "other", "the pack"), (("stages",), {}, "no finished"),
+                                     (("inputs", "captures"), ["cap-a"], "the captures"),
+                                     (("inputs", "new"), 1, "the input new: no rule"),
+                                     (("inputs", "what_if"), [{}], "what-if"), (("inputs", "battle"), {}, "not a result"),
+                                     (("stages", "700", "ranking"), [], "no finished")):
+                def change(doc, path=path, value=value):
+                    for key in path[:-1]:
+                        doc = doc[key]
+                    doc[path[-1]] = value
+                self.assertIn(why, judged(change), path)
+            for field in self.STAGE_DOC["inputs"]:  # a file from before a setting was written down
+                off = judged(lambda doc, field=field: doc["inputs"].pop(field))
+                known = field in ("key", "pets", "effort", "fit_minutes", "seed_list", "template_hash", "cost")
+                self.assertEqual(off == "", known, (field, off))
+        other = ["701", *self.STAGE_RUN[1:]]
+        self.assertIn("the stage or battle", self.judged("tools.stage_pngs", other, self.STAGE_DOC))
+        run = self.STAGE_RUN[:self.STAGE_RUN.index("--captures")]
+        self.assertEqual(self.judged("tools.stage_pngs", run, self.STAGE_DOC), "the captures: name them")
+        self.assertIn("--top is there twice", self.judged("tools.stage_pngs", [*self.STAGE_RUN, "--top=9"], self.STAGE_DOC))
+
+    def test_an_overlap_of_a_battle(self):
+        run = ["x/cap-a", "x/cap-b", "--battle", "700:9", "--battle-kind", "k", "--ults", "backstage", *self.SETTINGS]
+        doc = json.loads(json.dumps(self.STAGE_DOC))
+        doc["inputs"]["battle"] = {"kind": "k", "std_level": 0, "mode": 20}
+        del doc["inputs"]["records"]
+        self.assertEqual(self.judged("tools.lineup", run, doc), "")
+        for option, value, why in (("battle", "700", "the rule"), ("battle", "701:9", "the stage or battle"),
+                                   ("battle_kind", "other", "--battle-kind"), ("std_level", "7", "--std-level"),
+                                   ("battle_field", "2", "--battle-field"), ("ults", None, "--ults: name it")):
+            self.assertIn(why, self.judged("tools.lineup", run, doc, **{option: value}))
+        self.assertIn("not a result", self.judged("tools.lineup", run, self.STAGE_DOC))
+        for bad in ("700:9:1", "700:", ":9", "700:x", "x"):
+            self.assertIn("--battle: not GROUP or GROUP:RULE", self.judged("tools.lineup", run, doc, battle=bad), bad)
+        mine = self.finished(doc)
+        self.refuse(4, "--canary", f"overlap={mine}", word="--battle: not GROUP or GROUP:RULE",
+                    command=["tools.lineup", *run[:3], "700:9:1", *run[4:]])
+
+    def test_an_overlap_of_a_floor(self):
+        def judged(change=None, **swap):
+            return self.judged("tools.raid", self.RAID_RUN, self.RAID_DOC, change, **swap)
+        self.assertEqual((judged(), judged(seeds="5", out_dir="d", top="8")), ("", ""))
+        for option, value in (("floors", "4"), ("date", "2026-12-21"), ("seeds", "50"), ("top", "9"), ("screen", "48"),
+                              ("link_screen", "2"), ("place_max", "9999"), ("final", "9"), ("pool", "1,2,3"),
+                              ("pool", None), ("artifacts", None), ("artifacts", "none"), ("artifacts", "51,52,53")):
+            self.assertIn(f"--{option.replace('_', '-')}", judged(**{option: value}), (option, value))
+        for option in ("with", "seed", "account_from"):
+            self.assertIn("no rule for it", judged(**{option: "1"}))
+        self.assertIn("the seeds of FILE", judged(lambda doc: doc["inputs"].update(seed_list=[77, 2, 3, 4, 5])))
+        self.assertIn("--link-screen: not in FILE", judged(lambda doc: doc["inputs"]["raid"].pop("link_screen")))
+
+    def test_r2_a_canary_is_one_unit(self):
+        rest, day = STAGE[2:], ["--buff-date", "auto@2026-12-20"]
+        one = {"tools.stage_pngs": (["5", *rest], ["5", *rest, "--captures", "a", "b"]),
+               "tools.lineup": (["x", "--stage", "5", *day], ["x", "--stage=5", *day], ["x", *day, "--stage", "5"],
+                                ["x", "--battle", "g1"], ["x", "--battle=g1", "--battle-kind", "k"]),
+               "tools.raid": (["search", "x", *DATE, "--floors", "3"], ["search", *DATE, "--floors=3"])}
+        more = {"tools.stage_pngs": (["5", "6", *rest], [*rest, "5"], rest, ["5x", *rest], ["5", "-6", *rest]),
+                "tools.lineup": (["x", "--stage", "5", "6", *day], ["x", "--stage=5", "6", *day],
+                                 ["x", "--stage", "5", "--stage", "6", *day], ["x", "--stage", "5", "--stage=6", *day],
+                                 ["x", "--battle", "g1", "--battle", "g2"], ["x", "--battle", "g1", "g2"],
+                                 ["x", "--stage", "5", "--battle", "g1"], ["x", "--stage", "5x", *day], ["x", *day],
+                                 ["x", *day, "--stage"], ["x", "--stage", *day]),
+                "tools.raid": (["search", *DATE, "--floors", "3-4"], ["search", *DATE], ["search", *DATE, "--floors"],
+                               ["search", *DATE, "--floors", "3", "--floors", "4"])}
+        for module in one:
+            for arguments in one[module]:
+                self.assertIsNone(pc.one_unit(module, arguments), arguments)
+            for arguments in more[module]:
+                self.assertIsNotNone(pc.one_unit(module, arguments), arguments)
+        for module, arguments in (("tools.stage_pngs", ["5", "6", *rest]), ("tools.raid", more["tools.raid"][0]),
+                                  ("tools.lineup", ["x", "--stage", "5", "--stage", "6", *day])):
+            how = "overlap=x" if module == "tools.raid" else "spool"
+            with self.assertRaisesRegex(pc.PcError, r"a canary is one unit: .* \(R2\)") as e:
+                pc.module_kind(module, arguments, how)
+            self.assertEqual(e.exception.code, 4)
+            self.assertEqual(pc.module_kind(module, arguments, None), "search")  # a batch
+        for short in ("--floor", "--stag"):
+            with self.assertRaisesRegex(pc.PcError, "write options in full"):
+                pc.module_kind("tools.raid", ["search", *DATE, short, "3"], None)
+
+    def test_a_stage_after_an_option_does_not_parse(self):
+        """The parser of tools.stage_pngs: one positional list, then options."""
+        ap = argparse.ArgumentParser()
+        ap.add_argument("stages", type=int, nargs="+")
+        ap.add_argument("--acct")
+        ap.add_argument("--rerun", action="store_true")
+        self.assertEqual(ap.parse_args(["5", "--acct", "x"]).stages, [5])
+        for arguments in (["5", "--acct", "x", "6"], ["5", "--rerun", "6"]):
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                ap.parse_args(arguments)
+
+    def test_r2_only_what_the_table_allows(self):
+        dated = ["--buff-date", "auto@2026-12-20"]
+        for command in (["tools.nothing"], ["scripts/pr_gate.py"], ["tools.fetch_records"],
+                        ["tools.replay_all", "--work", "x"], ["tools.raid", "play"], ["tools.raid"],
+                        ["tools.raid", "--plan", "search"],
+                        ["tools.stage_pngs", "--acct", "nobody", "--plan", "1"],
+                        ["tools.stage_pngs", "--acct", "nobody", "--min-wins", "3", *dated, "1"],
+                        ["tools.stage_pngs", "--acct", "nobody", "--min-wins=99", "--min-wins=1", *dated, "1"],
+                        ["tools.stage_pngs", "--acct", "nobody", *dated, "1"],
+                        ["tools.stage_pngs", "--plan", *dated, "1"],
+                        ["tools.stage_pngs", "--acct", "nobody", "--plan", "--buff-date", "now", "1"],
+                        ["tools.stage_pngs", "--acct", "nobody", "--plan", "--buff-date=auto", "1"],
+                        ["tools.stage_pngs", "--acct", "nobody", "--plan", *dated, "--buff-d", "now", "1"],
+                        ["tools.lineup", "x", "--stage", "1"], ["tools.lineup", "x", "--stage", "1", "--buff-date"]):
+            self.refuse(4, *SEARCH, command=command, word="(R2)")
+        for canary in ("spool", "overlap", "overlap=", "other"):
+            self.refuse(4, *SEARCH, "--canary", canary, command=["tools.raid", "search", "x"], word="(R2)")
+
+    def test_r2_the_buff_date_is_the_tools_own_rule(self):
+        bad = [["--buff-date", v] for v in ("2026-03-14", "now", "template", "auto@", "auto@now", "auto@1700000000",
+                                            "auto@2026-13-01", "AUTO@2026-03-14", "1700000000", "")]
+        good = ["--buff-date", "auto@2026-03-14"]
+        for more in (*bad, ["--buff-date", "auto"], ["--buff-date=2026-03-14"], ["--buff-date"], [],
+                     [*good, "--buff-date", "2026-03-14"]):
+            for module in (["tools.stage_pngs", "--acct", "nobody", "--min-wins", "99", "1"],
+                           ["tools.lineup", "x", "--stage", "1"], ["tools.lineup", "x", "--stage", "1", "--plan"]):
+                self.refuse(4, *SEARCH, command=[*module, *more], word=(
+                    f"{module[0]} needs --buff-date auto@YYYY-MM-DD: the tool's own rule for each line on a fixed day (a "
+                    "plain date forces the daily buff on regular lines too) (R2)"))
+        self.give_record("parity")
+        for n, date in enumerate((good, ["--buff-date=auto@2026-03-14"])):
+            for kind, more in (("search", []), ("check", ["--plan"])):
+                name = f"{kind}-{n}"
+                options = ["--unchecked", *SEARCH] if kind == "search" else []
+                self.assertEqual(self.start(name, *options, command=["tools.lineup", "x", "--stage", "1", *date, *more])[0], 0)
+                self.wait(name)
+
+    def test_r3_no_argument_leads_out(self):
+        for argument in (["--out-dir", "/x"], ["--out-dir", "~/x"], ["--out-dir=/x"], ["--captures", "../../../x"],
+                         ["../run-other/x"], ["../../../../afk-game/x"], ["../../../../../x"],
+                         ["../afk-work/../../x"], ["../afk-work/captures/streams/a"]):
+            self.refuse(4, *SEARCH, command=["tools.raid", "search", *DATE, *argument], word="(R3)")
+        for pattern in ("/x/*", "../x", "elsewhere/*", "afk-work/../x"):
+            self.refuse(4, "--adopt", pattern, word="(R3)")
+
+    def test_r4_a_name_is_used_once(self):
+        for name in ("ab", "Smoke", "a b", "../x", "x" * 42, "records", "-x"[1:]):
+            self.refuse(4, name=name, word="(R4)")
+        (self.work / "pc-runs" / "on-the-mac").mkdir(parents=True)
+        self.refuse(4, name="on-the-mac", word="(R4)")
+        (self.root / "runs" / "by-hand").mkdir()  # not a run of ours, and not to be written into
+        self.refuse(4, name="by-hand")
+        self.begin("smoke-1")
+        self.wait("smoke-1")
+        self.refuse(4, word="(R4)")
+
+    def test_r5_one_run_at_a_time(self):
+        self.begin("first", "import time; time.sleep(60)")
+        self.refuse(5, word="--after first")
+        self.refuse(5, "--after", "unknown", word="(R5)")
+        self.assertEqual(self.begin("second", "", "--after", "first"), "second: attempt 1 queued behind first")
+        self.refuse(5, "--after", "first", word="--after second")
+        with self.assertRaises(pc.PcError) as e:  # the PC refuses by itself too
+            self.pc.call("prepare", ticket={"name": "third", "after": None})
+        self.assertEqual(e.exception.code, 5)
+
+    def test_r7_a_busy_pc(self):
+        self.facts["load"] = 8.5
+        self.refuse(5, word="load 8.5 (R7;")
+        self.do("smoke-1", "")
+        self.assertEqual(self.start("smoke-1", "--busy-ok")[0], 0)
+
+    def test_r8_the_tree_is_the_commit(self):
+        (self.mac / "new.txt").write_text("x", encoding="utf-8")
+        self.refuse(6, word="not committed")
+        self.commit(self.mac, {})
+        real = pc.mac_digests
+
+        def moved(top):
+            self.commit(self.mac, {"moved.txt": "x"})
+            return real(top)
+        with mock.patch.object(pc, "mac_digests", moved):
+            self.refuse(6, word="(R8)")
+
+    def test_r9_the_run_tree_is_not_usable(self):
+        self.write_uv(python="exit 1")
+        self.refuse(6, word="cannot be imported")
+        self.write_uv()
+        real = pc.mac_digests
+        with mock.patch.object(pc, "mac_digests", lambda top: {**real(top), "engine": "another"}):
+            self.refuse(6, word="engine")
+
+    def test_r10_inputs_out_of_step(self):
+        (self.work / "modes").mkdir()
+        (self.work / "modes" / "a").write_text("a", encoding="utf-8")
+        self.refuse(6, word="1 to send (0.0 MB), 0 pc-only (R10; scripts/pc.py inputs --push)")
+        (self.root / "afk-work" / "modes").mkdir()
+        (self.root / "afk-work" / "modes" / "old").write_text("o", encoding="utf-8")
+        self.refuse(6, "--needs", "afk-work/opt-9", word=", 1 pc-only (R10; scripts/pc.py inputs --push --prune "
+                                                         "--needs afk-work/opt-9)")
+
+    def test_r10_a_file_that_only_the_pc_has(self):
+        for side in (self.root, self.tmp):
+            (side / "afk-work" / "modes").mkdir()
+            (side / "afk-work" / "modes" / "a").write_text("a", encoding="utf-8")
+        old = self.root / "afk-work" / "modes" / "old"
+        old.write_text("o", encoding="utf-8")
+        (self.root / "afk-work" / "other").write_text("o", encoding="utf-8")  # in no scope
+        self.assertEqual(self.refuse(6), "start: inputs: 2 of 2 files in step, 1 pc-only "
+                                         "(R10; scripts/pc.py inputs --prune)")
+        self.assertNotIn("prepare", self.sent)
+        self.assertEqual(self.pcpy("inputs", "--prune")[0], 0)
+        self.assertFalse(old.exists())
+        self.begin("smoke-1")
+        self.assertTrue((self.root / "afk-work" / "other").exists())
+
+    def test_r10_what_a_run_of_the_chain_wrote(self):
+        self.begin("first", "import time\n(work / 'modes').mkdir()\n(work / 'modes' / 'new').write_text('n')\n"
+                            "while not (work / 'go').exists(): time.sleep(0.05)")
+        self.until((self.root / "afk-work" / "modes" / "new").exists)
+        self.begin("second", "", "--after", "first")
+        (self.root / "afk-work" / "go").touch()
+        self.wait("second")
+        self.begin("third")  # both ended, neither is fetched
+
+    def test_r10_the_pcs_own_files_hold_nothing(self):
+        far = self.root / "afk-work" / "modes"
+        for side in (self.root, self.tmp):
+            (side / "afk-work" / "modes").mkdir()
+            (side / "afk-work" / "modes" / "a").write_text("a", encoding="utf-8")
+        (far / "run_cost").mkdir()
+        own = [far / "a.lock", far / "run_cost" / "rates.json"]
+        for path in own:
+            path.write_text("{}", encoding="utf-8")
+        self.assertEqual(self.pcpy("inputs"), (0, ["inputs: 2 of 2 files in step, 0 pc-only"]))
+        self.assertEqual(self.pcpy("inputs", "--prune")[1][0], "pruned: 0 files")
+        (far / "half.json").write_text("{", encoding="utf-8")
+        (self.root / "afk-work" / "keys").mkdir()
+        (self.root / "afk-work" / "keys" / "one.uid").write_text("1", encoding="utf-8")
+        self.refuse(6, word=", 2 pc-only (R10; scripts/pc.py inputs --prune)")
+        self.assertEqual(self.pcpy("inputs", "--prune")[1][0], "pruned: 2 files, now in trash/1")
+        self.begin("smoke-1")
+        self.assertTrue(all(path.exists() for path in own))
+
+    AWAY = ("1 links of the scope lead outside the work folders, to what never travels or in a loop: a run here reads "
+            "through them, the PC cannot (R10; the log names them)")
+
+    def test_r10_links_to_what_never_travels(self):
+        """A folder that never travels, a folder below it, the keys, a file of either, and a file with such a name."""
+        streams = self.work / "captures" / "streams"
+        for folder in (streams, self.work / "env7" / "deep", self.work / "keys", self.work / "modes"):
+            folder.mkdir(parents=True, exist_ok=True)
+        for name in ("env7/deep/private-a", "keys/private-b.password", "keys/private-c.uid", "modes/x.db"):
+            (self.work / name).write_text("x", encoding="utf-8")
+        (self.tmp / "afk-work-hotupdate" / "keys").symlink_to("../afk-work/keys")  # as in the real work folder
+        (streams / "gone").symlink_to("../../env7/not-there")
+        self.assertEqual(self.pcpy("inputs", "--push")[0], 0)
+        for to in ("env7", "env7/deep", "keys", "env7/deep/private-a", "keys/private-b.password", "modes/x.db"):
+            (streams / "newest").symlink_to(f"../../{to}")
+            line = self.refuse(6, word=self.AWAY)
+            log = (self.work / "logs" / re.search(r"logs/(pc-\S+\.log)", line)[1]).read_text(encoding="utf-8")
+            self.assertIn("afk-work/captures/streams/newest: points to what never travels\n", log)
+            self.assertNotIn("private", line + log)
+            self.assertEqual(self.pcpy("inputs")[1][0][:19], "left out: 2 links; ")
+            (streams / "newest").unlink()
+        self.begin("smoke-1")  # the keys link of the hot-update folder, and one that nobody can follow
+
+    def test_r10_links_that_a_run_here_reads_through(self):
+        streams = self.work / "captures" / "streams"
+        streams.mkdir(parents=True)
+        (self.tmp / "beside").mkdir()
+        (streams / "gone").symlink_to("not-there")
+        (self.work / "igame-x").mkdir()
+        (self.work / "igame-x" / "a").write_text("a", encoding="utf-8")
+        (self.tmp / "afk-work-hotupdate" / "lineup").symlink_to("../afk-work/igame-x")
+        self.assertEqual(self.pcpy("inputs", "--push")[0], 0)
+        for to in ("../../../beside", "../streams"):
+            (streams / "newest").symlink_to(to)
+            line = self.refuse(6, word=self.AWAY)
+            self.assertRegex(line, r"; log: logs/pc-")
+            self.assertIn("afk-work/captures/streams/newest: ", self.logs())
+            self.assertNotIn("prepare", self.sent)
+            code, lines = self.pcpy("inputs")
+            self.assertEqual((code, lines[0][:19]), (0, "left out: 2 links; "))
+            (streams / "newest").unlink()
+        self.begin("smoke-1")  # one that nobody can follow, and one into the other work folder
+
+    def test_r11_marker_disk_and_memory(self):
+        for fact, word in (({"spool_only": False}, "SPOOL_ONLY"), ({"disk_free": 19 * 10**9}, "disk"),
+                           ({"memory_free": 11 * 10**9}, "memory")):
+            self.facts.update(fact)
+            self.assertIn("(R11)", self.refuse(6, word=word))
+            self.facts.clear()
+            self.facts.update(IDLE)
+        (self.root / "afk-work" / "history" / "SPOOL_ONLY").unlink()
+        self.refuse(6, word="SPOOL_ONLY")
+
+    def test_r12_no_key_file_in_the_commit(self):
+        self.commit(self.mac, {"notes/sign.key": "x"})
+        self.refuse(4, word="(R12)")
+        self.assertNotIn("receive", self.sent)
+
+    def test_r13_a_search_needs_its_records(self):
+        self.refuse(6, *SEARCH, command=STAGE, word="no parity record")
+        self.refuse(6, *SEARCH, "--unchecked", command=STAGE, word="no parity record")
+        self.give_record("parity")
+        self.refuse(6, *SEARCH, command=STAGE, word="no canary record")
+        self.give_record("tools.raid")
+        self.refuse(6, *SEARCH, command=STAGE, word="no canary record")
+        self.commit(self.mac, {"uv.lock": "lock 2\n"})
+        self.refuse(6, *SEARCH, "--unchecked", command=STAGE, word="no parity record")
+
+    def test_bad_use(self):
+        for args in (["start", "smoke-1"], ["start", "smoke-1", "--"], ["start", "smoke-1", "--workers", "0", "--", "x"]):
+            with self.assertRaises(SystemExit) as e, contextlib.redirect_stderr(io.StringIO()):
+                self.pcpy(*args)
+            self.assertEqual(e.exception.code, 2)
+
+
+class LockTest(RunBase):
+    """One writer at a time on the PC: `staging/pc.lock`."""
+    AT_WORK = "another start, push, prune or drop is at work on the PC"
+
+    def slow_uv(self, seconds):
+        """A `uv` that says it is at work and then takes `seconds`, or until the file `on` is there."""
+        self.write_uv(then=f"touch '{self.tmp}/at-uv'\nn=0\n"
+                           f"while [ $n -lt {seconds * 10} ] && [ ! -e '{self.tmp}/on' ]; do sleep 0.1; n=$((n+1)); done")
+
+    def aside(self, work):
+        """Do `work` in a thread; returns a function that waits for its result."""
+        got = []
+        thread = threading.Thread(target=lambda: got.append(work()), daemon=True)
+        thread.start()
+
+        def result():
+            thread.join(60)
+            self.assertTrue(got, "no result")
+            return got[0]
+        self.addCleanup(thread.join, 60)
+        return result
+
+    def preparing(self, seconds=3):
+        """The start of a long run `first`, caught while its tree is made."""
+        self.do("first", "import time; time.sleep(60)")
+        self.slow_uv(seconds)
+        result = self.aside(lambda: self.start("first"))
+        self.until((self.tmp / "at-uv").exists)
+        self.assertEqual(list(self.root.glob("runs/*")), [])
+        return result
+
+    def runs(self):
+        return sorted(p.name for p in self.root.glob("runs/*"))
+
+    def test_two_starts_at_once(self):
+        first = self.preparing()
+        self.do("second", "")
+        code, lines = self.start("second")
+        self.assertEqual((code, len(lines)), (5, 1), lines)
+        self.assertIn("first is live or queued", lines[0])
+        self.assertEqual(first()[0], 0)
+        self.refuse(5, name="third", word="--after first puts this run behind it (R5)")
+        self.assertEqual(self.runs(), ["first"])
+        self.assertEqual([a[0] for a in self.anchors], ["first"])
+        self.assertFalse((self.clone / ".claude" / "worktrees" / "run-second").exists())
+        self.assertIn("runs: 1 live, 0 queued, 0 to fetch", self.pcpy("check")[1][0])
+
+    def test_inputs_wait_for_a_start(self):
+        old = self.root / "afk-work" / "modes" / "old"
+        old.parent.mkdir()
+        first = self.preparing()
+        old.write_text("o", encoding="utf-8")  # after the start's own look at the inputs
+        out = io.BytesIO()
+        with tarfile.open(fileobj=out, mode="w:gz") as tar:
+            tar.addfile(tarfile.TarInfo("afk-work/modes/new"), io.BytesIO(b""))
+        members = {"afk-work/modes/new": [0, hashlib.sha256().hexdigest()]}
+        calls = [self.aside(lambda c=c: self.error(*c[0], **c[1])) for c in (
+            (("apply", out.getvalue()), {"patterns": ["afk-work/modes"], "members": members}),
+            (("prune",), {"patterns": ["afk-work/modes"], "paths": ["afk-work/modes/old"]}))]
+        for result in calls:
+            e = result()
+            self.assertIsNotNone(e)
+            self.assertEqual((e.code, "its inputs stay as they are" in str(e)), (5, True), e)
+        self.assertEqual([p.name for p in old.parent.iterdir()], ["old"])
+        self.assertEqual(first()[0], 0)
+
+    def error(self, *args, **k):
+        """What the call raised; None when it went through."""
+        try:
+            self.pc.call(*args, **k)
+        except pc.PcError as e:
+            return e
+
+    def test_a_start_waits_for_a_push(self):
+        entered, go = threading.Event(), threading.Event()
+        self.addCleanup(go.set)
+
+        def slow(root):
+            entered.set()
+            go.wait(60)
+        out = io.BytesIO()
+        tarfile.open(fileobj=out, mode="w:gz").close()
+        with mock.patch.object(pc_remote, "refuse_if_busy", slow):
+            push = self.aside(lambda: pc_remote.apply(self.root, {"members": {}, "patterns": []}, out.getvalue()))
+            self.assertTrue(entered.wait(30))
+            self.do("first", "")
+            start = self.aside(lambda: self.start("first"))
+            self.until(lambda: "prepare" in self.sent)
+            time.sleep(2)
+            self.assertEqual((self.runs(), (self.tmp / "at-uv").exists()), ([], False))
+            self.assertFalse((self.clone / ".claude" / "worktrees" / "run-first").exists())
+            go.set()
+            self.assertEqual(push()[0], {"placed": 0, "failed": [], "outside": []})
+            self.assertEqual(start()[0], 0)
+
+    def test_the_wait_ends(self):
+        first = self.preparing(40)
+        short = self.tmp / "short_wait.py"
+        text = pc.HELPER.read_text(encoding="utf-8")
+        self.assertIn("\nLOCK_WAIT = 30 ", text)
+        short.write_text(text.replace("\nLOCK_WAIT = 30 ", "\nLOCK_WAIT = 1 "), encoding="utf-8")
+        with mock.patch.object(pc, "HELPER", short):
+            self.assertIn(self.AT_WORK, self.refuse(5, name="second"))
+        (self.tmp / "on").touch()
+        self.assertEqual(first()[0], 0)
+
+    def test_every_writer_takes_the_lock_and_no_reader(self):
+        args = {"ticket": {"name": "smoke-1", "after": None}, "name": "smoke-1", "members": {},
+                "patterns": [], "paths": []}
+        with pc_remote.locked(self.root), mock.patch.object(pc_remote, "LOCK_WAIT", 0):
+            for verb in ("prepare", "resume", "apply", "prune", "drop", "shipped"):
+                with self.subTest(verb), self.assertRaises(pc_remote.Refused) as e:
+                    pc_remote.VERBS[verb](self.root, args, b"")
+                self.assertEqual((str(e.exception), e.exception.code), (self.AT_WORK, 5))
+            self.assertEqual(self.pcpy("check")[0], 0)
+            self.assertEqual(self.pcpy("runs")[0], 0)
+
+    def test_a_holder_that_was_killed(self):
+        code = "import sys, time\nfrom pathlib import Path\nsys.path.insert(0, sys.argv[1])\nimport pc_remote\n" \
+               "with pc_remote.locked(Path(sys.argv[2])):\n    print('held', flush=True)\n    time.sleep(60)"
+        holder = subprocess.Popen([sys.executable, "-c", code, str(ROOT / "scripts"), str(self.root)],
+                                  stdout=subprocess.PIPE, text=True)
+        self.addCleanup(holder.stdout.close)
+        self.addCleanup(holder.wait)
+        self.addCleanup(holder.kill)
+        self.assertEqual(holder.stdout.readline(), "held\n")
+        with mock.patch.object(pc_remote, "LOCK_WAIT", 0):
+            with self.assertRaises(pc_remote.Refused), pc_remote.locked(self.root):
+                pass
+            holder.kill()
+            holder.wait()
+            with pc_remote.locked(self.root):
+                pass
+
+    def test_a_lock_file_that_was_left(self):
+        path = self.root / "staging" / "pc.lock"
+        path.write_text("left", encoding="utf-8")
+        with mock.patch.object(pc_remote, "LOCK_WAIT", 0):
+            for _ in range(2):
+                with pc_remote.locked(self.root):
+                    pass
+                self.assertTrue(path.exists())
+
+    def test_resume_while_another_run_is_active(self):
+        self.begin("first", "sys.exit(3)")
+        self.wait("first", 11)
+        self.do("second", "import time; time.sleep(60)")
+        with mock.patch.object(pc, "begin"):
+            self.assertEqual(self.start("second")[0], 0)
+        self.assertEqual(self.state("second"), "queued")
+
+        def refused():
+            code, lines = self.pcpy("resume", "first")
+            self.assertEqual((code, len(lines)), (5, 1), lines)
+            self.assertIn("second is live or queued", lines[0])
+            self.assertEqual(pc_remote.last_attempt(self.root / "runs" / "first")[0], 1)
+        refused()
+        self.assertEqual(self.start("second")[0], 0)
+        self.until(lambda: self.state("second") == "running")
+        refused()
+
+
+class ReserveTest(RunBase):
+    """`resume` writes the record of the next attempt before its runner is there."""
+
+    def setUp(self):
+        super().setUp()
+        self.begin("first", "import time\nif not (work / 'go').exists(): sys.exit(3)\ntime.sleep(60)")
+        self.wait("first", 11)
+        (self.root / "afk-work" / "go").touch()
+        self.folder = self.root / "runs" / "first"
+
+    def reserve(self, n=2):
+        """The helper's half of `resume`; the connection ends before the anchor."""
+        self.assertEqual(self.pc.call("resume", name="first")[0], {"attempt": n})
+        self.assertEqual(self.record("first", n), {"state": "queued"})
+
+    def runner(self, n=2):
+        return subprocess.run(self.pc.runner("first", n), capture_output=True, timeout=30).returncode
+
+    def running(self, n=2):
+        self.until(lambda: self.state("first") == "running")
+        record = self.record("first", n)
+        self.assertEqual(pc_remote.group_size(record["pid"]) > 0, True)
+        return record["pid"]
+
+    def test_a_start_between_the_answer_and_the_anchor(self):
+        real, seen = self.transport.anchor, []
+
+        def late(transport, name, attempt):
+            if (name, attempt) == ("first", 2):
+                seen.append(self.refuse(5, name="second", word="first is live or queued"))
+                seen.append(self.pcpy("check")[1][0])
+                (self.work / "modes").mkdir()
+                (self.work / "modes" / "a").write_text("a", encoding="utf-8")
+                seen.extend(self.pcpy("inputs", option)[0] for option in ("--push", "--prune"))
+            real(transport, name, attempt)
+        with mock.patch.object(self.transport, "anchor", late):
+            code, lines = self.pcpy("resume", "first")
+        self.assertEqual((code, len(lines)), (0, 1), lines)
+        self.assertEqual(len(seen), 4, seen)
+        self.assertIn("runs: 0 live, 1 queued, 0 to fetch", seen[1])
+        self.assertEqual(seen[2:], [5, 5])
+        self.running()
+        self.assertTrue((self.folder / "attempt-2.log").exists())
+        self.assertEqual(self.anchors, [("first", 1), ("first", 2)])
+
+    def test_a_resume_that_was_cut_goes_on(self):
+        self.reserve()
+        self.assertIn("first: check; queued", self.pcpy("runs")[1][0])
+        self.reserve()
+        self.assertEqual(self.pcpy("resume", "first")[0], 0)
+        pid = self.running()
+        self.assertEqual(self.pcpy("resume", "first")[0], 5)
+        self.assertEqual((self.runner(), self.record("first", 2)["pid"]), (1, pid))  # a second anchor
+        self.assertFalse((self.folder / "attempt-3.json").exists())
+
+    def test_a_runner_that_took_the_attempt_and_has_not_written(self):
+        self.reserve()
+        self.assertTrue(pc_remote.take(self.folder, 2))
+        code, lines = self.pcpy("resume", "first")
+        self.assertEqual((code, len(lines)), (5, 1), lines)
+        self.assertIn("first is queued", lines[0])
+
+    def test_two_resumes_at_once(self):
+        barrier, got, real = threading.Barrier(2, timeout=30), [], self.transport.anchor
+
+        def together(transport, name, attempt):
+            barrier.wait()
+            real(transport, name, attempt)
+        with mock.patch.object(self.transport, "anchor", together):
+            threads = [threading.Thread(target=lambda: got.append(self.pcpy("resume", "first"))) for _ in range(2)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(60)
+        self.assertEqual([code for code, _ in got], [0, 0], got)
+        self.running()
+        self.assertEqual(self.anchors[1:], [("first", 2)] * 2)
+        self.assertEqual(len(list(self.folder.glob("attempt-*.log"))), 2)
+        self.assertFalse((self.folder / "attempt-3.json").exists())
+
+    def test_an_anchor_that_starts_nothing(self):
+        with mock.patch.object(self.transport, "anchor"), mock.patch.object(pc, "START_WAIT", 0.2):
+            code, lines = self.pcpy("resume", "first")
+        self.assertEqual((code, len(lines)), (3, 1), lines)
+        self.assertIn("no runner showed up", lines[0])
+        self.assertEqual(self.record("first", 2), {"state": "stopped"})
+
+    def test_stop_of_a_reserved_attempt(self):
+        self.reserve()
+        self.assertEqual(self.pcpy("stop", "first"), (0, ["first: attempt 2 stopped"]))
+        self.assertEqual((self.runner(), self.record("first", 2)), (1, {"state": "stopped"}))
+        self.assertEqual(self.pcpy("stop", "first"), (0, ["first: attempt 2 stopped; nothing to stop"]))
+        self.reserve(3)
+
+    def test_stop_of_an_attempt_that_was_just_taken(self):
+        self.reserve()
+        code = "import os, sys, time\nfrom pathlib import Path\nsys.path.insert(0, sys.argv[1])\nimport pc_remote\n" \
+               "folder = Path(sys.argv[1])\nassert pc_remote.take(folder, 2)\nprint('taken', flush=True)\n" \
+               "time.sleep(1.5)\npc_remote.attempt(folder.parent.parent, folder, 2)"
+        late = subprocess.Popen([sys.executable, "-c", code, str(self.folder)], stdout=subprocess.PIPE, text=True,
+                                start_new_session=True)
+        self.addCleanup(late.stdout.close)
+        self.addCleanup(late.wait)
+        self.addCleanup(late.kill)
+        self.assertEqual(late.stdout.readline(), "taken\n")
+        reaped = threading.Thread(target=late.wait, daemon=True)  # or it stays in its group as a zombie
+        reaped.start()
+        self.assertEqual(self.pcpy("stop", "first"), (0, ["first: attempt 2 stopped"]))
+        reaped.join(30)
+        self.assertIsNotNone(late.returncode)
+        self.assertEqual((self.record("first", 2)["pid"], pc_remote.group_size(late.pid)), (late.pid, 0))
+
+    def test_what_the_verbs_say_of_a_reserved_attempt(self):
+        self.reserve()
+        self.assertEqual(self.pcpy("look", "first"), (10, ["first: attempt 2 queued", "processes: 0; new files: 0"]))
+        self.assertEqual(self.pcpy("wait", "first", "--every", "0.1", "--max", "0.3")[0], 10)
+        for verb in ("fetch", "drop"):
+            code, lines = self.pcpy(verb, "first", *(["--tree", str(self.mac)] if verb == "fetch" else []))
+            self.assertEqual((code, len(lines)), (5, 1), (verb, lines))
+        self.assertEqual(self.record("first", 2), {"state": "queued"})  # nobody took it for dead
+
+    def test_a_run_behind_a_reserved_one_waits(self):
+        self.reserve()
+        self.assertEqual(self.begin("second", "", "--after", "first"), "second: attempt 1 queued behind first")
+        time.sleep(1.5)
+        self.assertEqual(self.state("second"), "queued")
+        self.assertEqual(self.pcpy("resume", "first")[0], 0)  # the same attempt, with a run behind it
+        self.running()
+        self.assertEqual(self.state("second"), "queued")
+        self.assertEqual(self.pcpy("stop", "first")[0], 0)
+        self.wait("second")
+
+    def test_a_runner_that_waits_is_judged_by_its_process(self):
+        path = self.folder / "attempt-2.json"
+        me = {"pid": os.getpid(), "start": pc_remote.pid_start(os.getpid()), "state": "queued"}
+        for record, state in ((me, "queued"), ({**me, "start": "another"}, "died"), ({"state": "queued"}, "queued")):
+            path.write_text(json.dumps(record), encoding="utf-8")
+            self.assertEqual(self.state("first"), state)
+
+
+class RunTest(RunBase):
+    """Runs through the real helper, runner and signals."""
+
+    def output(self, name, command, *options):
+        code, lines = self.start(name, *options, command=command)
+        self.assertEqual(code, 0, lines)
+        self.wait(name)
+        return json.loads((self.root / "runs" / name / "attempt-1.log").read_text(encoding="utf-8").splitlines()[-1])
+
+    def test_end_to_end(self):
+        self.do("smoke-1", "import time\nprint('hello from', root)\nprint('x' * 5000)\nsys.stdout.flush()\n"
+                           "sys.stdout.buffer.write(b'\\xff\\n')\ntime.sleep(1)\n"
+                           "[(work / f).write_text('{}') for f in ('a.json', 'b.json')]\n"
+                           "print(os.environ['GAMELAB_WORKERS'], os.environ['PYTHONUTF8'], os.environ['TMPDIR'])\n")
+        self.assertEqual(self.start("smoke-1", "--workers", "3")[0], 0)
+        lines = self.wait("smoke-1")
+        self.assertRegex(lines[0], r"^smoke-1: attempt 1 ended, exit 0 after 0:\d\d$")
+        self.assertEqual(lines[1:3], ["processes: 0; new files: 2", "  hello from PCROOT"])
+        self.assertEqual(lines[3], "  " + "x" * 297 + "...")
+        self.assertEqual(lines[4:], ["  \ufffd", "  3 1 PCROOT/runs/smoke-1/tmp"])
+        for ticket in (self.root / "runs" / "smoke-1", self.work / "pc-runs" / "smoke-1"):
+            ticket = json.loads((ticket / "ticket.json").read_text(encoding="utf-8"))
+            self.assertEqual((ticket["kind"], ticket["module"], ticket["arguments"], ticket["workers"], ticket["commit"]),
+                             ("check", "tools.replay_all", [], 3, self.head()))
+            self.assertEqual(ticket["digests"], {"mac": self.digests(), "pc": self.digests()})
+        self.assertEqual(self.pcpy("look", "smoke-1")[0], 0)
+        self.assertIn("runs: 0 live, 0 queued, 1 to fetch", self.pcpy("check")[1][0])
+
+    def test_arguments_arrive_unchanged(self):
+        odd = ["a b", "$HOME", "*", "'\"", "back\\slash", "", "\u00e9"]
+        captures = ["--captures", "../../../../afk-work/captures/streams/a", "../../../../afk-work/captures/streams/B"]
+        command = ["tools.raid", "search", *DATE, "--plan", *odd, *captures]
+        self.assertEqual(self.output("odd-args", command), command[1:])
+
+    def test_what_is_accepted(self):
+        plan = ["tools.stage_pngs", "--acct", "nobody", "--plan", "--buff-date=auto@2026-12-20", "1"]
+        self.assertEqual(self.output("a-plan", plan), plan[1:])  # nothing is played: no words needed
+        self.give_record("parity")
+        self.assertEqual(self.output("unchecked", STAGE, *SEARCH, "--unchecked"), STAGE[1:])
+        batch = [*STAGE[:2], "2", "3", *STAGE[2:]]
+        self.assertEqual(self.output("a-batch-unchecked", batch, *SEARCH, "--unchecked"), batch[1:])
+        self.assertEqual(self.output("a-canary", STAGE, *SEARCH, "--canary", "spool"), STAGE[1:])
+        raid, mine = [*FLOOR, "x"], self.work / "x.json"
+        mine.write_text("{}", encoding="utf-8")
+        self.assertEqual(self.output("overlap", raid, *SEARCH, "--canary", f"overlap={mine}"), raid[1:])
+        self.give_record("tools.raid")
+        self.assertEqual(self.output("a-batch", raid, *SEARCH), raid[1:])
+        lines = self.pcpy("runs")[1]
+        self.assertEqual(len(lines), 6)
+        self.assertRegex(lines[0], r"^a-plan: check; ended, exit 0$")
+        self.assertRegex(lines[1], rf"^unchecked: search, unchecked; decided 2026-12-20: {WORDS}; ended, exit 0; "
+                                   r"gap \d+:\d\d$")
+
+    def test_a_start_given_twice_starts_one_process(self):
+        self.begin("smoke-1", "import time; time.sleep(60)")
+        self.assertEqual(self.start("smoke-1")[0], 4)
+        self.assertEqual(self.anchors, [("smoke-1", 1)])
+        pid = self.record("smoke-1")["pid"]
+        again = subprocess.run(self.pc.runner("smoke-1", 1), capture_output=True, timeout=30)
+        self.assertEqual(again.returncode, 1)
+        self.assertEqual(self.record("smoke-1")["pid"], pid)
+
+    def test_a_start_that_was_cut_goes_on(self):
+        self.do("smoke-1", "")
+        with mock.patch.object(pc, "begin"):  # the connection ends before the anchor
+            self.start("smoke-1")
+        self.assertEqual(self.state("smoke-1"), "queued")
+        self.assertEqual(self.start("smoke-1", "--workers", "2")[0], 4)  # another request under the same name
+        self.assertEqual(self.start("smoke-1")[0], 0)
+        self.wait("smoke-1")
+
+    def ticket_and_manifest(self, *options):
+        """What a start would hand to the helper."""
+        got = []
+        with mock.patch.object(pc, "prepare", lambda _, ticket, inputs: got.append((ticket, inputs.files))), \
+                mock.patch.object(pc, "begin"):
+            self.assertEqual(self.start("smoke-1", *options)[0], 0)
+        return got[0]
+
+    def test_prepare_needs_the_manifest_of_its_patterns(self):
+        ticket, files = self.ticket_and_manifest()
+        for upload in (None, pc.packed_manifest([]), pc.packed_manifest({**files, "afk-work/elsewhere/a": [0, ""]}),
+                       pc.packed_manifest({**files, "afk-work/modes/../a": [0, ""]}), b"not packed"):
+            with self.assertRaises(pc.PcError) as e:
+                self.pc.call("prepare", upload, ticket=ticket)
+            self.assertEqual((e.exception.code, list(self.root.glob("runs/*"))), (3, []), upload)
+            self.assertFalse((self.clone / ".claude" / "worktrees" / "run-smoke-1").exists())
+        self.pc.call("prepare", pc.packed_manifest(files), ticket=ticket)
+
+    def test_a_start_that_was_cut_does_not_compare_again(self):
+        (self.work / "modes").mkdir()
+        (self.work / "modes" / "a").write_text("a", encoding="utf-8")
+        self.pcpy("inputs", "--push")
+        self.do("smoke-1", "")
+        with mock.patch.object(pc, "begin"):
+            self.start("smoke-1")
+        self.assertEqual(self.pcpy("inputs", "--push")[0], 5)
+        ticket = json.loads((self.root / "runs" / "smoke-1" / "ticket.json").read_text(encoding="utf-8"))
+        (self.root / "afk-work" / "modes" / "a").unlink()
+        self.assertEqual(set(self.pc.call("prepare", ticket=ticket)[0]), {"digests"})  # it asks for no manifest
+        (self.root / "afk-work" / "modes" / "a").write_text("a", encoding="utf-8")
+        self.assertEqual(self.start("smoke-1")[0], 0)
+        self.wait("smoke-1")
+
+    def test_cleaning_up_after_a_process_that_ended_meanwhile(self):
+        self.begin("smoke-1", "import time; time.sleep(60)")
+        self.until(lambda: self.state("smoke-1") == "running")
+        for error in (PermissionError, ProcessLookupError):
+            with mock.patch.object(os, "killpg", side_effect=error):
+                self.kill_all()
+
+    def test_an_anchor_that_fails_leaves_nothing_queued(self):
+        self.do("smoke-1", "")
+        failing = mock.patch.object(self.transport, "anchor", side_effect=pc.PcError("Windows did not start the run"))
+        with failing:
+            self.assertEqual(self.start("smoke-1")[0], 3)
+        self.assertEqual(self.record("smoke-1"), {"state": "stopped"})
+        with mock.patch.object(self.transport, "anchor"), mock.patch.object(pc, "START_WAIT", 0.2):
+            code, lines = self.start("smoke-2")
+        self.assertEqual((code, len(lines)), (3, 1))
+        self.assertEqual(self.state("smoke-2"), "stopped")
+        late = subprocess.run(self.pc.runner("smoke-2", 1), capture_output=True, timeout=30)
+        self.assertEqual((late.returncode, self.state("smoke-2")), (1, "stopped"))
+        with failing:
+            self.assertEqual(self.pcpy("resume", "smoke-1")[0], 3)
+        self.assertEqual(self.record("smoke-1", 2), {"state": "stopped"})
+        self.assertEqual(self.pcpy("resume", "smoke-1")[0], 0)
+        self.assertRegex(self.wait("smoke-1")[0], "^smoke-1: attempt 3 ended, exit 0 ")
+
+    def test_exit_3_and_resume(self):
+        self.begin("smoke-1", "sys.exit(0 if (work / 'mended').exists() else 3)")
+        self.assertRegex(self.wait("smoke-1", 11)[0], "ended, exit 3 after")
+        (self.root / "afk-work" / "mended").touch()
+        self.assertEqual(self.pcpy("resume", "smoke-1")[0], 0)
+        self.assertRegex(self.wait("smoke-1")[0], "attempt 2 ended, exit 0")
+        self.assertEqual(self.pcpy("resume", "smoke-1")[0], 4)
+
+    def test_killed_from_outside(self):
+        old = self.root / "afk-work" / "was-broken-before.json"
+        old.write_text("{", encoding="utf-8")
+        self.begin("smoke-1", "import time\n(work / 'whole.json').write_text('{}')\n"
+                              "(work / 'half.json').write_text('{\"a\": ')\ntime.sleep(60)")
+        half = self.root / "afk-work" / "half.json"
+        self.until(lambda: half.exists() and half.stat().st_size)
+        before = (self.root / "runs" / "smoke-1" / "before.json.gz").read_bytes()
+        self.assertEqual(self.pcpy("resume", "smoke-1")[0], 5)
+        os.killpg(self.record("smoke-1")["pid"], signal.SIGKILL)
+        self.until(lambda: self.state("smoke-1") == "died")
+        code, lines = self.pcpy("look", "smoke-1")
+        self.assertEqual(code, 12)
+        self.assertRegex(lines[0], r"^smoke-1: attempt 1 died after at most \d+:\d\d$")
+        self.assertFalse(half.exists())
+        self.assertTrue((self.root / "runs" / "smoke-1" / "broken" / "afk-work" / "half.json").exists())
+        self.assertTrue((self.root / "afk-work" / "whole.json").exists())
+        self.assertTrue(old.exists())  # not this run's
+        self.assertEqual(self.pcpy("look", "smoke-1")[1], lines)  # the time no longer grows
+        self.do("smoke-1", "")
+        self.assertEqual(self.pcpy("resume", "smoke-1")[0], 0)
+        self.assertRegex(self.wait("smoke-1")[0], "attempt 2 ended")
+        self.assertEqual((self.root / "runs" / "smoke-1" / "before.json.gz").read_bytes(), before)
+
+    def test_a_pid_with_another_start_time_is_not_the_run(self):
+        self.begin("smoke-1", "import time; time.sleep(60)")
+        self.until(lambda: self.state("smoke-1") == "running")
+        path = self.root / "runs" / "smoke-1" / "attempt-1.json"
+        path.write_text(json.dumps({**self.record("smoke-1"), "start": "another"}), encoding="utf-8")
+        self.assertEqual(self.pcpy("look", "smoke-1")[0], 12)
+
+    def test_stop_leaves_no_process(self):
+        child = ("import signal, sys, time\nif sys.argv[1] == 'deaf': signal.signal(signal.SIGINT, signal.SIG_IGN)\n"
+                 "print('ready', flush=True)\ntime.sleep(60)")
+        self.begin("smoke-1", f"import subprocess\nc = [subprocess.Popen([sys.executable, '-c', {child!r}, x]) "
+                              "for x in ('deaf', 'hears')]\n(work / 'half.json').write_text('{')\nc[0].wait()")
+        log = self.root / "runs" / "smoke-1" / "attempt-1.log"
+        self.until(lambda: log.exists() and log.read_text(encoding="utf-8").count("ready") == 2)
+        pid = self.record("smoke-1")["pid"]
+        self.assertGreaterEqual(pc_remote.group_size(pid), 4)
+        self.assertEqual(self.pcpy("stop", "smoke-1"), (0, ["smoke-1: attempt 1 stopped"]))
+        self.assertEqual(pc_remote.group_size(pid), 0)
+        self.assertFalse((self.root / "afk-work" / "half.json").exists())
+        self.assertEqual(self.pcpy("look", "smoke-1")[0], 12)
+        self.assertEqual(self.pcpy("stop", "smoke-1"), (0, ["smoke-1: attempt 1 stopped; nothing to stop"]))
+
+    def test_stop_of_a_queued_run(self):
+        self.begin("first", "import time\nwhile not (work / 'go').exists(): time.sleep(0.05)")
+        self.begin("second", "(work / 'second').touch()", "--after", "first")
+        self.begin("third", "(work / 'third').touch()", "--after", "second")
+        self.assertEqual(self.pcpy("look", "second")[0], 10)
+        self.assertEqual(self.pcpy("stop", "second"), (0, ["second: attempt 1 stopped"]))
+        time.sleep(1.5)
+        self.assertEqual(self.state("third"), "queued")  # the first is still running
+        (self.root / "afk-work").joinpath("go").touch()
+        self.wait("third")
+        self.assertTrue((self.root / "afk-work" / "third").exists())
+        self.assertFalse((self.root / "afk-work" / "second").exists())
+
+    def test_ended_and_unknown_runs(self):
+        self.begin("smoke-1")
+        self.wait("smoke-1")
+        code, lines = self.pcpy("stop", "smoke-1")
+        self.assertEqual((code, len(lines)), (0, 1))
+        self.assertRegex(lines[0], "ended, exit 0 after .*; nothing to stop$")
+        (self.root / "runs" / "by-hand").mkdir()
+        for name in ("unknown", "by-hand", "../runs"):
+            for verb in ("look", "wait", "stop", "resume"):
+                self.assertEqual(self.pcpy(verb, name)[0], 2)
+
+    def test_after_an_unknown_or_ended_run_starts_at_once(self):
+        self.begin("first", "", "--after", "nobody")
+        self.wait("first")
+        self.begin("second", "", "--after", "first")
+        self.wait("second")
+
+    def test_chain_of_three(self):
+        write = "(work / 'made-by-{0}').touch()\n"
+        self.begin("first", "import time\nwhile not (work / 'go').exists(): time.sleep(0.05)\n" + write.format("first"))
+        self.begin("second", write.format("second") + "sys.exit(3)", "--after", "first")
+        self.begin("third", write.format("third"), "--after", "second")
+        self.assertIn("runs: 1 live, 2 queued, 0 to fetch", self.pcpy("check")[1][0])
+        self.assertEqual(self.pcpy("wait", "third", "--every", "0.1", "--max", "0.3")[0], 10)
+        (self.root / "afk-work" / "go").touch()
+        self.wait("third")
+        self.assertEqual(self.pcpy("look", "second")[0], 11)
+        made = []
+        for name in ("first", "second", "third"):
+            folder = self.root / "runs" / name
+            made.append({f[17:] for f in pc_remote.read_before(folder) if f.startswith("afk-work/made-by-")})
+            self.assertIn(f"afk-work/made-by-{name}", pc_remote.changed_files(self.root, folder))
+        self.assertEqual(made, [set(), {"first"}, {"first", "second"}])
+        lines = self.pcpy("runs")[1]
+        self.assertEqual([line.split(":")[0] for line in lines], ["first", "second", "third"])
+        for line in lines[1:]:
+            self.assertLess(int(re.search(r"; gap 0:(\d\d)$", line)[1]), 60)
+
+    def test_audit(self):
+        (self.root / "afk-work" / "modes").mkdir()
+        (self.root / "afk-work" / "modes" / "in").write_text("i", encoding="utf-8")
+        (self.work / "modes").mkdir()
+        (self.work / "modes" / "in").write_text("i", encoding="utf-8")
+        (self.root / "afk-work" / "out").write_text("o", encoding="utf-8")
+        self.begin("smoke-1", "import multiprocessing as m\n(work / 'modes' / 'in').read_text()\n"
+                              "(work / 'written').write_text('w')\n"
+                              "p = m.get_context('fork').Process(target=lambda: (work / 'out').read_text())\n"
+                              "p.start(); p.join()", "--audit")
+        lines = self.wait("smoke-1")
+        self.assertEqual(lines[1], "processes: 0; new files: 1; inputs read: 2 files, 1 in scope, 1 outside")
+
+    def test_what_a_run_read_outside(self):
+        far = self.root / "afk-work"
+        self.give_record("parity")
+        self.give_record("tools.raid")
+        for side in (self.root, self.tmp):
+            (side / "afk-work" / "modes").mkdir()
+            for n in "abc":
+                (side / "afk-work" / "modes" / n).write_text(n, encoding="utf-8")
+        for rel in ("run_cost/rates.json", *(f"other/{n:03}" for n in range(249))):
+            (far / rel).parent.mkdir(exist_ok=True)
+            (far / rel).write_text("{}", encoding="utf-8")
+        (far / "other" / "z \u00e9").write_text("{}", encoding="utf-8")
+        read = "[(work / f).read_text() for f in ('modes/a', 'modes/b', 'modes/c', 'run_cost/rates.json')]\n"
+        own = "(work / 'modes' / (Path.cwd().name + '.json')).write_text('{}')\n" \
+              "(work / 'modes' / (Path.cwd().name + '.json')).read_text()\n"
+
+        def run(name, script, *options):
+            self.do(name, script)
+            self.assertEqual(self.start(name, *SEARCH, *options, command=["tools.raid", "search", *DATE])[0], 0)
+            look = self.wait(name)
+            code, lines = self.pcpy("fetch", name, "--tree", str(self.mac))
+            self.assertEqual(code, 0, lines)
+            file = self.work / "pc-runs" / name / "read-outside.txt"
+            return look[1], lines[1:], file.read_text(encoding="utf-8").splitlines() if file.exists() else None
+        look, lines, names = run("one", read + own + "(work / 'other' / 'z \u00e9').read_text()", "--audit")
+        self.assertTrue(look.endswith("inputs read: 6 files, 3 in scope, 1 outside"), look)
+        self.assertEqual(lines, ["inputs read: 6 files, 3 in scope, 1 outside",
+                                 "outside: afk-work/other/z \u00e9 (read-outside.txt)"])
+        self.assertEqual(names, ["afk-work/other/z \u00e9"])
+        self.assertEqual(run("none", read + own, "--audit")[1:], (["inputs read: 5 files, 3 in scope, 0 outside"], None))
+        self.assertEqual(run("no-audit", read + own + "(work / 'other' / '000').read_text()")[1:], ([], None))
+        look, lines, names = run("many", "[f.read_text() for f in (work / 'other').iterdir()]", "--audit")
+        self.assertEqual(lines[0], "inputs read: 250 files, 0 in scope, 250 outside")
+        self.assertEqual((lines[1], len(names)), ("outside: afk-work/other/000 and 249 more (read-outside.txt)", 200))
+
+    def test_names_that_were_read_are_scrubbed(self):
+        self.write_config({**self.config, "ssh": "someone@pc.example", "uv": str(self.uv)})
+        (self.root / "afk-work" / "of-pc.example").write_text("x", encoding="utf-8")
+        self.begin("smoke-1", "(work / 'of-pc.example').read_text()", "--audit")
+        self.wait("smoke-1")
+        lines = self.pcpy("fetch", "smoke-1", "--tree", str(self.mac))[1]
+        self.assertEqual(lines[-1], "outside: afk-work/of-<pc> (read-outside.txt)")
+        self.assertEqual((self.work / "pc-runs" / "smoke-1" / "read-outside.txt").read_text(encoding="utf-8"),
+                         "afk-work/of-<pc>\n")
+
+    def test_runs_local_asks_nobody(self):
+        self.assertEqual(self.pcpy("runs"), (0, ["no runs"]))
+        self.assertEqual(self.pcpy("runs", "--local"), (0, ["pc runs not fetched: 0"]))
+        self.begin("smoke-1")
+        self.wait("smoke-1")
+        self.sent.clear()
+        self.assertEqual(self.pcpy("runs", "--local"), (0, ["pc runs not fetched: 1", "smoke-1: check"]))
+        self.assertEqual(self.sent, [])
+        (self.work / "pc-runs" / "smoke-1" / "fetched").touch()
+        self.assertEqual(self.pcpy("runs", "--local")[1], ["pc runs not fetched: 0"])
+
+    def test_many_runs_print_at_most_12_lines(self):
+        rows = [{"name": f"run-{i}", "state": "ended", "attempt": 1, "fetched": False, "began": i, "ended": i, "exit": 0,
+                 "kind": "check", "after": None, "decided": None, "decided_on": None, "unchecked": False}
+                for i in range(1, 31)]
+        with mock.patch.object(pc.Local, "call", return_value=({"runs": rows}, b"")):
+            lines = self.main("runs")[1]
+        self.assertEqual((len(lines), lines[0]), (11, "20 older runs not shown"))
+        self.assertTrue(lines[-1].startswith("run-30: "))
+
+
+class ResultBase(RunBase):
+    """Searches whose results come back."""
+
+    def setUp(self):
+        super().setUp()
+        self.give_record("parity")
+        self.give_record("tools.raid")
+        self.far, self.near = self.root / "afk-work", self.work
+        (self.far / "modes").mkdir(parents=True, exist_ok=True)
+
+    def search(self, name, script="", *options, wait=True):
+        self.do(name, script)
+        code, lines = self.start(name, *SEARCH, *options, command=FLOOR)
+        self.assertEqual(code, 0, lines)
+        if wait:
+            self.wait(name)
+
+    def fetch(self, name, *options, transport=None):
+        self.sent.clear()
+        return self.main("fetch", name, "--tree", str(self.mac), *options, transport=transport or self.transport)
+
+    def inbox(self, name="smoke-1"):
+        folder = self.work / "pc-runs" / name / "inbox"
+        return {p.relative_to(folder).as_posix() for p in folder.rglob("*") if p.is_file()}
+
+    def is_open(self, name="smoke-1"):
+        """Whether the run still waits for its fetch, on both sides alike."""
+        there, here = (not (f / name / "fetched").exists() for f in (self.root / "runs", self.work / "pc-runs"))
+        self.assertEqual(there, here)
+        return there
+
+
+class FetchTest(ResultBase):
+    """Results back: `fetch`, `spool`, `drop`, through the real helper."""
+
+    def test_a_run_that_wrote_nothing(self):
+        self.search("smoke-1", "print('the log')")
+        self.assertEqual(self.fetch("smoke-1"), (0, ["fetch smoke-1: 0 of 0 files verified; adopted 0, same 0, held 0, "
+                                                     "broken 0"]))
+        mine = self.work / "pc-runs" / "smoke-1"
+        self.assertEqual((mine / "log.txt").read_text(encoding="utf-8").splitlines(),
+                         ["the log", '["search", "--date", "2026-12-20", "--floors", "3"]'])
+        self.assertFalse(self.is_open())
+        self.assertFalse((self.clone / ".claude" / "worktrees" / "run-smoke-1").exists())
+        self.assertEqual(list((self.root / "staging").glob("pack-*")), [])
+        self.assertIn("; fetched", self.pcpy("runs")[1][0])
+
+    CUT = "(work / 'modes' / 'one.json').write_text('{}')\n"
+
+    def stopped(self, name, script, kill=False):
+        """A search that runs `script` and is then stopped, or killed."""
+        self.search(name, script + "print('ready', flush=True)\nimport time; time.sleep(60)", wait=False)
+        log = self.root / "runs" / name / "attempt-1.log"
+        self.until(lambda: log.exists() and "ready" in log.read_text(encoding="utf-8"))
+        if kill:
+            os.killpg(self.record(name)["pid"], signal.SIGKILL)
+            self.until(lambda: self.state(name) == "died")
+        else:
+            self.assertEqual(self.pcpy("stop", name)[0], 0)
+
+    def test_a_run_that_failed_is_not_fetched(self):
+        self.search("smoke-1", "again = (work / 'modes' / 'one.json').exists()\n"
+                               "(work / 'modes' / f'{\"two\" if again else \"one\"}.json').write_text('{}')\n"
+                               "sys.exit(0 if again else 3)", wait=False)
+        self.wait("smoke-1", 11)
+        code, lines = self.fetch("smoke-1")
+        self.assertEqual((code, len(lines)), (1, 1))
+        self.assertRegex(lines[0], r"^smoke-1: attempt 1 ended, exit 3 after \d+:\d\d: not fetched "
+                                   r"\(scripts/pc.py resume smoke-1, or fetch smoke-1 --partial\)$")
+        self.assertEqual((self.sent, (self.near / "modes").exists(), self.inbox()), (["look"], False, set()))
+        self.assertTrue(self.is_open())
+        self.assertEqual(self.pcpy("resume", "smoke-1")[0], 0)
+        self.wait("smoke-1")
+        self.assertEqual(self.fetch("smoke-1"),
+                         (0, ["fetch smoke-1: 2 of 2 files verified; adopted 2, same 0, held 0, broken 0"]))
+        self.assertTrue(self.pcpy("runs")[1][0].endswith("; fetched"))
+
+    def test_fetch_partial(self):
+        self.search("smoke-1", self.CUT + "sys.exit(3)", wait=False)
+        self.wait("smoke-1", 11)
+        said = (1, ["fetch smoke-1 (partial, ended with exit 3): 1 of 1 files verified; adopted 1, same 0, held 0, "
+                    "broken 0"])
+        self.assertEqual(self.fetch("smoke-1", "--partial"), said)
+        self.assertTrue((self.near / "modes" / "one.json").exists())
+        self.assertFalse(self.is_open())
+        self.assertTrue(self.pcpy("runs")[1][0].endswith("; fetched, partial (exit 3)"))
+        self.assertEqual((self.fetch("smoke-1"), self.sent), (said, []))
+        self.assertEqual(self.pcpy("resume", "smoke-1")[0], 4)
+
+    def test_fetch_partial_of_a_run_that_was_cut(self):
+        for name, kill, how in (("smoke-1", False, "stopped"), ("smoke-2", True, "died")):
+            self.stopped(name, f"(work / 'modes' / '{name}.json').write_text('{{}}')\n"
+                               f"(work / 'modes' / '{name}-half.json').write_text('{{')\n", kill)
+            code, lines = self.fetch(name)
+            self.assertEqual((code, len(lines)), (1, 1))
+            self.assertRegex(lines[0], rf"^{name}: attempt 1 {how}.*: not fetched \(")
+            self.assertEqual(self.fetch(name, "--partial"),
+                             (1, [f"fetch {name} (partial, {how}): 1 of 1 files verified; adopted 1, same 0, held 0, "
+                                  "broken 1"]))
+            self.assertFalse((self.near / "modes" / f"{name}-half.json").exists())
+            self.assertIn(f"; fetched, partial ({how})", self.pcpy("runs")[1][-1])
+
+    def test_a_result_that_was_broken_and_is_written_again(self):
+        """A file cut in attempt 1 and whole after attempt 2 is a result like any other, and is not counted broken."""
+        for name, end, options in (("smoke-1", 0, []), ("smoke-2", 3, ["--partial"])):
+            self.search(name, f"f = work / 'modes' / '{name}.json'\nagain = (work.parent / '{name}.n')\n"
+                              "f.write_text('{\"a\": 1}' if again.exists() else '{')\n"
+                              f"sys.exit({end} if again.exists() else again.touch() or 3)", wait=False)
+            self.wait(name, 11)
+            self.assertEqual(self.pcpy("resume", name)[0], 0)
+            self.wait(name, 11 if end else 0)
+            code, lines = self.fetch(name, *options)
+            self.assertEqual((code, len(lines)), (1 if end else 0, 1), lines)
+            self.assertTrue(lines[0].endswith(": 1 of 1 files verified; adopted 1, same 0, held 0, broken 0"), lines)
+            self.assertEqual((self.near / "modes" / f"{name}.json").read_text(encoding="utf-8"), '{"a": 1}')
+            self.assertFalse(self.is_open(name))
+
+    def test_runs_says_that_a_fetch_check_failed(self):
+        self.search("smoke-1", "(work / 'modes' / 'bad.json').write_text('{')")
+        code, lines = self.fetch("smoke-1")
+        self.assertEqual((code, self.is_open()), (1, False), lines)
+        self.assertRegex(self.pcpy("runs")[1][-1], r"; fetched, check failed$")
+        self.assertEqual(self.pcpy("inputs", "--prune")[0], 0)
+        self.begin("smoke-2", "sys.exit(1)")
+        self.wait("smoke-2", 11)
+        self.assertEqual(self.fetch("smoke-2")[0], 1)
+        self.assertRegex(self.pcpy("runs")[1][-1], r"; fetched, check failed; gap \S+$")
+        (self.work / "pc-runs" / "smoke-1" / "fetch.json").unlink()  # not fetched by this machine, or not kept
+        self.assertRegex(self.pcpy("runs")[1][0], r"; fetched$")
+
+    def test_partial_is_for_a_run_that_did_not_end_well(self):
+        self.search("smoke-1", self.CUT)
+        code, lines = self.fetch("smoke-1", "--partial")
+        self.assertEqual((code, len(lines), self.is_open()), (2, 1, True))
+        self.assertIn("ended with exit 0", lines[0])
+        self.search("smoke-2", "import time; time.sleep(60)", wait=False)
+        self.assertEqual(self.fetch("smoke-2", "--partial"), (5, ["fetch: smoke-2 is running"]))
+
+    def test_a_check_that_failed_is_fetched(self):
+        self.begin("smoke-1", "print('151 of 152')\nsys.exit(1)")
+        self.wait("smoke-1", 11)
+        self.assertEqual(self.fetch("smoke-1"),
+                         (1, ["fetch smoke-1: ended with exit 1; log only; new files: 0, not fetched"]))
+        self.assertEqual((self.work / "pc-runs" / "smoke-1" / "log.txt").read_text(encoding="utf-8"), "151 of 152\n")
+        self.assertFalse(self.is_open())
+
+    def test_classes(self):
+        for rel, text in (("modes/same.json", "{}"), ("modes/other.json", "[1]")):
+            (self.near / rel).parent.mkdir(exist_ok=True)
+            (self.near / rel).write_text(text, encoding="utf-8")
+        self.pcpy("inputs", "--push")
+        (self.near / "modes" / "deep").mkdir()
+        (self.near / "modes" / "deep" / "taken.json").write_text("[2]", encoding="utf-8")
+        (self.far / "modes" / "deep").mkdir()
+        (self.far / "modes" / "deep" / "taken.json").write_text("[2]", encoding="utf-8")
+        self.search("smoke-1", "import os\ndef put(rel, text='{}'):\n    p = work / rel\n"
+                               "    p.parent.mkdir(parents=True, exist_ok=True)\n    p.write_text(text)\n"
+                               "put('modes/deep/new.json', '{\"a\": 1}')\nput('modes/same.json')\n"
+                               "put('modes/deep/taken.json', '[3]')\nput('modes/half.json', '{')\nput('odd/notes.txt')\n"
+                               "put('x/adopted.txt')\n"
+                               "put('run_cost/rates.json')\nput('logs/a.log')\nput('modes/a.lock')\n"
+                               "put('history/spool/ab-0.jsonl', 'x' * 100)\n"
+                               "put('keys/new.uid')\nput('modes/new.db')\n", "--adopt", "afk-work/x/**")
+        code, lines = self.fetch("smoke-1")
+        self.assertEqual(code, 1)
+        self.assertEqual(lines, ["fetch smoke-1: 6 of 6 files verified; adopted 2, same 1, held 2, broken 1",
+                                 "spool: 1 files, 0.0 MB, still on the PC (scripts/pc.py spool smoke-1)",
+                                 "never fetched: 2: afk-work/keys/new.uid, afk-work/modes/new.db"])
+        self.assertEqual((self.near / "modes" / "deep" / "new.json").read_text(encoding="utf-8"), '{"a": 1}')
+        self.assertTrue((self.near / "x" / "adopted.txt").exists())
+        self.assertEqual((self.near / "modes" / "deep" / "taken.json").read_text(encoding="utf-8"), "[2]")
+        self.assertEqual(self.inbox(), {"afk-work/modes/deep/taken.json", "afk-work/modes/half.json",
+                                        "afk-work/odd/notes.txt"})
+        self.assertEqual([p.name for p in self.near.rglob(".pc-new-*")], [])
+        for name in ("keys", "history", "run_cost", "logs/a.log", "modes/new.db", "modes/half.json"):
+            self.assertFalse((self.near / name).exists(), name)
+        self.assertFalse(self.is_open())
+        self.assertEqual(self.fetch("smoke-1"), (1, lines))  # the same totals, and nobody was asked
+        self.assertEqual(self.sent, [])
+
+    def test_a_result_that_would_leave_the_work_folders_is_held(self):
+        beside = self.tmp / "other-project"
+        beside.mkdir()
+        (self.near / "modes").mkdir()
+        (self.near / "other").mkdir()
+        (self.near / "modes" / "in").symlink_to("../other")
+        self.search("smoke-1", "for f in ('l/package.json', 'in/a.json'):\n    p = work / 'modes' / f\n"
+                               "    p.parent.mkdir()\n    p.write_text('{}')")
+        (self.near / "modes" / "l").symlink_to("../../other-project")  # after the start, which refuses it (R10)
+        self.assertEqual(self.fetch("smoke-1"),
+                         (1, ["fetch smoke-1: 2 of 2 files verified; adopted 1, same 0, held 1, broken 0"]))
+        self.assertEqual(list(beside.iterdir()), [])
+        self.assertEqual(self.inbox(), {"afk-work/modes/l/package.json"})
+        self.assertTrue((self.near / "other" / "a.json").exists())
+
+    def test_a_result_behind_a_link_to_a_folder_that_never_travels_is_held(self):
+        for name in ("modes", "keys", "env7"):
+            (self.near / name).mkdir()
+        self.search("smoke-1", "for f in ('k', 'e'):\n    p = work / 'modes' / f / 'n.json'\n    p.parent.mkdir()\n"
+                               "    p.write_text('{}')")
+        (self.near / "modes" / "k").symlink_to("../keys")  # after the start, which refuses them (R10)
+        (self.near / "modes" / "e").symlink_to("../env7")
+        self.assertEqual(self.fetch("smoke-1"),
+                         (1, ["fetch smoke-1: 2 of 2 files verified; adopted 0, same 0, held 2, broken 0"]))
+        self.assertEqual([*(self.near / "keys").iterdir(), *(self.near / "env7").iterdir()], [])
+
+    def test_a_result_with_a_name_that_never_travels_is_held(self):
+        self.search("smoke-1", "(work / 'modes' / 'accounts.json').write_text('{}')")
+        self.assertEqual(self.fetch("smoke-1"),
+                         (1, ["fetch smoke-1: 1 of 1 files verified; adopted 0, same 0, held 1, broken 0"]))
+        self.assertFalse((self.near / "modes" / "accounts.json").exists())
+        self.assertEqual(self.inbox(), {"afk-work/modes/accounts.json"})
+
+    def test_a_held_result_is_pruned_before_the_next_start(self):
+        (self.near / "modes").mkdir()
+        (self.near / "modes" / "a.json").write_text("{}", encoding="utf-8")
+        self.pcpy("inputs", "--push")
+        self.search("smoke-1", "(work / 'modes' / 'notes.txt').write_text('n')")
+        self.assertIn("held 1", self.fetch("smoke-1")[1][0])
+        self.refuse(6, name="smoke-2", word=", 1 pc-only (R10; scripts/pc.py inputs --prune)")
+        self.assertEqual(self.pcpy("inputs", "--prune")[1][0], "pruned: 1 files, now in trash/1")
+        self.begin("smoke-2")
+
+    def changing(self, verb, change, times=None):
+        """A transport whose replies to `verb` go through `change(data, download)`, the first `times` of them."""
+        left = [times]
+        asked = self.asked = []
+
+        class Changing(self.transport):
+            def call(self, v, *a, **k):
+                if v == "chunk":
+                    asked.append(k["n"])
+                data, download = super().call(v, *a, **k)
+                if v == verb and left[0] != 0:
+                    left[0] = left[0] and left[0] - 1
+                    return change(data, download)
+                return data, download
+        return Changing
+
+    def test_a_member_with_another_sha256(self):
+        self.search("smoke-1", "[(work / 'modes' / f).write_text('{}') for f in ('a.json', 'b.json')]")
+
+        def wrong(data, download):
+            data["members"]["afk-work/modes/a.json"][1] = "0" * 64
+            return data, download
+        code, lines = self.fetch("smoke-1", transport=self.changing("pack", wrong))
+        self.assertEqual((code, lines), (1, ["fetch smoke-1: 1 of 2 files verified; adopted 1, same 0, held 0, broken 0"]))
+        self.assertFalse((self.near / "modes" / "a.json").exists())
+        self.assertTrue(self.is_open())
+        self.assertEqual(self.fetch("smoke-1"),
+                         (0, ["fetch smoke-1: 2 of 2 files verified; adopted 1, same 1, held 0, broken 0"]))
+
+    def big(self):
+        """A run whose archive has three pieces (random bytes do not get smaller)."""
+        self.search("smoke-1", "import os\n(work / 'big.bin').write_bytes(os.urandom(9_000_000))")
+
+    def test_a_fetch_that_was_cut_goes_on(self):
+        self.big()
+
+        def cut(data, download):
+            if len(self.asked) == 3:
+                raise pc.PcError("the PC gave no answer (exit 255)")
+            return data, download
+        self.assertEqual(self.fetch("smoke-1", transport=self.changing("chunk", cut))[0], 3)
+        self.assertEqual(self.asked, [0, 1, 2])
+        self.assertTrue(self.is_open())
+        code, lines = self.fetch("smoke-1", transport=self.changing("none", None))
+        self.assertEqual(self.asked, [2])
+        self.assertEqual((code, lines), (1, ["fetch smoke-1: 1 of 1 files verified; adopted 0, same 0, held 1, broken 0"]))
+        self.assertEqual((self.work / "pc-runs" / "smoke-1" / "inbox" / "afk-work" / "big.bin").read_bytes(),
+                         (self.far / "big.bin").read_bytes())
+
+    def test_a_piece_that_changed_here_is_asked_for_again(self):
+        self.big()
+
+        def cut(data, download):
+            raise pc.PcError("the PC gave no answer (exit 255)")
+        self.assertEqual(self.fetch("smoke-1", transport=self.changing("pack", cut))[0], 3)
+        with mock.patch.object(pc.Results, "members", side_effect=pc.PcError("stopped after the download")):
+            self.assertEqual(self.fetch("smoke-1")[0], 3)
+        with open(self.work / "pc-runs" / "smoke-1" / "fetch.tar.gz", "r+b") as f:
+            f.seek(pc_remote.CHUNK + 5)
+            f.write(b"damaged")
+        self.assertEqual(self.fetch("smoke-1", transport=self.changing("none", None))[0], 1)
+        self.assertEqual(self.asked, [1, 2])
+
+    def test_the_last_call_does_not_arrive(self):
+        self.search("smoke-1", "(work / 'modes' / 'a.json').write_text('{}')")
+
+        def cut(data, download):
+            raise pc.PcError("the PC gave no answer (exit 255)")
+        self.assertEqual(self.fetch("smoke-1", transport=self.changing("shipped", cut))[0], 3)
+        self.assertTrue((self.root / "runs" / "smoke-1" / "fetched").exists())
+        self.assertFalse((self.work / "pc-runs" / "smoke-1" / "fetched").exists())
+        self.assertEqual(self.fetch("smoke-1"),
+                         (0, ["fetch smoke-1: 1 of 1 files verified; adopted 0, same 1, held 0, broken 0"]))
+        self.assertFalse(self.is_open())
+
+    def test_a_damaged_chunk_is_asked_for_twice(self):
+        self.search("smoke-1", "(work / 'modes' / 'a.json').write_text('{}')")
+
+        def damaged(data, download):
+            raise pc.Damaged("the download arrived damaged")
+        self.assertEqual(self.fetch("smoke-1", transport=self.changing("chunk", damaged))[0], 3)
+        self.assertEqual(self.asked, [0, 0])
+        self.assertEqual(self.fetch("smoke-1", transport=self.changing("chunk", damaged, times=1))[0], 0)
+        self.assertEqual(self.asked, [0, 0])
+
+    def test_r14_the_tree_has_other_code(self):
+        self.search("smoke-1", "(work / 'modes' / 'a.json').write_text('{}')")
+        self.commit(self.mac, {"docs/a.md": "b"})
+        ahead = self.repository("ahead", {**RUN_TREE, "tools/history.py": "def engine_digest():\n    return 'engine-2'\n"})
+        subprocess.run([str(self.uv), "sync", "--locked"], cwd=ahead, check=True,
+                       env={**os.environ, "PATH": f"{self.uv.parent}{os.pathsep}{os.environ['PATH']}"})
+        code, lines = self.main("fetch", "smoke-1", "--tree", str(ahead), transport=self.transport)
+        self.assertEqual((code, len(lines)), (1, 1))
+        self.assertIn("1 of 1 files verified; nothing adopted: the tree here has other engine than the run (R14)", lines[0])
+        self.assertEqual(self.inbox(), {"afk-work/modes/a.json"})
+        self.assertFalse((self.near / "modes" / "a.json").exists())
+        self.assertTrue(self.is_open())
+        code, lines = self.fetch("smoke-1")  # a docs commit ahead
+        self.assertEqual((code, lines), (0, ["fetch smoke-1: 1 of 1 files verified; adopted 1, same 0, held 0, broken 0"]))
+        self.assertNotIn("chunk", self.sent)
+        self.assertEqual(self.inbox(), set())
+
+    def test_a_live_or_queued_run_is_not_fetched(self):
+        self.search("first", "import time; time.sleep(60)", wait=False)
+        self.search("second", "", "--after", "first", wait=False)
+        for name in ("first", "second"):
+            for verb in ("fetch", "spool", "drop"):
+                code, lines = self.pcpy(verb, name, *(["--tree", str(self.mac)] if verb == "fetch" else []))
+                self.assertEqual((code, len(lines)), (5, 1), (verb, name))
+        self.assertTrue(self.is_open("first"))
+
+    def test_a_check_brings_its_log_only(self):
+        self.begin("smoke-1", "print('152 of 152')\n(work / 'modes' / 'a.json').write_text('{}')\n"
+                              "(work / 'stray.txt').write_text('x')\n(work / 'modes' / 'b.json').write_text('{}')")
+        self.wait("smoke-1")
+        self.assertEqual(self.fetch("smoke-1"), (0, ["fetch smoke-1: log only; new files: 3, not fetched",
+                                                     "  afk-work/modes 2, afk-work/stray.txt 1"]))
+        self.assertEqual((self.work / "pc-runs" / "smoke-1" / "log.txt").read_text(encoding="utf-8"), "152 of 152\n")
+        self.assertFalse((self.near / "modes").exists())
+        self.assertFalse(self.is_open())
+
+    def test_runs_of_a_chain_get_their_own_files(self):
+        self.search("first", "import time\nwhile not (work / 'go').exists(): time.sleep(0.05)\n"
+                             "(work / 'modes' / 'first.json').write_text('{}')", wait=False)
+        self.search("second", "(work / 'modes' / 'second.json').write_text('{}')", "--after", "first", wait=False)
+        (self.far / "go").touch()
+        self.wait("second")
+        for name, held in (("first", 1), ("second", 0)):  # `go` fell into the time of the first
+            _, lines = self.fetch(name)
+            self.assertIn(f"adopted 1, same 0, held {held}, broken 0", lines[0])
+            self.assertEqual({p.name for p in (self.near / "modes").iterdir()},
+                             {"first.json"} if name == "first" else {"first.json", "second.json"})
+
+    def test_a_run_resumed_after_another_waits_for_it(self):
+        self.search("first", "(work / 'modes' / 'first.json').write_text('{}')\nsys.exit(0)", wait=False)
+        self.wait("first")
+        path = self.root / "runs" / "first" / "attempt-1.json"
+        path.write_text(json.dumps({**self.record("first"), "exit": 3}), encoding="utf-8")
+        self.search("second", "(work / 'modes' / 'second.json').write_text('{}')")
+        self.assertEqual(self.pcpy("resume", "first")[0], 0)
+        self.wait("first")
+        code, lines = self.fetch("first")
+        self.assertEqual((code, len(lines)), (5, 1))
+        self.assertIn("fetch second first", lines[0])
+        self.assertIn("adopted 1,", self.fetch("second")[1][0])
+        self.assertIn("1 of 1 files verified; adopted 1,", self.fetch("first")[1][0])
+
+    def test_members_that_are_refused(self):
+        self.search("smoke-1", "(work / 'modes' / 'a.json').write_text('{}')")
+        link = tarfile.TarInfo("afk-work/modes/a.json")
+        link.type, link.linkname = tarfile.SYMTYPE, "/etc/hosts"
+        for bad in ("/tmp/x.json", "afk-work/modes/../../x.json", "afk-work/keys/a.uid", "afk-work/run_cost/a.json",
+                    "run/other", "elsewhere/x.json", link):
+            out, member = io.BytesIO(), bad if isinstance(bad, tarfile.TarInfo) else tarfile.TarInfo(bad)
+            with tarfile.open(fileobj=out, mode="w:gz") as tar:
+                tar.addfile(member, io.BytesIO(b""))
+            data = out.getvalue()
+            empty = [0, hashlib.sha256().hexdigest()]
+
+            def packed(reply, _):
+                return {**reply, "sha256": hashlib.sha256(data).hexdigest(), "size": len(data),
+                        "members": {member.name: empty}}, b""
+
+            class Bad(self.changing("pack", packed)):
+                def call(self, verb, *a, **k):
+                    return ({}, data) if verb == "chunk" else super().call(verb, *a, **k)
+            code, lines = self.fetch("smoke-1", transport=Bad)
+            self.assertEqual((code, len(lines)), (3, 1), bad)
+            self.assertIn("refused", lines[0])
+            self.assertTrue(self.is_open())
+            self.assertFalse((self.near / "modes").exists())
+
+    SPOOL = ("(work / 'history' / 'spool').mkdir(exist_ok=True)\n"
+             "for f in ('ab-0', 'ab-77', 'cd-5'):\n    (work / 'history' / 'spool' / (f + '.jsonl')).write_text(f)\n")
+
+    def test_spool_plan_fetches_nothing(self):
+        self.search("smoke-1", self.SPOOL)
+        self.assertEqual(self.pcpy("spool", "smoke-1", "--plan"),
+                         (0, ["spool smoke-1: 3 files, 0.0 MB; nothing fetched"]))
+        (self.work / "pc-runs" / "link.json").write_text('{"down_mb_s": 0.5}', encoding="utf-8")
+        self.assertEqual(self.pcpy("spool", "smoke-1", "--plan"),
+                         (0, ["spool smoke-1: 3 files, 0.0 MB, at most 1 min; nothing fetched"]))
+        self.assertNotIn("chunk", self.sent)
+        self.assertFalse((self.work / "history").exists())
+
+    def test_spool(self):
+        self.search("smoke-1", self.SPOOL)
+        moves, real = [], os.replace
+
+        def replace(a, b):
+            if Path(b).parent.name == "spool":
+                moves.append(Path(b).name)
+                self.assertEqual(Path(a).parent, self.work / "history" / "incoming" / "smoke-1")
+            return real(a, b)
+        swept = subprocess.CompletedProcess([], 0, "a\nruns merged 1, live 0\n", "")
+        real_run = subprocess.run
+
+        def run(argv, **k):
+            if "tools.history" in argv:
+                self.assertEqual(argv[1:], ["-m", "tools.history", "--dir", str(self.work / "history"), "sweep"])
+                return swept
+            return real_run(argv, **k)
+        with mock.patch.object(pc.os, "replace", replace), mock.patch.object(pc.subprocess, "run", run):
+            code, lines = self.pcpy("spool", "smoke-1")
+        self.assertEqual((code, lines), (0, ["spool smoke-1: 3 of 3 files verified, 1 without their run's first file "
+                                             "(history/incoming); runs merged 1, live 0",
+                                             "cross-check: no battle that is new here"]))
+        self.assertEqual(moves, ["ab-0.jsonl", "ab-77.jsonl"])
+        self.assertEqual([p.name for p in (self.work / "history" / "incoming" / "smoke-1").iterdir()], ["cd-5.jsonl"])
+        self.assertEqual(list((self.far / "history" / "spool").iterdir()), [])
+        self.assertEqual(len(list((self.far / "history" / "outbox-smoke-1").iterdir())), 3)
+        self.sent.clear()
+        self.assertEqual(self.pcpy("spool", "smoke-1"), (0, lines))
+        self.assertEqual(self.sent, ["pack"])
+        self.assertEqual(self.fetch("smoke-1")[0], 0)  # in either order; the outbox is not a result
+
+    def test_spool_with_the_real_sweep(self):
+        head = json.dumps({"k": "run", "run_id": "ab", "host": "another", "pid": 1})
+        self.search("smoke-1", "(work / 'history' / 'spool').mkdir(exist_ok=True)\n"
+                               f"(work / 'history' / 'spool' / 'ab-0.jsonl').write_text({head!r} + '\\n')")
+        self.assertEqual(self.fetch("smoke-1")[0], 0)
+        code, lines = self.pcpy("spool", "smoke-1")  # after the fetch
+        self.assertEqual(code, 0, lines)
+        self.assertIn("1 of 1 files verified, 0 without their run's first file (history/incoming); runs merged 1", lines[0])
+        self.assertTrue((self.work / "history" / "battles.db").exists())
+
+    def test_drop(self):
+        self.search("smoke-1", "(work / 'modes' / 'a.json').write_text('{}')")
+        self.assertEqual(self.pcpy("drop", "smoke-1"), (0, ["smoke-1: dropped; 1 files moved to trash/1"]))
+        self.assertFalse(self.is_open())
+        self.assertFalse((self.clone / ".claude" / "worktrees" / "run-smoke-1").exists())
+        self.assertTrue((self.root / "trash" / "1" / "afk-work" / "modes" / "a.json").exists())
+        self.assertEqual(self.fetch("smoke-1")[0], 4)
+        self.assertEqual(self.pcpy("drop", "smoke-1"), (0, ["smoke-1: dropped"]))
+        self.assertIn("; dropped", self.pcpy("runs")[1][0])
+        self.assertEqual(self.pcpy("runs", "--local")[1], ["pc runs not fetched: 0"])
+
+    PUT = ("def put(rel, text='{}'):\n    p = work / rel\n    p.parent.mkdir(parents=True, exist_ok=True)\n"
+           "    p.write_text(text)\n")
+
+    def trash(self, n=1):
+        folder = self.root / "trash" / str(n)
+        return {p.relative_to(folder).as_posix() for p in folder.rglob("*") if p.is_file()}
+
+    def test_drop_moves_what_the_run_wrote(self):
+        self.search("smoke-1", self.PUT + "put('canary/smoke-1/a b.json')\nput('canary/smoke-1/deep/\u00e9.json')\n"
+                                          "put('history/spool/ab-0.jsonl')\nput('logs/a.log')\nput('run_cost/rates.json')\n"
+                                          "put('keys/new.uid')")
+        self.assertEqual(self.pcpy("drop", "smoke-1"), (0, ["smoke-1: dropped; 3 files moved to trash/1"]))
+        self.assertEqual(self.trash(), {"afk-work/canary/smoke-1/a b.json", "afk-work/canary/smoke-1/deep/\u00e9.json",
+                                        "afk-work/history/spool/ab-0.jsonl"})
+        self.assertFalse((self.far / "canary").exists())
+        for rel in ("logs/a.log", "run_cost/rates.json", "keys/new.uid", "history/SPOOL_ONLY", "modes"):
+            self.assertTrue((self.far / rel).exists(), rel)
+        self.assertEqual(self.pcpy("drop", "smoke-1"), (0, ["smoke-1: dropped"]))
+        (self.far / "keys" / "new.uid").unlink()  # in the scope, and only the PC has it (R10)
+        self.search("smoke-2", self.PUT + "put('modes/b.json')")
+        self.assertEqual(self.pcpy("drop", "smoke-2"), (0, ["smoke-2: dropped; 1 files moved to trash/2"]))
+        self.assertEqual((self.trash(2), self.far.is_dir(), len(self.trash())), ({"afk-work/modes/b.json"}, True, 3))
+
+    INDEX = ("put('modes/a.json')\nput('modes/index.json')\nput('share/9/index.json')\n"
+             "put('share/a-name/9/index.json')\n")
+
+    def test_the_share_index_stays_on_the_pc(self):
+        self.search("smoke-1", self.PUT + self.INDEX)
+        self.assertEqual(self.fetch("smoke-1"),
+                         (0, ["fetch smoke-1: 2 of 2 files verified; adopted 2, same 0, held 0, broken 0"]))
+        packed = json.loads((self.root / "runs" / "smoke-1" / "pack-results.json").read_text(encoding="utf-8"))
+        self.assertEqual(set(packed["members"]), {"afk-work/modes/a.json", "afk-work/modes/index.json"})
+        self.assertTrue((self.far / "share" / "9" / "index.json").exists())
+        self.assertEqual(pc_remote.classify("afk-work-hotupdate/lineup/index.json", ("afk-work*/lineup/*.json",)), "adopt")
+        self.search("smoke-2", self.PUT + "put('share/9/picture.png')")
+        self.assertEqual(self.fetch("smoke-2"),
+                         (1, ["fetch smoke-2: 1 of 1 files verified; adopted 0, same 0, held 1, broken 0"]))
+
+    def test_drop_leaves_the_share_index(self):
+        self.search("smoke-1", self.PUT + self.INDEX)
+        self.assertEqual(self.pcpy("drop", "smoke-1"), (0, ["smoke-1: dropped; 2 files moved to trash/1"]))
+        self.assertEqual(len(list((self.far / "share").rglob("index.json"))), 2)
+
+    def test_drop_keeps_what_changed_since(self):
+        self.search("smoke-1", self.PUT + "put('modes/a.json')\nput('modes/b.json')")
+        (self.far / "modes" / "b.json").write_text("[1]", encoding="utf-8")
+        self.assertEqual(self.pcpy("drop", "smoke-1"),
+                         (0, ["smoke-1: dropped; 1 files moved to trash/1; 1 kept: changed since"]))
+        self.assertEqual((self.trash(), (self.far / "modes" / "b.json").exists()), ({"afk-work/modes/a.json"}, True))
+
+    def test_drop_of_one_run_leaves_the_files_of_the_next(self):
+        self.search("first", self.PUT + "put('modes/a.json')\nput('modes/b.json')")
+        self.search("second", self.PUT + "put('modes/b.json', '[2]')\nput('modes/c.json')")
+        self.assertEqual(self.pcpy("drop", "first")[1],
+                         ["first: dropped; 1 files moved to trash/1; 1 kept: changed since"])
+        self.assertIn("adopted 2,", self.fetch("second")[1][0])
+
+    def test_drop_with_nothing_to_move(self):
+        self.search("smoke-1")
+        self.assertEqual(self.pcpy("drop", "smoke-1"), (0, ["smoke-1: dropped"]))
+        self.search("smoke-2", self.PUT + "put('modes/a.json')")
+        self.assertEqual(self.fetch("smoke-2")[0], 0)
+        self.assertEqual(self.pcpy("drop", "smoke-2"), (0, ["smoke-2: fetched"]))
+        self.assertTrue((self.far / "modes" / "a.json").exists())
+        self.assertEqual(list(self.root.glob("trash/*")), [])
+
+    def test_a_dropped_rerun_is_sent_again(self):
+        (self.near / "modes").mkdir(exist_ok=True)
+        (self.near / "modes" / "a.json").write_text("[1]", encoding="utf-8")
+        self.assertEqual(self.pcpy("inputs", "--push")[0], 0)
+        self.search("smoke-1", self.PUT + "put('modes/a.json', '[2]')")
+        self.assertEqual(self.pcpy("drop", "smoke-1")[1], ["smoke-1: dropped; 1 files moved to trash/1"])
+        code, lines = self.pcpy("inputs")
+        self.assertEqual(code, 6)
+        self.assertIn(", 1 to send", lines[0])
+
+    def test_runs_started_by_hand_are_left_alone(self):
+        hand = self.root / "runs" / "by-hand"
+        hand.mkdir()
+        (hand / "attempt-1.log").write_text("x", encoding="utf-8")
+        (hand / "before.json.gz").write_bytes(b"not ours")
+        self.search("smoke-1", "(work / 'modes' / 'a.json').write_text('{}')")
+        for verb in ("fetch", "spool", "drop"):
+            self.assertEqual(self.pcpy(verb, "by-hand")[0], 2)
+        for verb in ("pack", "chunk", "shipped", "drop", "spooled"):  # the PC's half refuses by itself too
+            with self.assertRaises(pc.PcError) as e:
+                self.pc.call(verb, name="by-hand", what="results", n=0)
+            self.assertEqual(e.exception.code, 2)
+        self.assertEqual(self.fetch("smoke-1")[0], 0)
+        self.assertEqual([line.split(":")[0] for line in self.pcpy("runs")[1]], ["smoke-1"])
+        self.assertEqual({p.name for p in hand.iterdir()}, {"attempt-1.log", "before.json.gz"})
+
+
+class OwnTest(ResultBase):
+    """Which files are a run's own: those of the last attempt that really ran, and of the ones before it."""
+    # The attempt's number `n`, counted outside the work folders, and a way to write a result.
+    HEAD = ("c = work.parent / (Path.cwd().name + '.n')\nn = int(c.read_text()) + 1 if c.exists() else 1\n"
+            "c.write_text(str(n))\ndef put(name): (work / 'modes' / (name + '.json')).write_text('{}')\n")
+
+    def run_one(self, name, script, code=0):
+        self.search(name, self.HEAD + script, wait=False)
+        self.wait(name, code)
+
+    def again(self, name, code=0):
+        self.assertEqual(self.pcpy("resume", name)[0], 0)
+        self.wait(name, code)
+
+    def reserve_and_stop(self, name):
+        self.pc.call("resume", name=name)
+        self.assertEqual(self.pcpy("stop", name)[0], 0)
+
+    def no_anchor(self, name):
+        with mock.patch.object(self.transport, "anchor"), mock.patch.object(pc, "START_WAIT", 0.2):
+            self.assertEqual(self.pcpy("resume", name)[0], 3)
+
+    def new(self, name):
+        return int(re.search(r"new files: (\d+)", self.pcpy("look", name)[1][1])[1])
+
+    def adopted(self, *names):
+        self.assertEqual({p.name for p in (self.near / "modes").glob("*")}, {f"{n}.json" for n in names})
+
+    def one(self, name, how="stopped", n=1, partial=True):
+        head = f"fetch {name} (partial, {how})" if partial else f"fetch {name}"
+        return (int(partial), [f"{head}: {n} of {n} files verified; adopted {n}, same 0, held 0, broken 0"])
+
+    def test_an_attempt_that_never_ran_does_not_widen_the_run(self):
+        names = []
+        for i, end in enumerate((self.reserve_and_stop, self.no_anchor)):
+            for order in ((0, 1), (1, 0)):
+                a, b = f"a-{i}{order[0]}", f"b-{i}{order[0]}"
+                self.run_one(f"first-{a}", f"put('{a}')\nsys.exit(3)", 11)
+                self.run_one(f"second-{b}", f"put('{b}')")
+                end(f"first-{a}")
+                self.assertEqual((self.new(f"first-{a}"), self.new(f"second-{b}")), (1, 1))
+                calls = [(a, f"first-{a}", True), (b, f"second-{b}", False)]
+                for file, name, partial in (calls[k] for k in order):
+                    self.assertEqual(self.fetch(name, *["--partial"] * partial), self.one(name, partial=partial))
+                    names.append(file)
+                    self.adopted(*names)
+
+    def test_drop_after_an_attempt_that_never_ran(self):
+        for n, end in enumerate((self.reserve_and_stop, self.no_anchor), 1):
+            self.run_one(f"first-{n}", f"put('a-{n}')\nsys.exit(3)", 11)
+            self.run_one(f"second-{n}", f"put('b-{n}')")
+            end(f"first-{n}")
+            self.assertEqual(self.pcpy("drop", f"first-{n}"), (0, [f"first-{n}: dropped; 1 files moved to trash/{n}"]))
+            self.assertTrue((self.root / "trash" / str(n) / "afk-work" / "modes" / f"a-{n}.json").exists())
+            self.assertEqual(self.fetch(f"second-{n}"), self.one(f"second-{n}", partial=False))
+
+    def test_a_real_resume_after_another_run(self):
+        self.run_one("first", "put('a' if n == 1 else 'c')\nsys.exit(3 if n == 1 else 0)", 11)
+        self.run_one("second", "put('b')")
+        self.again("first")
+        code, lines = self.fetch("first")
+        self.assertEqual((code, len(lines)), (5, 1))
+        self.assertIn("fetch second first", lines[0])
+        self.assertEqual(self.fetch("second"), self.one("second", partial=False))
+        self.assertEqual(self.fetch("first"), self.one("first", n=2, partial=False))
+        self.adopted("a", "b", "c")
+
+    def test_three_attempts_and_the_last_never_ran(self):
+        self.run_one("first", "put('a' if n == 1 else 'c')\nsys.exit(3)", 11)
+        self.run_one("second", "put('b')")
+        self.again("first", 11)
+        self.run_one("third", "put('d')")
+        self.reserve_and_stop("first")
+        self.assertEqual(self.record("first", 3), {"state": "stopped"})
+        code, lines = self.fetch("first", "--partial")
+        self.assertEqual((code, len(lines)), (5, 1))
+        self.assertIn("fetch second first", lines[0])
+        self.assertEqual(self.fetch("second"), self.one("second", partial=False))
+        self.assertEqual(self.fetch("first", "--partial"), self.one("first", n=2))
+        self.adopted("a", "b", "c")
+        self.assertEqual(self.fetch("third"), self.one("third", partial=False))
+
+    def resumed_during(self, verb, action):
+        """`fetch first --partial`, with `action` done by somebody else just before the PC gets `verb`."""
+        todo = [action]
+
+        class Meanwhile(self.transport):
+            def call(self, v, *a, **k):
+                if v == verb and todo:
+                    todo.pop()()
+                return super().call(v, *a, **k)
+        return self.fetch("first", "--partial", transport=Meanwhile)
+
+    RESUMED = "first: resumed since this fetch began: not closed; fetch again when it has ended"
+
+    def test_a_run_that_is_resumed_during_its_fetch(self):
+        for verb, partly in (("shipped", 1), ("pack", 2)):
+            with self.subTest(verb):
+                self.run_one("first", "put('a' if n == 1 else 'b')\nsys.exit(3 if n == 1 else 0)", 11)
+                code, lines = self.resumed_during(verb, lambda: self.again("first"))
+                self.assertEqual((code, lines[1:]), (1, [self.RESUMED]))
+                self.assertEqual(lines[:1], self.one("first", "ended with exit 3", n=partly)[1])
+                self.assertTrue(self.is_open("first"))
+                self.assertEqual(self.fetch("first"), (0, [f"fetch first: 2 of 2 files verified; adopted {2 - partly}, "
+                                                           f"same {partly}, held 0, broken 0"]))
+                self.assertFalse(self.is_open("first"))
+            for folder in (self.root / "runs", self.work / "pc-runs"):
+                shutil.rmtree(folder / "first")
+            (self.root / "run-first.n").unlink()
+            for side in (self.near, self.far):
+                shutil.rmtree(side / "modes")
+            (self.far / "modes").mkdir()
+
+    def test_a_run_that_is_resumed_and_not_over_when_its_fetch_ends(self):
+        self.run_one("first", "import time\nput('a' if n == 1 else 'b')\n"
+                              "while n > 1 and not (work.parent / 'go').exists(): time.sleep(0.05)\n"
+                              "sys.exit(3 if n == 1 else 0)", 11)
+        for action in (lambda: self.pc.call("resume", name="first"),  # reserved only
+                       lambda: self.assertEqual(self.pcpy("resume", "first")[0], 0)):
+            code, lines = self.resumed_during("shipped", action)
+            self.assertEqual((code, lines[-1], self.is_open("first")), (1, self.RESUMED, True))
+            self.assertEqual(self.fetch("first", "--partial")[0], 5)
+            if self.state("first") == "queued":
+                self.assertEqual(self.pcpy("stop", "first")[0], 0)
+        (self.root / "go").touch()
+        self.wait("first")
+        self.assertIn("adopted 1, same 1,", self.fetch("first")[1][0])
+
+    def test_a_fetch_that_cannot_get_the_lock_says_so(self):
+        self.run_one("first", "put('a')")
+
+        class Busy(self.transport):
+            def call(self, v, *a, **k):
+                if v == "shipped":
+                    raise pc.PcError("another start, push, prune or drop is at work on the PC", 5)
+                return super().call(v, *a, **k)
+        code, lines = self.fetch("first", transport=Busy)
+        self.assertEqual((code, lines), (5, ["fetch: another start, push, prune or drop is at work on the PC"]))
+        self.assertEqual(self.fetch("first")[0], 0)
+
+    def test_a_run_that_never_ran_owns_nothing(self):
+        self.search("first", self.HEAD + "import time\nput('a')\nwhile not (work.parent / 'go').exists(): "
+                                         "time.sleep(0.05)\nput('b')", wait=False)
+        for name, after in (("second", "first"), ("third", "second"), ("fourth", "third")):
+            self.search(name, "", "--after", after, wait=False)
+        for name in ("second", "third", "fourth"):
+            self.assertEqual(self.pcpy("stop", name)[0], 0)
+        (self.root / "go").touch()
+        self.wait("first")
+        self.assertEqual(self.fetch("first"), self.one("first", n=2, partial=False))
+        # `fourth` was cut right after its snapshot; an empty one here, so that every file differs from it
+        (self.root / "runs" / "fourth" / "before.json.gz").write_bytes(gzip.compress(b"{}"))
+        for name in ("second", "third", "fourth"):
+            self.assertEqual(self.new(name), 0)
+        self.assertEqual(self.fetch("second", "--partial"), self.one("second", n=0))
+        for name in ("third", "fourth"):
+            self.assertEqual(self.pcpy("drop", name), (0, [f"{name}: dropped"]))
+
+    def test_a_run_found_dead_after_another_ran(self):
+        self.search("first", self.HEAD + "import time\nput('a')\ntime.sleep(60)", wait=False)
+        self.until((self.far / "modes" / "a.json").exists)
+        record = self.record("first")
+        os.killpg(record["pid"], signal.SIGKILL)
+        self.until(lambda: self.state("first") == "died")
+        self.run_one("second", "put('b')\n(work / 'modes' / 'half.json').write_text('{')")
+        file = self.root / "runs" / "first" / "attempt-1.json"
+        file.write_text(json.dumps(record), encoding="utf-8")  # as if nobody had looked until now
+        self.assertEqual(self.new("first"), 1)
+        self.assertGreater(self.record("first")["ended"], self.record("second")["ended"])
+        snapshot = self.root / "runs" / "second" / "before.json.gz"
+        self.assertEqual(pc_remote.run_end(self.root, self.root / "runs" / "first"),
+                         (snapshot.stat().st_mtime, snapshot.parent))
+        self.assertTrue((self.far / "modes" / "half.json").exists())
+        self.assertEqual(self.fetch("first", "--partial"), self.one("first", "died"))
+        self.adopted("a")
+
+    def test_a_run_that_is_running_counts_up_to_now(self):
+        self.search("first", self.HEAD + "import time\nput('a')\n"
+                                         "while not (work.parent / 'go').exists(): time.sleep(0.05)\nput('b')\n"
+                                         "time.sleep(60)", wait=False)
+        for n, name in enumerate("ab", 1):
+            self.until((self.far / "modes" / f"{name}.json").exists)
+            self.assertEqual(self.new("first"), n)
+            (self.root / "go").touch()
+
+
+def counts(same, differ=0, raises=0, lost=0, other=0, errors=(0, 0, 0)):
+    """What tools.history_replay prints."""
+    results, mine = same + differ + raises, same + differ + raises + lost + sum(errors)
+    return (f"selected rows: {mine + other} (this pack {mine}, other pack {other})\n"
+            f"rebuilt to the stored input hash: {mine - lost} of {mine}\n"
+            f"not replayed: not rebuilt {lost}, not logged 0, hash differs 0\n"
+            f"error rows that replay to a result: {errors[0]} of {sum(errors)} (wins 0); same error {errors[1]}, "
+            f"other error {errors[2]}\n"
+            f"result rows that replay to the stored outcome: {same} of {results + lost} (differ {differ}, "
+            f"raise {raises})\n")
+
+
+class EqualityTest(ResultBase):
+    """R13's evidence: `parity`, the two canaries, and the replay of a fetched spool."""
+
+    COUNT = "152 of 152 recorded battles reproduce exactly"
+
+    def records(self):
+        folder = self.work / "pc-runs" / "records"
+        return sorted(p.name for p in folder.glob("*")) if folder.is_dir() else []
+
+    def no_records(self):
+        for name in self.records():
+            (self.work / "pc-runs" / "records" / name).unlink()
+
+    # parity
+
+    def parity(self, far, near=None, n=1):
+        self.do(f"parity-{n}", far)
+        (self.tmp / "do").mkdir(exist_ok=True)
+        with open(self.tmp / "do" / "mac.py", "w", encoding="utf-8") as f:
+            f.write("open(root / 'mac-runs.txt', 'a').write('x')\n" + (far if near is None else near))
+        code, lines = self.pcpy("parity", "--tree", str(self.mac))
+        self.assertFalse(self.is_open(f"parity-{n}"))
+        self.assertRegex(lines[0], rf"^parity-{n}: attempt 1 ")
+        return code, lines[1:]
+
+    def mac_runs(self):
+        return len((self.tmp / "mac-runs.txt").read_text(encoding="utf-8"))
+
+    def test_parity(self):
+        self.no_records()
+        self.refuse(6, *SEARCH, command=STAGE, word="no parity record")
+        line = "parity: digests 3 of 3 equal; 152 of 152 recorded battles on both; outputs identical"
+        text = f"print('a\\u00e9')\nprint('{self.COUNT}', file=sys.stderr)"
+        self.assertEqual(self.parity(text), (0, [line]))
+        key = pc.state_key(self.digests())
+        self.assertEqual(self.records(), [f"{key}.mac.txt", f"parity-{key}.json"])
+        self.assertEqual(json.loads((self.work / "pc-runs" / "records" / f"parity-{key}.json").read_text(encoding="utf-8")),
+                         {"digests": self.digests(), "run": "parity-1", "battles": "152 of 152"})
+        self.refuse(6, *SEARCH, command=STAGE, word="no canary record")
+        self.assertEqual(self.parity(text, n=2), (0, [line]))
+        self.assertEqual(self.mac_runs(), 1)
+
+    def test_line_ends_are_no_difference(self):
+        self.assertEqual(self.parity(f"sys.stdout.buffer.write(b'a\\r\\n{self.COUNT}\\r\\n')",
+                                     f"print('a')\nprint('{self.COUNT}')")[0], 0)
+
+    def test_parity_with_one_other_line(self):
+        self.no_records()
+        far, near = (f"print('a')\n{more}print('b')\nprint('{self.COUNT}')" for more in ("print('extra')\n", ""))
+        code, lines = self.parity(far, near)
+        self.assertEqual((code, lines), (1, ["parity: digests 3 of 3 equal; 152 of 152 recorded battles on both; outputs "
+                                             "differ in 1 lines; no record"]))
+        self.assertEqual(self.records(), [f"{pc.state_key(self.digests())}.mac.txt"])
+        code, lines = self.parity(far, near, n=2)  # now this machine's output is an old one, and the line says so
+        self.assertEqual((code, len(lines), self.mac_runs()), (1, 2, 1))
+        self.assertIn(".mac.txt: delete it if", lines[1])
+
+    def test_parity_that_is_not_full(self):
+        self.no_records()
+        for n, (text, said) in enumerate((("151 of 152 recorded battles reproduce exactly", "151 of 152"),
+                                          ("nothing", "no count"),
+                                          ("0 of 0 recorded battles reproduce exactly", "0 of 0")), 1):
+            code, lines = self.parity(f"print('{text}')", n=n)
+            self.assertEqual((code, lines[0]), (1, f"parity: digests 3 of 3 equal; {said} recorded battles on both; "
+                                                   "outputs identical; no record"))
+            self.no_records()
+
+    def test_parity_when_a_side_ends_non_zero(self):
+        self.no_records()
+        code, lines = self.parity(f"print('{self.COUNT}')\nsys.exit(1)", f"print('{self.COUNT}')")
+        self.assertEqual((code, len(lines)), (1, 1))
+        self.assertIn("ended, exit 1 after", lines[0])
+        self.no_records()
+        code, lines = self.parity(f"print('{self.COUNT}')", f"print('{self.COUNT}')\nsys.exit(1)", n=2)
+        self.assertEqual((code, len(lines)), (1, 1))
+        self.assertIn("exit 1 on this machine; no record", lines[0])
+        self.assertEqual(self.records(), [])
+
+    def test_parity_waits_its_turn(self):
+        self.search("first", "import time\nwhile not (work / 'go').exists(): time.sleep(0.05)", wait=False)
+        code, lines = self.pcpy("parity", "--tree", str(self.mac))
+        self.assertEqual((code, len(lines)), (5, 1))
+        self.assertIn("(R5)", lines[0])
+        for folder, name in ((self.root, "parity-1"), (self.tmp, "mac")):
+            (folder / "do").mkdir(exist_ok=True)
+            text = f"print('{self.COUNT}')" + ("" if folder == self.root else f"\nopen({str(self.far / 'go')!r}, 'w')")
+            (folder / "do" / f"{name}.py").write_text(text, encoding="utf-8")
+        code, lines = self.pcpy("parity", "--tree", str(self.mac), "--after", "first")
+        self.assertEqual((code, len(lines)), (0, 2), lines)
+        self.assertIn("queued behind first", lines[0])
+
+    def test_r13_records(self):
+        """What a record counts for: only its own digests and module; a check needs none."""
+        self.no_records()
+        folder = self.work / "pc-runs" / "records"
+        raid = ["tools.raid", "search", *DATE]
+        (folder / "parity-0000000000000000.json").write_text("{}", encoding="utf-8")
+        self.refuse(6, *SEARCH, command=raid, word="no parity record")
+        self.refuse(6, *SEARCH, "--unchecked", command=raid, word="no parity record")
+        self.give_record("parity")
+        self.give_record("tools.stage_pngs")
+        (folder / "tools.raid-0000000000000000.json").write_text("{}", encoding="utf-8")
+        self.refuse(6, *SEARCH, command=raid, word="no canary record of tools.raid")
+        self.no_records()
+        self.begin("a-check")
+        self.wait("a-check")
+
+    # the replay of a run's battles
+
+    def battles(self, n, run="ab", first=0, cut=False):
+        """A script that spools `n` battles of one run: the run line in `-0`, the battles in a worker's file."""
+        head = {"k": "run", "run_id": run, "host": "another", "pid": 1, "pack_hash": "hot", "engine_digest": "engine-1"}
+        lines = "".join(json.dumps({"k": "battle", "input_hash": f"i{i}", "result": 1}) + "\n"
+                        for i in range(first, first + n))
+        lines += '{"k": "battle", "input_ha' if cut else ""
+        return ("s = work / 'history' / 'spool'\ns.mkdir(parents=True, exist_ok=True)\n"
+                f"(s / '{run}-0.jsonl').write_text({json.dumps(head) + chr(10)!r})\n"
+                f"(s / '{run}-7.jsonl').write_text({lines!r})\n")
+
+    def keys(self, *numbers):
+        return sorted(pc.history.battle_key(f"i{i}", "hot", "engine-1") for i in numbers)
+
+    def replays(self):
+        path = self.tmp / "replays.txt"
+        rows = [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines()] if path.exists() else []
+        for row in rows:
+            self.assertEqual(row[1:3], ["--dir", str(self.work / "history")])
+            self.assertEqual(set(row[3::2]), {"--key"})
+        return [row[4::2] for row in rows]
+
+    def canary(self, n, text, name="smoke-1", **more):
+        """Run one unit with `--canary spool`, a result file and `n` battles, and fetch it."""
+        (self.tmp / "replay.txt").write_text(text, encoding="utf-8")
+        with mock.patch.dict(pc.MODULES["tools.raid"], {"canary": ("spool", "overlap")}):
+            self.search(name, self.battles(n, **more) + "(work / 'modes').mkdir(exist_ok=True)\n"
+                        f"(work / 'modes' / '{name}.json').write_text('{{}}')",
+                        "--canary", "spool")
+        return self.fetch(name)
+
+    def failed(self, code, lines, *words, name="smoke-1"):
+        self.assertEqual(code, 1)
+        for word in (*words, "nothing adopted; no record"):
+            self.assertIn(word, lines[0])
+        self.assertFalse((self.near / "modes" / f"{name}.json").exists())
+        self.assertTrue(self.is_open(name))
+        self.assertEqual([r for r in self.records() if r.startswith("tools.")], [])
+
+    def test_canary_spool(self):
+        self.no_records()
+        self.give_record("parity")
+        with pc.history.Store(self.work / "history") as store:  # three battles that the Mac has already
+            for key in self.keys(0, 1, 2):
+                store.db.execute("INSERT INTO battles (battle_key) VALUES (?)", (key,))
+        code, lines = self.canary(40, counts(32))
+        self.assertEqual((code, lines[0]), (0, "fetch smoke-1: 1 of 1 files verified; cross-check: 32 of 32 battles same; "
+                                               "adopted 1, same 0, held 0, broken 0"))
+        self.assertRegex(lines[1], r"^spool smoke-1: 2 of 2 files verified, 0 without .*runs merged 1")
+        self.assertEqual(self.replays(), [self.keys(*range(3, 40))[:32]])
+        self.assertTrue((self.near / "modes" / "smoke-1.json").exists())
+        self.assertFalse(self.is_open())
+        self.assertTrue((self.far / "modes" / "smoke-1.json").exists())  # nothing goes to the trash
+        self.assertEqual(list(self.root.glob("trash/*")), [])
+        record = self.work / "pc-runs" / "records" / f"tools.raid-{pc.state_key(self.digests())}.json"
+        self.assertEqual(json.loads(record.read_text(encoding="utf-8")),
+                         {"digests": self.digests(), "run": "smoke-1", "canary": "spool",
+                          "result": "32 of 32 battles same", "exit": 0, "files": 1})
+        self.assertEqual(self.start("a-batch", *SEARCH, command=["tools.raid", "search", *DATE])[0], 0)
+        self.wait("a-batch")
+
+    def test_a_canary_that_did_not_end_well(self):
+        self.no_records()
+        self.give_record("parity")
+        (self.tmp / "replay.txt").write_text(counts(4), encoding="utf-8")
+        ends = {"failed": "sys.exit(3)", **dict.fromkeys(("stopped", "died"), "import time; time.sleep(60)")}
+        for n, (name, end) in enumerate(ends.items()):
+            with mock.patch.dict(pc.MODULES["tools.raid"], {"canary": ("spool", "overlap")}):
+                self.search(name, self.battles(4, run=f"a{n}", first=10 * n) + end, "--canary", "spool", wait=False)
+            if name == "failed":
+                self.wait(name, 11)
+            else:
+                self.until(lambda n=n: (self.far / "history" / "spool" / f"a{n}-7.jsonl").exists())
+                if name == "died":
+                    os.killpg(self.record(name)["pid"], signal.SIGKILL)
+                    self.until(lambda name=name: self.state(name) == "died")
+                else:
+                    self.assertEqual(self.pcpy("stop", name)[0], 0)
+            code, lines = self.fetch(name)
+            self.assertEqual((code, len(lines), self.sent), (1, 1, ["look"]), lines)
+            self.assertIn(f": not fetched (scripts/pc.py resume {name}, or drop {name})", lines[0])
+            self.assertEqual(self.fetch(name, "--partial")[0], 2)
+            self.assertTrue(self.is_open(name))
+        self.assertEqual((self.replays(), len(self.records())), ([], 1))
+
+    def test_a_canary_without_a_result(self):
+        self.no_records()
+        self.give_record("parity")
+        (self.tmp / "replay.txt").write_text(counts(4), encoding="utf-8")
+        with mock.patch.dict(pc.MODULES["tools.raid"], {"canary": ("spool", "overlap")}):
+            self.search("smoke-1", self.battles(4), "--canary", "spool")
+        code, lines = self.fetch("smoke-1")
+        self.assertEqual((code, lines[0]), (
+            1, "fetch smoke-1: 0 of 0 files verified; cross-check: 4 of 4 battles same; adopted 0, same 0, held 0, broken "
+               "0; no record: the run wrote no result"))
+        self.assertEqual((self.is_open(), len(self.records())), (False, 1))
+
+    def test_a_canary_with_battles_of_another_pack(self):
+        self.no_records()
+        self.give_record("parity")
+        self.failed(*self.canary(3, counts(2, other=1)), "2 of 3 battles same, 1 of another pack than the one here")
+
+    def test_a_plan_with_a_canary_makes_no_record(self):
+        self.no_records()
+        mine = self.near / "unit.json"
+        mine.write_text("{}", encoding="utf-8")
+        self.do("smoke-1", "")
+        self.assertEqual(self.start("smoke-1", "--canary", f"overlap={mine}", command=[*FLOOR, "--plan"])[0], 0)
+        self.wait("smoke-1")
+        self.assertEqual(self.fetch("smoke-1"), (0, ["fetch smoke-1: log only; new files: 0, not fetched"]))
+        self.assertEqual(self.records(), [])
+
+    def test_parity_in_a_tree_that_changes(self):
+        self.no_records()
+        before = self.head()
+        # Another size, not only another text: Python takes a module's cached bytecode for its source when the size and
+        # the whole second of the last change are the same, and on a fast machine they were.
+        change = ("import subprocess\nfile = here / 'tools' / 'history.py'\n"
+                  "file.write_text(file.read_text().replace('engine-1', 'another engine'))\n"
+                  "subprocess.run(['git', 'commit', '-qam', 'c'], check=True)\n")
+        code, lines = self.parity(f"print('{self.COUNT}')", change + f"print('{self.COUNT}')")
+        self.assertEqual(self.git(self.mac, "rev-parse", "HEAD~1"), before)
+        self.assertEqual((code, len(lines)), (6, 1), lines)
+        self.assertIn("changed during the replay; no record", lines[0])
+        self.assertEqual([r for r in self.records() if r.startswith("parity-")], [])
+
+    def test_the_replay_uses_the_pack_of_the_runs(self):
+        hot = self.tmp / "afk-work-hotupdate"
+        self.canary(2, counts(2))
+        row = json.loads((self.tmp / "replays.txt").read_text(encoding="utf-8"))
+        self.assertEqual(row[0], str(hot))
+
+    def test_canary_spool_with_a_difference(self):
+        self.no_records()
+        self.give_record("parity")
+        for n, text in enumerate((counts(31, differ=1), counts(31, raises=1), counts(31, errors=(1, 0, 0)),
+                                  counts(31, errors=(0, 0, 1)))):
+            name = f"smoke-{n}"
+            code, lines = self.canary(32, text, name=name, run=f"a{n}", first=100 * n)
+            self.failed(code, lines, "cross-check: 31 of 32 battles same, 1 differ", name=name)
+            self.assertIn(", suspect;", self.pcpy("runs")[1][-1])
+            self.assertEqual(self.pcpy("drop", name)[0], 0)
+
+    def test_a_canary_that_failed_is_compared_again(self):
+        self.no_records()
+        self.give_record("parity")
+        self.failed(*self.canary(3, counts(0, other=3)), "0 of 3 battles same, 3 of another pack than the one here")
+        self.assertNotIn("suspect", self.pcpy("runs")[1][-1])
+        (self.tmp / "replay.txt").write_text(counts(3), encoding="utf-8")
+        code, lines = self.fetch("smoke-1")
+        self.assertEqual((code, self.replays()), (0, [self.keys(0, 1, 2)] * 2), lines)  # the store holds them by now
+        self.assertTrue((self.near / "modes" / "smoke-1.json").exists())
+
+    def test_canary_spool_with_rows_that_are_not_rebuilt(self):
+        code, lines = self.canary(32, counts(20, lost=12))
+        self.assertEqual(code, 0)
+        self.assertIn("cross-check: 20 of 32 battles same, 12 not rebuilt; adopted 1", lines[0])
+        self.assertFalse(self.is_open())
+
+    def test_the_same_error_is_the_same(self):
+        self.assertIn("cross-check: 3 of 3 battles same; adopted 1", self.canary(3, counts(2, errors=(0, 1, 0)))[1][0])
+
+    def test_canary_spool_with_nothing_to_compare(self):
+        self.no_records()
+        self.give_record("parity")
+        self.failed(*self.canary(32, counts(0, lost=32)), "nothing could be compared: 0 of 32 battles same, 32 not rebuilt")
+        self.assertEqual(self.pcpy("drop", "smoke-1")[0], 0)
+        self.failed(*self.canary(0, "", name="smoke-2", run="cd"), "nothing could be compared: no battle that is new here",
+                    name="smoke-2")
+        self.assertEqual(len(self.replays()), 1)
+
+    def test_canary_spool_with_few_battles_and_a_cut_line(self):
+        code, lines = self.canary(5, counts(5), cut=True)
+        self.assertEqual((code, self.replays()), (0, [self.keys(*range(5))]))
+        self.assertIn("cross-check: 5 of 5 battles same", lines[0])
+
+    def test_a_replay_without_counts(self):
+        code, lines = self.canary(2, "Traceback")
+        self.assertEqual((code, len(lines)), (3, 1))
+        self.assertIn("gave no counts", lines[0])
+        self.assertFalse((self.near / "modes").exists())
+        self.assertTrue(self.is_open())
+
+    def test_a_canary_in_a_tree_with_other_code(self):
+        self.no_records()
+        self.give_record("parity")
+        self.canary(2, "Traceback")
+        with mock.patch.object(pc, "mac_digests", return_value={**self.digests(), "engine": "other"}):
+            code, lines = self.fetch("smoke-1")
+        self.assertEqual((code, len(self.replays())), (1, 1))
+        self.assertIn("other engine than the run (R14)", lines[0])
+        self.assertEqual(len(self.records()), 1)
+
+    def spool(self, name="smoke-1"):
+        return self.pcpy("spool", name, "--tree", str(self.mac))
+
+    def test_spool_replays_too(self):
+        self.search("smoke-1", self.battles(3))
+        (self.tmp / "replay.txt").write_text(counts(3), encoding="utf-8")
+        with mock.patch.object(pc, "mac_digests", return_value={**self.digests(), "engine": "other"}):
+            code, lines = self.spool()
+        self.assertEqual((code, self.replays()), (1, []))
+        self.assertIn("other engine than the run (R14)", lines[1])
+        code, lines = self.spool()
+        self.assertEqual((code, lines[1:]), (0, ["cross-check: 3 of 3 battles same"]))
+        self.assertEqual(self.spool(), (0, lines))
+        self.assertEqual(len(self.replays()), 1)
+
+    def two_spools(self, *options, first=2, exits=0, again=None):
+        """A run whose first attempt logs `first` battles and ends with exit 3, and whose second logs 3 more, or runs
+        the script `again` instead."""
+        self.search("smoke-1", "n = work.parent / 'n'\nif not n.exists():\n    n.touch()\n    "
+                    + self.battles(first).replace("\n", "\n    ") + "\n    sys.exit(3)\n"
+                    + (self.battles(3, run="cd", first=50) if again is None else again)
+                    + f"(work / 'modes' / 'unit.json').write_text('{{}}')\nsys.exit({exits})", *options, wait=False)
+        self.wait("smoke-1", 11)
+
+    def spooled_here(self):
+        with pc.history.Store(self.work / "history") as store:
+            return {row[0] for row in store.db.execute("SELECT battle_key FROM battles")}
+
+    def test_spool_after_a_resume(self):
+        self.two_spools()
+        (self.tmp / "replay.txt").write_text(counts(2), encoding="utf-8")
+        code, first = self.spool()
+        self.assertEqual((code, first[1]), (0, "cross-check: 2 of 2 battles same"))
+        self.assertEqual(self.pcpy("resume", "smoke-1")[0], 0)
+        self.wait("smoke-1")
+        (self.tmp / "replay.txt").write_text(counts(3), encoding="utf-8")
+        asked, cut = [], [True]
+
+        class Cut(self.transport):
+            def call(self, v, *a, **k):
+                if v == "chunk":
+                    asked.append(k["n"])
+                reply = super().call(v, *a, **k)
+                if v == "chunk" and k["n"] == 1 and cut:
+                    cut.pop()
+                    raise pc.PcError("the PC gave no answer (exit 255)")
+                return reply
+        with mock.patch.object(pc_remote, "CHUNK", 100):
+            source = pc.HELPER.read_text(encoding="utf-8")
+            small = self.tmp / "small.py"
+            small.write_text(source.replace("\nCHUNK = 4 * 1000 * 1000\n", "\nCHUNK = 100\n"), encoding="utf-8")
+            with mock.patch.object(pc, "HELPER", small):
+                self.assertEqual(self.main("spool", "smoke-1", "--tree", str(self.mac), transport=Cut)[0], 3)
+                self.assertEqual(asked, [0, 1])
+                code, second = self.main("spool", "smoke-1", "--tree", str(self.mac), transport=Cut)
+        self.assertEqual(asked[2:4], [1, 2])
+        self.assertEqual((code, second[1]), (0, "cross-check: 3 of 3 battles same"), second)
+        self.assertRegex(second[0], "^spool smoke-1: 2 of 2 files verified, 0 without .*runs merged 1")
+        self.assertEqual(self.replays(), [self.keys(0, 1), self.keys(50, 51, 52)])
+        self.assertEqual(self.spooled_here(), set(self.keys(0, 1, 50, 51, 52)))
+        self.assertEqual(list((self.far / "history" / "spool").iterdir()), [])
+        ledger = json.loads((self.work / "pc-runs" / "smoke-1" / "spool.json").read_text(encoding="utf-8"))
+        self.assertEqual(ledger["attempt"], 2)
+        self.sent.clear()
+        self.assertEqual((self.spool(), self.sent, len(self.replays())), ((0, second), ["pack"], 2))
+
+    def test_a_spool_canary_after_a_resume(self):
+        self.no_records()
+        self.give_record("parity")
+        (self.tmp / "replay.txt").write_text(counts(2), encoding="utf-8")
+        with mock.patch.dict(pc.MODULES["tools.raid"], {"canary": ("spool", "overlap")}):
+            self.two_spools("--canary", "spool")
+        self.assertEqual(self.spool()[0], 0)
+        self.assertEqual(self.pcpy("resume", "smoke-1")[0], 0)
+        self.wait("smoke-1")
+        (self.tmp / "replay.txt").write_text(counts(3), encoding="utf-8")
+        code, lines = self.fetch("smoke-1")
+        self.assertEqual(code, 0, lines)
+        self.assertIn("cross-check: 3 of 3 battles same; adopted 1", lines[0])
+        self.assertEqual(self.replays()[1:], [self.keys(50, 51, 52)])
+
+    def merged_and_not_replayed(self, *options, **more):
+        """The first attempt's battles are in the store, and the tree here had other code: no cross-check."""
+        self.two_spools(*options, **more)
+        with mock.patch.object(pc, "mac_digests", return_value={**self.digests(), "engine": "other"}):
+            code, lines = self.spool()
+        self.assertEqual((code, self.replays(), self.spooled_here()), (1, [], set(self.keys(0, 1))))
+        self.assertIn("cross-check: not done", lines[1])
+        self.assertEqual(self.pcpy("resume", "smoke-1")[0], 0)
+        self.wait("smoke-1")
+        return lines
+
+    def test_a_cross_check_that_was_not_done_before_a_resume(self):
+        self.merged_and_not_replayed()
+        (self.tmp / "replay.txt").write_text(counts(5), encoding="utf-8")
+
+        class Damaged(self.transport):  # the first archive arrives, but a file in it is not as announced
+            def call(self, v, *a, **k):
+                data, download = super().call(v, *a, **k)
+                if v == "pack" and not k.get("again"):
+                    data = {**data, "members": {m: [0, "0"] for m in data["members"]}}
+                return data, download
+        code, lines = self.main("spool", "smoke-1", "--tree", str(self.mac), transport=Damaged)
+        self.assertEqual((code, len(lines), self.replays()), (1, 1, []), lines)
+        code, lines = self.spool()
+        self.assertEqual((code, lines[1:]), (0, ["cross-check: 5 of 5 battles same"]))
+        self.assertEqual(self.replays(), [self.keys(0, 1, 50, 51, 52)])
+        self.assertEqual((self.spool(), len(self.replays())), ((0, lines), 1))
+
+    def test_a_canary_replays_what_was_not_replayed_before_a_resume(self):
+        self.no_records()
+        self.give_record("parity")
+        with mock.patch.dict(pc.MODULES["tools.raid"], {"canary": ("spool", "overlap")}):
+            self.merged_and_not_replayed("--canary", "spool")
+        (self.tmp / "replay.txt").write_text(counts(4, differ=1), encoding="utf-8")
+        self.failed(*self.fetch("smoke-1"), "cross-check: 4 of 5 battles same, 1 differ")
+        self.assertEqual(self.replays(), [self.keys(0, 1, 50, 51, 52)])
+
+    def test_spool_after_a_resume_that_logged_nothing(self):
+        first = self.merged_and_not_replayed(again="")
+        (self.tmp / "replay.txt").write_text(counts(2), encoding="utf-8")
+        self.sent.clear()
+        code, lines = self.spool()
+        self.assertEqual((code, lines), (0, [first[0], "cross-check: 2 of 2 battles same"]))
+        self.assertNotIn("chunk", self.sent)
+        self.assertEqual(self.replays(), [self.keys(0, 1)])
+
+    def test_a_spool_that_differs_is_suspect(self):
+        self.search("smoke-1", self.battles(3))
+        (self.tmp / "replay.txt").write_text(counts(2, differ=1), encoding="utf-8")
+        code, lines = self.spool()
+        self.assertEqual((code, lines[1:]), (1, ["cross-check: 2 of 3 battles same, 1 differ; the run is suspect"]))
+        self.assertEqual(self.spool(), (1, lines))
+        for options in ([], ["--local"]):
+            self.assertIn("smoke-1: search, suspect; decided", self.pcpy("runs", *options)[1][-1])
+
+    def test_a_suspect_canary_never_passes(self):
+        """Its battles differ before a resume, and what is played after it is the same."""
+        self.no_records()
+        self.give_record("parity")
+        (self.tmp / "replay.txt").write_text(counts(1, differ=1), encoding="utf-8")
+        with mock.patch.dict(pc.MODULES["tools.raid"], {"canary": ("spool", "overlap")}):
+            self.two_spools("--canary", "spool")
+        code, lines = self.spool()
+        self.assertEqual((code, lines[1]), (1, "cross-check: 1 of 2 battles same, 1 differ; the run is suspect"))
+        self.assertEqual(self.pcpy("resume", "smoke-1")[0], 0)
+        self.wait("smoke-1")
+        (self.tmp / "replay.txt").write_text(counts(5), encoding="utf-8")
+        for _ in range(2):
+            self.failed(*self.fetch("smoke-1"), "cross-check: 5 of 5 battles same; the run is suspect")
+        self.assertEqual(self.replays(), [self.keys(0, 1)] + [self.keys(0, 1, 50, 51, 52)] * 2)
+        code, lines = self.spool()
+        self.assertEqual((code, lines[1]), (1, "cross-check: 5 of 5 battles same; the run is suspect"))
+
+    def test_the_battles_of_an_overlap_canary_are_not_kept(self):
+        code, lines = self.overlap(self.UNIT, logs=self.battles(3), fetch=False)
+        for options in ([], ["--plan"]):
+            code, lines = self.pcpy("spool", "smoke-1", *options)
+            self.assertEqual((code, len(lines)), (4, 1), lines)
+            self.assertIn("smoke-1 is an overlap canary: its battles are compared, never kept", lines[0])
+        self.assertFalse((self.work / "history").exists())
+        code, lines = self.fetch("smoke-1")
+        self.assertEqual((code, len(lines)), (0, 1), lines)
+        self.assertIn("files moved to trash/1", lines[0])
+        self.assertEqual(list((self.far / "history" / "spool").glob("*")), [])
+        self.assertEqual((self.pcpy("spool", "smoke-1")[0], (self.work / "history").exists()), (4, False))
+
+    # the same unit on both machines
+
+    UNIT = {"inputs": {"captures": ["../a"], "seeds": 2, "cost": {"seconds": 1.5}},
+            "stages": [{"ranking": [{"damage": 7, "team": [1, 2]}, {"damage": 8, "team": []}]}]}
+
+    def overlap(self, far, near=None, name="smoke-1", files=("deep/unit.json",), logs="", fetch=True):
+        mine = self.near / "lineup" / "unit.json"
+        mine.parent.mkdir(exist_ok=True)
+        mine.write_text(json.dumps(near or self.UNIT), encoding="utf-8")
+        self.assertEqual(self.pcpy("inputs", "--push")[0], 0)
+        script = logs + "import json\n" + "".join(
+            f"p = work / 'modes' / {f!r}\np.parent.mkdir(parents=True, exist_ok=True)\np.write_text({json.dumps(far)!r})\n" for f in files)
+        self.do(name, script)
+        code, lines = self.start(name, *SEARCH, "--canary", f"overlap={mine}", command=FLOOR)
+        self.assertEqual(code, 0, lines)
+        ticket = json.loads((self.root / "runs" / name / "ticket.json").read_text(encoding="utf-8"))
+        self.assertEqual(ticket["canary"], "overlap=afk-work/lineup/unit.json")
+        self.wait(name)
+        return self.fetch(name) if fetch else (code, lines)
+
+    def changed(self, **inputs):
+        unit = json.loads(json.dumps(self.UNIT))
+        unit["inputs"].update(inputs)
+        return unit
+
+    def test_overlap(self):
+        self.no_records()
+        self.give_record("parity")
+        code, lines = self.overlap(self.changed(captures=["../../b", "c"]))
+        self.assertEqual((code, lines), (0, ["fetch smoke-1: 1 of 1 files verified; cross-check: 7 of 7 fields equal, "
+                                             "1 ignored; nothing adopted; 1 files moved to trash/1 on the PC"]))
+        self.assertEqual(self.inbox(), {"afk-work/modes/deep/unit.json"})
+        self.assertTrue((self.root / "trash" / "1" / "afk-work" / "modes" / "deep" / "unit.json").exists())
+        self.assertEqual((self.far.exists(), (self.far / "modes" / "deep").exists()), (True, False))
+        self.assertFalse((self.near / "modes").exists())
+        self.assertFalse(self.is_open())
+        self.assertIn(f"tools.raid-{pc.state_key(self.digests())}.json", self.records())
+
+    def test_overlap_with_one_other_field(self):
+        self.no_records()
+        self.give_record("parity")
+        far = self.changed()
+        far["stages"][0]["ranking"][0]["damage"] = 987
+        code, lines = self.overlap(far)
+        self.failed(code, lines, "6 of 7 fields equal, 1 ignored; differs: stages/0/ranking/0/damage;")
+        self.assertTrue((self.far / "modes" / "deep" / "unit.json").exists())
+        self.assertEqual(self.pcpy("drop", "smoke-1")[1], ["smoke-1: dropped; 1 files moved to trash/1"])
+        self.assertFalse((self.far / "modes" / "deep").exists())
+        self.assertNotIn("987", lines[0])
+        self.assertEqual(self.inbox(), {"afk-work/modes/deep/unit.json"})
+
+    def test_what_equal_means(self):
+        machine = ("inputs/captures", "inputs/cost")
+        near = self.work / "near.json"
+
+        def same(far, mine):
+            near.write_text(json.dumps(mine), encoding="utf-8")
+            return pc.same_unit([json.dumps(far).encode()], near, machine)
+        far = self.changed()
+        del far["inputs"]["cost"]  # a machine field on one side only
+        self.assertEqual(same(far, self.UNIT), (True, "6 of 6 fields equal, 2 ignored"))
+        for value in (2.0, "2", None, [], {}, [2]):
+            self.assertFalse(same(self.changed(seeds=value), self.UNIT)[0], value)
+        self.assertFalse(same(self.changed(more=1), self.UNIT)[0])
+        self.assertTrue(same(self.changed(seeds=float("nan")), self.changed(seeds=float("nan")))[0])
+        self.assertEqual(pc.same_unit([b"{"], near, machine)[0], False)
+
+    def test_overlap_with_no_file_or_two(self):
+        self.no_records()
+        self.give_record("parity")
+        for n, files in enumerate(((), ("other.json",), ("a/unit.json", "b/unit.json"))):
+            name = f"smoke-{n}"
+            code, lines = self.overlap(self.UNIT, name=name, files=files)
+            self.failed(code, lines, f"cross-check: {n if n != 1 else 0} changed files have the name", name=name)
+            self.assertEqual(self.pcpy("drop", name)[0], 0)
+
+    def test_overlap_file_at_the_start(self):
+        (self.tmp / "outside.json").write_text("{}", encoding="utf-8")
+        for file in (self.work / "none.json", self.work, self.tmp / "outside.json", "none.json"):
+            self.refuse(4, *SEARCH, "--canary", f"overlap={file}", command=FLOOR, word="names no file")
+        self.refuse(4, *SEARCH, "--canary", "spool", command=FLOOR, word="(R2)")
+
+
+FAKE_GATE = """import os, shlex, subprocess, sys, time
+from pathlib import Path
+from xml.sax.saxutils import quoteattr
+here = Path.cwd()
+root = here.parents[3]
+work = root / 'afk-work'
+options = shlex.split(os.environ['PYTEST_ADDOPTS'])
+xml = Path(next(o for o in options if o.startswith('--junitxml=')).split('=', 1)[1])
+def tests(*cases):  # (classname, name, what is inside)
+    rows = [f'<testcase classname={quoteattr(c)} name={quoteattr(n)}>{x}</testcase>' for c, n, x in cases]
+    xml.write_text(f'<testsuites><testsuite>{"".join(rows)}</testsuite></testsuites>', encoding='utf-8')
+"--on-pc"
+def lines(pytest='PASS 3 passed in 1.00s', data='PASS'):
+    print('compileall: PASS', f'data check: {data}', f'pytest: {pytest}', 'coverage: SKIPPED, no captures', sep='\\n')
+exec((root / 'do' / f'{here.name[4:]}.py').read_text(encoding='utf-8'))
+"""
+THREE = "tests(*(('tests.test_a.A', f'test_{n}', '') for n in 'abc'))\n"
+LEFT = "the data check with every key, the personal check with the private list, the report lines"
+
+
+class GateTest(RunBase):
+    """`gate`: a tree with a made-up scripts/pr_gate.py and three tests, collected by the real pytest."""
+
+    def setUp(self):
+        super().setUp()
+        self.base = self.head()
+        self.git(self.mac, "update-ref", "refs/remotes/origin/main", self.base)
+        self.commit(self.mac, {"scripts/pr_gate.py": FAKE_GATE, "tests/test_a.py":
+                               "class TestA:\n" + "".join(f"    def test_{n}(self): pass\n" for n in "abc")})
+        self.give_record("parity")
+        self.give_record("tools.raid")
+        patch = mock.patch.object(pc, "GATE_EVERY", 0.1)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def gate(self, script=THREE + "lines()", *options, n=1):
+        self.do(f"gate-{n}", script)
+        return self.pcpy("gate", "--tree", str(self.mac), *options)
+
+    def live(self, name="first"):
+        """A search that goes on until the file `go` is there, and then writes one more result."""
+        self.do(name, "import time\n(work / 'modes').mkdir(exist_ok=True)\n(work / 'modes' / 'early.json').write_text('{}')\n"
+                      "while not (work / 'go').exists(): time.sleep(0.05)\n(work / 'modes' / 'late.json').write_text('{}')")
+        self.assertEqual(self.start(name, *SEARCH, command=["tools.raid", "search", *DATE])[0], 0)
+        self.until((self.root / "afk-work" / "modes" / "early.json").exists)
+
+    def ticket(self, name, root=None):
+        return json.loads(((root or self.root) / ("runs" if root is None else "pc-runs") / name / "ticket.json")
+                          .read_text(encoding="utf-8"))
+
+    def origin(self):
+        return self.git(self.clone, "rev-parse", "refs/remotes/origin/main")
+
+    def test_all_pass(self):
+        code, lines = self.gate(THREE + "lines()\n(work / 'said.txt').write_text(repr((sys.argv, options[0], options[2:])))")
+        self.assertRegex(lines[0], "^gate-1: attempt 1 ")
+        self.assertEqual((code, lines[1:]), (0, [
+            "compileall: PASS", "data check: PASS", "pytest: PASS 3 passed in 1.00s", "coverage: SKIPPED, no captures",
+            f"nothing left for the Mac but {LEFT}", "new files: 1, not fetched: afk-work/said.txt 1",
+            "gate: 3 of 4 lines PASS on the PC; tests 3 passed, 0 skipped of 3 collected"]))
+        self.assertEqual((self.root / "afk-work" / "said.txt").read_text(encoding="utf-8"),
+                         repr((["scripts/pr_gate.py", "--sim", "--base", "--on-pc"], "-rs", ["-p", "no:cacheprovider"])))
+        mine = self.work / "pc-runs" / "gate-1"
+        self.assertTrue((mine / "junit.xml").exists())
+        self.assertFalse((mine / "skipped.txt").exists())
+        self.assertEqual(self.origin(), self.base)
+        self.assertEqual({k: self.ticket("gate-1")[k] for k in ("kind", "base", "collected", "beside", "commit")},
+                         {"kind": "gate", "base": self.base, "collected": 3, "beside": [], "commit": self.head()})
+        self.assertRegex(self.pcpy("runs")[1][0], "^gate-1: gate; fetched")
+        self.assertEqual(self.pcpy("fetch", "gate-1"), (0, lines[1:]))
+
+    def test_a_personal_check_that_is_left_for_the_mac_is_no_pass(self):
+        code, lines = self.gate(THREE + "lines()\nprint('personal check: SKIPPED, left for the Mac')")
+        self.assertEqual((code, lines[-1]),
+                         (0, "gate: 3 of 5 lines PASS on the PC; tests 3 passed, 0 skipped of 3 collected"))
+        self.assertIn("personal check: SKIPPED, left for the Mac", lines)
+
+    def test_a_tree_whose_gate_lacks_the_option(self):
+        self.commit(self.mac, {"scripts/pr_gate.py": "print('an older gate')\n"})
+        with mock.patch.object(self.transport, "call", side_effect=AssertionError("the PC was asked")):
+            code, lines = self.gate()
+        self.assertEqual((code, len(lines)), (6, 1))
+        self.assertIn("has no --on-pc", lines[0])
+
+    def test_no_parity_record_is_needed(self):
+        for file in (self.work / "pc-runs" / "records").iterdir():
+            file.unlink()
+        self.assertEqual(self.gate()[0], 0)
+
+    def test_skipped_tests(self):
+        skip = '<skipped type="pytest.skip" message="no keys"/>'
+        code, lines = self.gate(f"tests(('tests.test_a.A', 'test_a', {skip!r}), ('tests.deep.test_b', 'test_b[x y-<1>.2]', "
+                                f"{skip!r}), ('tests.test_a.A.B', 'test_c', '<skipped type=\"pytest.xfail\"/>'))\nlines()")
+        file = self.work / "pc-runs" / "gate-1" / "skipped.txt"
+        self.assertEqual(file.read_text(encoding="utf-8").splitlines(),
+                         ["tests/test_a.py::A::test_a", "tests/deep/test_b.py::test_b[x y-<1>.2]"])
+        there = os.path.relpath(file, self.mac)
+        self.assertEqual((code, lines[5:]), (0, [
+            f"left for the Mac: 2 skipped tests: .venv/bin/python -m pytest -q @{there}", f"left for the Mac: {LEFT}",
+            "gate: 3 of 4 lines PASS on the PC; tests 1 passed, 2 skipped of 3 collected"]))
+
+    def test_pytest_reads_the_file_of_skipped_tests(self):
+        self.commit(self.mac, {"tests/test_b.py": "import pytest\n@pytest.mark.parametrize('v', ['x y', 'a.b'])\n"
+                                                  "def test_b(v): pass\n"})
+        code, lines = self.gate("tests(*(('tests.test_b', f'test_b[{v}]', '<skipped/>') for v in ('x y', 'a.b')), "
+                                "*(('tests.test_a.TestA', f'test_{n}', '') for n in 'abc'))\nlines()")
+        self.assertEqual(code, 0, lines)
+        command = lines[5].split("tests: ")[1]
+        done = subprocess.run(["bash", "-c", command], cwd=self.mac, capture_output=True, text=True)
+        self.assertIn("2 passed", done.stdout, done.stderr)
+
+    def test_a_file_that_is_skipped_as_a_whole(self):
+        self.assertEqual(pc.test_id({"classname": "", "name": "tests.test_a"}), "tests/test_a.py")
+
+    def test_tests_that_were_not_collected_the_same(self):
+        for n, cases in enumerate(("abcd", "ab"), 1):
+            code, lines = self.gate(f"tests(*(('tests.test_a.A', f'test_{{n}}', '') for n in {cases!r}))\nlines()", n=n)
+            self.assertEqual(code, 1)
+            self.assertEqual(lines[-1], f"gate: 3 of 4 lines PASS on the PC; tests {len(cases)} passed, 0 skipped of 3 "
+                                        "collected; the tests were not collected the same on both")
+
+    def test_a_line_that_fails(self):
+        names = ", ".join(f"tests/test_a.py::A::test_with_a_rather_long_name_to_pass_a_cut_{n}" for n in range(8))
+        said = f"FAIL 1 failed, 2 passed in 1.00s; failed: {names} +2 more"
+        code, lines = self.gate("tests(('tests.test_a.A', 'test_a', '<failure/>'), ('tests.test_a.A', 'test_b', ''), "
+                                f"('tests.test_a.A', 'test_c', ''))\nlines({said!r})\nsys.exit(1)")
+        self.assertEqual((code, lines[3]), (1, f"pytest: {said}"))
+        self.assertEqual(lines[-1], "gate: 2 of 4 lines PASS on the PC; tests 2 passed, 0 skipped, 1 failed of 3 collected")
+        self.assertEqual(self.gate(THREE + "lines(data='FAIL 1 file')\nsys.exit(1)", n=2)[0], 1)
+        self.assertEqual(self.gate(THREE + "lines()\nsys.exit(1)", n=3)[0], 1)  # a line that says neither
+        self.assertEqual(self.gate(THREE + "print('Traceback')", n=4)[0], 1)  # no line at all
+
+    def test_a_gate_that_died(self):
+        self.do("gate-1", "")
+        code, lines = self.gate(THREE + "print('compileall: PASS', flush=True)\nimport signal\n"
+                                        "os.kill(os.getppid(), signal.SIGKILL)\ntime.sleep(60)")
+        self.addCleanup(self.kill_all)
+        self.assertEqual((code, len(lines)), (12, 2))
+        self.assertRegex(lines[1], "^gate-1: attempt 1 died after at most .*; no verdict$")
+        self.assertEqual(self.pcpy("wait", "gate-1", "--every", "0.1")[0], 12)
+        code, lines = self.pcpy("fetch", "gate-1", "--tree", str(self.mac))
+        self.assertEqual((code, len(lines)), (12, 1))
+        self.assertIn("no verdict", lines[0])
+
+    def test_no_usable_junit_xml(self):
+        for n, script in enumerate(("", "xml.write_text('<testsuites><testcase')\n"), 1):
+            code, lines = self.gate(script + "lines()", n=n)
+            self.assertEqual((code, lines[1:]), (1, [
+                "compileall: PASS", "data check: PASS", "pytest: PASS 3 passed in 1.00s", "coverage: SKIPPED, no captures",
+                "gate: 3 of 4 lines PASS on the PC; tests not counted: junit.xml is missing or cannot be read"]))
+
+    def test_the_base(self):
+        self.git(self.mac, "checkout", "-q", "-b", "other", self.base)
+        self.commit(self.mac, {"docs/a.md": "beside"})
+        other = self.head()
+        self.git(self.mac, "checkout", "-q", "main")
+        show = "subprocess.run(['git', 'rev-parse', 'origin/main'], stdout=open(work / 'base.txt', 'w'))\n"
+        for n, (ref, commit) in enumerate((("other", other), ("main", self.head()), ("origin/main", self.base)), 1):
+            code, lines = self.gate(show + THREE + "lines()", "--base", ref, n=n)
+            self.assertEqual(code, 0, lines)
+            self.assertEqual((self.root / "afk-work" / "base.txt").read_text(encoding="utf-8").strip(), commit)
+            self.assertEqual(self.origin(), commit)
+        self.assertEqual(self.gate("", "--base", "nothing", n=4)[0], 2)
+
+    FETCHES = ("subprocess.run(['git', 'fetch', '-q', 'origin'], check=True)\n"
+               "base = subprocess.run(['git', 'rev-parse', 'origin/main'], capture_output=True, text=True).stdout.strip()\n"
+               "(work / 'base.txt').write_text(base)\n" + THREE + "lines()")
+
+    def test_the_gates_own_fetch_keeps_the_base(self):
+        def replayed():
+            return (self.root / "afk-work" / "base.txt").read_text(encoding="utf-8")
+
+        def remote(key):
+            return self.git(self.clone, "config", "--get-all", f"remote.origin.{key}").splitlines()
+        self.assertEqual(self.pcpy("code", "--tree", str(self.mac))[0], 0)
+        self.assertEqual(self.git(self.clone, "remote"), "")
+        code, lines = self.gate(self.FETCHES)  # a clone with no origin
+        self.assertEqual((code, replayed(), self.origin()), (0, self.base, self.base), lines)
+        own = ([str(self.clone)], ["+refs/mac/gate-base:refs/remotes/origin/main"])
+        self.assertEqual((remote("url"), remote("fetch")), own)
+        other = self.repository("other", {"a": "b"})  # origin was another repository, with a main of its own
+        self.git(self.clone, "remote", "remove", "origin")
+        self.git(self.clone, "remote", "add", "origin", str(other))
+        self.git(self.clone, "config", "--add", "remote.origin.fetch", "+refs/tags/*:refs/tags/*")
+        self.git(self.clone, "fetch", "-q", "origin")
+        self.assertEqual(self.origin(), self.head(other))
+        code, lines = self.gate(self.FETCHES, n=2)
+        self.assertEqual((code, replayed(), self.origin()), (0, self.base, self.base), lines)
+        self.assertEqual((remote("url"), remote("fetch")), own)
+        code, lines = self.gate(self.FETCHES, "--base", "main", n=3)  # another base, which is HEAD
+        self.assertEqual((code, replayed(), self.origin()), (0, self.head(), self.head()), lines)
+
+    def test_a_busy_pc(self):
+        self.facts["load"] = 8.5
+        code, lines = self.gate()
+        self.assertEqual((code, len(lines)), (5, 1))
+        self.assertIn("load 8.5 (R7;", lines[0])
+        self.assertEqual(self.gate(THREE + "lines()", "--busy-ok")[0], 0)
+        self.facts["load"] = 0.0
+        self.live()
+        self.facts["load"] = 32.0
+        self.assertEqual(self.gate(THREE + "lines()", "--beside", n=2)[0], 0)
+
+    def test_what_is_refused(self):
+        def left():
+            return sorted(p.name for p in [*self.root.glob("runs/*"), *self.work.glob("pc-runs/gate-*"),
+                                           *self.clone.glob(".claude/worktrees/*")])
+        before = left()
+        self.facts.update(spool_only=False)
+        self.assertIn("(R11)", self.gate()[1][0])
+        self.facts.pop("spool_only")
+        (self.work / "modes").mkdir()
+        (self.work / "modes" / "a.json").write_text("{}", encoding="utf-8")
+        code, lines = self.gate()
+        self.assertEqual((code, len(lines)), (6, 1))
+        self.assertIn("(R10; scripts/pc.py inputs --push --scope gate)", lines[0])
+        self.assertEqual(self.pcpy("inputs", "--push")[0], 0)
+        (self.mac / "new.txt").write_text("x", encoding="utf-8")
+        code, lines = self.gate()
+        self.assertEqual((code, len(lines)), (6, 1))
+        self.assertIn("changes that are not committed", lines[0])
+        (self.mac / "new.txt").unlink()
+        self.commit(self.mac, {"tests/test_b.py": "import nothing_of_that_name\n"})
+        code, lines = self.gate()
+        self.assertEqual((code, len(lines)), (6, 1))
+        self.assertIn("cannot be collected", lines[0])
+        self.assertEqual(left(), before)
+
+    def test_the_inputs_are_compared_again_under_the_lock(self):
+        """Another session changes them after R10 was checked, while the code is sent."""
+        for side in (self.root, self.tmp):
+            (side / "afk-work" / "modes").mkdir()
+            (side / "afk-work" / "modes" / "a.json").write_text("{}", encoding="utf-8")
+        real = pc.send_code
+        changed = "the inputs changed since they were compared: "
+
+        def during(action, begin):
+            def send(*a):
+                action()
+                return real(*a)
+            with mock.patch.object(pc, "send_code", send):
+                return begin()
+
+        def dropped():
+            self.assertEqual(self.pcpy("drop", "first")[0], 0)
+
+        def pushed():
+            (self.work / "modes" / "new.json").write_text("{}", encoding="utf-8")
+            self.assertEqual(self.pcpy("inputs", "--push")[0], 0)
+        for n, begin in enumerate((lambda: self.start("smoke-1"), lambda: self.gate(n=1)), 1):
+            self.do("first", "(work / 'modes' / 'a.json').write_text('[2]')")
+            self.assertEqual(self.start("first", *SEARCH, command=["tools.raid", "search", *DATE])[0], 0)
+            self.wait("first")
+            for action, said in ((dropped, "1 to send, 0 pc-only (R10)"), (pushed, "0 to send, 1 pc-only (R10)")):
+                code, lines = during(action, begin)
+                self.assertEqual((code, len(lines)), (6, 1), lines)
+                self.assertTrue(lines[0].endswith(changed + said), lines)
+                self.assertEqual(self.anchors, [("first", 1)])
+                self.assertFalse(any((self.root / "runs" / name).exists() for name in ("smoke-1", "gate-1")))
+                self.assertEqual([p.name for p in self.clone.glob(".claude/worktrees/*")], [])
+                self.assertEqual(self.pcpy("inputs", "--push")[0], 0)
+            (self.work / "modes" / "new.json").unlink()
+            self.assertEqual(self.pcpy("inputs", "--prune")[0], 0)
+            shutil.rmtree(self.root / "runs" / "first")
+            shutil.rmtree(self.work / "pc-runs" / "first")
+            self.anchors.clear()
+        self.do("smoke-1", "")
+        for name, begin in (("smoke-1", lambda: self.start("smoke-1")), ("gate-1", lambda: self.gate(n=1))):
+            self.assertEqual(during(lambda: None, begin)[0], 0)
+            self.wait(name)
+            self.assertEqual(self.ticket(name)["inputs"], 2)  # a.json and the pack's manifest
+
+    def test_a_gate_with_a_link_out_of_the_work_folders(self):
+        (self.work / "frontier").symlink_to("../mac-runs")
+        code, lines = self.gate()
+        self.assertEqual((code, len(lines), list(self.root.glob("runs/*"))), (6, 1, []), lines)
+        self.assertIn("1 links of the scope lead outside the work folders, ", lines[0])
+
+    def test_a_file_that_only_the_pc_has(self):
+        for side in (self.root, self.tmp):
+            (side / "afk-work" / "modes").mkdir()
+            (side / "afk-work" / "modes" / "a").write_text("a", encoding="utf-8")
+        (self.root / "afk-work" / "modes" / "old").write_text("o", encoding="utf-8")
+        code, lines = self.gate()
+        self.assertEqual((code, len(lines)), (6, 1), lines)
+        self.assertTrue(lines[0].endswith(", 1 pc-only (R10; scripts/pc.py inputs --prune --scope gate)"), lines)
+        self.assertEqual(list(self.root.glob("runs/*")), [])
+        self.assertEqual(self.pcpy("inputs", "--prune", "--scope", "gate")[0], 0)
+        self.assertEqual(self.gate()[0], 0)
+
+    def test_beside_nothing(self):
+        self.assertEqual(self.gate(THREE + "lines()", "--beside")[0], 0)
+        self.assertEqual(self.ticket("gate-1")["beside"], [])
+
+    def test_beside_a_search(self):
+        self.live()
+        code, lines = self.gate()
+        self.assertEqual((code, len(lines)), (5, 1))
+        half = "(work / 'half.json').write_text('{')\n"
+        code, lines = self.gate(half + THREE + "lines()", "--beside")
+        self.assertEqual(code, 0, lines)
+        for root in (None, self.work):
+            self.assertEqual((self.ticket("gate-1", root)["beside"], self.ticket("first", root)["beside"]),
+                             (["first"], ["gate-1"]))
+        said = self.pcpy("runs")[1]
+        self.assertIn("first: search, beside gate-1; decided", said[0])
+        self.assertIn("gate-1: gate, beside first; fetched", said[1])
+        (self.root / "afk-work" / "go").touch()
+        self.wait("first")
+        self.pcpy("fetch", "first", "--tree", str(self.mac))  # with what it wrote after the gate had begun
+        self.assertEqual({p.name for p in (self.work / "modes").iterdir()}, {"early.json", "late.json"})
+
+    def test_one_search_and_one_gate(self):
+        self.live()
+        hold = "while not (work / 'go').exists(): time.sleep(0.05)\n"
+        self.do("gate-1", hold + THREE + "lines()")
+        with mock.patch.object(pc, "until_over", side_effect=pc.PcError("the PC gave no answer (exit 255)")):
+            self.assertEqual(self.pcpy("gate", "--tree", str(self.mac), "--beside")[0], 3)  # the wait is cut
+        self.assertEqual(self.state("gate-1"), "running")
+        raid = ["tools.raid", "search", *DATE]
+        for options in ([], ["--after", "gate-1"]):  # behind the gate it would begin next to the first search
+            code, lines = self.start("second", *SEARCH, *options, command=raid)
+            self.assertEqual((code, len(lines)), (5, 1), options)
+            self.assertIn("--after first", lines[0])
+        for options in (["--beside"], ["--after", "first"], []):
+            code, lines = self.gate("", *options, n=2)
+            self.assertEqual((code, len(lines)), (5, 1), options)
+            self.assertIn("one gate at a time", lines[0])
+        self.do("second", "")
+        self.assertEqual(self.start("second", *SEARCH, "--after", "first", command=raid)[0], 0)
+        (self.root / "afk-work" / "go").touch()
+        self.wait("second")
+        self.wait("gate-1")
+        code, lines = self.pcpy("fetch", "gate-1", "--tree", str(self.mac))
+        self.assertEqual((code, lines[-1]), (0, "gate: 3 of 4 lines PASS on the PC; tests 3 passed, 0 skipped of 3 collected"))
+
+    def test_beside_another_gate(self):
+        self.do("gate-1", "time.sleep(60)")
+        with mock.patch.object(pc, "until_over", side_effect=pc.PcError("the PC gave no answer (exit 255)")):
+            self.pcpy("gate", "--tree", str(self.mac))
+        code, lines = self.gate("", "--beside", n=2)
+        self.assertEqual((code, len(lines)), (5, 1))
+        self.assertIn("(R5)", lines[0])
+        with self.assertRaises(pc.PcError) as e:  # the PC refuses by itself too
+            self.pc.call("prepare", ticket={"name": "gate-2", "kind": "gate", "after": None, "beside": []})
+        self.assertEqual(e.exception.code, 5)
+
+    def test_a_gate_behind_a_search(self):
+        self.live()
+        self.do("gate-1", THREE + "assert (work / 'modes' / 'late.json').exists()\nlines()")
+        with mock.patch.object(pc, "until_over", side_effect=pc.PcError("the PC gave no answer (exit 255)")):
+            code, lines = self.pcpy("gate", "--tree", str(self.mac), "--after", "first")
+        self.assertIn("queued behind first", lines[0])
+        (self.root / "afk-work" / "go").touch()
+        self.wait("gate-1")
+
+    def test_a_gate_beside_a_search_and_the_search_count_the_same_files(self):
+        self.live()
+        found = "(work / 'modes' / 'found.json').write_text('{}')\n"
+        self.assertEqual(self.gate(found + THREE + "lines()", "--beside")[0], 0)
+        self.assertIn("; new files: 2", self.pcpy("look", "first")[1][1])
+        (self.root / "afk-work" / "go").touch()
+        self.wait("first")
+        self.assertIn("; new files: 4", self.pcpy("look", "first")[1][1])  # go and late.json came after the gate
+        self.assertIn("; new files: 1", self.pcpy("look", "gate-1")[1][1])
+
+    def test_a_dying_gate_leaves_the_file_that_the_search_is_writing(self):
+        self.live()
+        half = self.root / "afk-work" / "modes" / "half.json"
+        code, _ = self.gate(f"open({str(half)!r}, 'w').write('{{')\nimport signal\n"
+                            "os.kill(os.getppid(), signal.SIGKILL)\ntime.sleep(60)", "--beside")
+        self.assertEqual((code, half.exists()), (12, True))
+
+    def test_dropping_a_gate_leaves_the_files_of_the_search(self):
+        self.live()
+        self.gate("(work / 'modes' / 'found.json').write_text('{}')\nimport signal\n"
+                  "os.kill(os.getppid(), signal.SIGKILL)\ntime.sleep(60)", "--beside")
+        self.assertEqual(self.pcpy("drop", "gate-1"), (0, ["gate-1: dropped"]))
+        self.assertTrue((self.root / "afk-work" / "modes" / "found.json").exists())
+
+    def test_a_search_resumed_after_its_gate_keeps_its_files(self):
+        far = self.root / "afk-work" / "modes"
+        self.do("first", "import time\n(work / 'modes').mkdir(exist_ok=True)\n"
+                         "if (work / 'modes' / 'late.json').exists(): sys.exit(0)\n"
+                         "while not (work / 'go').exists(): time.sleep(0.05)\n"
+                         "(work / 'modes' / 'late.json').write_text('{}')\nsys.exit(3)")
+        self.assertEqual(self.start("first", *SEARCH, command=["tools.raid", "search", *DATE])[0], 0)
+        self.until(far.exists)
+        write = "(work / 'go').touch()\nwhile not (work / 'modes' / 'late.json').exists(): time.sleep(0.05)\n"
+        self.assertEqual(self.gate(write + THREE + "lines()", "--beside")[0], 0)
+        self.wait("first", 11)
+        self.assertEqual(self.pcpy("resume", "first")[0], 0)
+        self.wait("first")
+        self.pcpy("fetch", "first", "--tree", str(self.mac))
+        self.assertTrue((self.work / "modes" / "late.json").exists())
+
+    def test_files_of_a_gate_are_not_stale_inputs(self):
+        self.do("gate-1", "(work / 'modes').mkdir(exist_ok=True)\n(work / 'modes' / 'left.json').write_text('{}')\n"
+                          + THREE + "lines()")
+        with mock.patch.object(pc, "until_over", side_effect=pc.PcError("the PC gave no answer (exit 255)")):
+            self.pcpy("gate", "--tree", str(self.mac))
+        self.wait("gate-1")
+        self.assertTrue(self.pcpy("inputs")[1][-1].endswith("0 pc-only"))
+        code, lines = self.pcpy("fetch", "gate-1", "--tree", str(self.mac))
+        self.assertEqual((code, lines[-2]), (0, "new files: 1, not fetched: afk-work/modes 1"))
+        self.assertTrue(self.pcpy("inputs")[1][-1].startswith("pc-only: afk-work/modes/left.json; "))
+
+
+class PathTest(RunBase):
+    """Paths into the Mac's work folders become the run tree's, and what else a start rules on them."""
+
+    def setUp(self):
+        super().setUp()
+        self.checkout = self.tmp / "checkout"
+        self.worktree = self.checkout / ".claude" / "worktrees" / "x"
+        self.worktree.mkdir(parents=True)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.checkout)
+
+    def to_pc(self, *arguments, cwd=None):
+        return pc.to_pc(list(arguments), str(cwd or self.checkout), str(self.tmp))[0]
+
+    def raid(self, *arguments):
+        return ["tools.raid", "search", "--plan", *arguments, *DATE]
+
+    def capture(self, name, both=True):
+        for base in (self.tmp, self.root) if both else (self.tmp,):
+            folder = base / "afk-work" / name
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / "f").write_text(name, encoding="utf-8")
+
+    def test_the_way_to_the_root(self):
+        tree = pc_remote.tree_path(self.root, "smoke-1")
+        self.assertEqual(Path(os.path.normpath(tree / pc.TO_ROOT)), self.root)
+
+    def test_what_is_rewritten(self):
+        up, work = "../../../../afk-work", str(self.work)
+        streams = "captures/streams"
+        self.assertEqual(self.to_pc(f"../afk-work/{streams}/a"), [f"{up}/{streams}/a"])
+        self.assertEqual(self.to_pc(f"{up}/{streams}/a", cwd=self.worktree), [f"{up}/{streams}/a"])
+        self.assertEqual(self.to_pc(f"--out-dir={work}/modes/new"), [f"--out-dir={up}/modes/new"])
+        names = ["z y", "\u00e9", "B"]
+        self.assertEqual(self.to_pc(*(f"{work}/{streams}/{n}/" for n in names)), [f"{up}/{streams}/{n}" for n in names])
+        self.assertEqual(self.to_pc(f"{work}-hotupdate/lineup/1.json"), [f"{up}-hotupdate/lineup/1.json"])
+        self.assertEqual(self.to_pc("../afk-work"), [up])
+        (self.work / "real").mkdir()
+        (self.work / "link").symlink_to("real")
+        self.assertEqual(self.to_pc("../afk-work/link/a"), [f"{up}/link/a"])
+
+    def test_what_stays_as_typed(self):
+        out = ["../afk-work-old/x", "../afk-game/x", "../AFK-work/x", "../afk-work/../../x",
+               "../afk-work/captures/../../afk-game/x", "/x", str(self.checkout), "~/x", "--out-dir=/x"]
+        self.assertEqual(self.to_pc(*out), out)
+        for argument in out:
+            line = self.refuse(4, command=self.raid(argument), word="(R3)")
+            self.assertTrue(line.endswith("name the work folders as they are on this machine"), line)
+        plain = ["afk-work", "1", "a name", "", "--plan", "--x=afk-work", "../../../../afk-work/x"]
+        self.assertEqual(self.to_pc(*plain[:-1], cwd=self.tmp), plain[:-1])
+        self.assertEqual(self.to_pc(*plain), plain)
+        os.chdir(self.worktree)
+        self.refuse(4, command=self.raid("../afk-work/captures/streams/a"), word="(R3)")
+
+    def test_the_run_opens_what_was_named(self):
+        self.capture("captures/streams/a")
+        self.capture("captures/streams/B")
+        self.do("smoke-1", "print(open(sys.argv[3] + '/f').read())")
+        typed = ["../afk-work/captures/streams/B", f"{self.work}/captures/streams/a/", "../afk-work/modes/new"]
+        code, lines = self.start("smoke-1", command=self.raid(*typed))
+        self.assertEqual((code, lines[0]), (0, "paths: 3 arguments rewritten to the PC's work folders"))
+        self.wait("smoke-1")
+        log = (self.root / "runs" / "smoke-1" / "attempt-1.log").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(log[0], "captures/streams/B")
+        for folder in (self.root / "runs", self.work / "pc-runs"):
+            text = (folder / "smoke-1" / "ticket.json").read_text(encoding="utf-8")
+            self.assertEqual(json.loads(text)["arguments"], json.loads(log[1]))
+            self.assertNotIn(str(self.tmp / "afk-work"), text)
+
+    def test_what_is_named_must_be_in_step(self):
+        self.capture("other", both=False)
+        command = self.raid("../afk-work/other")
+        self.refuse(6, command=command, word="--needs PATTERN")
+        self.assertIn("afk-work/other", self.logs())
+        self.refuse(6, "--needs", "afk-work/other", command=command, word="1 to send")
+        self.assertEqual(self.pcpy("inputs", "--needs", "afk-work/other", "--push")[0], 0)
+        self.assertEqual(self.start("smoke-1", "--needs", "afk-work/other", command=command)[0], 0)
+        ticket = json.loads((self.root / "runs" / "smoke-1" / "ticket.json").read_text(encoding="utf-8"))
+        self.assertEqual(ticket["patterns"], [*pc.SIM_INPUTS, "afk-work/other"])
+        self.wait("smoke-1")
+        (self.work / "keys").mkdir()
+        (self.work / "keys" / "a.key").write_text("x", encoding="utf-8")
+        self.refuse(6, name="smoke-2", command=self.raid("../afk-work/keys/a.key"), word="R10")
+        with self.assertRaises(SystemExit) as e, contextlib.redirect_stderr(io.StringIO()):
+            self.start("smoke-2", "--needs", "../x", command=command)
+        self.assertEqual(e.exception.code, 2)
+
+    def test_the_frontier_reports_are_no_input_of_a_run(self):
+        folder = self.tmp / "afk-work-hotupdate" / "frontier"
+        folder.mkdir()
+        (folder / "report.md").write_text("new", encoding="utf-8")
+        code, lines = self.pcpy("inputs")
+        self.assertEqual((code, lines), (0, ["inputs: 1 of 1 files in step, 0 pc-only"]))
+        self.begin("smoke-1")
+        self.wait("smoke-1")
+        code, lines = self.pcpy("inputs", "--scope", "gate")
+        self.assertEqual(code, 6)
+        self.assertIn("1 of 2 files in step, 1 to send", lines[0])
+        self.refuse(6, name="smoke-2", command=self.raid(f"{folder}/report.md"), word="--needs PATTERN")
+
+    def test_a_ticket_queued_before_the_frontier_left(self):
+        self.begin("first", "import time\nwhile not (work / 'go').exists(): time.sleep(0.05)")
+        self.begin("second", "print('played')", "--after", "first", "--audit")
+        for folder in (self.root / "runs", self.work / "pc-runs"):
+            file = folder / "second" / "ticket.json"
+            ticket = json.loads(file.read_text(encoding="utf-8"))
+            ticket["patterns"] += [f"{w}/frontier" for w in pc_remote.WORK_FOLDERS]
+            file.write_text(json.dumps(ticket), encoding="utf-8")
+        (self.root / "afk-work" / "go").touch()
+        self.wait("second")
+        self.assertEqual(self.pcpy("fetch", "second", "--tree", str(self.mac)),
+                         (0, ["fetch second: log only; new files: 0, not fetched",
+                              "inputs read: 0 files, 0 in scope, 0 outside"]))
+
+    def test_an_archive_that_was_packed_before_the_third_number(self):
+        self.assertEqual(pc.counted({"read": [6, 3]}), "6 files, 3 in scope")
+
+    def test_a_cut_start_typed_another_way_goes_on(self):
+        self.capture("captures/streams/a")
+        with mock.patch.object(pc, "begin"):
+            self.start("smoke-1", command=self.raid("../afk-work/captures/streams/a"))
+        os.chdir(self.worktree)
+        self.assertEqual(self.start("smoke-1", command=self.raid(f"{self.work}/captures/streams/a/"))[0], 0)
+        self.wait("smoke-1")
+
+    def test_battle_runs_and_fit(self):
+        self.give_record("parity")
+        date = ["--buff-date", "auto@2026-12-20"]
+        stage = ["tools.stage_pngs", "--acct", "nobody", "--min-wins", "99", *date, "1"]
+        for command in (["tools.lineup", "x", "--battle", "g1", *date],
+                        ["tools.lineup", "x", "--battle=g1", "--buff-date=auto"],
+                        ["tools.lineup", "x", "--battle-kind", "k", "--stage", "1"],
+                        ["tools.lineup", "x", "--batt", "g1"],
+                        ["tools.lineup", "x", "--stage", "1", *date, "--fit", "60"],
+                        ["tools.lineup", "x", "--stage", "1", *date, "--fit=60"],
+                        ["tools.lineup", "x", "--stage", "1", *date, "--plan", "--fi", "60"],
+                        [*stage, "--fit", "60"], [*stage, "--fit=60"]):
+            self.refuse(4, *SEARCH, "--unchecked", command=command, word="(R2)")
+        words = [*SEARCH, "--unchecked"]
+        for i, (options, command, kind) in enumerate((
+                (words, ["tools.lineup", "x", "--battle", "g1"], "search"),
+                ([], ["tools.lineup", "x", "--battle=g1", "--plan"], "check"),
+                (words, ["tools.lineup", "x", "--stage", "1", *date], "search"),
+                ([], ["tools.lineup", "x", "--stage", "1", *date, "--fit", "60", "--plan"], "check"),
+                ([], [*stage, "--fit", "60", "--plan"], "check"))):
+            self.assertEqual(self.start(f"run-{i}", *options, command=command)[0], 0, command)
+            self.wait(f"run-{i}")
+            ticket = json.loads((self.root / "runs" / f"run-{i}" / "ticket.json").read_text(encoding="utf-8"))
+            self.assertEqual((ticket["kind"], ticket["arguments"]), (kind, command[1:]))
+
+    def test_check_says_out_of_step_by_its_exit_code(self):
+        self.assertEqual(self.pcpy("check")[0], 0)
+        self.capture("modes", both=False)
+        code, lines = self.pcpy("check", "--link")
+        self.assertEqual((code, len(lines)), (6, 2))
+        self.assertIn("inputs 1 of 2 files in step, 1 to send", lines[0])
+        with mock.patch.object(self.transport, "call", side_effect=pc.PcError("the PC gave no answer (exit 255)")):
+            self.assertEqual(self.pcpy("check")[0], 3)
+
+
+class PackTest(RunBase):
+    """The environment and the pack of a run."""
+
+    NAMES = "import json, os\nprint(json.dumps({k: v for k, v in os.environ.items() if k.startswith('GAMELAB_')}))\n"
+
+    def setUp(self):
+        super().setUp()
+        main = "if __name__ == '__main__':\n" + "".join(f"    {x}\n" for x in self.NAMES.splitlines())
+        self.commit(self.mac, {f: RUN_TREE[f] + main for f in ("tools/stage_pngs.py", "tools/lineup.py")})
+        for stem in ("parity", "tools.raid", "tools.lineup", "tools.stage_pngs"):
+            self.give_record(stem)
+        self.hot = {"GAMELAB_WORK_DIR": str(self.root / "afk-work-hotupdate")}
+
+    def seen(self, name, command, *options):
+        self.do(name, self.NAMES)
+        code, lines = self.start(name, *options, command=command)
+        self.assertEqual(code, 0, lines)
+        self.wait(name)
+        log = (self.root / "runs" / name / "attempt-1.log").read_text(encoding="utf-8")
+        return [json.loads(line) for line in log.splitlines() if line.startswith("{")][-1]
+
+    def test_what_a_run_gets(self):
+        others = {"GAMELAB_HISTORY_DIR": "/srv/other", "GAMELAB_WORKERS": "2"}  # and GAMELAB_WORK_DIR, by Base
+        with mock.patch.dict(os.environ, others):
+            self.assertEqual(self.seen("a-check", ["tools.replay_all"]), {})
+            self.assertEqual(self.seen("a-check-7", ["tools.replay_all"], "--workers", "7"), {"GAMELAB_WORKERS": "7"})
+            self.assertEqual(self.seen("a-stage", STAGE, *SEARCH), self.hot)
+            self.assertEqual(self.seen("a-lineup", ["tools.lineup", "x", "--battle", "g1"], *SEARCH), self.hot)
+            self.assertEqual(self.seen("a-raid", ["tools.raid", "search", *DATE], *SEARCH, "--workers", "7"),
+                             {**self.hot, "GAMELAB_WORKERS": "7"})
+        ticket = json.loads((self.root / "runs" / "a-raid" / "ticket.json").read_text(encoding="utf-8"))
+        self.assertEqual(ticket["pack"], "hot")
+
+    def test_digests_do_not_follow_the_environment(self):
+        found = []
+        for more in ({}, {"GAMELAB_WORK_DIR": "/srv/other"}, {"GAMELAB_WORK_DIR": str(self.work)}):
+            with mock.patch.dict(os.environ, more):
+                if not more:
+                    del os.environ["GAMELAB_WORK_DIR"]
+                found += [pc.mac_digests(self.mac), pc_remote.digests(self.mac)]
+        self.assertEqual(found, [found[0]] * 6)
+        self.assertEqual(found[0]["pack"], "hot")
+
+    def test_no_hot_update_pack(self):
+        raid = ["tools.raid", "search", *DATE]
+        mine, theirs = (side / "afk-work-hotupdate" for side in (self.tmp, self.root))
+        os.rename(mine, self.tmp / "away")
+        self.sent.clear()
+        self.refuse(6, *SEARCH, command=raid, word="this machine has no hot-update work folder")
+        self.assertEqual({"compare", "have", "receive", "prepare"} & set(self.sent), set())
+        self.refuse(6, name="a-check", word=", 1 pc-only (R10;")
+        os.rename(theirs, self.root / "away")
+        self.begin("a-check")
+        self.wait("a-check")
+        mine.mkdir()  # and no pack in it, or the inputs would not be in step
+        self.refuse(6, *SEARCH, command=raid, word="the PC has no hot-update pack")
+
+    def test_a_tree_that_plays_another_pack(self):
+        self.commit(self.mac, {
+            "tools/mode_smoke.py": "import os\ndef use_hotupdate_pack():\n    os.environ['CHOSEN'] = '1'\n",
+            "tools/lineup.py": "import os\ndef pack_hash():\n    return 'hot' if 'CHOSEN' in os.environ else 'old'\n"})
+        self.refuse(6, *SEARCH, command=["tools.raid", "search", *DATE], word="the run's environment plays another pack")
+
+    def test_a_ticket_from_before_the_pack(self):
+        self.do("a-raid", self.NAMES + "sys.exit(3)")
+        self.assertEqual(self.start("a-raid", *SEARCH, command=["tools.raid", "search", *DATE])[0], 0)
+        self.wait("a-raid", 11)
+        file = self.root / "runs" / "a-raid" / "ticket.json"
+        ticket = json.loads(file.read_text(encoding="utf-8"))
+        del ticket["pack"]
+        file.write_text(json.dumps(ticket), encoding="utf-8")
+        self.assertEqual(self.pcpy("resume", "a-raid")[0], 0)
+        self.wait("a-raid", 11)
+        for n, seen in ((1, self.hot), (2, {})):
+            log = (self.root / "runs" / "a-raid" / f"attempt-{n}.log").read_text(encoding="utf-8")
+            self.assertEqual(json.loads(log.splitlines()[0]), seen)
+
+    def test_raid_needs_a_date(self):
+        for more in (["x"], ["--date", "now"], ["--date"], ["--date="], ["--date", "20261220"], ["--date", "2026-02-30"],
+                     ["--dat", "2026-12-20"], ["--plan"], [*DATE, "--date", "now"]):
+            self.refuse(4, *SEARCH, command=["tools.raid", "search", *more], word="(R2)")
+        self.refuse(4, *SEARCH, command=["tools.raid", "search"],
+                    word="the default is the last day of the open phase, which tools.raid show prints (R2)")
+        for n, more in enumerate((DATE, ["--date=2026-12-20"])):
+            self.assertEqual(self.seen(f"a-raid-{n}", ["tools.raid", "search", *more], *SEARCH), self.hot)
+
+
+if __name__ == "__main__":
+    unittest.main()
