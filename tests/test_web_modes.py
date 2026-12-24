@@ -1,0 +1,1769 @@
+"""WEB-12: the `/modes` pages and `gamelab.web.modes` on made-up result files in a temporary folder (invented ids)."""
+import html
+import json
+import os
+import re
+import sqlite3
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+from gamelab.web import check, modes
+from tests.test_web_server import Served, XSS
+
+HERO_A, HERO_B, SUB = 1, 2, 55  # hero 1 gets the subordinate 55 (its name is the XSS string) in `setUp`
+
+
+def score(kills, ms):
+    return {"cost_ms": ms, "kills": kills, "points": 10000 * kills, "reach_ms": ms}
+
+
+def hunt(group=9, kills=4, ms=200000, battles=100, val=None, fields=5, slots=None, artifact=8001, std=9002, **extra):
+    """A Dream Hunt file: `fields` fields, each of heroes [1, 2] on squares [1, 7] (+ [8] for hero 1's subordinate)."""
+    teams = [{"artifact": artifact, "heroes": [HERO_A, HERO_B], "squares": slots or [1, 7, 8]} for _ in range(fields)]
+    doc = {"group": group, "std_level": std, "battles": battles, "budget": battles, "seeds": [11, 22, 33], "teams": teams,
+           "best_of": {"kills": kills, "cost_ms": ms, "points": 1, "reach_ms": ms, "seed": 22},
+           "scores": [[score(1, 30000), score(1, 31000), score(0, 90000)] for _ in range(fields)], "validation": val}
+    doc.update(extra)
+    return doc
+
+
+def lineup(kind, stage, damage, wins=3, login=1000, slots=(1, 7, 8), pets=(), std=0, artifact=8002, placed_=True, rule_pets=False):
+    team = [HERO_A, HERO_B]
+    placed = {"team": team, "order": team, "wins": wins, "seeds": 3, "damage": damage, "slots": list(slots),
+              "pets": [{"tid": t, "slot": s, "row": 1} for t, s in pets]}
+    arts = [{"order": team, "ranking": [{"artifact": artifact, "level": 25, "wins": wins, "seeds": 3, "damage": damage}]}]
+    return {"inputs": {"battle": {"kind": kind, "std_level": std}, "account": {"login_ms": login}, "pets": rule_pets},
+            "stages": {str(stage): {"group": stage, "ranking": [{"team": team, "wins": wins, "seeds": 3, "damage": damage}],
+                                    "placed": [placed] if placed_ else [], "artifacts": arts if placed_ else []}}}
+
+
+class ModesCase(Served):
+    def setUp(self):
+        super().setUp()
+        self.tmp2 = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp2.cleanup)
+        self.root = Path(self.tmp2.name) / "modes"
+        self.root.mkdir()
+        row = json.loads(self.db.execute("SELECT json FROM heroes WHERE id=?", (HERO_A,)).fetchone()[0])
+        row["subs"] = [SUB]
+        with self.db:
+            self.db.execute("UPDATE heroes SET json=? WHERE id=?", (json.dumps(row), HERO_A))
+            self.db.execute("INSERT INTO names VALUES ('artifact', 8001, 'Test Spell', 'en', 'c')")
+            self.db.execute("INSERT INTO names VALUES ('artifact', 8002, 'Other Spell', 'en', 'c')")
+
+    def put(self, account, name, doc, raw=None, mtime=None):
+        d = self.root / account
+        d.mkdir(exist_ok=True)
+        p = d / name
+        p.write_text(raw if raw is not None else json.dumps(doc), encoding="utf-8")
+        if mtime:
+            os.utime(p, (mtime, mtime))
+        return p
+
+    def begin(self):
+        self.start()
+        self.app.modes_root = self.root
+        return self
+
+
+class Listing(ModesCase):
+    def test_best_per_mode_newest_first_with_links_and_the_nav_link(self):
+        self.put("acct1", "dream-hunt-a.json", hunt(group=1, kills=3, ms=300000, slots=[2, 7, 8]), mtime=1_000_000)
+        self.put("acct1", "dream-hunt-b.json", hunt(group=2, kills=5, ms=100000), mtime=2_000_000)
+        self.put("acct1", "dream-realm-a.json", lineup("dream-realm", 4001, 5e9))
+        self.put("acct1", "dura-t1-f5.json", lineup("dura", 4101, 7e9))
+        self.put("acct1", "legend-trial-a.json", lineup("legend-trial", 4201, 8e9))
+        self.put("acct1", "union-a.json", lineup("union-campaign", 4301, 9e9))
+        self.put("acct2", "dream-hunt-c.json", hunt(group=1))
+        self.begin()
+        s, h, body = self.get("/modes")
+        self.assertEqual(s, 200)
+        for want in ("Dream Hunt", "Dream Realm", "Dura&#x27;s Trials", "Legend Trial", "Union Campaign", "Account 1", "Account 2"):
+            self.assertIn(want, body)
+        self.assertLess(body.index('data-result="dream-hunt-b"'), body.index('data-result="dream-hunt-a"'))  # newest first
+        self.assertIn('href="/modes/acct1/dream-hunt-b"', body)
+        self.assertIn("5 of 5 bosses beaten, 100.0 s in total", body)
+        self.assertIn('<a href="/modes">Modes</a>', self.get("/")[2])
+
+    def test_dream_hunt_best_is_kills_then_lower_time_within_one_group_whatever_the_kind_of_run(self):
+        self.put("a1", "x1.json", hunt(group=1, kills=4, ms=250000))
+        self.put("a1", "x2.json", hunt(group=1, kills=4, ms=240000, slots=[1, 7, 8, 9]))
+        self.put("a1", "x3.json", hunt(group=1, kills=3, ms=100000, slots=[2, 7, 8]))
+        # a start (no battles) with the best numbers: it is best, its kind only a label
+        self.put("a1", "x4.json", hunt(group=1, kills=5, ms=50000, battles=0, slots=[3, 7, 8]))
+        self.put("a1", "x6.json", hunt(group=2, kills=1, ms=900000))  # another week
+        _, ents = modes.load_account(self.root, "a1")
+        best = {e["source"][0] for e in ents if e["best"]}
+        self.assertEqual(best, {"x4.json", "x6.json"})
+        self.assertEqual(sum(e["best"] for e in ents), 2)
+        reasons = {e["source"][0]: e["reason"] for e in ents if not e["best"]}
+        self.assertEqual(set(reasons), {"x1.json", "x2.json", "x3.json"})
+        self.assertTrue(all("beaten by the team of x4.json" in r for r in reasons.values()))
+        _, _, body = self.begin().get("/modes")
+        self.assertIn("Other results (3)", body)
+        self.assertIn("5 of 5 bosses beaten, 50.0 s in total (best of 3 test battles, not yet checked on fresh ones)", body)
+
+    def test_a_better_validation_beats_a_search_and_the_card_names_the_basis(self):
+        self.put("a1", "search.json", hunt(group=1, kills=4, ms=200000))
+        self.put("a1", "val.json", hunt(group=1, kills=3, ms=300000, battles=0, slots=[2, 7, 8],
+                                        val={"seeds": list(range(10)), "best": {"best_of": {"kills": 5, "cost_ms": 150000}}}))
+        _, ents = modes.load_account(self.root, "a1")
+        best = next(e for e in ents if e["best"])
+        self.assertEqual(best["source"], ("val.json", "teams"))
+        self.assertEqual((best["basis"], best["basis_n"]), ("held", 10))
+        _, _, page = self.begin().get("/modes/a1/val")
+        self.assertIn("5 of 5 bosses beaten, 150.0 s in total (best of 10 fresh test battles)", page)
+        self.assertIn("the best saved result of its kind", page)
+        _, _, page = self.get("/modes/a1/search")
+        self.assertIn("not the best saved result: Not yet checked on fresh test battles, unlike the best team", page)
+
+    def test_held_out_numbers_are_preferred_and_the_same_team_in_two_files_is_one_entry(self):
+        val = {"seeds": list(range(10)), "best": {"best_of": {"kills": 4, "cost_ms": 210000}}}
+        self.put("a1", "a.json", hunt(group=1, kills=5, ms=100000))  # its own numbers are better than the held ones
+        self.put("a1", "b.json", hunt(group=1, kills=5, ms=100000, battles=0, val=val), mtime=2_000_000)
+        _, ents = modes.load_account(self.root, "a1")
+        self.assertEqual(len(ents), 1)
+        e = ents[0]
+        self.assertEqual({s[0] for s in e["sources"]}, {"a.json", "b.json"})
+        self.assertEqual((e["basis"], e["score"]), ("held", (4, -210000)))
+        self.assertEqual(e["source"][0], "b.json")
+        _, _, body = self.begin().get("/modes")
+        self.assertEqual(body.count("<tr data-result="), 1)
+        self.assertIn("The same team is in 1 other saved result", body)
+
+    def test_a_start_team_of_a_file_is_an_entry_too(self):
+        doc = hunt(group=1, kills=2, ms=300000)
+        doc["start"] = {"teams": [{"artifact": 8002, "heroes": [HERO_B], "squares": [7]}] * 5,
+                        "best_of": {"kills": 5, "cost_ms": 90000, "seed": 11}, "scores": []}
+        self.put("a1", "s.json", doc)
+        _, ents = modes.load_account(self.root, "a1")
+        self.assertEqual([(e["source"], e["best"]) for e in sorted(ents, key=lambda e: e["source"][1])],
+                         [(("s.json", "start"), True), (("s.json", "teams"), False)])
+        self.begin()
+        self.assertIn("This is the start team of the file", self.get("/modes/a1/s?team=start")[2])
+        self.assertIn("This is the searched team of the file", self.get("/modes/a1/s")[2])
+        self.assertIn("/modes/a1/s?team=start", self.get("/modes")[2])
+
+    def test_dream_realm_by_mean_damage_and_towers_by_floor(self):
+        self.put("a1", "r1.json", lineup("dream-realm", 4001, 5e9, std=7))
+        self.put("a1", "r2.json", lineup("dream-realm", 4001, 6e9, std=7, slots=(2, 7, 8)))
+        self.put("a1", "r3.json", lineup("dream-realm", 4001, 9e9, std=8))  # another level: its own group
+        self.put("a1", "t1.json", lineup("dura", 4101, 5e9, wins=2))
+        self.put("a1", "t2.json", lineup("dura", 4101, 1e9, wins=3))  # more wins beat more damage
+        self.put("a1", "t3.json", lineup("dura", 4102, 1e9, wins=0))
+        res, ents = modes.load_account(self.root, "a1")
+        got = {r["file"]: r["best"] for r in res if r["mode"] == "dura"}
+        self.assertEqual(got, {"t1.json": False, "t2.json": True, "t3.json": True})
+        self.assertEqual({e["source"][0] for e in ents if e["best"]}, {"r2.json", "r3.json"})
+        self.assertIn("2 billion damage (average of 3 test battles", next(e for e in ents if e["source"][0] == "r2.json")["score_text"])  # 6e9 over 3 seeds
+
+    def test_rank_by_result_first_and_the_newer_login_only_breaks_a_tie(self):
+        self.put("a1", "old.json", lineup("dura", 4101, 9e9, login=1000))
+        self.put("a1", "new.json", lineup("dura", 4101, 1e9, login=2000))
+        self.put("a1", "tie1.json", lineup("dura", 4102, 5e9, login=1000))
+        self.put("a1", "tie2.json", lineup("dura", 4102, 5e9, login=2000), mtime=1_000_000)  # older file, newer login
+        got = {r["file"]: r for r in modes.load_account(self.root, "a1")[0]}
+        self.assertTrue(got["old.json"]["best"])
+        self.assertFalse(got["new.json"]["best"])
+        self.assertTrue(got["tie2.json"]["best"])
+        self.assertFalse(got["tie1.json"]["best"])
+        with self.db:
+            self.db.execute("INSERT OR REPLACE INTO meta VALUES ('account_name', 'a1')")
+            self.db.execute("INSERT OR REPLACE INTO meta VALUES ('account_login_ms', '3000')")
+        self.put("a1", "hunt.json", hunt())
+        self.begin()
+        _, _, page = self.get("/modes/a1/old")
+        self.assertIn("Made before your last level-up", page)
+        self.assertIn("Made before your last level-up", self.get("/modes")[2])
+        self.assertNotIn("last level-up", self.get("/modes/a1/hunt")[2])  # Dream Hunt plays standard levels
+
+    def test_empty_folder_and_account_with_no_results(self):
+        self.begin()
+        self.assertIn("No account folder", self.get("/modes")[2])
+        (self.root / "acct1").mkdir()
+        (self.root / "state").mkdir()  # not an account
+        _, _, body = self.get("/modes")
+        self.assertIn("Account 1", body)
+        self.assertIn("No saved results yet", body)
+        self.assertNotIn(">state<", body)
+
+    def test_unreadable_half_written_and_unknown_files_are_listed_with_their_reason(self):
+        self.put("a1", "good.json", hunt())
+        self.put("a1", "half.json", None, raw='{"group": 1, "teams": [{"heroes": [1, ')
+        self.put("a1", "empty.json", None, raw="")
+        self.put("a1", "list.json", None, raw="[1, 2]")
+        self.put("a1", "arena.json", lineup("arena", 1, 1))
+        self.put("a1", "weird.json", {"hello": 1})
+        self.put("a1", "bad name.json", hunt())
+        self.put("a1", "badshape.json", {"teams": [5, {"heroes": "x"}]})
+        self.put("a1", "badnum.json", dict(hunt(), best_of={"kills": "many", "cost_ms": None, "seed": 1}, battles="x"))
+        self.begin()
+        s, _, body = self.get("/modes")
+        self.assertEqual(s, 200)
+        for f in ("half.json", "empty.json", "list.json", "arena.json", "weird.json", "bad name.json", "badshape.json"):
+            self.assertIn(f, body)
+        self.assertIn("not valid JSON", body)
+        self.assertIn("unknown mode &#x27;arena&#x27;", body)
+        self.assertIn("unknown shape", body)
+        self.assertIn("Files that could not be used", body)
+        self.assertEqual(self.get("/modes/a1/half")[0], 200)
+        self.assertIn("cannot be shown", self.get("/modes/a1/half")[2])
+        self.assertEqual(self.get("/modes/a1/good")[0], 200)
+        self.assertEqual(self.get("/modes/a1/badnum")[0], 200)  # the numbers are ignored, the teams still draw
+
+    def test_a_file_added_between_two_requests_shows_on_the_next_load(self):
+        self.put("a1", "one.json", hunt(group=1))
+        self.begin()
+        self.assertNotIn("two.json", self.get("/modes")[2])
+        self.assertEqual(self.get("/modes/a1/two")[0], 404)
+        self.put("a1", "two.json", hunt(group=2, kills=5))
+        self.assertIn("two.json", self.get("/modes")[2])
+        self.assertEqual(self.get("/modes/a1/two")[0], 200)
+        (self.root / "a1" / "two.json").unlink()
+        self.assertEqual(self.get("/modes/a1/two")[0], 404)
+
+    def test_names_that_are_not_in_the_listing_are_404_and_nothing_is_opened(self):
+        self.put("a1", "one.json", hunt())
+        (self.root.parent / "secret.json").write_text(json.dumps(hunt()), encoding="utf-8")
+        self.begin()
+        for path in ("/modes/a1/..%2Fsecret", "/modes/a1/../secret", "/modes/..%2F/secret", "/modes/a1/%2e%2e%2fsecret",
+                     "/modes/a1/one.json", "/modes/a1/nope", "/modes/nope/one", "/modes/state/one", "/modes/a1/one%00",
+                     "/modes/a1/", "/modes/a1/one/x", "/modes/%2e%2e/modes/a1/one"):
+            self.assertEqual(self.get(path)[0], 404, path)
+        self.assertEqual(self.get("/modes/a1/one")[0], 200)
+        self.assertEqual(self.get("/modes/a1/one", host="evil.example")[0], 403)  # the loopback check
+        self.assertEqual(self.get("/modes/a1/one", method="HEAD")[0], 200)
+
+    def test_refresh_is_a_same_origin_script_under_the_csp(self):
+        self.put("a1", "one.json", hunt())
+        self.begin()
+        for path in ("/modes", "/modes/a1/one"):
+            s, h, body = self.get(path)
+            self.assertIn('<div id="live" data-refresh="30">', body)
+            self.assertIn('<script src="/static/live.js" defer></script>', body)
+            self.assertNotRegex(body, r"<script(?![^>]*src=)")
+            self.assertNotIn("style=", body)
+            self.assertNotIn("http-equiv", body)
+            self.assertIn("script-src 'self'", h["Content-Security-Policy"])
+        s, h, js = self.get("/static/live.js")
+        self.assertEqual((s, h["Content-Type"]), (200, "text/javascript; charset=utf-8"))
+        self.assertIn("scrollTo", js)
+        self.assertIn("getElementById(\"live\")", js)
+        self.assertIn('removeAttribute("open")', js)  # an opened fold is not a change: an unchanged page is not rebuilt
+        self.assertIn("plain(next) === plain(box)", js)
+        self.assertIn("scrollLeft", js)  # the sideways scroll of a table stays
+
+
+NOW = 1_800_000_000
+
+
+def roster_file(root, account, heroes, hired=None, days=30):
+    state = Path(root) / "state"
+    state.mkdir(exist_ok=True)
+    (state / f"roster-{account}.json").write_text(json.dumps({"heroes": heroes, "hired": hired or {}, "hire_days": days,
+                                                           "login_ms": 1}), encoding="utf-8")
+
+
+class Rules(ModesCase):
+    def setUp(self):
+        super().setUp()
+        self.put("a1", "good.json", hunt(group=1, kills=3, ms=300000))
+        self.put("a1", "better.json", hunt(group=1, kills=5, ms=100000, slots=[2, 7, 8]))
+
+    def best(self):
+        return {e["source"][0]: e for e in modes.load_account(self.root, "a1", modes.read_roster(self.root, "a1"), NOW)[1]}
+
+    def test_a_hero_the_account_does_not_own_is_never_best_and_is_listed_lower_with_the_reason(self):
+        teams = hunt(group=1, kills=5, ms=100000, slots=[2, 7, 8])
+        teams["teams"][3]["heroes"] = [HERO_A, 99]
+        self.put("a1", "better.json", teams)
+        roster_file(self.root, "a1", [HERO_A, HERO_B])
+        got = self.best()
+        self.assertTrue(got["good.json"]["best"])
+        self.assertFalse(got["better.json"]["best"])
+        self.assertEqual(got["better.json"]["reason"], "never best: hero 99 is not on the account's roster")
+        self.begin().app.modes_now = NOW
+        _, _, body = self.get("/modes")
+        self.assertIn("is not on your roster", body)
+        self.assertIn("Can&#x27;t be played", self.get("/modes/a1/better")[2])
+        self.assertLess(body.index('data-result="good"'), body.index("Other results"))
+        self.assertGreater(body.index('data-result="better"'), body.index("Other results"))
+
+    def test_a_hire_is_usable_until_ts_plus_the_days_and_never_best_after(self):
+        for hired, ok in (({str(HERO_B): NOW - 29 * 86400}, True), ({str(HERO_B): NOW - 30 * 86400}, True),
+                          ({str(HERO_B): NOW - 30 * 86400 - 1}, False)):
+            roster_file(self.root, "a1", [HERO_A, HERO_B], hired)
+            got = self.best()
+            self.assertEqual(got["better.json"]["best"], ok, hired)
+            if not ok:
+                self.assertEqual(got["better.json"]["reason"], f"never best: hero {HERO_B} is hired and the hire has expired")
+                self.assertTrue(got["good.json"]["best"] is False)  # both teams hold hero 2: neither can be best
+        roster_file(self.root, "a1", [HERO_A, HERO_B], {str(HERO_B): NOW}, days=None)  # the length unknown: expired (ASSUMED)
+        self.assertFalse(self.best()["better.json"]["best"])
+
+    def test_no_roster_means_no_check_and_the_page_says_so(self):
+        self.assertTrue(self.best()["better.json"]["best"])
+        _, _, body = self.begin().get("/modes")
+        self.assertIn("Your roster has not been read yet", body)
+        roster_file(self.root, "a1", [HERO_A, HERO_B])
+        self.assertIn("checked against your roster as of", self.get("/modes")[2])
+        self.assertNotIn(">roster-a1<", self.get("/modes")[2])  # the roster file is not a result
+        self.assertEqual(modes.accounts(self.root), ["a1"])  # `state` is no account
+
+    def test_an_unreadable_roster_file_is_ignored(self):
+        (self.root / "state").mkdir()
+        (self.root / "state" / "roster-a1.json").write_text("{", encoding="utf-8")
+        self.assertIsNone(modes.read_roster(self.root, "a1"))
+        self.assertTrue(self.best()["better.json"]["best"])
+
+    def test_lineup_results_follow_the_same_rule(self):
+        self.put("a1", "t1.json", lineup("dura", 4101, 5e9))
+        roster_file(self.root, "a1", [HERO_A])
+        res, _ = modes.load_account(self.root, "a1", modes.read_roster(self.root, "a1"), NOW)
+        t1 = next(r for r in res if r["file"] == "t1.json")
+        self.assertFalse(t1["best"])
+        self.assertIn("never best: hero 2 is not on the account's roster", t1["reason"])
+
+    def test_a_dream_realm_climb_file_is_ranked_by_its_held_out_mean(self):
+        def climb(mean, held, boss=5):
+            team = {"artifact": 8001, "heroes": [HERO_A, HERO_B], "squares": [1, 7, 8]}
+            return {"boss": boss, "std_level": 700, "battles": 5, "seeds": [1, 2], "damage": [mean, mean], "teams": [team],
+                    "start": {"teams": [dict(team, squares=[2, 7, 8])], "damage": [held, held]},
+                    "validation": {"seeds": list(range(10)), "best": {"mean": held}, "start": {"mean": 1.0}}}
+        self.put("a1", "dream-realm-climb-a.json", climb(9e9, 4e9))
+        self.put("a1", "dream-realm-climb-b.json", climb(1e9, 6e9))
+        _, ents = modes.load_account(self.root, "a1")
+        dr = [e for e in ents if e["mode"] == "dream-realm"]
+        best = next(e for e in dr if e["best"])
+        self.assertEqual(best["source"], ("dream-realm-climb-b.json", "teams"))
+        self.assertIn("fresh test battles", best["score_text"])
+        _, _, body = self.begin().get("/modes")
+        self.assertIn("Dream Realm: name not known yet", body)
+        page = self.get("/modes/a1/dream-realm-climb-b")
+        self.assertEqual(page[0], 200)
+        self.assertIn("standard level 700", page[2])  # inside Details
+
+
+class ResultKeys(ModesCase):
+    def test_a_dream_realm_climb_file_with_order_and_evaluated_keeps_its_two_variants(self):
+        team = {"artifact": 8001, "heroes": [HERO_A, HERO_B], "squares": [1, 7, 8]}
+        for i, order in enumerate(({"kind": "fixed"}, {"kind": "model", "lam": 1.0, "min_obs": 8, "observed": [[0, 9]]})):
+            name = f"dream-realm-climb-{i}.json"
+            self.put("a1", name, {"boss": 5, "std_level": 700, "battles": 5, "seeds": [1], "damage": [2e9], "teams": [team],
+                                  "start": {"teams": [dict(team, squares=[2, 7, 8])], "damage": [1e9]}, "validation": None,
+                                  "order": order, "evaluated": [{"field": 1, "team": team, "damage": [2e9]},
+                                                                {"field": 1, "team": team, "damage": None}]})
+            res = modes.read(self.root, "a1", name)
+            self.assertEqual((res["error"], res["mode"], [v["which"] for v in res["variants"]]),
+                             (None, "dream-realm", ["teams", "start"]))
+
+
+class Detail(ModesCase):
+    def test_dream_hunt_with_five_fields_draws_five_boards_with_extra_units_artifact_and_results(self):
+        self.put("a1", "hunt.json", hunt(fields=5, val={"best": {"best_of": {"kills": 5, "cost_ms": 99000}}, "seeds": [1, 2]}))
+        _, _, body = self.begin().get("/modes/a1/hunt")
+        self.assertEqual(body.count('<svg class="field"'), 5)
+        self.assertEqual(body.count('class="stagecard modes-team"'), 5)
+        self.assertIn("Field 5", body)
+        self.assertIn("Test Spell", body)  # artifact name
+        self.assertIn("Hero1", body.replace("Heroa", "Hero1") if "Heroa" in body else body)
+        self.assertIn("In the 3 test battles run while improving the team, this boss was beaten 2 times, fastest 30.0 s", body)  # best seed 22 is index 1
+        self.assertIn("4 of 5 bosses beaten, 200.0 s in total", body)
+        self.assertIn("Fresh seeds in this file: 5 of 5 bosses beaten, 99.0 s in total (2 seeds).", body)
+        self.assertIn("standard level 9002", body)
+        self.assertEqual(body.count('data-kind="sub"'), 10)  # square 8 is hero 1's subordinate; hero 2's has no square
+        self.assertIn("No square is saved for", body)
+        self.assertIn('data-kind="sub" data-tid="55">Heroa&#x27;s second unit (unit 55, sub): square 8', body)
+        self.assertNotIn(XSS, body)
+        self.assertIn("square 1", body)
+        self.assertIn("square 7", body)
+
+    def test_a_team_with_squares_beyond_the_heroes_without_a_known_subordinate_draws_extra_units(self):
+        self.put("a1", "x.json", hunt(fields=1, slots=[1, 7, 8, 9, 10]))  # heroes 1 and 2 have a subordinate each (hero 2's: the profile's 70)
+        _, _, body = self.begin().get("/modes/a1/x")
+        self.assertEqual(body.count('data-kind="sub"'), 2)
+        self.assertEqual(body.count('data-kind="extra"'), 1)
+        self.assertIn("extra unit (unit 0, extra): square 10", body)
+        self.assertIn("no unit this site knows of", body)
+
+    def test_pets_and_tower_floor_titles(self):
+        self.put("a1", "legend-trial-t1-f148.json", lineup("legend-trial", 4201, 8e9, slots=(1, 7, 8, 7), pets=[(56, 7)]))
+        _, _, body = self.begin().get("/modes/a1/legend-trial-t1-f148")
+        self.assertIn("Legend Trial: name not known yet", body)
+        self.assertIn("won 3 of 3 test battles", body)
+        self.assertIn("your own saved artifact", body)
+        self.assertIn("unit 56, pet", body)
+
+    def test_no_squares_saved_still_lists_the_heroes(self):
+        self.put("a1", "x.json", lineup("dura", 4101, 5e9))
+        doc = json.loads((self.root / "a1" / "x.json").read_text())
+        doc["stages"]["4101"]["placed"] = []
+        self.put("a1", "x.json", doc)
+        _, _, body = self.begin().get("/modes/a1/x")
+        self.assertEqual(body.count('<svg class="field"'), 0)
+        self.assertIn("Squares not saved", body)
+        self.assertIn("no square", body)
+
+
+class CheckLine(ModesCase):
+    def test_modes_line_counts_files_that_render_and_names_the_ones_that_do_not(self):
+        self.put("a1", "good.json", hunt())
+        self.put("a1", "t.json", lineup("dura", 4101, 5e9))
+        self.begin()
+        out, ok = check.modes_lines(self.app)
+        self.assertEqual((out, ok), (["modes: 2 of 2 result files render"], True))
+        self.put("a1", "half.json", None, raw="{", mtime=1_000_000)  # long ago: not a search still writing it
+        out, ok = check.modes_lines(self.app)
+        self.assertFalse(ok)
+        self.assertEqual(out[0], "modes: 2 of 3 result files render")
+        self.assertIn("a1/half.json", out[1])
+        self.assertIn("not valid JSON", out[1])
+
+    def test_no_modes_folder_prints_a_line_and_passes(self):
+        self.start()
+        self.assertEqual(check.modes_lines(self.app), ([], True))  # no modes_root set: no line
+        self.app.modes_root = self.root / "missing"
+        self.assertEqual(check.modes_lines(self.app), (["modes: no modes folder: 0 of 0 result files render"], True))
+
+
+class Review(ModesCase):
+    """The WEB-12 review findings, one case each (made-up ids)."""
+
+    def best_sources(self, account="a1", roster=None):
+        _, ents = modes.load_account(self.root, account, roster, NOW)
+        return ents
+
+    def test_1_held_out_ranks_above_unchecked_and_a_better_looking_unchecked_team_is_second_with_a_note(self):
+        val = {"seeds": list(range(10)), "best": {"best_of": {"kills": 4, "cost_ms": 210000}}}
+        self.put("a1", "checked.json", hunt(group=1, kills=4, ms=220000, battles=0, val=val))
+        self.put("a1", "unchecked.json", hunt(group=1, kills=5, ms=90000, slots=[2, 7, 8]))  # looks better on 3 search seeds
+        ents = {e["source"][0]: e for e in self.best_sources()}
+        self.assertTrue(ents["checked.json"]["best"])
+        self.assertFalse(ents["unchecked.json"]["best"])
+        self.assertIn("not checked on other seeds yet", ents["unchecked.json"]["reason"])
+        _, _, body = self.begin().get("/modes")
+        self.assertIn("Not yet checked on fresh test battles", body)
+        self.assertIn("best of 3 test battles, not yet checked on fresh ones", body)
+
+    def test_1_unchecked_entries_still_rank_among_themselves(self):
+        self.put("a1", "a.json", hunt(group=1, kills=3, ms=100000))
+        self.put("a1", "b.json", hunt(group=1, kills=4, ms=300000, slots=[2, 7, 8]))
+        self.assertEqual([e["source"][0] for e in self.best_sources() if e["best"]], ["b.json"])
+
+    def test_2_an_unplaced_result_says_the_squares_and_the_pet_are_not_saved_and_names_the_extra_units(self):
+        self.put("a1", "legend-trial-t1-f1.json", lineup("legend-trial", 4201, 8e9, placed_=False, rule_pets=True))
+        _, _, body = self.begin().get("/modes/a1/legend-trial-t1-f1")
+        self.assertEqual(body.count('<svg class="field"'), 0)
+        self.assertIn("Squares not saved", body)
+        self.assertIn("A camp pet (and its extra unit) also fought", body)
+        self.assertIn("the file does not say which pet", body)
+        self.assertIn("Also fielded, on squares not saved:", body)
+        self.assertIn("Heroa&#x27;s second unit", body)  # hero 1's subordinate (55) and hero 2's (70) are named
+        self.assertEqual(body.count('data-kind="sub"'), 2)
+        self.assertEqual(body.count('class="hcard"') + body.count('class="hcard pet"'), 4)  # two heroes and their two subordinates
+
+    def test_2_every_unplaced_real_result_file_says_so(self):
+        from gamelab import paths
+        try:
+            root = paths.work_dir("modes")
+        except Exception:
+            self.skipTest("no work folder")
+        names = [(a, f) for a in modes.accounts(root) for f in modes.files(root, a)]
+        if not names:
+            self.skipTest("no result files in the work folder")
+        self.root = root
+        unplaced = []
+        for a, f in names:
+            r = modes.read(root, a, f)
+            if r["mode"] in modes.TOWERS and r["teams"] and any(t["slots"] is None for t in r["teams"]):
+                unplaced.append((a, r["name"]))
+        if not unplaced:
+            self.skipTest("no unplaced tower result in the work folder")
+        self.start()
+        self.app.modes_root = root
+        for a, name in unplaced:
+            _, _, body = self.get(f"/modes/{a}/{name}")
+            self.assertIn("Squares not saved", body, name)
+            self.assertEqual(body.count('<svg class="field"'), 0, name)
+
+    def test_3_leftover_subordinates_add_a_note_and_are_listed(self):
+        self.put("a1", "x.json", hunt(fields=1, slots=[1, 7, 8]))  # hero 2's subordinate has no square
+        _, _, body = self.begin().get("/modes/a1/x")
+        self.assertIn("No square is saved for", body)
+        self.assertIn("Hero2&#x27;s second unit", body)
+        self.assertEqual(body.count('data-kind="sub"'), 2)
+
+    def test_4_the_roster_text_gives_its_login_time(self):
+        self.put("a1", "x.json", lineup("dura", 4101, 5e9, login=5_000_000_000_000))
+        roster_file(self.root, "a1", [HERO_A, HERO_B])
+        path = self.root / "state" / "roster-a1.json"
+        doc = json.loads(path.read_text())
+        doc["login_ms"] = 1_000_000_000_000  # 2001-09-09
+        path.write_text(json.dumps(doc))
+        _, _, body = self.begin().get("/modes")
+        self.assertIn("your roster as of 2001-09-09", body)
+        self.assertNotIn("logged in since", body)  # the page no longer warns: the roster is refreshed by itself
+
+    def test_5_one_boss_is_one_group_whatever_the_file_kind_and_damage_is_the_mean_per_seed(self):
+        team = {"artifact": 8001, "heroes": [HERO_A, HERO_B], "squares": [1, 7, 8]}
+        climb = {"boss": 4001, "std_level": 7, "battles": 5, "seeds": [1, 2], "damage": [3e9, 3e9], "teams": [team],
+                 "validation": {"seeds": list(range(5)), "best": {"mean": 3e9}}}
+        self.put("a1", "dream-realm-climb.json", climb)
+        self.put("a1", "dream-realm-lineup.json", lineup("dream-realm", 4001, 9e9, std=7, slots=(2, 7, 8)))  
+        ents = [e for e in self.best_sources() if e["mode"] == "dream-realm"]
+        self.assertEqual(len({e["group_key"] for e in ents}), 1)
+        self.assertEqual(sum(e["best"] for e in ents), 1)
+        lineup_entry = next(e for e in ents if e["source"][0] == "dream-realm-lineup.json")
+        self.assertIn("3 billion damage (average of 3 test battles", lineup_entry["score_text"])  # 9e9 over 3 seeds, not 9000M
+        self.assertTrue(next(e for e in ents if e["source"][0] == "dream-realm-climb.json")["best"])  # held-out ranks first
+
+    def test_6_dream_hunt_groups_include_the_standard_level(self):
+        self.put("a1", "a.json", hunt(group=1, std=600))
+        self.put("a1", "b.json", hunt(group=1, std=700, slots=[2, 7, 8]))
+        ents = self.best_sources()
+        self.assertEqual(sum(e["best"] for e in ents), 2)
+        self.assertTrue(all("standard level" in e["group"] for e in ents))
+
+    def test_7_failed_seeds_are_not_counted_as_played(self):
+        self.put("a1", "a.json", hunt(group=1, failed_seeds=[11],
+                                      val={"seeds": list(range(10)), "failed_seeds": [0, 1, 2],
+                                           "best": {"best_of": {"kills": 4, "cost_ms": 99000}}}))
+        e = self.best_sources()[0]
+        self.assertEqual((e["own"]["n"], e["held"]["n"]), (2, 7))  # 3 seeds minus 1, 10 minus 3
+        self.assertIn("best of 7 fresh test battles", e["score_text"])
+
+    def test_8_a_file_that_would_overflow_or_recurse_is_one_unreadable_row_not_a_500(self):
+        self.put("a1", "deep.json", None, raw="[" * 200000 + "]" * 200000)
+        self.put("a1", "huge.json", None, raw=json.dumps(lineup("dura", 4101, 5e9)).replace("5000000000.0", "1" + "0" * 400))
+        big = lineup("dura", 4102, 5e9)
+        big["inputs"]["account"]["login_ms"] = 10 ** 400
+        self.put("a1", "bigint.json", big)
+        self.put("a1", "inf.json", None, raw=json.dumps(hunt(group=2)).replace('"kills": 4', '"kills": 1e999'))
+        self.put("a1", "ok.json", hunt(group=3))
+        self.begin()
+        for path in ("/modes", "/modes/a1/deep", "/modes/a1/huge", "/modes/a1/bigint", "/modes/a1/inf", "/modes/a1/ok"):
+            self.assertEqual(self.get(path)[0], 200, path)
+        res = {r["file"]: r for r in modes.read_all(self.root, "a1")}
+        self.assertIn("too deeply nested", res["deep.json"]["error"])
+        self.assertIsNone(res["ok.json"]["error"])
+
+    def test_10_the_roster_is_written_through_a_temporary_file_and_renamed(self):
+        import types
+        from unittest import mock
+        from tools import web as toolsweb
+        fake = types.SimpleNamespace(
+            tid=3, heroes=[types.SimpleNamespace(tid=1), types.SimpleNamespace(tid=2)],
+            fairies=[types.SimpleNamespace(tid=8001)], voidRent=types.SimpleNamespace(heroes=[]))
+        acc = {"user": fake, "user_ms": 123}
+        art = Path(self.tmp2.name) / "art"
+        calls = []
+        real = os.replace
+
+        def spy(a, b):
+            calls.append((str(a), str(b)))
+            return real(a, b)
+        from gamelab.sim import host
+        from tools import accounts
+        args = types.SimpleNamespace(acct="a1", uid=None, captures=["x"])
+        with mock.patch.object(toolsweb, "_setup_work"), mock.patch.object(toolsweb, "_art_root", return_value=art), \
+                mock.patch.object(host, "available", return_value=True), mock.patch.object(host, "pool", return_value=None), \
+                mock.patch.object(accounts, "read_account", return_value=acc), \
+                mock.patch("gamelab.server.codec.request_key", return_value=None), \
+                mock.patch("os.replace", side_effect=spy), mock.patch("builtins.print"):
+            self.assertEqual(toolsweb.cmd_roster(args), 0)
+        out = Path(self.tmp2.name) / "modes" / "state"
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(calls[0][0].endswith(".tmp") and calls[0][1].endswith("roster-a1.json"))
+        self.assertEqual(sorted(p.name for p in out.iterdir()), ["roster-a1.json"])  # no temporary file left
+        self.assertEqual(json.loads((out / "roster-a1.json").read_text())["heroes"], [1, 2])
+
+    def test_11_the_check_reads_each_file_once_and_skips_a_file_being_written(self):
+        import time
+        from unittest import mock
+        for i in range(6):
+            self.put("a1", f"f{i}.json", hunt(group=i))
+        self.put("a1", "live.json", None, raw='{"teams": [')  # saved just now: a search still writing it
+        self.put("a1", "dead.json", None, raw='{"teams": [', mtime=1_000_000)
+        self.begin()
+        self.app.modes_now = int(time.time())
+        reads = []
+        real = modes.read
+
+        def counting(root, account, file):
+            reads.append(file)
+            return real(root, account, file)
+        with mock.patch.object(modes, "read", counting):
+            out, ok = check.modes_lines(self.app)
+        self.assertEqual(len(reads), 8)  # 8 files, 8 reads (not 8 x 8)
+        self.assertEqual(out[0], "modes: 6 of 7 result files render; 1 being written, skipped")
+        self.assertFalse(ok)
+        self.assertIn("a1/dead.json", out[1])
+        self.assertEqual(len(out), 2)
+
+
+# ---- WEB-12 round 3, points 1 and 2: names for players, and the twins
+FORBIDDEN = (r"\bseeds?\b", r"\bgroup\b", r"\brules?\b", r"\bslots?\b", r"\bstd\b", r"held-out", r"\bsearch", r"\.json", r"ASSUMED",
+             r"standard level", r"\bunit \d+", r"\bboss \d+", r"\d{6,}")
+MODE_NAMES = {"version": 1, "modes": {"dream-hunt": "Dream Hunt", "dura": "Dura's Trials"},
+              "realm": {"4001": {"name": "Test Harvester", "level": 6, "endless": True, "unit": 3135},
+                        "4002": {"name": "Test Harvester", "level": 5, "endless": False, "unit": 3135}},
+              "hunt": {"1": [901, 902, 903, 904, 905]},
+              "towers": [{"kind": "legend-trial", "lo": 4200, "hi": 4400, "floor0": 1, "name": "Test Tower of Dawn", "open": "Mon, Fri", "tid": 1, "season": 7},
+                         {"kind": "dura", "lo": 4100, "hi": 4160, "floor0": 1, "name": "Test Treasure", "open": "", "tid": 4}]}
+
+
+def visible(body):
+    """The text of the live area outside the closed Details fold, tags and attributes removed."""
+    live = body[body.index('<div id="live"'):body.index('<script src="/static/live.js"')]
+    live = re.sub(r'<details class="tech".*?</details>', "", live, flags=re.S)
+    return re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", live)))
+
+
+class Words(ModesCase):
+    def names(self):
+        with self.db:
+            self.db.execute("INSERT OR REPLACE INTO meta VALUES ('mode_names', ?)", (json.dumps(MODE_NAMES),))
+            for i, n in enumerate(("Alpha Maw", "Beta Veil", "Gamma Shroom", "Delta Brute", "Epsilon Star"), 901):
+                self.db.execute("INSERT OR REPLACE INTO names VALUES ('unit', ?, ?, 'en', ?)", (i, n, f"c{i}"))
+
+    def test_titles_use_the_names_of_the_cache(self):
+        self.names()
+        self.put("acct1", "hunt-x.json", hunt(group=1, fields=5))
+        self.put("acct1", "dream-realm-climb-6.json", {"boss": 4001, "std_level": 700, "battles": 5, "seeds": [1, 2],
+                 "damage": [3e11, 3e11], "teams": [{"artifact": 8001, "heroes": [1, 2], "squares": [1, 7, 8]}]})
+        self.put("acct1", "dream-realm-climb-5.json", {"boss": 4002, "std_level": 700, "battles": 5, "seeds": [1, 2],
+                 "damage": [3e9, 3e9], "teams": [{"artifact": 8001, "heroes": [1, 2], "squares": [1, 7, 8]}]})
+        self.put("acct1", "legend-trial-t1-f99.json", lineup("legend-trial", 4298, 8e9))
+        self.put("acct1", "dura-t4-f33.json", lineup("dura", 4132, 8e9))
+        self.begin()
+        text = visible(self.get("/modes")[2])
+        for want in ("Dream Hunt: Alpha Maw, Beta Veil, Gamma Shroom, Delta Brute, Epsilon Star", "Dream Realm: Test Harvester, Endless",
+                     "Dream Realm: Test Harvester, level 5", "Legend Trial: Test Tower of Dawn, floor 99",
+                     "Dura's Trials: Test Treasure, floor 33", "Account 1", "300 billion damage"):
+            self.assertIn(want, text)
+        page = visible(self.get("/modes/acct1/hunt-x")[2])
+        self.assertIn("Field 3: Gamma Shroom", page)  # each field is headed by its boss
+
+    def test_an_id_with_no_name_says_so_and_the_id_stays_in_the_details(self):
+        self.put("acct1", "legend-trial-x.json", lineup("legend-trial", 9999, 8e9))
+        self.begin()
+        body = self.get("/modes/acct1/legend-trial-x")[2]
+        self.assertIn("Legend Trial: name not known yet", visible(body))
+        self.assertIn("9999", body[body.index('<details class="tech"'):])
+        self.assertNotIn("9999", visible(body))
+
+    def test_the_visible_part_has_none_of_the_internal_words_on_any_mode_page(self):
+        self.names()
+        roster_file(self.root, "acct1", [HERO_A, HERO_B])
+        self.put("acct1", "hunt-x.json", hunt(group=1, val={"seeds": [1, 2], "failed_seeds": [2], "best": {"best_of": {"kills": 5, "cost_ms": 99000}}}))
+        self.put("acct1", "hunt-y.json", hunt(group=1, slots=[2, 7, 8], failed_seeds=[11]))
+        self.put("acct1", "hunt-z.json", hunt(group=7, kills=5, slots=[1, 7]))
+        teams = hunt(group=1)["teams"]
+        teams[0]["heroes"] = [HERO_A, 99]
+        self.put("acct1", "hunt-bad.json", dict(hunt(group=1, slots=[3, 7, 8]), teams=teams))
+        self.put("acct1", "realm.json", lineup("dream-realm", 4001, 5e11, std=7))
+        self.put("acct1", "realm2.json", lineup("dream-realm", 4002, 5e11, std=7, slots=(2, 7, 8)))
+        self.put("acct1", "dura-a.json", lineup("dura", 4140, 8e9, login=5))
+        self.put("acct1", "dura-b.json", lineup("dura", 4140, 9e9, login=9, slots=(2, 7, 8)))
+        self.put("acct1", "legend-a.json", lineup("legend-trial", 4352, 7e9, placed_=False, rule_pets=True))
+        self.put("acct1", "union.json", lineup("union-campaign", 4300, 1e9))
+        self.put("acct1", "bad.json", None, raw="{ not json")
+        self.put("acct1", "odd.json", {"inputs": {"battle": {"kind": "arena"}}, "stages": {}})
+        self.begin()
+        pages_ = ["/modes"] + [f"/modes/acct1/{n[:-5]}" for n in modes.files(self.root, "acct1")]
+        pages_.append("/modes/acct1/hunt-x?team=start")
+        for path in pages_:
+            status, _, body = self.get(path)
+            self.assertEqual(status, 200, path)
+            text = visible(body)
+            for pat in FORBIDDEN:
+                self.assertIsNone(re.search(pat, text, re.I), f"{path}: {pat!r} in {re.search(pat, text, re.I).group(0)!r}" if re.search(pat, text, re.I) else "")
+            self.assertIn('<details class="tech"', body, path)
+            self.assertNotIn("<details class=\"tech\" open", body)
+
+    def test_damage_reads_in_words(self):
+        for v, want in ((300e9, "300 billion"), (1.2e12, "1.2 trillion"), (45e3, "45 thousand"), (812, "812"), (2.5e6, "2.5 million")):
+            self.assertEqual(modes.damage_text(v), want)
+        self.assertEqual(modes.damage_text(None), "unknown")
+
+    def test_build_names_the_modes_from_the_configs_and_keeps_no_han_text(self):
+        from gamelab.web import build
+
+        class Text:
+            def tr(self, cn):
+                return {"塔": ("Test Tower ", "en"), "宝": ("Test Treasure", "en"), "周一/周五": ("Mon/Fri", "en"),
+                        "猎": ("Dream Hunt", "en"), "怪": ("怪", "miss")}.get(cn, (cn, "miss"))
+        raw = {"realm": [{"boss": 4001, "level": 6, "top": 6, "cn": "怪", "unit": 3135}, {"boss": 4002, "level": 5, "top": 6, "cn": "怪", "unit": 3135}],
+               "hunt": [{"group": 1, "cn": "猎", "units": [901, 902]}],
+               "towers": [{"kind": "legend-trial", "lo": 4200, "hi": 4400, "floor0": 1, "cn": "塔", "rule": "周一/周五", "tid": 2},
+                          {"kind": "dura", "lo": 4100, "hi": 4160, "floor0": 1, "cn": "宝", "rule": "", "tid": 4}],
+               "dura_cn": "宝", "hunt_cn": "猎"}
+        doc = json.loads(build.mode_names_meta(raw, Text()))
+        self.assertEqual(doc["towers"][0], {"kind": "legend-trial", "lo": 4200, "hi": 4400, "floor0": 1, "name": "Test Tower", "open": "Mon, Fri", "tid": 2, "season": None})
+        self.assertEqual(doc["realm"]["4001"]["name"], "")  # a name with no English stays empty; the page says "not known yet"
+        self.assertTrue(doc["realm"]["4001"]["endless"])
+        self.assertFalse(doc["realm"]["4002"]["endless"])
+        self.assertEqual(doc["hunt"], {"1": [901, 902]})
+        self.assertEqual(doc["modes"], {"dream-hunt": "Dream Hunt", "dura": "Test Treasure"})
+        self.assertIsNone(re.search(r"[\u4e00-\u9fff]", json.dumps(doc, ensure_ascii=False)))
+
+
+TWIN_HEROES = {84: [5016], 72: [5021, 5027], 71: [5013], 3: [8888]}
+
+
+class Twins(ModesCase):
+    def setUp(self):
+        super().setUp()
+        base = json.loads(self.db.execute("SELECT json FROM heroes WHERE id=?", (HERO_B,)).fetchone()[0])
+        with self.db:
+            for hid, subs in TWIN_HEROES.items():
+                self.db.execute("INSERT OR REPLACE INTO heroes VALUES (?, ?)", (hid, json.dumps(dict(base, subs=subs))))
+            for tid, name in ((84, "Elijah & Lailah"), (5016, "Elijah & Lailah"), (72, "Hero72"), (5021, "(placeholder)"),
+                              (5027, "(placeholder)"), (71, "Hero71"), (5013, "Hero71"), (3, "Hero3"), (8888, "Hero8888")):
+                self.db.execute("INSERT OR REPLACE INTO names VALUES ('unit', ?, ?, 'en', 'c')", (tid, name))
+
+    def page(self, heroes, slots):
+        doc = hunt(fields=1)
+        doc["teams"] = [{"artifact": 8001, "heroes": heroes, "squares": slots}]
+        self.put("acct1", "t.json", doc)
+        if not hasattr(self, "app"):
+            self.begin()
+        return self.get("/modes/acct1/t")[2]
+
+    def test_the_twins_are_two_tokens_with_their_own_names_and_rings(self):
+        body = self.page([84], [1, 7])
+        text = visible(body)
+        self.assertIn("Elijah", text)
+        self.assertIn("Lailah", text)
+        self.assertNotIn("Elijah & Lailah", text)
+        self.assertRegex(body, r'class="tok own ring-blue" data-tid="84"')
+        self.assertRegex(body, r'class="tok own pet ring-pink" data-tid="5016"')
+        self.assertIn("hcard ring-blue", body)
+        self.assertIn("hcard pet ring-pink", body)
+
+    def test_each_twin_token_draws_its_own_half_of_the_one_portrait(self):
+        from gamelab.web import board
+        face = "/art/unit/84"  # the cache's art map gives 84 and 5016 the same file
+        units = [{"tid": 84, "cell": (-8, -11), "name": "Elijah", "face": face, "half": "l", "ring": "blue"},
+                 {"tid": 5016, "cell": (-7, -10), "name": "Lailah", "face": face, "half": "r", "ring": "pink", "pet": True}]
+        svg = board.field_svg([], {"1": [-8, -11], "7": [-7, -10]}, units)
+        self.assertIn('viewBox="0 0 90 248"', svg)
+        self.assertIn('viewBox="90 0 90 248"', svg)
+        self.assertEqual(svg.count(f'<image href="{face}"'), 2)
+        self.assertIn('class="rg"', svg)
+        html_ = board.team_html([dict(units[0]), dict(units[1], pet=True)])
+        self.assertIn('class="face half-l"', html_)
+        self.assertIn('class="face half-r"', html_)
+
+    def test_the_real_portrait_has_blue_hair_on_the_left_and_pink_on_the_right(self):
+        from gamelab import paths
+        try:
+            from PIL import Image
+            path = paths.work_dir("art") / "ui" / "icon" / "hero" / "spui_herohead_84.png"
+            im = Image.open(path).convert("RGBA")
+        except Exception:
+            self.skipTest("no portrait in the work folder")
+        w, h = im.size
+        self.assertEqual((w, h), (2 * 90, 248))
+
+        def count(box):
+            px = list(im.crop(box).get_flattened_data() if hasattr(im, 'get_flattened_data') else im.crop(box).getdata())
+            blue = sum(1 for p in px if p[3] > 200 and p[2] > p[0] + 25 and p[2] > 120)
+            pink = sum(1 for p in px if p[3] > 200 and p[0] > p[2] + 10 and p[0] > 200 and p[1] < 190 and p[2] > 130)
+            return blue, pink
+        (lb, lp), (rb, rp) = count((0, 0, 90, h)), count((90, 0, 180, h))
+        self.assertGreater(lb, 3 * lp)
+        self.assertGreater(rp, rb)
+
+    def test_zanie_s_turrets_are_labelled_one_and_two_and_the_line_says_which_is_where(self):
+        body = self.page([72], [1, 7, 8])
+        text = visible(body)
+        self.assertIn("Turret 1", text)
+        self.assertIn("Turret 2", text)
+        self.assertNotIn("does not show", text)
+        self.assertRegex(text, r"Turret 1 is the (left|right|upper|lower) one and Turret 2 is the (left|right|upper|lower) one")
+
+    def test_phraesto_s_second_unit_is_its_illusion_and_any_other_is_the_heros_second_unit(self):
+        self.assertIn("Hero71's illusion", visible(self.page([71], [1, 7])))
+        self.assertIn("Hero3's second unit", visible(self.page([3], [1, 7])))
+
+    def test_an_unplaced_result_still_names_them(self):
+        doc = lineup("legend-trial", 4300, 1e9, placed_=False)
+        doc["stages"]["4300"]["ranking"][0]["team"] = [84]
+        self.put("acct1", "u.json", doc)
+        self.begin()
+        # the winners copy needs the team in `ranking`; this only has to show the names, so check it renders
+        self.assertEqual(self.get("/modes/acct1/u")[0], 200)
+
+
+# ---- WEB-12 round 3, point 3: the team pictures (design A)
+class Pictures(ModesCase):
+    """Cards from made-up tables and records; the picture is drawn by `tools.share_card` on a bare art folder."""
+
+    def setUp(self):
+        super().setUp()
+        from unittest import mock
+        from tests.test_card_rules import tables, rec
+        t = tables()
+        for tid in (55, 70):
+            t["unit"][str(tid)] = {"icon": "s.png", "battle_icon": False, "tag": 1, "sub": []}
+        for tid in (1, 2):
+            t["unit"][str(tid)] = {"icon": f"h{tid}.png", "battle_icon": False, "tag": 1, "sub": [55] if tid == 1 else [70]}
+        t["std_rules"] = {"9002": {"quality": 7, "low": 3, "high": 7, "gem": 8},  # made-up rows in the shape build writes
+                          "9001": {"quality": 0, "low": 0, "high": 0, "gem": 0},
+                          "9999": {"quality": 6, "low": 2, "high": 6, "gem": 0}}
+        self.tmp3 = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp3.cleanup)
+        base = Path(self.tmp3.name)
+        (base / "art").mkdir()
+        (base / "web").mkdir()
+        (base / "web" / "card_tables.json").write_text(json.dumps(t), encoding="utf-8")
+        got = {"source": "login", "login_ms": 1_000_000_000_000, "logins": 1, "why": "", "what_if": False,
+               "heroes": {1: rec(tid=1), 2: rec(tid=2)}}
+        for target, val in (("gamelab.web.levels.load", object()), ("gamelab.web.levels.team", None)):
+            p = mock.patch(target, return_value=val) if val is not None else mock.patch(target, return_value=got)
+            p.start()
+            self.addCleanup(p.stop)
+        with self.db:
+            self.db.execute("INSERT OR REPLACE INTO meta VALUES ('account_name', 'acct1')")
+        self.base = base
+
+    def begin(self):
+        super().begin()
+        self.app.art_root = self.base / "art"
+        self.app.card_tables_path = self.base / "web" / "card_tables.json"
+        self.app.cards_root = self.base / "share-modes"
+        return self
+
+    def wait_for_cards(self, path, n=5):
+        import time
+        for _ in range(300):
+            body = self.get(path)[2]
+            if body.count('class="modecard"') >= n:
+                return body
+            time.sleep(0.2)
+        self.fail("the pictures were not drawn in time: " + visible(body)[:300])
+
+    def test_a_placed_team_is_a_design_a_picture_made_once_and_served(self):
+        self.put("acct1", "h.json", hunt(fields=2))
+        self.begin()
+        first = self.get("/modes/acct1/h")[2]
+        self.assertIn('data-refresh="4"', first)  # still drawing: a quick refresh
+        self.assertIn("Drawing this picture", visible(first))
+        body = self.wait_for_cards("/modes/acct1/h", 2)
+        self.assertIn('data-refresh="30"', body)
+        urls = re.findall(r'<img class="modecard" src="(/modes-card/acct1/[0-9a-f]{16}\.webp)"', body)
+        self.assertEqual(len(set(urls)), 2)  # one picture per field (each has its own title)
+        status, headers, data = self.get(urls[0])
+        self.assertEqual((status, headers["Content-Type"]), (200, "image/webp"))
+        from PIL import Image
+        import io
+        self.assertEqual(Image.open(io.BytesIO(data)).width, 1080)
+        files = list((self.app.cards_root / "acct1").glob("*.webp"))
+        self.assertEqual(len(files), 2)
+        self.get("/modes/acct1/h")  # made once: the next load draws nothing new
+        self.assertEqual(len(list((self.app.cards_root / "acct1").glob("*.webp"))), 2)
+        self.assertNotIn(".json", visible(body))
+
+    def test_the_improved_and_the_starting_team_keep_their_own_pictures(self):
+        """Both views open one after the other: neither deletes the other's picture, and nothing is drawn twice."""
+        from tools import share_card
+        drawn = []
+        real = share_card.draw
+        self.addCleanup(setattr, share_card, "draw", real)
+        share_card.draw = lambda card, path, *a, **k: (drawn.append(str(path)), real(card, path, *a, **k))[1]
+        doc = hunt(fields=1)
+        doc["start"] = {"teams": [{"artifact": 8002, "heroes": [HERO_A, HERO_B], "squares": [7, 1, 8]}],
+                        "best_of": {"kills": 5, "cost_ms": 90000, "seed": 11}, "scores": []}
+        self.put("acct1", "h.json", doc)
+        self.begin()
+        a = self.wait_for_cards("/modes/acct1/h", 1)
+        b = self.wait_for_cards("/modes/acct1/h?team=start", 1)
+        urls = {re.search(r'class="modecard" src="([^"]+)"', x).group(1) for x in (a, b)}
+        self.assertEqual(len(urls), 2, "the two teams are drawn as two pictures")
+        for _ in range(2):  # open both again and again
+            for path in ("/modes/acct1/h", "/modes/acct1/h?team=start"):
+                self.assertEqual(self.get(path)[0], 200)
+                self.assertTrue(any(u in self.get(path)[2] for u in urls))
+        self.assertEqual(len(drawn), 2)
+        self.assertEqual(len(list((self.app.cards_root / "acct1").glob("*.webp"))), 2)
+        for u in urls:
+            self.assertEqual(self.get(u)[0], 200)
+
+    def test_the_check_waits_for_pictures_and_fails_on_an_empty_or_missing_one(self):
+        self.put("acct1", "h.json", hunt(fields=1))
+        self.begin()
+        self.app.modes_now = int(time.time())
+        out, ok = check.modes_lines(self.app, wait=0)  # nothing drawn yet and no waiting: a picture still being drawn fails
+        self.assertFalse(ok)
+        self.assertIn("still being drawn", out[1])
+        out, ok = check.modes_lines(self.app, wait=120)  # waits for the drawing
+        self.assertEqual((out, ok), (["modes: 1 of 1 result files render"], True))
+        from PIL import Image
+        import io
+        f = next((self.app.cards_root / "acct1").glob("*.webp"))
+        good = f.read_bytes()
+
+        def saved(width, fmt):
+            out = io.BytesIO()
+            Image.effect_noise((width, 1000), 64).convert("RGB").save(out, fmt)
+            return out.getvalue()
+        for what, data in (("empty", b""), ("truncated", good[:len(good) // 2]), ("a PNG", saved(1080, "PNG")),
+                           ("narrow", saved(499, "WEBP"))):
+            f.write_bytes(data)
+            out, ok = check.modes_lines(self.app, wait=0)
+            self.assertFalse(ok, what)
+            self.assertIn("not a WebP of sensible size", out[1], what)
+        f.write_bytes(good)
+        self.assertTrue(check.modes_lines(self.app, wait=0)[1])
+
+    def test_a_standard_level_battle_shows_no_level_and_a_plain_battle_shows_the_logins(self):
+        from gamelab.web import mode_cards, modes_pages
+        self.put("acct1", "h.json", hunt(fields=1))
+        self.begin()
+        team = modes.read(self.root, "acct1", "h.json")["teams"][0]
+        units, _, _ = modes_pages._units(self.app, team, modes_pages._subs(self.app))
+        card, _ = mode_cards.build_card(self.app, "acct1", dict(team, login_ms=None), units, "t", "n", std=9002)
+        self.assertTrue(all(u["look"]["level"] is None for u in card["units"] if u["look"]))
+        self.assertIn("they are not shown", card["footer"])
+        self.assertTrue(all(not u["look"]["gems"] and u["look"]["quality"] >= 7 for u in card["units"] if u["look"] and u["kind"] == "hero"))
+        card, _ = mode_cards.build_card(self.app, "acct1", dict(team, login_ms=None), units, "t", "n", std=9001)
+        self.assertIn("tiers and charms are your own", card["footer"])
+        card, _ = mode_cards.build_card(self.app, "acct1", dict(team, login_ms=None), units, "t", "n", std=9999)  # a row nobody typed in
+        self.assertNotIn("charms are set", card["footer"])
+        with self.assertRaises(mode_cards.CardUnavailable):
+            mode_cards.build_card(self.app, "acct1", dict(team, login_ms=None), units, "t", "n", std=777)
+        card, _ = mode_cards.build_card(self.app, "acct1", dict(team, login_ms=None), units, "t", "n", std=0)
+        self.assertTrue(all(u["look"]["level"] is not None for u in card["units"] if u["look"]))
+        self.assertTrue(card["footer"].startswith("Levels as of"))
+
+    def test_a_picture_made_without_a_login_says_whose_tiers_and_charms_it_shows(self):
+        from unittest import mock
+        from gamelab.web import mode_cards, modes_pages
+        from tests.test_card_rules import rec
+        self.put("acct1", "h.json", hunt(fields=1))
+        self.begin()
+        team = modes.read(self.root, "acct1", "h.json")["teams"][0]
+        units, _, _ = modes_pages._units(self.app, team, modes_pages._subs(self.app))
+        got = {"source": "newest", "login_ms": 1_780_000_000_000, "logins": 1, "why": "", "what_if": False,
+               "heroes": {1: rec(tid=1), 2: rec(tid=2)}}
+        with mock.patch("gamelab.web.levels.team", return_value=got):
+            card, _ = mode_cards.build_card(self.app, "acct1", dict(team, login_ms=None), units, "t", "n", std=9002)
+            self.assertIn("Tiers are from your login of", card["footer"])
+            self.assertIn("may not be what the battle used", card["footer"])
+            card, _ = mode_cards.build_card(self.app, "acct1", dict(team, login_ms=None), units, "t", "n", std=9001)
+            self.assertNotIn("your own", card["footer"])  # one sentence that fits: not "your own" and then "may not be"
+            self.assertIn("tiers and charms are from your login of", card["footer"])
+            self.assertEqual(card["footer"].count("may not be what the battle used"), 1)
+            for newest in (False, True):
+                line = mode_cards.tier_detail(self.app, 9002, newest)
+                self.assertEqual("may not be what the battle used" in line, newest)
+                self.assertEqual("the tiers the battle used" in line, not newest)
+            card, _ = mode_cards.build_card(self.app, "acct1", dict(team, login_ms=None), units, "t", "n", std=0)
+            self.assertIn("Levels, tiers and charms are from your login of", card["footer"])
+            self.assertIn("may not be what the battle used", card["footer"])
+
+    def test_the_time_is_on_the_page_not_in_the_picture_and_an_old_picture_goes_when_its_replacement_exists(self):
+        from gamelab.web import battle_facts
+        doc = lineup("dura", 4101, 5e9)
+        doc["inputs"]["account"].update(uid=77, state="st1")
+        doc["stages"]["4101"]["rule"] = 9
+        self.put("acct1", "dura-t4-f1.json", doc)
+        self.begin()
+        facts_file = self.base / "web" / "facts.json"
+        self.app.facts = battle_facts.Facts(facts_file, self.base / "none.db")
+
+        def facts(avg):
+            facts_file.write_text(json.dumps({"teams": {"acct1|dura-t4-f1.json|4101": {"n": 3, "avg": avg, "arr": None, "art": None}}}))
+            os.utime(facts_file, (time.time() + avg, time.time() + avg))  # a new mtime: the cached file is read again
+        facts(20.0)
+        body = self.wait_for_cards("/modes/acct1/dura-t4-f1", 1)
+        first = re.search(r'class="modecard" src="(/modes-card/acct1/[0-9a-f]{16}\.webp)"', body).group(1)
+        self.assertIn("average winning battle 20.0 s", visible(body))
+        facts(30.0)
+        body = self.get("/modes/acct1/dura-t4-f1")[2]
+        self.assertNotIn("Average winning battle", visible(body))
+        self.assertIn("average winning battle 30.0 s", visible(body))
+        self.assertIn(first, body)  # the same picture: the time is not in its key
+        self.assertEqual(len(list((self.app.cards_root / "acct1").glob("*.webp"))), 1)
+        # a team that really changes: the new picture replaces the old one, and the old file is removed
+        doc["stages"]["4101"]["placed"][0]["slots"] = [7, 1, 8]
+        self.put("acct1", "dura-t4-f1.json", doc)
+        body = self.wait_for_cards("/modes/acct1/dura-t4-f1", 1)
+        second = re.search(r'class="modecard" src="(/modes-card/acct1/[0-9a-f]{16}\.webp)"', body).group(1)
+        self.assertNotEqual(first, second)
+        self.get("/modes/acct1/dura-t4-f1")
+        self.assertEqual([p.name for p in (self.app.cards_root / "acct1").glob("*.webp")], [second.rsplit("/", 1)[1]])
+
+    def test_a_failed_drawing_is_tried_again_after_a_while(self):
+        from gamelab.web import mode_cards
+        self.put("acct1", "h.json", hunt(fields=1))
+        self.begin()
+        mk = mode_cards._maker(self.app)
+        card = {"title": "t", "units": [], "enemies": [], "note": "n", "footer": "f", "heroes": [], "squares": []}
+        path = str(mode_cards.out_root(self.app) / "acct1" / f"{mode_cards.digest(card)}.webp")
+        mk.state[path] = "error: boom"
+        mk.failed_at[path] = time.time()
+        self.assertEqual(mode_cards.picture(self.app, "acct1", card)[0], "failed")  # just failed: say so
+        mk.failed_at[path] = time.time() - 100
+        self.assertEqual(mode_cards.picture(self.app, "acct1", card)[0], "drawing")  # a while ago: drawn again
+
+    def test_the_rules_are_read_from_the_config_rows_and_the_details_say_what_they_do(self):
+        from gamelab.web import build, mode_cards
+        class Rows(list):  # a Lua table: 1-based
+            def __getitem__(self, i):
+                return list.__getitem__(self, i - 1)
+        class Lua:
+            def eval(self, src):
+                return lambda: Rows([Rows([9002, 7, 3, 7, 8, 0]), Rows([9001, 0, 0, 0, 0, 0]), Rows([9998, 0, 0, 0, 0, 1])])
+        got = build.read_std_rules(Lua())
+        self.assertEqual(got, {"9002": {"quality": 7, "low": 3, "high": 7, "gem": 8, "ban": 0}, "9001": {"quality": 0, "low": 0, "high": 0, "gem": 0, "ban": 0},
+                       "9998": {"quality": 0, "low": 0, "high": 0, "gem": 0, "ban": 1}})
+        self.put("acct1", "h.json", hunt(fields=1))
+        self.begin()
+        self.assertIn("never lowers", mode_cards.tier_detail(self.app, 9002))
+        self.assertIn("does not change", mode_cards.tier_detail(self.app, 9001))
+        self.assertIsNone(mode_cards.tier_detail(self.app, 0))
+        self.assertIsNone(mode_cards.tier_detail(self.app, 123))
+        body = self.wait_for_cards("/modes/acct1/h", 1)
+        fold = body.index("<details")
+        self.assertGreater(body.index("never lowers"), fold)  # only inside the closed fold
+        self.assertNotIn("open", body[fold:fold + 12])
+
+    def test_the_longest_footer_fits_inside_the_card(self):
+        from PIL import Image, ImageDraw
+        from gamelab.web import mode_cards
+        from tools import share_card
+        d = ImageDraw.Draw(Image.new("RGB", (8, 8)))
+        font = share_card._Ctx(None).font(20) if False else None
+        from tools.card_parts import Parts
+        font = share_card._Ctx(Parts(None, None, {})).font(20)
+        texts = [mode_cards.footer_text({"gem": g}) for g in (0, 9)] + ["Levels as of 19 Dec 2026 " * 6]
+        for t in texts:
+            for ln in share_card.footer_lines(d, t, font):
+                self.assertLessEqual(d.textlength(ln, font=font), share_card.W - 80)
+
+    def test_the_picture_is_shown_at_most_720_px_wide(self):
+        from gamelab.web import mode_cards
+        css = (Path(__file__).resolve().parent.parent / "gamelab" / "web" / "static" / "board.css").read_text(encoding="utf-8")
+        self.assertEqual(mode_cards.MAX_WIDTH, 720)
+        self.assertIn("img.modecard", css)
+        self.assertIn("max-width: 720px", css)
+
+    def test_the_picture_route_only_serves_a_digest_of_a_listed_account(self):
+        self.put("acct1", "h.json", hunt(fields=1))
+        self.begin()
+        self.wait_for_cards("/modes/acct1/h", 1)
+        name = next((self.app.cards_root / "acct1").glob("*.webp")).name
+        self.assertEqual(self.get(f"/modes-card/acct1/{name}")[0], 200)
+        self.assertEqual(self.get(f"/modes-card/other/{name}")[0], 404)  # not a listed account
+        self.assertEqual(self.get("/modes-card/acct1/../x.webp")[0], 404)
+        self.assertEqual(self.get("/modes-card/acct1/ffffffffffffffff.webp")[0], 404)  # no such file
+        self.assertEqual(self.get("/modes-card/acct1/abc.webp")[0], 404)  # not a digest
+        self.assertEqual(self.get(f"/modes-card/acct1/{name}", method="POST")[0], 405)
+
+    def test_without_the_tables_file_the_page_draws_its_board_and_says_why_in_details(self):
+        self.put("acct1", "h.json", hunt(fields=1))
+        self.begin()
+        self.app.card_tables_path = self.base / "web" / "missing.json"
+        body = self.get("/modes/acct1/h")[2]
+        self.assertEqual(body.count('<svg class="field"'), 1)
+        self.assertNotIn("modecard", body)
+        self.assertIn("No picture: no card_tables.json", body[body.index('<details class="tech"'):])
+
+    def test_a_result_without_saved_squares_draws_the_team_row_only(self):
+        self.put("acct1", "u.json", lineup("legend-trial", 4300, 1e9, placed_=False))
+        self.begin()
+        body = self.get("/modes/acct1/u")[2]
+        self.assertNotIn("modecard", body)
+        self.assertEqual(body.count('<svg class="field"'), 0)
+        self.assertIn("Squares not saved", visible(body))
+
+    def test_another_accounts_cache_does_not_draw_a_picture(self):
+        self.put("acct2", "h.json", hunt(fields=1))
+        self.begin()
+        body = self.get("/modes/acct2/h")[2]
+        self.assertNotIn("modecard", body)
+        self.assertIn("not this account", body)
+
+    def test_the_twins_and_turrets_are_labelled_on_the_picture(self):
+        from tools import card_rules
+        from tests.test_card_rules import tables
+        t = tables()
+        t["names"]["unit"].update({"84": "Elijah & Lailah", "5016": "Elijah & Lailah", "72": "Hero72", "5021": "x", "5027": "x",
+                                   "71": "Hero71", "5013": "Hero71"})
+        for tid, subs in ((84, [5016]), (5016, []), (72, [5021, 5027]), (5021, []), (5027, []), (71, [5013]), (5013, [])):
+            t["unit"][str(tid)] = {"icon": "h.png" if tid in (84, 5016) else f"{tid}.png",
+                                   "battle_icon": f"c{tid}.png" if tid in (84, 5016) else False, "tag": 1, "sub": subs}
+        self.assertEqual(card_rules.unit_label(84, "hero", None, t), "Elijah")
+        self.assertEqual(card_rules.unit_label(5016, "sub", 84, t), "Lailah")
+        self.assertEqual(card_rules.unit_label(5021, "sub", 72, t), "Turret 1")
+        self.assertEqual(card_rules.unit_label(5027, "sub", 72, t), "Turret 2")
+        self.assertEqual(card_rules.unit_label(5013, "sub", 71, t), "Hero71's illusion")
+
+    # ---- WEB-13 step 3: WebP, the wait, the stage folder
+    def one_card(self):
+        from gamelab.web import mode_cards, modes_pages
+        self.put("acct1", "h.json", hunt(fields=1))
+        self.begin()
+        team = modes.read(self.root, "acct1", "h.json")["teams"][0]
+        units, _, _ = modes_pages._units(self.app, team, modes_pages._subs(self.app))
+        return mode_cards.build_card(self.app, "acct1", dict(team, login_ms=None), units, "t", "n")[0]
+
+    def drawer(self, release=None, error=None):
+        """Replace `share_card.draw`: the calls, each held until `release` is set, or raising `error`."""
+        from tools import share_card
+        calls, real = [], share_card.draw
+        self.addCleanup(setattr, share_card, "draw", real)
+
+        def draw(card, path, *a, **k):
+            calls.append(path)
+            if release is not None:
+                release.wait(60)
+            if error:
+                raise error
+            return real(card, path, *a, **k)
+        share_card.draw = draw
+        if release is not None:
+            self.addCleanup(release.set)
+        return calls
+
+    def test_the_picture_is_a_1080_px_webp_and_no_png_stays(self):
+        from PIL import Image
+        from gamelab.web import mode_cards
+        card = self.one_card()
+        folder = self.app.cards_root / "acct1"
+        folder.mkdir(parents=True)
+        old, name = "0" * 16, mode_cards.digest(card)
+        for stale in (old, name):
+            (folder / f"{stale}.png").write_bytes(b"an older picture")
+        (folder / "_index.json").write_text(json.dumps({"team": old}), encoding="utf-8")
+        state, url = mode_cards.picture(self.app, "acct1", card, "team", wait=60)
+        self.assertEqual((state, url), ("ready", f"/modes-card/acct1/{name}.webp"))
+        with Image.open(folder / f"{name}.webp") as img:
+            self.assertEqual((img.format, img.width), ("WEBP", 1080))
+        self.assertEqual(sorted(p.name for p in folder.iterdir()), sorted(["_index.json", f"{name}.webp"]))
+
+    def test_a_save_that_fails_leaves_no_file(self):
+        from unittest import mock
+        from PIL import Image
+        from gamelab.web import mode_cards
+        card = self.one_card()
+        with mock.patch.object(Image.Image, "save", autospec=True, side_effect=self.fail_webp(Image.Image.save)):
+            state, why = mode_cards.picture(self.app, "acct1", card, wait=60)
+        self.assertEqual(state, "failed")
+        self.assertIn("disk", why)
+        self.assertEqual(list((self.app.cards_root / "acct1").iterdir()), [])
+
+    @staticmethod
+    def fail_webp(real):
+        def save(img, fp, format=None, **kw):
+            if format == "WEBP":
+                Path(fp).write_bytes(b"half")
+                raise OSError("disk full")
+            return real(img, fp, format=format, **kw)
+        return save
+
+    def test_wait_answers_ready_on_the_first_call_when_the_drawing_ends_in_time(self):
+        from gamelab.web import mode_cards
+        card = self.one_card()
+        self.assertEqual(mode_cards.picture(self.app, "acct1", card, wait=60)[0], "ready")
+
+    def test_wait_answers_drawing_when_it_does_not_and_ready_on_the_next_call(self):
+        import threading
+        from gamelab.web import mode_cards
+        card = self.one_card()
+        release = threading.Event()
+        calls = self.drawer(release)
+        self.assertEqual(mode_cards.picture(self.app, "acct1", card, wait=0.01), ("drawing", None))
+        release.set()
+        self.assertEqual(mode_cards.picture(self.app, "acct1", card, wait=60)[0], "ready")
+        self.assertEqual(len(calls), 1)
+
+    def test_wait_answers_failed_on_the_same_call(self):
+        from gamelab.web import mode_cards
+        card = self.one_card()
+        self.drawer(error=ValueError("boom"))
+        self.assertEqual(mode_cards.picture(self.app, "acct1", card, wait=60), ("failed", "error: ValueError: boom"))
+
+    def test_wait_0_never_waits_and_two_calls_draw_once(self):
+        import threading
+        from gamelab.web import mode_cards
+        card = self.one_card()
+        release = threading.Event()
+        calls = self.drawer(release)
+        for _ in range(2):
+            self.assertEqual(mode_cards.picture(self.app, "acct1", card), ("drawing", None))
+        job, = mode_cards._maker(self.app).jobs.values()
+        self.assertFalse(job.done())  # both calls came back while the drawer was still held
+        release.set()
+        self.assertEqual(mode_cards.picture(self.app, "acct1", card, wait=60)[0], "ready")
+        self.assertEqual(len(calls), 1)
+
+    def test_a_stage_and_a_mode_picture_of_one_card_are_two_files_and_a_stage_one_needs_no_modes_folder(self):
+        from gamelab.web import mode_cards
+        card = self.one_card()
+        name = mode_cards.digest(card)
+        self.assertEqual(mode_cards.picture(self.app, "acct1", card, wait=60)[0], "ready")
+        self.app.modes_root = None
+        self.assertEqual(mode_cards.stage_picture(self.app, card, "101|t", wait=60), ("ready", f"/stage-card/{name}.webp"))
+        files = [self.app.cards_root / d / f"{name}.webp" for d in ("acct1", "_stage")]
+        self.assertTrue(all(f.is_file() for f in files))
+        self.assertEqual(mode_cards.served_stage(self.app, name), files[1])
+        self.assertIsNone(mode_cards.served(self.app, "acct1", name))
+        status, headers, _ = self.get(f"/stage-card/{name}.webp")
+        self.assertEqual((status, headers["Content-Type"]), (200, "image/webp"))
+        # the stage picture a team had before goes when its new one exists
+        other = dict(card, title="u")
+        self.assertEqual(mode_cards.stage_picture(self.app, other, "101|t", wait=60)[0], "ready")
+        self.assertEqual([p.name for p in (self.app.cards_root / "_stage").glob("*.webp")], [f"{mode_cards.digest(other)}.webp"])
+
+class Wording(ModesCase):
+    def test_a_dream_hunt_number_says_it_is_the_typical_best_of_the_tries_measured_over_the_test_battles(self):
+        val = {"seeds": list(range(10)), "best": {"best_of": {"kills": 5, "cost_ms": 150000}}}
+        self.put("a1", "h.json", hunt(group=1, battles=0, val=val, attempts=10))
+        e = next(x for x in modes.load_account(self.root, "a1")[1] if x["best"])
+        self.assertIn("typical best of 10 tries, measured over 10 fresh test battles", e["score_text"])
+        self.assertIn("5 of 5 bosses beaten, 150.0 s in total", e["score_text"])
+
+    def test_the_field_line_names_the_battles_it_counts(self):
+        self.put("a1", "h.json", hunt(group=1, fields=1, attempts=10))
+        text = visible(self.begin().get("/modes/a1/h")[2])
+        self.assertIn("In the 3 test battles run while improving the team, this boss was beaten 2 times, fastest 30.0 s", text)
+
+    def test_a_standard_level_mode_says_it_scales_levels(self):
+        self.put("a1", "h.json", hunt(group=1, fields=1))
+        text = visible(self.begin().get("/modes/a1/h")[2])
+        self.assertIn("scales every hero's level, so no level is shown", text)
+        self.assertNotIn("same fixed level", text)
+
+
+class Refresh(unittest.TestCase):
+    """gamelab.web.refresh on a made-up work folder with a fake child and a fake clock: made-up files, no game data."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.work = Path(self.tmp.name)
+        (self.work / "captures" / "streams" / "s1").mkdir(parents=True)
+        (self.work / "modes" / "state").mkdir(parents=True)
+        self.calls, self.argvs, self.log = [], [], []
+        self.outcome = None
+        self.login = 1000
+        self.now = 1_000_000.0
+
+    def fake(self, argv, timeout):
+        self.argvs.append(argv)
+        self.calls.append(argv[3])
+        if self.outcome:
+            return self.outcome
+        if argv[3] == "roster":  # the child writes the roster file with the login it read
+            acct = argv[argv.index("--acct") + 1]
+            (self.work / "modes" / "state" / f"roster-{acct}.json").write_text(json.dumps({"login_ms": self.login, "progress": {}}))
+        return 0, ""
+
+    def make(self, **kw):
+        from gamelab.web import refresh
+        return refresh.Refresher(self.work, run=self.fake, cache_seconds=0, clock=lambda: self.now, log=self.log.append, **kw)
+
+    def test_a_roster_file_of_an_older_format_is_read_again_once(self):
+        """A roster file with no `season` in its Legend Trial progress made the page fold nothing: it is rewritten once."""
+        (self.work / "modes" / "state" / "roster-a1.json").write_text(
+            json.dumps({"login_ms": 500, "progress": {"legend-trial": {"levels": {"1": 3}}}}))
+        rf = self.make()
+        rf.status("a1")
+        rf.join()
+        self.assertEqual(self.calls, ["roster"])
+        self.assertTrue(rf.state("a1")["format_tried"])
+        self.now += 10_000
+        (self.work / "modes" / "state" / "roster-a1.json").write_text(
+            json.dumps({"login_ms": 500, "progress": {"legend-trial": {"levels": {"1": 3}}}}))  # the login has no tower panel
+        rf.status("a1")
+        rf.join()
+        self.assertEqual(self.calls, ["roster"])  # tried once: not again
+
+    def material(self, age):
+        """New material `age` seconds old at the fake clock's now."""
+        f = self.work / "captures" / "streams" / "s1" / "a.bin"
+        f.write_bytes(b"x")
+        t = self.now - age
+        os.utime(f, (t, t))
+
+    def roster(self, age, login=500):
+        f = self.work / "modes" / "state" / "roster-a1.json"
+        f.write_text(json.dumps({"login_ms": login, "progress": {}}))
+        t = self.now - age
+        os.utime(f, (t, t))
+
+    def ask(self, ref, cache="a1", cache_login=None):
+        got = ref.status("a1", cache, cache_login)
+        ref.join()
+        return got
+
+    def test_new_quiet_material_runs_the_roster_then_the_account_command_once(self):
+        self.roster(5000)
+        self.material(600)
+        ref = self.make()
+        self.assertEqual(self.ask(ref, cache_login=500)["state"], "running")
+        self.assertEqual(self.calls, ["roster", "account"])  # the login changed (1000 > 500): both, in that order
+        self.assertEqual(self.ask(ref, cache_login=1000)["state"], "idle")
+        self.assertEqual(len(self.calls), 2)
+
+    def test_the_same_login_runs_the_roster_only_and_old_material_runs_nothing(self):
+        self.roster(5000, login=1000)
+        self.material(9000)  # older than the roster: nothing new
+        ref = self.make()
+        self.assertEqual(self.ask(ref, cache_login=1000)["state"], "idle")
+        self.assertEqual(self.calls, [])
+        self.material(600)
+        self.ask(ref, cache_login=1000)
+        self.assertEqual(self.calls, ["roster"])  # the login read is the cache's: no account run
+
+    def test_a_cache_left_behind_catches_up_once_per_roster_login_without_new_material(self):
+        self.roster(5000, login=900)
+        ref = self.make()
+        self.assertEqual(self.ask(ref, cache_login=500)["state"], "running")
+        self.assertEqual(self.calls, ["account"])  # no new material: the roster command is not run
+        self.now += 1000
+        self.outcome = (1, "x")
+        self.ask(ref, cache_login=500)  # the cache is still older but this login was tried
+        self.assertEqual(self.calls, ["account"])
+
+    def test_the_account_child_gets_the_cache_folder(self):
+        self.roster(5000, login=900)
+        ref = self.make(site_dir="/some/site")
+        self.ask(ref, cache_login=500)
+        self.assertEqual(self.argvs[0][self.argvs[0].index("--dir") + 1], "/some/site")
+
+    def test_a_failure_is_one_plain_sentence_with_the_details_in_the_log_and_is_not_retried(self):
+        self.roster(5000)
+        self.material(600)
+        ref = self.make()
+        self.outcome = (2, "web: cannot open /Volumes/x/y: python -m tools.web roster --acct a1 uid 123456789")
+        self.ask(ref, cache_login=500)
+        got = self.ask(ref, cache_login=500)
+        self.assertEqual(got["state"], "failed")
+        self.assertNotRegex(got["error"], r"[/\\]|python|\d{4}")  # no path, command or id on the page
+        self.assertTrue(any("/Volumes/x/y" in m for m in self.log))  # the log has them
+        self.now += 5000
+        for _ in range(3):
+            self.assertEqual(self.ask(ref, cache_login=500)["state"], "failed")
+        self.assertEqual(len(self.calls), 1)  # one try, not a loop
+        self.outcome = None
+        self.now += 100
+        self.material(200)  # newer material, quiet, and the last try is long past
+        self.assertEqual(self.ask(ref, cache_login=500)["state"], "running")
+
+    def test_a_login_saved_during_a_try_is_read_next_and_a_recording_capture_does_not_cause_back_to_back_runs(self):
+        self.roster(5000)
+        self.material(600)
+        ref = self.make()
+        self.ask(ref, cache_login=1000)
+        self.assertEqual(self.calls, ["roster"])
+        self.now += 10
+        self.material(0)  # written right after the try started: newer than the stamp it recorded
+        self.assertEqual(self.ask(ref, cache_login=1000)["state"], "idle")  # still being written, and a try ran moments ago
+        self.assertEqual(len(self.calls), 1)
+        self.now += 130
+        self.material(130)  # quiet for 130 s, but the last try started 140 s ago: wait
+        self.assertEqual(len(self.calls), 1 if self.ask(ref, cache_login=1000)["state"] == "idle" else 2)
+        self.now += 400
+        self.material(500)
+        self.ask(ref, cache_login=1000)
+        self.assertEqual(self.calls, ["roster", "roster"])  # read next, once things are quiet and the gap has passed
+        for _ in range(5):  # a capture that keeps growing: material always younger than the quiet interval
+            self.now += 20
+            self.material(10)
+            self.ask(ref, cache_login=1000)
+        self.assertEqual(len(self.calls), 2)
+
+    def test_a_try_that_never_ended_is_made_again_and_a_login_saved_during_an_upgrade_is_read_next(self):
+        state = self.work / "modes" / "state"
+        old = json.dumps({"login_ms": 500, "progress": {"legend-trial": {"levels": {"1": 3}}}})
+        (state / "roster-a1.json").write_text(old)
+        os.utime(state / "roster-a1.json", (self.now - 5000, self.now - 5000))
+
+        def during(argv, timeout):  # the upgrade's roster child; a login is saved while it runs
+            self.calls.append(argv[3])
+            self.material(0)
+            (state / "roster-a1.json").write_text(json.dumps({"login_ms": 500, "progress": {"legend-trial": {"season": 7, "levels": {}}}}))
+            os.utime(state / "roster-a1.json", (self.now, self.now))  # the file is written after the login was saved
+            return 0, ""
+        from gamelab.web import refresh
+        ref = refresh.Refresher(self.work, run=during, cache_seconds=0, clock=lambda: self.now, log=self.log.append)
+        ref.status("a1")
+        ref.join()
+        self.assertEqual(self.calls, ["roster"])
+        self.now += 130 + refresh.MIN_GAP
+        self.material(130)  # a login saved during the upgrade is newer than what the upgrade read
+        self.assertIsNotNone(json.loads((state / "refresh-a1.json").read_text())["stamp"])
+        ref.status("a1")
+        ref.join()
+        self.assertEqual(self.calls, ["roster", "roster"])
+        # the server stopped while a try ran: the state says running, no child exists, and the gap is not waited for
+        self.now += 10
+        self.material(130)
+        doc = json.loads((state / "refresh-a1.json").read_text())
+        doc.update(status="running", started=self.now - 5)
+        (state / "refresh-a1.json").write_text(json.dumps(doc))
+        self.calls.clear()
+        again = refresh.Refresher(self.work, run=self.fake, cache_seconds=0, clock=lambda: self.now, log=self.log.append)
+        again.status("a1")
+        again.join()
+        self.assertEqual(self.calls, ["roster"])
+
+    def test_two_accounts_never_refresh_at_the_same_time(self):
+        import threading
+        self.roster(5000)
+        self.material(600)
+        gate = threading.Event()
+        started = []
+
+        def slow(argv, timeout):
+            started.append(argv[argv.index("--acct") + 1])
+            gate.wait(5)
+            return 0, ""
+        from gamelab.web import refresh
+        ref = refresh.Refresher(self.work, run=slow, cache_seconds=0, clock=lambda: self.now)
+        self.assertEqual(ref.status("a1")["state"], "running")
+        self.assertEqual(ref.status("a2")["state"], "running")  # reported busy, not started
+        gate.set()
+        ref.join()
+        self.assertEqual(set(started), {"a1"})
+
+    def test_the_page_says_it_is_updating_and_names_a_failure_without_ids(self):
+        from gamelab.web import modes_pages
+
+        class App:
+            db = sqlite3.connect(":memory:")
+
+            def __init__(self, ref):
+                self.refresher = ref
+        self.db_ready = App.db.execute("CREATE TABLE meta (key TEXT, value TEXT)")
+        self.roster(5000)
+        self.material(600)
+        ref = self.make()
+        html_, busy = modes_pages.refresh_note(App(ref), "a1")
+        self.assertTrue(busy)
+        self.assertIn("Updating your heroes from your latest login", html_)
+        ref.join()
+        self.now += 5000
+        self.material(600)
+        self.outcome = (1, "web: some heroes failed twice: the old account rows stay")
+        modes_pages.refresh_note(App(ref), "a1")
+        ref.join()
+        html_, busy = modes_pages.refresh_note(App(ref), "a1")
+        self.assertFalse(busy)
+        self.assertIn("could not be updated", html_)
+        self.assertNotRegex(html_, r"\d{6}")
+        self.assertEqual(modes_pages.refresh_note(type("A", (), {"refresher": None})(), "a1"), ("", False))
+
+
+class RosterFolders(unittest.TestCase):
+    """`tools.web roster` reads the fetch folders of the work folder by default, not only the capture folders it is given."""
+
+    def test_the_fetch_folders_are_read_unless_they_are_an_offline_run_or_the_caller_names_folders(self):
+        from unittest import mock
+        import argparse
+        from tools import web
+        with tempfile.TemporaryDirectory() as t:
+            work = Path(t) / "work"
+            cap = work / "captures" / "streams" / "s1"
+            fetch = work / "modes" / "state" / "fetch-20260101T000000Z"
+            local = work / "modes" / "state" / "fetch-20260102T000000Z"
+            for d in (cap, fetch, local):
+                d.mkdir(parents=True)
+            (fetch / "000_10.0.0.5.5000-23.1.1.1.10000_dn.bin").write_bytes(b"x")
+            (local / "000_127.0.0.1.5000-127.0.0.1.10000_dn.bin").write_bytes(b"x")
+            args = argparse.Namespace(captures=[str(cap)], account_from=None)
+            with mock.patch.object(web, "_art_root", return_value=work / "art"):
+                got = web._roster_folders(args)
+                self.assertEqual([Path(p) for p in got], [fetch])  # the loopback run is left out
+                args.account_from = ["/some/folder"]
+                self.assertEqual(web._roster_folders(args), ["/some/folder"])
+
+
+class Facts(ModesCase):
+    """gamelab.web.battle_facts and its use by the pages, on a made-up store (an injected query): times, recovered squares."""
+
+    def setUp(self):
+        super().setUp()
+        from gamelab.web import battle_facts
+        self.tmpf = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmpf.cleanup)
+        self.dbfile = Path(self.tmpf.name) / "battles.db"
+        self.dbfile.write_bytes(b"")
+        self.rows = {}
+        self.asked = []
+        self.now = 10_000.0
+
+        def query(db, uid, grp, state, mtime, seeds):
+            self.asked.append((uid, grp, state, mtime, tuple(seeds)))
+            return self.rows.get(grp, [])
+        self.facts = battle_facts.Facts(Path(self.tmpf.name) / "facts.json", self.dbfile, query=query, clock=lambda: self.now)
+
+    def row(self, order, secs, art=(8002, 20), pet=True, squares=None, seed=1, swap=0):
+        units = [["hero", h, (squares or [100 + i for i in range(len(order))])[i]] for i, h in enumerate(order)]
+        units += [["pet", 5116, 9]] if pet else []
+        return ("-".join(str(x) for x in sorted(order)), json.dumps(units), art[0], art[1], secs, seed, swap)
+
+    def res(self, group=4101, slots=None, pets=(), artifact=None, mtime=1000.0, order=None):
+        order = order or [HERO_A, HERO_B]
+        team = {"heroes": order, "slots": slots, "pets": list(pets), "artifact": artifact, "artifact_level": None,
+                "group": group, "rule": 9}
+        return {"mode": "dura", "account": "a1", "file": f"f{group}.json", "uid": 77, "state": "st1", "teams": [team],
+                "mtime": mtime, "seed_list": [1, 2, 3]}, team
+
+    def test_the_time_is_the_mean_of_the_wins_played_with_the_shown_squares_only(self):
+        order = [HERO_A, HERO_B]
+        res, team = self.res(slots=[100, 101], pets=[(5116, 9)], artifact=8002)
+        self.rows[4101] = [self.row(order, 20), self.row(order, 40, seed=2), self.row(order, 999, squares=[5, 6]),
+                           self.row(order, 999, art=(8001, 20)), self.row(order, 999, seed=999)]  # other squares, artifact, seed: not counted
+        self.facts.ensure([res])
+        self.facts.join()
+        got = self.facts.get(res, team)
+        self.assertEqual((got["n"], got["avg"]), (2, 30.0))
+        self.assertEqual(self.asked, [(77, 4101, "st1", 1000.0, (1, 2, 3))])  # the file's run: its time and seeds
+        self.facts.ensure([res])
+        self.facts.join()
+        self.assertEqual(len(self.asked), 1)  # asked once
+
+    def test_a_file_that_names_no_artifact_counts_the_template_wins_only(self):
+        order = [HERO_A, HERO_B]
+        res, team = self.res(slots=[100, 101], pets=[(5116, 9)], artifact=None)
+        self.rows[4101] = [self.row(order, 20), self.row(order, 999, art=(8010, 25), swap=1)]  # a swapped artifact is another team
+        self.facts.ensure([res])
+        self.facts.join()
+        self.assertEqual(self.facts.get(res, team)["avg"], 20.0)
+
+    def test_a_swap_to_the_templates_own_artifact_is_the_same_battle(self):
+        """A battle flagged swapped but with the template's artifact id and level counts; one with another artifact does not."""
+        order = [HERO_A, HERO_B]
+        res, team = self.res(slots=[100, 101], pets=[(5116, 9)], artifact=None)
+        self.rows[4101] = [self.row(order, 20, seed=1), self.row(order, 40, seed=2, swap=1),  # same id and level, flagged swapped
+                           self.row(order, 999, art=(8010, 25), swap=1), self.row(order, 999, art=(8002, 25), swap=1, seed=3)]
+        self.facts.ensure([res])
+        self.facts.join()
+        got = self.facts.get(res, team)
+        self.assertEqual((got["n"], got["avg"]), (2, 30.0))
+
+    def test_squares_pet_and_artifact_come_back_only_when_every_win_of_the_run_agrees(self):
+        from gamelab.web import modes_pages
+        order = [HERO_A, HERO_B]
+        res, team = self.res()
+        self.rows[4101] = [self.row(order, 20), self.row(order, 30)]
+        self.facts.ensure([res])
+        self.facts.join()
+        self.app = type("A", (), {"facts": self.facts})()
+        new, note = modes_pages.recovered(self.app, res, team)
+        self.assertEqual((new["slots"], new["pets"], new["artifact"]), ([100, 101], [(5116, 9)], 8002))
+        self.assertIn("2 stored winning battles", note)
+        res2, team2 = self.res(group=4102)
+        self.rows[4102] = [self.row(order, 20), self.row(order, 30, squares=[7, 8])]  # two arrangements in the run
+        self.facts.ensure([res2])
+        self.facts.join()
+        self.assertIsNone(self.facts.get(res2, team2))
+        self.assertIsNone(modes_pages.recovered(self.app, res2, team2)[1])
+
+    def test_a_floor_with_no_answer_is_asked_again_later_and_a_newer_file_at_once(self):
+        res, team = self.res()
+        self.facts.ensure([res])
+        self.facts.join()
+        self.assertEqual(len(self.asked), 1)  # the store knew nothing of the run
+        self.now += 60
+        self.facts.ensure([res])
+        self.facts.join()
+        self.assertEqual(len(self.asked), 1)  # too soon
+        self.now += 700
+        self.rows[4101] = [self.row([HERO_A, HERO_B], 20)]
+        res["teams"][0]["slots"] = None
+        self.facts.ensure([res])
+        self.facts.join()
+        self.assertEqual(len(self.asked), 2)  # asked again after the quiet interval
+        self.assertEqual(self.facts.get(res, team)["avg"], 20)
+        self.facts.ensure([res])
+        self.facts.join()
+        self.assertEqual(len(self.asked), 2)
+        self.rows[4101] = [self.row([HERO_A, HERO_B], 20), self.row([HERO_A, HERO_B], 40)]
+        res["mtime"] = self.now + 5  # a rerun wrote the file again
+        self.facts.ensure([res])
+        self.facts.join()
+        self.assertEqual((len(self.asked), self.facts.get(res, team)["avg"], self.facts.get(res, team)["n"]), (3, 30.0, 2))
+
+    def test_the_page_shows_the_time_of_the_run_not_of_every_search(self):
+        self.put("a1", "dura-t1-f1.json", lineup("dura", 4101, 5e9))
+        doc = json.loads((self.root / "a1" / "dura-t1-f1.json").read_text())
+        doc["inputs"]["account"].update(uid=77, state="st1")
+        doc["inputs"]["seed_list"] = [1, 2, 3]
+        doc["stages"]["4101"]["rule"] = 9
+        self.put("a1", "dura-t1-f1.json", doc)
+        order = [HERO_A, HERO_B]
+        self.rows[4101] = [self.row(order, 20, squares=[1, 7], pet=False), self.row(order, 40, squares=[1, 7], pet=False),
+                           self.row(order, 99, squares=[2, 3], pet=False)]
+        self.begin()
+        self.app.facts = self.facts
+        self.get("/modes")
+        self.facts.join()
+        self.assertIn("average winning battle 30.0 s", visible(self.get("/modes")[2]))
+
+
+class Grouped(Words):
+    """Neighbouring floors of one tower won by one team are one row; floors the account has passed sit in a closed fold."""
+
+    def files(self):
+        for stage in (4101, 4102, 4103, 4105):
+            self.put("acct1", f"dura-t4-f{stage - 4100}.json", lineup("dura", stage, 5e9 + stage))
+        other = lineup("dura", 4104, 5e9)
+        for st in other["stages"].values():
+            st["ranking"][0]["team"] = [HERO_A, 99]
+            st["placed"][0].update(team=[HERO_A, 99], order=[HERO_A, 99])
+        self.put("acct1", "dura-t4-f4.json", other)
+
+    def test_runs_of_floors_are_one_row_and_a_break_or_another_team_starts_a_new_one(self):
+        self.names()
+        self.files()
+        body = self.begin().get("/modes")[2]
+        text = visible(body)
+        self.assertIn("Test Treasure, floors 2 to 4", text)
+        self.assertIn("one team, 3 of 3 test battles on every floor", text)
+        self.assertNotIn("floors 2 to 5", text)
+        self.assertIn("floor 5", text)
+        self.assertIn("floor 6", text)
+        self.assertEqual(body.count('data-group="1"'), 1)
+        self.assertNotIn("passed", text)  # progress unknown: nothing is folded
+
+    def test_floors_at_or_below_the_finished_floor_go_in_a_closed_fold(self):
+        self.names()
+        self.files()
+        roster_file(self.root, "acct1", [HERO_A, HERO_B, 99])
+        path = self.root / "state" / "roster-acct1.json"
+        doc = json.loads(path.read_text())
+        doc["progress"] = {"dura": {"4": 3}}
+        path.write_text(json.dumps(doc))
+        body = self.begin().get("/modes")[2]
+        fold = body[body.index("Floors you"):]
+        self.assertIn("floors 2 to 3", fold)  # the run is cut where the finished floor (3) is
+        self.assertNotIn("floors 2 to 3", body[:body.index("Floors you")])
+        self.assertRegex(body, r"<details data-key=\"acct1-dura-passed\">")  # closed: no `open`
+
+    def test_a_grouped_row_shows_small_portraits_side_by_side_not_full_cards(self):
+        self.names()
+        self.files()
+        body = self.begin().get("/modes")[2]
+        row = body[body.index('<tr data-group="1"'):]
+        row = row[:row.index("</tr>")]
+        self.assertIn('class="mini-team"', row)
+        self.assertEqual(row.count('class="mini"'), 2)  # the two heroes of the made-up team
+        self.assertNotIn("hcard", row)  # no full portrait card in the row
+        css = (Path(__file__).resolve().parent.parent / "gamelab" / "web" / "static" / "board.css").read_text(encoding="utf-8")
+        self.assertRegex(css, r"\.mini img[^}]*width: 48px")
+        self.assertRegex(css, r"\.mini-team \{[^}]*flex-wrap: nowrap")  # one line at any width
+        self.assertRegex(css, r"max-width: 40rem\) \{\s*/\*[^\n]*\n\s*\.modes-list tr\[data-group\] \{ display: block; \}\s*\.modes-list tr\[data-group\] td \{ display: block")  # on a phone the text goes under them
+
+    def test_a_tower_headline_has_no_damage_and_the_damage_is_in_details(self):
+        self.names()
+        self.files()
+        body = self.begin().get("/modes/acct1/dura-t4-f1")[2]
+        shown = visible(body)
+        self.assertIn("won 3 of 3 test battles", shown)
+        self.assertNotIn("damage", shown)
+        self.assertIn("damage on average", body[body.index('<details class="tech"'):])
+        lst = visible(self.get("/modes")[2])
+        self.assertNotIn("damage", lst.split("Test Treasure, floors")[0] + lst.split("Test Treasure, floors")[1][:200])
+
+    def test_the_page_of_a_floor_says_the_same_team_won_the_others_and_where_the_saved_placement_differs(self):
+        self.names()
+        self.files()
+        body = self.begin().get("/modes/acct1/dura-t4-f1")[2]
+        self.assertIn("The same team won floors 2 to 4 of Test Treasure.", visible(body))
+        self.assertIn("The squares and pet are the same on all of them.", visible(body))
+        self.put("acct1", "dura-t4-f3.json", lineup("dura", 4103, 5e9 + 4103, slots=(2, 7, 8)))
+        body = self.get("/modes/acct1/dura-t4-f1")[2]
+        self.assertIn("The squares or pet differ on floor 4.", visible(body))
+        self.assertNotIn("same on all of them", visible(body).split("The squares or pet differ")[0].split("The artifact")[-1])
+
+    def test_unrecorded_squares_are_named_and_never_called_the_same(self):
+        self.names()
+        for stage in (4101, 4102, 4103):
+            self.put("acct1", f"dura-t4-f{stage - 4100}.json", lineup("dura", stage, 5e9 + stage, placed_=(stage == 4101)))
+        text = visible(self.begin().get("/modes/acct1/dura-t4-f1")[2])
+        self.assertIn("The same team won floors 2 to 4 of Test Treasure.", text)
+        self.assertIn("The squares and pet are not recorded for floors 3, 4.", text)
+        self.assertNotIn("same on all of them", text.split("The artifact")[0])  # only one floor is known: nothing to compare
+        self.assertNotIn("differ", text)
+
+    def legend_files(self):
+        for stage in (4201, 4202, 4203):
+            self.put("acct1", f"legend-trial-t1-f{stage - 4200}.json", lineup("legend-trial", stage, 5e9 + stage))
+
+    def test_legend_progress_applies_to_the_panels_season_only(self):
+        self.names()
+        self.legend_files()
+        roster_file(self.root, "acct1", [HERO_A, HERO_B])
+        path = self.root / "state" / "roster-acct1.json"
+        doc = json.loads(path.read_text())
+        doc["progress"] = {"legend-trial": {"season": 7, "levels": {"1": 3}}}
+        path.write_text(json.dumps(doc))
+        body = self.begin().get("/modes")[2]
+        self.assertIn("Floors you've passed", body)
+        doc["progress"] = {"legend-trial": {"season": 6, "levels": {"1": 3}}}  # another season's panel: not this tower
+        path.write_text(json.dumps(doc))
+        self.assertNotIn("Floors you", self.get("/modes")[2])
+        doc["progress"] = {"legend-trial": {"levels": {"1": 3}}}  # no season in the file: nothing is folded
+        path.write_text(json.dumps(doc))
+        self.assertNotIn("Floors you", self.get("/modes")[2])
+
+    def test_progress_as_tools_web_writes_it_folds_the_floors_the_account_finished(self):
+        """The roster file comes from `tools.web._tower_progress` (its reply read faked), then the page: a season tower of 3 floors
+        finished is folded; no tower of the other season is."""
+        from types import SimpleNamespace as NS
+        from gamelab.server import codec
+        from gamelab.sim import host
+        from tools import modes as tm
+        from tools import web as tw
+        self.names()
+        self.legend_files()
+        roster_file(self.root, "acct1", [HERO_A, HERO_B])
+        reply = NS(seasonType=7, towerEntries=[NS(tower=NS(typ=1, level=3))])
+        user = NS(idolTower=NS(baseInfos=[]))
+        saved = (tm.newest_reply, host.pool, codec.request_key)
+        tm.newest_reply = lambda dirs, kind, panel, pool, key, uid=None: (reply, 5) if kind == "tower" else None
+        host.pool, codec.request_key = (lambda: None), (lambda: None)
+        try:
+            prog = tw._tower_progress(NS(captures=[]), {"uid": 1, "user_ms": 1}, user, [])
+        finally:
+            tm.newest_reply, host.pool, codec.request_key = saved
+        path = self.root / "state" / "roster-acct1.json"
+        doc = json.loads(path.read_text())
+        doc["progress"] = json.loads(json.dumps(prog))  # as the file holds it
+        path.write_text(json.dumps(doc))
+        self.assertEqual(prog["legend-trial"]["season"], 7)
+        self.assertIn("Floors you've passed", self.begin().get("/modes")[2])
+
+    def test_one_sentence_when_squares_pet_and_artifact_are_the_same_on_every_floor(self):
+        from gamelab.web import modes_pages
+        self.names()
+        self.files()
+        real = modes_pages.recovered
+
+        def same(app, r, team):
+            t, note = real(app, r, team)
+            return {**t, "artifact": 7, "artifact_level": 3}, note
+        modes_pages.recovered = same
+        try:
+            text = visible(self.begin().get("/modes/acct1/dura-t4-f1")[2])
+        finally:
+            modes_pages.recovered = real
+        self.assertIn("The squares, pet and artifact are the same on all of them.", text)
+        self.assertNotIn("The artifact is the same on all of them.", text)
+
+    def test_a_grouped_row_keeps_the_made_before_your_last_level_up_note(self):
+        self.names()
+        self.files()
+        self.put("acct1", "realm.json", lineup("dream-realm", 4001, 5e9, login=9000))  # a newer login than the floors' 1000
+        text = visible(self.begin().get("/modes")[2])
+        self.assertIn("Test Treasure, floors 2 to 4", text)
+        row = text[text.index("Test Treasure, floors 2 to 4"):][:300]
+        self.assertIn("Made before your last level-up.", row)

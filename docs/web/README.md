@@ -1,0 +1,796 @@
+# Local stage browser (WEB-1)
+
+A site on `127.0.0.1` that shows, for every stage of the hot-update pack, the enemy lineup the engine builds, the saved
+optimizer results, the best team with its stored battles, and a button that replays that team on the current engine.
+It holds no game data in the repository: the cache and every page are built at run time from the work folder, and this
+page quotes counts only. Items: WEB-1 (names layer, probe, cache, read model, server, replay jobs, check).
+
+## Run it
+
+All commands from the repository root. `GAMELAB_WORK_DIR` unset selects the hot-update pack folder when it exists.
+
+```sh
+.venv/bin/python -m tools.web build            # fills <main work folder>/web/site.db; resumable; about 7.5 minutes
+.venv/bin/python -m tools.web check --replay 5  # renders every page, replays 5 best teams, prints one line per area
+.venv/bin/python -m tools.web cards            # the saved teams whose formation picture can be built; draws nothing
+.venv/bin/python -m tools.web serve [--port N] [--build]   # http://127.0.0.1:8765/, loopback only
+.venv/bin/python -m tools.web account CAPTURES... [--rule R] [--acct NAME] # WEB-2 step 9: the account's roster, `/account` (rows version 2, WEB-10); ENV-2: the cache holds one named account
+.venv/bin/python -m tools.names coverage       # counts of the English names layer
+```
+
+- `build` exit codes: 0 done, 1 a probe failed twice (counted by error text, the stage stays unbuilt), 2 usage, a cache of
+  another pack, engine or probe version (move the file aside or `--rebuild`), or a path inside the repository.
+  `--stage S ...` and `--limit N` build part of it; `--part stages|heroes|all` picks the part (WEB-2); `--rebuild` clears
+  what the chosen part built, never `replays`.
+- `check` exits 0 only when every pack stage renders with a lineup, no page holds a CJK character, the best team is shown
+  on every stage that has one, and every sampled replay job is done and equals the newest recheck report of the current
+  engine (a sample with no such report prints `compared 0` and still needs its jobs done). The other lines have their own
+  conditions, each in its section (`formation cards:` under Stage page).
+- `serve` exits 2 for a host other than `127.0.0.1`/`localhost`, a port in use, or a missing cache (it names the build
+  command). `--build` runs the build in a child process first and does not serve when it fails. Stop it with Ctrl-C or
+  SIGTERM: both kill and reap a running replay child.
+
+## What the site shows and what owns each number
+
+| What | Owner | How confirmed |
+|---|---|---|
+| Enemy lineup and stats of a stage | The engine, read at its first tick of a one-hero synthetic battle (`gamelab/web/probe.py`) | Equal to the real stored battle's lineup (unit type, cell, level, HP, 88 numeric attributes, suppression coefficient, influence ID) for 40 of 40 (group, rule) pairs and the hero on its map square for 40 of 40 (MEASURED, 1 run, `python -m gamelab.web.probe --compare 40`); a runtime reused after the probe equals a fresh one for 20 of 20 (test) |
+| One field and one monster wave per stage | The engine's config | 10,825 of 10,825 stages (MEASURED) |
+| The 13 player squares of the board | The engine's map (`group_cells`), stored once at build time | One identical set of 13 squares for all 10,825 battle groups (MEASURED, 1 run); if a build ever finds more than one set the board draws none |
+| Names (English) | The client's own text rules and the downloaded language table (`gamelab/names.py`) | Table below |
+| Stage-line label (kind, side) | Ours, from `tools.stage_lines` | The client has no one title per stage line (READ IN CODE): it writes a stage as one of two patterns by line category (`StageModel.GetStageName`, `hu_game_common3.lua` 5925-5976) under a banner text per screen (`StageBoostBattleEpSubView`, `hu_game_module9.lua` 118613-118620 and 118783-118791). The page's heading uses our kind and the stage number, and says in its About panel that the line title is our label; the side of the regular lines is ASSUMED by analogy with the Apex lines |
+| Zone group (the stage row's `ChapterID`) | `Stage.ChapterID`, shown as "zone group NAME (id N)" with an ASSUMED note (WEB-7) | No client script reads `Stage.ChapterID` (READ IN CODE: the 37 `.ChapterID` reads in the decompiled hot-update Lua are 34 `MiniStory`, 1 `ChapterBranch` lookup on quest chapter data `hu_game_common2.lua` 76574, 1 `HeroHubPresets` 215389 and 1 `Chapter` `hu_game_module1.lua` 404434; the 3 `"ChapterID"` string lookups read `Zone`, where `ChapterID` and `ZoneGroupID` are separate columns, `hu_game_common1.lua` 54555, 55717, 62350; the string is in 6 of 5,379 script files and in none of the C# dump). Its 3 distinct values are all `ZoneGroup` keys, 27 of 27 zone group names English (MEASURED, 1 run), so "zone group" is our reading (ASSUMED). The zone group's `SeasonType` equals the stage's on only 4,325 of 10,825 stages: all 6,500 season-108 stages carry a season-101 zone group (MEASURED, 1 run), so the page says so where they differ. `GetChapterIdByLineId` is `lineId // 10000` on a quest-line id in `ed.TaskModel` (READ IN CODE `hu_game_common2.lua` 65488, 70328-70339): a quest-line rule that has nothing to do with stage lines; all 1,006 `ExplLine` ids land on one of the 13 `Chapter` rows (MEASURED), which is the lore index (below). None of the values is a key of `ChapterBranch` or `Chapter`. |
+| Season name and title (WEB-13) | The `Season` table row of the stage's season, read at build into the `seasons` meta key (`gamelab/web/build.py` `read_seasons`): the client's `GetSeasonName` is the language-table text of the row's `Name` and `GetSeasonTitle` of its `SeasonTitle` (READ IN CODE `hu_game_common2.lua` 47868-47890) | MEASURED (1 run, hosted runtime): 10 rows keyed by season type, 10 of 10 names and titles translate; both seasons that have stages have a row; the number in a season's name is whatever the text says, never computed |
+| Season start and end (WEB-13) | The same row's `OpenTs` and `CloseTs`; the client's start is the server's login value, its end is the table's `CloseTs` (READ IN CODE `hu_game_common2.lua` 44626-44638, 44088-44108, 44666-44679, 44994-45017) | MEASURED (4 logins): the login's open time of season 108 equals the table's `OpenTs` in 4 of 4; 9 of 10 rows have a start and an end (the main game's row has zeros) |
+| Saved winners, wins, seeds | The saved result files (`<work>/lineup/*.json`) | The files, read at run time |
+| Match of the best team to stored battles | `tools.recheck`'s rules over the battle history store, opened read-only | A best team without a match has no linked run (saved before the history store) or a missing, ambiguous or differing match; each page says which |
+| "Now" wins | Every recheck report of the current engine and pack in the pack work folder and the main work folder, merged (per file, stage and team the newest report that covers the team wins, so a partial report hides no other stage), or `replays` rows of the current engine | Never the saved figure; shown as "not checked on this engine" when unknown |
+| Hero uplift (WEB-3) | Ours, `tools.synergy` over the history store opened read-only; no battle is played | Definition ASSUMED, algebra exact on hand-made cases. Shown on `/synergy`, the hero pages ("Works with") and `/guide`, from the `synergy` table of `site.db` (store version 4, `tools.web build --part synergy`) |
+| Pair synergy (WEB-3) | Ours, same module; points of win share beyond what the two heroes' own averages predict | As the row above |
+| Teams that won most (WEB-3) | Ours, same module: stages won by a team, per line and overall | The back-test of `tools.synergy measure` |
+| Glossary pictures (WEB-6) | The files the client downloads to its data folder (`UI/Icon/<folder>/<name>.png`, loaded when the path starts with `ui/icon/`), decoded by `tools.hero_art icons` into `<main work folder>/art/ui/icon/`; the server maps a keyword's stored path to the lower-case file there and serves it at `/pic/<key>` | Next-but-one section |
+| Board geometry (WEB-9) | `tools.formation_card`'s own constants and projection (`HEX_R`, `PITCH_X`, `TILT`, `Projection`, `lattice`), imported by `gamelab/web/board.py`; enemies on their stored cell, the team on its slot's cell from the `squares` key | Every enemy `pos` equals the card's lattice for 54,316 of 54,316 tiles; a camp pet stands on its slot's cell at the first tick for 50 of 50 pet units of 25 winning battles, heroes 155 of 155, subordinate heroes 6 of 6 (MEASURED, 1 run) |
+| Portraits (WEB-9) | The config paths of the share card (`tools.share_image.art_rows`, `quality_frames`, `fairy_icon`), stored in the `art` meta key by `build --part stages`, the files decoded into `<main work folder>/art`; served at `/art/<kind>/<id>` through the stored map, never a path from the request | `python -m gamelab.web.art --count`: enemy units 437 of 437 ids and 54,316 of 54,316 tiles, heroes 137 of 137, frames 18 of 18 (MEASURED, 1 run) |
+| Short numbers (WEB-9) | The client's `ed.numberFormat35`, English branch (T from 1e14, B 1e11, M 1e8, K 1e5; floor; no separator under 10,000); the page floors under 1e5; the full value is in `title` | READ IN CODE `hu_game_base.lua` 39497-39556, 39925-39952; the battle-result damage label (`HeroDataItem`, `hu_game_module2.lua` 282058) and the hero detail attributes (`hu_game_module3.lua` 97076) call it. `ed.numberFormat35` in the hosted runtime against `board.short` on 31 values: 31 of 31 equal (the client's argument floored below 1e5) |
+| Own hero level, season level, quality, charms and the other hero-record fields (WEB-10) | The records the team was simulated with, in this order: the stored battle's hero records (`battles.hero_blobs`), else the login the result file names (`inputs.account.login_ms`, found by server time in the login list), else the logins of the capture folders the file lists (only when they all hold the same record for each hero of the team), else the newest login, with the reason shown | See "Hero levels on the stage board (WEB-10)" |
+| Formation picture (WEB-13) | `tools.redraw_cards.picture` (the one rule, the share cards' own) over the cache's rows, drawn by `tools.share_card` | See "Stage page (WEB-13)" |
+| Camp-pet flag per rule, battle templates of the captures (WEB-13) | `BattleAttrRule.UseCampPet` (`tools.lineup.use_camp_pet`) as `pets_rule` in `card_tables.json`; `tools.redraw_cards`' template reader as `card_templates.json`; both written by `build --part stages` | `tools.web check` compares both files with what the pack and the captures give now |
+| Replay | The hosted engine in a child process (`gamelab/web/replay_child.py`) on the pack folder of the battle's pack | Next section |
+
+Not claimed: that saved winners replay to the stored result. They do not on the current engine; the button shows the new outcome next to the stored one.
+
+## Replay
+
+`POST /api/stage/<id>/replay` queues one job (one child process at a time, queue limit 20, timeout `--job-timeout`,
+default 300 s); `GET /api/job/<id>` returns its state and, when done, one entry per seed with the stored outcome, the new
+outcome and a verdict (`same`, `differ`, `result`, `hash differs`, `raises`, `not rebuilt`, `not logged`, `other pack`).
+The child runs with `GAMELAB_WORK_DIR` set to the pack folder whose manifest hash is the battle's `pack_hash`. Finished
+battles are written to the `replays` table of `site.db` only; nothing is written to the saved results or the history store.
+
+- `check --replay 5` takes about 1 min 50 s.
+- Stopping the server during a job leaves no child (test; the test reads an `flock` the fake child holds, not a pid).
+
+## The check (`tools.web check --replay 5`)
+
+The shape of its first lines (the winner and battle counts are made up):
+
+```
+stage pages: 10825 of 10825 render with the engine's enemy lineup (failed 0)
+english: 0 of 10836 pages hold a CJK character
+saved winners: best shown on 100 of 100 stages that have one
+replayable: 50 of 100 best winners matched to stored battles
+replay sample: 5 of 5 jobs finish; compared 15 battles, 15 equal
+```
+
+`check --replay N` fails (exit 1) when the sample compares 0 battles, or when a job replayed no battle of the current
+pack (every battle `other pack`), as well as when a compared battle differs.
+
+Page times (MEASURED, 1 run, over HTTP): first index page 0.24 s, warm 0.009 s, a stage page 0.05 s. The file index, the merged reports and the
+per-stage statuses are cached once per server; the index page does not wait behind a job poll or a stage page.
+
+## Text rules (English names, `gamelab/names.py`, `python -m tools.names coverage`)
+
+| Rule | What | Count (MEASURED, 1 run, 308,918-row English table) |
+|---|---|---|
+| R1, exact | The language table's key is XXH64 (seed 0) of the Chinese UTF-8 text | Unit display names 849 of 974; artifact display names 129 of 129 non-empty. That XXH64 is the key for every input is ASSUMED (it holds for 163,362 keys) |
+| R2, ignore list | The client hands 7 strings to `SetLanguageLocalizationIgnored`; a text holding one is a design placeholder the game never translates. Captured from the client's own `ed.setLanguageDb` at run time | Explains 421 of 421 misses in unit display name, title, description and artifact comment; unit display names: 125 placeholders, 0 misses |
+| R3, `;` lists | Split on `;`, translate each Han part | 8 of 8 Han parts of the 4 chapter banner strings |
+| R4, gender key (WEB-4) | A row read through `applyGenderMultilanguage` with `Gender` true (dialogue text and choices, quest line names and step texts, `TextDes` pages) is looked up by a rewritten key: each `<key:keyGenderX>` becomes `<key:maleX>` or `<key:femaleX>`; else a trailing `<key:dialogN>` becomes `<key:male_dialogN>`; else `<key:male>` is appended (`female` for the other gender). No plain-key fallback, no `;` split. `ItemStory` content has its own narrower rule: `<key:male>` or `<key:female>` appended and nothing rewritten (READ IN CODE `hu_game_common2.lua` 57058-57092). READ IN CODE `hu_game_base.lua` 43668-43680, 43760-43897 | The client's own `ed.applyGenderMultilanguage` and ours agree for 83,534 of 83,534 calls (every gendered dialogue row, both genders, MEASURED, 1 run, `python -m gamelab.web.clientlua --selftest`); `_T` of the key equals `names.Text.tr(cn, gender)` for 83,332 of 83,534 (99.76%): 126 calls (11 texts, two calls each for most) have no CJK character in the source while the table holds their gender key: `tr()` checks plain before the key, the client does not (the CJK class is kept as is); 76 calls (37 texts) are table texts holding a `<key:` token that `T` strips |
+
+Not translated: `EquipSuit.Description` 18 and `Chapter.ChapterOrder` 2 (the CN table holds the text under
+a key that is not its hash, with an empty English row); the four voice-actor fields of
+`Unit` (not shown). `SkillKeywords.DisplayContent` (40 misses, 13 English, 1 placeholder; the
+40 are this field, MEASURED): no client code shows it (below), so the site does not owe its text. A unit whose name status is not `en` is shown as "an unnamed unit" on the stage page (its codename and id are in the closed About panel), never by its
+Chinese text. The cache build counts: unit names en 849, placeholder 125, miss 0; artifact names en 129, placeholder 0, miss 0.
+
+## Heroes and stats (WEB-2)
+
+Pages `/heroes`, `/hero/<id>` and `/stats` (nav: Heroes, Stats). Items: WEB-2 steps 1 to 5. Counts are MEASURED, 1 run,
+hot-update pack `59d277f3558a9b98`, engine `6a507468c1e98ada`, unless a row says otherwise.
+
+```sh
+.venv/bin/python -m tools.web build --part heroes      # about 50 s; resumable; `--hero ID ...` builds some heroes
+.venv/bin/python -m tools.web build --part stages      # the WEB-1 build; --stage and --limit imply it, --hero implies heroes
+.venv/bin/python -m gamelab.web.heroes --grid          # the whole grid, not stored
+.venv/bin/python -m gamelab.web.heroes --compare 12    # battle against calculator; stored battles against the roster
+.venv/bin/python -m gamelab.web.clientlua --selftest   # the client's T against gamelab.names
+```
+
+- The store is `user_version` 2 (3 since the skills part, see below): `heroes`, `hero_stats`, `attrs` are new, and a version-1 file is upgraded in place in one
+  transaction. Any other version is refused ("move the
+  file aside"). `store.stale` changed: a meta key that is not stored yet counts as not stale, so a heroes-only build
+  followed by a stages build does not report a stale cache.
+  **`--rebuild` and the pack:** both parts share one `pack_hash` and `engine_digest`, so a partial clear on a cache of another
+  pack would stamp the new pack on the other part's old rows and they would pass as current. When the stored pack or engine
+  differs from the current one, `--rebuild` therefore clears every part whatever `--part` says (and says so on stderr),
+  rather than refusing: the old rows are unusable anyway. A usage error (`--hero` with
+  an unknown id) exits 2 before anything is cleared. `--rebuild --part heroes` clears the heroes tables, the four
+  label kinds of `names` (faction, job, rarity, quality) and the heroes meta keys; a stored `heroes_version` or
+  `heroes_grid` that differs from the code's clears the heroes part with one line and leaves the stages alone.
+- `check` prints three lines after the five: `hero pages: 137 of 137 render with the engine's stats (failed 0)`, `hero
+  stats: 206479 of 206479 grid rows in the cache`, `attributes: 88 engine keys; 62 with an English client name, 1 not
+  translated, 25 with no client row`; the `english` line then counts 10975 pages. A CJK run is attributed to `heroes` or
+  `attrs` when it comes from those tables. A hero not in the cache, or a hero page without a stats table, is a failed page.
+  A "named" attribute row is one with a client `UnitAttr` row whose `Tips` text has status `en`, `split` or `plain`;
+  "not translated" is a client row whose `Tips` is `miss` or `placeholder`; "no client row" is an engine key with no row.
+
+| What | Owner | How confirmed |
+|---|---|---|
+| Hero stats and power at a level, season level and quality | The client's own hero-panel calculator `ed.calculateHeroAttributesAndGs`, run in the host with no battle (`gamelab/web/heroes.py`). It is `ed.unitCreate`, the battle engine's unit class | READ IN CODE (`hu_game_common1.lua` 383870-383940, `hu_game_base.lua` 40232-40390). `gamelab.web.heroes --grid` prints `206479 of 206479 rows (errors 0)` (every call through the client's error path, a logged error is a failure) in about 50 s |
+| Engine power against the battle | The unit's `GetGs()` at the first tick of a one-hero battle on the lowest stage of each attribute rule | `--compare 12`: power equal for 120 of 120 (12 heroes, 2 builds, 5 rules), calculator called with the rule (`ed.calculateHeroUnit(hero, rule)`). Called with no rule it is 108 of 120: the 12 misses are rule 5 at level 300 with season level 500, where battle gives about 366 thousand and the calculator 159 million, because rule 5 has no season growth in battle. The grid is rule-less on purpose (it is what the panel shows) |
+| Engine power against the server | `round(GetGs())` of a stored battle's hero against the roster blob's `Hero.epGs` | equal for 14 of 14 heroes (7 stored battles, rules with `UseEpGrowth`); a hero with `epGs` 0 or a rule without it is not compared |
+| Start-of-battle attributes | Not claimed | `fixed_attribs` at the first tick equal the calculator's for 100 of 120 (reported, not gated): a battle's start scripts change some heroes' attributes. The pages show the calculator's numbers |
+| Attribute names, groups, descriptions | `UnitAttr` through the client's `T`, as `HeroUtils.GetAttrDisplayName` does | 62 of 88 keys named, 1 not translated, 25 with no client row (those show the engine key) |
+| Faction, class, rarity, quality labels | `UnitTag`, `Job`, `UnitRarity`, `UnitQualityLevel` `DisplayName` through `T` | stored as `names` kinds; a status other than `en` shows "faction 3" and so on |
+
+- **The grid.** Level 1, 10, 20 ... 300 at season level 0 (31 points) and season level 50 ... 3000 at level 300 (60 more):
+  91 points for each of 2,269 (hero, quality) pairs, 206,479 rows, stored as `[level, EP, power, base power, one value
+  per key that varies]`. Pages show stored points only and never interpolate. Level is 1 to 800 (801 raises), season level
+  0 to 3000 (3001 only logs an error and returns numbers without it, so a logged `E` or `A` line is a failure), quality 1
+  to the hero's `MaxQuality`; stats are flat from level 300 for 137 of 137 heroes. The unit constructor writes back into the
+  hero table it is given, so every call gets a fresh table.
+- **The client's text in a build runtime** (`gamelab/web/clientlua.py`). `T` reads the table that `ed.setLanguageDb` stored,
+  which is whatever `ed.reloadConfig(name)` returned (READ IN CODE `hu_Framework_Init.lua` 17092-17180, 17466-17582). The
+  build swaps `ed.reloadConfig` for one call, so the client's own `T` answers from our table; nothing replaces `T`.
+  **Order rule:** `names.ignored(lua)` calls `ed.setLanguageDb` itself and resets the reader, so it runs first and the install
+  after (`open_text_runtime`). Equal to `gamelab.names` for 2,911 of 2,911 `Unit` strings (en 2,514, source text kept 397).
+  A runtime that plays a battle gets none of this.
+- **Not claimed.** The client abbreviates large numbers (K, M, B) and raises for the 25 keys with no `UnitAttr` row; the
+  pages write numbers in full with thousands separators (floor to the row's `Decimal` places, then its `${Value}%` rule).
+  Skills are the next section; the account view is `/account`, below.
+
+## Glossary pictures (WEB-6)
+
+The pictures of the glossary are not in any asset bundle or pack catalog: a path under `UI/Icon/` is a loose file the
+client downloads on first use into its data folder (READ IN CODE `hu_game_base.lua` 45887-45899 and 206440-206500, the
+rule "starts with `ui/icon/`" is `ed.LDImageManager._IsBinaryAsset`). So they come from the emulator, after
+the client has shown the keyword's popup once. Two commands, both re-runnable (a file downloaded later is added by the
+same two commands, no code change):
+
+```sh
+adb -s 127.0.0.1:16384 pull /data/data/<the game's package>/files/data/ui/icon/<folder>/ <main work folder>/art/device-ui-icon/
+.venv/bin/python -m tools.hero_art icons <main work folder>/art/device-ui-icon/<folder>
+```
+
+`<folder>` is the third segment of the stored paths (all glossary pictures share one). The pull is read-only (the bundled
+`adb`, `docs/emulator.md`); the game is neither started nor stopped. `tools.hero_art` writes
+`<main work folder>/art/ui/icon/<folder>/<name>.png` in lower case, and `tools.web serve` and `check` read that art root
+(`<GAMELAB_WORK_DIR>/art` when you set that variable, else the main work folder: not the hot-update folder `tools.web` picks for itself). `hero_art` writes to `work_dir("art")`, so the pull/decode and the site must run with the same `GAMELAB_WORK_DIR`. `/pic/<key>` looks the key up in
+the glossary and never builds a path from the request; it answers 404 for anything but a `.png` of at most 4 MiB, with the
+PNG signature and an `IHDR` chunk (so at least 24 bytes), under the art root. `tools.web check` prints `glossary pictures: S of P keys with a picture show it (not in
+the art folder M); picture-only S1 of P1; linked from hero skills S2 of P2`; a file that is not there is counted in `M` and does
+not fail; a file that is there and refused (not a PNG, too large, a symlink out, a path not ending `.png`) or not shown fails, and the page says "refused" instead of "not in the local art folder".
+
+The same two commands fetch the charm-set logos of the share picture (OPT-56): they are loose files in one of those folders, and
+`tools.card_tables --check` counts them.
+
+## Skills and the glossary (WEB-2)
+
+`/hero/<id>` gains a Skills section, and `/glossary` lists what a link in skill text opens (nav: Glossary). Items: WEB-2
+steps 6 to 8. Counts are MEASURED, 1 run, hot-update pack `59d277f3558a9b98`, engine `6a507468c1e98ada`.
+
+```sh
+.venv/bin/python -m tools.web build --part skills     # about 2 s after the heroes part; resumable; `--hero ID ...`
+.venv/bin/python -m gamelab.web.skills --count        # the same line from memory, nothing stored (exit 0)
+```
+
+- **The cache** is `user_version` 3: `hero_skills` (hero, json) and `glossary` (key, json). A version-2 file is upgraded in
+  place, in one transaction. The cache holds the client's rich text, never HTML; the server converts at render. Meta keys
+  `skills_version` and `skills_season` (the pack season, 108, ASSUMED to be the client's current season): a stored value
+  that differs from the code's clears the skills part and rebuilds it, nothing else. `--rebuild --part skills` clears the
+  skills tables. On a cache of another pack or engine a rebuild would clear the heroes too and leave the skills part
+  nothing to read, so it refuses with exit 2 and changes nothing, as it does for a cache with no heroes row or an
+  unknown `--hero`; the message gives `tools.web build --rebuild --part all`. `--part all` builds stages, heroes, skills.
+- **The page.** One group per display slot ("Slot N", with the name for 4 mastery, 5 exclusive weapon, 6 awakening, 7
+  season: `ed.HeroConfig`, READ IN CODE `hu_game_common1.lua` 392209-392212), rows by skill level with the unlock (the
+  fields `ed.Unit` compares: `UnlockLevel` the unit level, `UnlockExclusive` the exclusive weapon level, `UnlockMastery`
+  the mastery level, `UnlockAwakenLevel` the awakening level, `UnlockSeasonLevel` the season level, `UnlockByImba` a flag;
+  READ IN CODE `hu_game_module1.lua` 134042-134075, `hu_game_common1.lua` 387213-387300), name and text. `?text=mn|ep`
+  picks the variant (default `ep`; anything else gives `ep`): `mn` is the client outside the season state, `ep` with it on
+  in the pack season. A "Season N skills" group follows for a hero with a season row (62 heroes, season 101, 496 rows).
+  A text with status `miss` or `placeholder` shows "not translated in the language table", never the stored Chinese; a hero
+  with no `hero_skills` row shows "no skills in the cache".
+- **The three server inputs.** The skill formatter needs `ed.isClientInEp`, `ed.getClientSeasonType` and
+  `ed.getServerTime`, which the host lacks. Without them it raises on `isClientInEp`; with a small server time it returns
+  one fixed sentence for every skill of a hero whose `EnableTime` is later (READ IN CODE `hu_game_common1.lua` 396458-396471).
+  The build sets them (`clientlua.set_env`: no season, then the pack season with EP on; a far fixed time, no wall clock).
+- **Rich-text rules** (`gamelab/web/richtext.py`; the cache holds the client's text, the server converts):
+
+| Client text | Page |
+|---|---|
+| text, newline | `html.escape`, `<br>` |
+| `<style=highlight>` ... `</style>` | `<b class="hl">` |
+| `<color=#hex6 or hex8>` ... `</color>` | `<span class="enh">` |
+| `<link=KEY>` with KEY `[A-Za-z0-9_]+` in the glossary | anchor to `/glossary#k-KEY`; an empty link shows the glossary text |
+| `<style="highlight">` or bare, `highlight` plus digits | the same `<b class="hl">`; `stress` gives `<b class="st">`, `highlight_dark` `<b class="hl dk">`; another value is counted unknown (the value never reaches the page) |
+| `<player_name>` (WEB-4) | a fixed stand-in in `<span class="ours">`; its closing tag is dropped |
+| `<s>` ... `</s>` (WEB-4) | `<s>` |
+| `<b>` ... `</b>` (WEB-4) | `<b>` (Unity's standard bold tag) |
+| `<align=...>`, `<quality_N>`, `<shk>`, `<hpy>`, `<sad>`, `<climate>` (WEB-4) | dropped, the inner text stays; no attribute value is kept |
+| `<male>`, `<female>` | counted unknown: the lore build resolves them first (`HandleGenderRichText`) |
+| `<link=KEY>` in lore text (WEB-4) | the same rule: the popup order is the glossary's (`HandleHyperlinkClick`, `hu_game_base.lua` 269773-269975) |
+| `<u>`, `<sprite ...>` | dropped |
+| any other tag, a link with another key | dropped and counted (`unknown`, `unknown_link`); the check fails on any |
+| a keyword row with a picture and no tip | kind `picture`: the client shows the picture alone (`hu_game_base.lua` 269804-269943; the view hides the picture only when nil or empty, `hu_game_common2.lua` 144559-144607); the site shows the key and, when the decoded file is in the art folder, the picture and "the client shows this picture and no text" (WEB-6); without the file, "the client shows a picture here and no text; the picture is not in the local art folder". The stored path never reaches the page; the image is served at `/pic/<key>` |
+
+- **The glossary** follows the client's order for a link key: `SkillKeywords.DisplayTips`, `UnitAttr.SkillDesTips`,
+  `HyperLink.Content` (`SimpleTips` or `Rule`), else `picture` when `SkillKeywords.DisplayPic` is a non-empty string, else
+  `none`. Stored: 63 entries (tip 56: 52 keywords and 4 attributes, picture only 7, none 0). Of the 39 keys that skill
+  text links, 34 are tips and 5 are picture only. **`SkillKeywords.DisplayContent` is never read:** its three readers in
+  the client belong to `ChampionshipGuessQuestion` (`hu_game_module11.lua` 109473, 135213) and a grid reward cell
+  (`hu_game_module10.lua` 189538); the other `SkillKeywords` readers only test that the row exists.
+- **The check line** (`tools.web check`, after the three hero lines; `gamelab.web.skills.summarize` prints the same text
+  for `--count`): `skills: 2887 of 2889 hero skill rows have English text (not translated 2); names 2889 of 2889; season
+  skills 496 of 496 (62 heroes, season 101); fallback text 0 of 137 heroes; markup: 0 unknown tags; links: 39 of 39 keys
+  resolve as the client's popup does (tip text 34, picture only 5, tip not translated 0)`. It fails on an unknown tag or
+  link, a key with no tip and no picture, a hero whose `mn` or `ep` texts are mostly one sentence (the fallback; more than
+  half identical, per hero), a link with no inner text and no label, a pack hero with no `hero_skills` row, or a season
+  row or name that is not English. The `english` line counts 11121 pages (the glossary is one, each hero page is rendered twice, default and `?text=mn`, and WEB-3 adds `/synergy` for each offered pool and line, 7, and `/guide`).
+
+## Synergy and the guide (WEB-3)
+
+- Store version 4 adds `synergy` (`summary` and one `pool/<12 hex>` row per pool). `tools.web build --part synergy` measures
+  the history store read-only (`tools.synergy`, no pack or engine) and replaces the table in one transaction; no history
+  store is exit 2 for `--part synergy` and one skipped line for `--part all`. Meta keys `synergy_version` and `synergy_store`
+  (size and mtime of the store); a changed store is said on the pages and on the check line.
+- `/synergy?pool=<id>&line=<all|N>`: heroes by uplift with interval, the pair matrix, the pairs whose interval excludes zero
+  with the lines that agree, the teams that won most, and the back-test. The default pool has the most informative stages; every
+  other pool with at least 20 informative stages is a link (the pools `measure` lists as
+  "other pools" are not offered). A line is offered at 10 informative stages. Every hero page ends with
+  "Works with" (uplift and up to 3 pairs above and 3 below zero, or "not in any complete search").
+- `/guide`: seven sections of our own text with every number read from the main pool: what decides a win (uplift and synergy sizes
+  and the three back-test counts), the heroes that carry, pairs to keep together and apart (intervals that exclude zero only),
+  teams that keep winning per line, where composition did not help (stages with no winning team and what that does not rule out, the heroes searched), limits, and squares (section 7: the counts of `tools.synergy squares`, no per-hero row claimed, and what the screens do not say).
+  Neither the cache nor the history store records how many heroes the account owns, so the guide gives no share of the roster. Its figures decide its sentences: the back-test says which ranking did best, or that they tie or sit at the ceiling, and section 5 states only what was measured (no winner among these heroes' teams, on one seed and placement, on the engine of the time), not that composition cannot help.
+- `tools.web check` adds one line: `synergy: P of P pairs and H of H heroes of the main pool shown with an interval; partners on
+  A of B searched hero pages, C say not searched, M only in pools too small to measure; guide sections 7 of 7`. A hero searched only in pools below 20 informative stages gets its own wording on its page. No `synergy` rows: `synergy: not built`, exit 1 only
+  when a history store exists.
+
+### Squares (WEB-3)
+
+- `.venv/bin/python -m tools.synergy squares [--json PATH]` reads the optimizer's `screen` sightings (about 4 s,
+  read-only). A screen is one (stage, run, team, seed, hero order). It is complete with 1,287, 792 or 462 distinct
+  hero-square sets, one battle for each set and no `sub` unit (a pet unit is allowed). A run whose battle keys equal another
+  run's for the same screen only sighted the same battles again and is dropped; a run with other battles is its own screen.
+  Stores merge by one rule, independent of order (largest damage per set, keys united).
+- Per screen the battles are ranked by damage; the best front-row count has the lowest mean rank; a hero's best row is the row
+  with the lowest mean rank among rows holding it at least 10 times; a hero counts with at least 10 screens. Ties take the lowest
+  number; an all-equal screen has no best.
+- Chance: the four counts cover different numbers of placements (1,287 sets: 252, 630, 360, 45), so equal shares are not the
+  null. `squares` prints the split expected if each screen's ranks were shuffled (`random.Random` with a fixed seed, 2,000 per
+  screen shape; a sample, not the exact probability).
+- Confound: a hero fills the squares in its place in the order, front to back, so its row cannot be told from that place. The
+  count is repeated by place (`positions`).
+- The build stores the counts as one `squares` row of the `synergy` table (store `synergy_version` 2); `/guide` section 7 reads
+  it. `tools.web check` prints `guide sections 6 of 7` and fails on a cache with no `squares` row or an older version.
+
+## Lore (WEB-4)
+
+`python -m gamelab.web.lore --count` reads the story spine through the client's own functions in the hosted text runtime
+(one `clientlua.call` per reader) and prints counts only; it stores nothing. MEASURED, 1 run, hot-update pack, engine
+`6a507468c1e98ada`. Gendered texts go through `gamelab.web.clientlua.gender_text` (R4); the avatar wrappers
+(`getTaskLineName`, `GetTaskStory`) read the avatar model, which the host lacks, so they are never called.
+
+```
+chapters: 13 of 13 named; story lines 1006 of 1006 in a chapter (named 528)
+steps: 10469; story text 9026 of 9121 in English; plot entries by the client's rule 6223 (6118 plots, 5327 with dialogue)
+dialogue: 114956 of 115171 indexed lines in English for both genders (74595 without the gender rule); 3089 rows in no index
+dialogue left out of that count: empty 8, plain 532 (of 115711 indexed lines)
+dialogue not in English: miss 180, placeholder 35
+order: 21123 of 21355 plots number their lines from 01; 113547 of 115711 rows in an indexed plot (544 plots in no plot table); choice branches ascending 6403 of 6405
+choices: 18380 of 18508 options in English; 555 options in no index
+hero stories: 1351 of 1351 in English (135 heroes); long story 0 of 45 heroes
+archive: 426 texts, 456 of 456 pages in English, 69 of 69 groups named; item stories 28 of 34; cases 94 of 98 names, 90 of 98 texts
+archive details: 66 pages with an empty title; 3 gallery items with no row; 0 gallery texts with no row; 406 of 832 text ids outside the gallery (not returned)
+markup: align 100, b 24, color 24, link 96, s 22, sprite 57, style 14974, u 96, other 3339
+shown text still holding <key: 0, holding CJK 3694 (of 303357 texts)
+```
+
+- **Denominator.** The dialogue index holds 115,711 keys. The English count is over lines that are neither empty (8) nor plain (532, no CJK
+  character), as steps and choices are: 115,711 - 532 - 8 = 115,171. A line counts as
+  English only when `make_text` says so: a `split` line, or a result that still holds CJK or `<key:`, is a miss. That holds with and without the
+  gender rule. The 3,694 CJK-holding shown texts (of 303,357, every part) are all `miss` (3,642) or `placeholder` (52).
+- **Indexed rows only.** Dialogue and choices are counted over the keys of `DialogueTextIndex`, as the client reads them. Rows in
+  `DialogueText/*` files that the index does not list (3,089) and options in `DialogueChoice/*` files that it does not list (555) are counted and never
+  returned. Over every file the choice figures are 18,915 of 19,025 in English and 6,560 of 6,562 ascending; over indexed rows they are 18,380 of
+  18,508 and 6,403 of 6,405.
+- **Plots and lines.** A plot is `ID // 100` of a dialogue row and a line is `ID % 100` (a reading of the numbers). An "indexed plot" is a key of
+  `PlotIndex.Plot`. That table's values are config file suffixes, not chapters, so no chapter is read from it.
+- **Branch order.** "Ascending" means the `StatementId` list of an option is non-decreasing, over the options that have one.
+- **Plain texts the client translates.** 126 selftest calls (11 texts) have no CJK character in the source, yet the table holds their gender key.
+  `Text.tr()` checks plain before the key; the client does not. Kept as is: they count as `plain` and are left out of the English count.
+- **Markup line.** It prints a tag name only when it is in the fixed list `lore.KNOWN_TAGS`; every other tag is counted under `other`.
+- **Play order is ASSUMED.** The dialogue graph is a NodeCanvas asset. `LpakCatalog.Android.bin` lists 25,654 entries under `NodeCanvas/DialogueTree/`
+  (`.jsone` names), and none is a file in the work folder (no `.asset` anywhere; nothing was extracted or opened). No Lua or `dump.cs` line reads
+  `StatementId`, `LastStatementId` or `DGender`. So lines are ordered by id and choices placed by id; that this is the play order is ASSUMED.
+- **Task history.** It lists lines of two types, Main (1) and Branch (2) (READ IN CODE `hu_game_common2.lua` 75246-75541; values MEASURED in the host).
+- **Hero stories and archive.** A trust story `i` is open at once when `IsDefaultUnlock`, else at the `Trust` of the `TrustReward` row whose
+  `UnlockStoryID` is `i` (READ IN CODE `hu_game_common3.lua` 72983-73004, 73255-73320). A text id with several `TextDes` rows keeps all of them in
+  list order: the client's full reader walks `GetTextDesConfig(id)` with `ipairs` and shows each title and content through
+  `NCDialogueBase:GetText(text, Gender)` (the gender rewrite, then the gender tags; READ IN CODE `hu_game_base.lua` 270598-270700). Its other caller
+  shows the first row only, for the icon (`hu_game_module6.lua` 159016-159017). `<player_name>` stays in the text. `ItemStory` content takes the
+  append-only gender key.
+
+### The lore part (WEB-4)
+
+- Store version 5 adds `lore_docs` (kind, id, parent, ord, json; kinds `chapter`, `line`, `hero`, `group`, `text`, `item`, `case`) and `lore_plots`
+  (plot, chapter, kind, json: the plot head, its dialogue lines in id order and the choices its lines name). A version 1 to 4 file is upgraded in place
+  in one transaction (every other table keeps equal rows); a version above 5 is refused. A stored text is `{"en", "f" (only when it differs), "status"}`;
+  no source string is kept, and a text that is not shown (a miss or a placeholder) is stored with an empty `en` so no Chinese reaches the cache.
+- `.venv/bin/python -m tools.web build --part lore` reads everything through the client (`gamelab.web.lore.read_all`), prints the `--count` lines and the
+  row counts, then replaces both tables and the meta key `lore_version` in one transaction: a failed read or insert leaves the old rows. It needs the
+  language table (none: exit 2 under `--part lore` with nothing cleared; under `--part all` and the default build one `lore: ... skipped` line and the exit code unchanged) and takes no `--stage`, `--limit` or `--hero` (exit 2). Lore is pack-dependent: `--rebuild` clears nothing before the read (the part replaces its rows in one transaction, so a failed read keeps them), except on a cache
+  of another pack or engine, where it clears every part, as for the others. A stored `lore_version` that differs clears the part with one line. `--part all`
+  builds lore last. The server reads only `site.db` and never loads lupa.
+- The link keys of the lore texts are resolved as the skills part does (`SkillKeywords`, `UnitAttr`, `HyperLink`: `HandleHyperlinkClick`,
+  `hu_game_base.lua` 269773-269973) and stored as `lore_docs` rows of kind `link`. The lore part never writes `glossary`, and a skills rebuild
+  (which replaces `glossary` whole) never touches `lore_docs`, so neither part removes the other's entries; `build.load_lore_links` (lore pages: the lore row wins a shared key) and
+  `build.load_site_links` (skills pages and `/glossary`: the skills row wins) merge them for the pages.
+- Choice ids that no dialogue row names are counted in the build output and not stored.
+- **Hero stories read the unlock from the client.** A story's stored `trust` is `ed.TrustUtils.GetStoryUnlockTrustNeed(hero, position)`: the `Trust`
+  of the `TrustReward` row whose `UnlockStoryID` is the story's position in the hero's list, 0 when no row names it (READ IN CODE
+  `hu_game_common3.lua` 72983-73004). A story is open from the start when `IsDefaultUnlock`.
+
+### The lore pages (WEB-4)
+
+| Page | Shows |
+|---|---|
+| `/lore` | counts of the stored hero stories, archive texts, item stories and cases, each taken from the rows; links to the two pages below |
+| `/lore/archive` | the gallery groups under their zone group name (the id when it has none), with their text, page and item-story counts |
+| `/lore/archive/<group>` | every text of the group (title and content of each page, in the client's list order) and its item stories; an unknown group is 404 |
+| `/lore/cases` | the investigation log: case name and text |
+| `/lore/story` | the chapters (name, or `chapter <id>`), with the count of their story lines and of the named ones |
+| `/lore/chapter/<id>` | the chapter's lines grouped by type (Main, Branch, else `type N`), named ones first; an unknown chapter is 404 |
+| `/lore/line/<id>` | the line's steps in stored order: story text, then each plot with its summary and its dialogue (speaker and text); an unknown line is 404 |
+| `/lore/talk/<chapter>/<kind>?page=N` | the plots no story step lists, in plot-id order, 50 a page, with their dialogue; chapter `0` is "chapter unknown" and kind `-` is "no kind"; a pair that holds no such plots, or a page that is not a whole number from 1 to the last page (`0`, `-1`, `x`, past the end), is 404 |
+| `/lore/plot/<id>` | one stored plot (its dialogue, and the lines that list it or the talk group it is in); a plot that is not stored is 404 |
+| `/hero/<id>`, "Stories" | the hero's stories in the client's order, each with its unlock: "open from the start", or "opens at trust N" |
+
+- `?g=f` shows the female text where the client's differs (`<male>` and `<female>` tags were resolved by the build); any other value shows male. Every page has
+  the two links.
+- A text whose status is not `en`, `split` or `plain` shows "not translated in the language table", never its source. An empty title shows "no title" and is
+  not a miss. A hero with no story row, or an empty list, shows "no stories in the cache". With no lore rows every lore page names
+  `tools.web build --part lore`.
+- Rich text goes through `richtext.to_html` (rules table above); `<link=KEY>` keys resolve against the glossary and the lore part's link rows
+  (`/glossary` lists both). The classes `hl`, `hl dk`, `st` and `ours` are styled in `static/site.css`.
+- Sentences with a number take it from the stored rows and the rendered pages; none states a fixed count.
+- **The check line**: `tools.web check` prints `lore: hero stories S of T on H of P hero pages; archive A of B pages of C texts; item stories I of N;
+  cases K of M; markup: U unknown tags; links: R of L keys resolve`. S, A, I and K count texts in English (status `en`, `split` or `plain`); T, B, N and M
+  are the stored totals; H is the hero pages (of the P heroes with stories) whose page holds every stored story in both genders. The pages and blocks are
+  counted from the rendered HTML, the link keys from the texts the lore pages show (the one link key of the lore texts is in dialogue, which the story pages show).
+  Every lore page is rendered in both genders and scanned for CJK (counted in the `english` line, attributed to `lore_docs.<kind>`). With no lore rows the
+  line is `lore: not built: ...` and the check exits 1; a failed page, a block count that differs from the cache, an unknown tag or an unresolved key fails it.
+
+## Reaching the site from your own devices (Tailscale, WEB-12)
+
+The server still binds `127.0.0.1` only. `tailscale serve` on the same machine proxies an https name of your tailnet to it
+and keeps the original `Host` header, which the DNS-rebinding check refuses unless the name is allowed:
+
+```sh
+GAMELAB_WEB_ALLOW_HOST=box.example.ts.net .venv/bin/python -m tools.web serve   # or: serve --allow-host box.example.ts.net (repeatable)
+tailscale serve --bg 8765        # https://box.example.ts.net/ -> http://127.0.0.1:8765, private to your tailnet
+tailscale serve reset            # undo
+```
+
+- A request is accepted when its `Host` is exactly the name (any case, no port); a POST that sends `Origin` needs exactly
+  `https://box.example.ts.net`. No wildcard, no CORS; the CSP and `no-store` are unchanged. `serve` exits 2 for an empty
+  name or one with a scheme, slash, space, wildcard, port, or an IP address.
+- Use your own name from `tailscale status`; never commit it.
+- `scripts/site_restart.py` moves the site's worktree to `origin/main` and starts the site with this machine's Tailscale name, read at run time and never printed or stored; it replaces the hand start above.
+- **Do not use `tailscale funnel`.** It publishes to the open internet, and the site shows game data (docs/data-policy.md).
+- The layout has a viewport meta tag, and below 40 rem a wide table scrolls inside itself, so a phone does not scroll the page sideways.
+
+## Process safety
+
+- The server binds `127.0.0.1` only; a request whose `Host` is not `127.0.0.1`, `localhost` or `[::1]` with the served port
+  is refused 403 (DNS rebinding); no CORS header; `Cache-Control: no-store`; a content-security policy that allows only
+  this origin; every game-derived string is HTML-escaped. Only GET, HEAD and the one replay POST (which also checks
+  `Origin`, and needs `Content-Type: application/json` else 415; a negative `Content-Length` is 400) are answered.
+  The listening socket does not reuse an address, so a port already held on `0.0.0.0` is refused as well as one on
+  `127.0.0.1` (test with a `0.0.0.0` listener). SIGHUP stops the server like SIGTERM.
+- **The server process never loads lupa or the host.** The engine runs only in the replay child and in `build` and
+  `check`. `gamelab/web/data.py` holds pure copies of the functions it needs from `tools.recheck`,
+  `tools.stage_pngs` and `tools.lineup` (those modules import lupa), and `tests/test_web_data.py` compares every copy with
+  its original; `tests/test_web_server.py` starts a server in a subprocess, serves a stage page with a matched best team, a hero page with its skills and the glossary,
+  and asserts that neither `lupa` nor `gamelab.sim.host` is in `sys.modules`. If an original changes, the parity test
+  fails: change the copy too.
+- Nothing is changed under `gamelab/sim/`, and none of the files whose bytes are in the result key
+  (`tools.stage_pngs.code_digest`, `tools.history.engine_digest`).
+- `site.db` lives under the main work folder's `web/`; every path goes through `ensure_outside_repo`.
+
+### The story pages (WEB-4)
+
+- **No new rows.** `lore_plots` already holds every plot a step lists, every plot with dialogue and every plot id of a dialogue row (22,146 rows in the
+  hot-update cache; MEASURED, 1 run), so `lore_version` stays 1. 21,355 of them have dialogue lines, 791 have none (listed by a step; 25 of those have a shown outline, 6 an outline that is not translated, 760 neither), 545 are
+  in no `PlotIndex` plot table; `PlotIndex` lists 25,059 plots, 3,458 of which have no step and no dialogue and are not stored.
+- **Order is a reading of the ids.** Dialogue rows are in id order and a choice follows the row whose `ChoiceID` names it; its options list the statements
+  that are rows of the same plot (a statement id is a dialogue row id) and omit the rest. No Lua reads `StatementId`, `LastStatementId` or `DGender`; the
+  play order lives in the NodeCanvas tree, which the work folder does not hold (ASSUMED). Every line page says so.
+- A line whose name is untranslated or empty shows `line <id>`; a speaker whose text is a miss shows `speaker <row id>`; an empty speaker shows none.
+- Main lines group by chapter and Branch lines by `ZoneGroupID` in the client's task history (READ IN CODE `hu_game_common2.lua` 75246-75541); the cache
+  keeps the chapter only, so a chapter page groups its lines by type.
+
+### The other conversations and the story check line (WEB-4)
+
+- A plot gets its chapter from the first story line whose step lists it, so a plot no step lists has none: every talk group is under chapter `0`, headed "chapter unknown (no step lists these)"
+  and the chapter segment is kept for the URL's sake. `/lore/story` lists the groups with their plot counts, so every talk page is linked from it.
+- `tools.web check` prints `story: C of C chapters and L of L story lines render; P of P plots on a page; dialogue E of D lines in English` after the lore
+  line. P counts **every stored plot** (`lore_plots`), reachable when its `<h4>Plot N` heading is on a rendered line page or talk page;
+  the cache also stores the 791 plots a step lists that have no dialogue (25 with a shown outline, 6 with an untranslated one, 760 with neither). E and D are counted from the `data-row` dialogue rows the rendered pages hold, the way `lore --count` counts them (not empty, not plain; English is `en` or `split` and the page shows no not-translated note); a stored row on no page fails the line. The line fails when a chapter or line page does not
+  render (an exception in a story page is a `failed:` line), or a stored plot or dialogue row is on no page. `english:` grows by the story pages in both genders.
+- The `lore:` line's `links:` now also reads the dialogue, the skip text, the choice options and the story-line texts (stored plots, `line` and `chapter`
+  rows), since the story pages show them: the dialogue holds a link key that no other lore text holds.
+
+### Missing texts, branches and outlines (WEB-4)
+
+- A text that is a miss or a placeholder is shown as the not-translated note on the story pages (step story and detail, plot description and outline,
+  chapter text and tip); "no text in the cache" appears only for a step with no text at all. A plot's outline shows above its dialogue when it has both
+  (5,120 plots do, MEASURED); the skip text shows on every plot. Dialogue shows each branch row under its option only (nested choices recursively), the
+  options are said to be alternatives, and an option whose branch rows are all in another plot or missing says "branch not in this plot".
+- `/lore/talk/<chapter>/<kind>` answers only for a pair that holds plots no step lists; every other URL is 404. A talk page lists its first, last and
+  nearby page numbers. A chapter page's line groups are headed "Main lines", "Branch lines" or "type N lines".
+
+## Zone group and dialogue outside the index (WEB-7)
+
+- **Zone group on every stage page.** `tools.web build --part stages` stores every `ZoneGroup` row as one JSON meta key, `zone_groups` (`{"<id>": {"name", "status", "season"}}`; the name only for status `en`, `split` or `plain`, so no Chinese is stored) and prints `zone groups: N rows, named K`. `store.py` does not change; `--rebuild --part stages` removes the key and `--part heroes` keeps it. A stage page and a line page show the stage row's `ChapterID` as:
+
+  | Stored state | Shown |
+  |---|---|
+  | chapter is None | `no chapter id` |
+  | meta key absent (older cache) | `chapter <id>`, as before |
+  | id not in the dict | `chapter id <id> (not a zone group id)` |
+  | in the dict, name shown | `zone group NAME (id N)` (name HTML-escaped) |
+  | in the dict, name not shown | `zone group N (name not translated in the language table)` |
+  | both seasons known and different | the above plus `; a zone group of season X, this stage is season Y` |
+
+  The zone group forms sit in `<span data-zone="<id>" data-zs="same|other|unknown">` followed by a muted note: "our reading of the stage row's ChapterID (ASSUMED: no client script reads it)". The line page lists each distinct label once.
+- **Dialogue outside the index.** `tools.web build --part lore` also reads the 3,089 dialogue rows (396 conversations) that sit in a config file but not in `DialogueTextIndex` (`gamelab.web.lore.read_unlisted`; the rows come from the file tables through the same `two`, `rich` and `make_text` steps as indexed rows, since the client's `GetDialogueTextConfig` logs an error and returns nil for an id the index lacks, READ IN CODE `hu_game_base.lua` 163384-163437). They are stored as `lore_docs` rows of kind `unlisted` (one per plot) and one `unlisted_summary` row, in the lore transaction; no schema or `LORE_VERSION` change, and never in `lore_plots` (so the talk pages, `/lore/plot/<id>` and the `story:` line do not change). That the season is unreleased is ASSUMED: the file's numeric suffix is the id of the `Chapter` row whose `SeasonType` is one above the pack season (MEASURED).
+- **Pages.** `/lore/unlisted?page=N` (50 plots a page) and `/lore/unlisted/<plot>`, linked from `/lore` and `/lore/story`. Every `<h1>` begins "Not yet listed in the game" and every plot heading ends "(not yet listed in the game)". A plot that also has indexed rows links to `/lore/plot/<id>`.
+- **Check lines** (counted from the rendered pages): `regions: N of M stage pages name a zone group (I ids, K named); the zone group's season is the stage's on S of M` and `unlisted: R of R rows outside the index on a page (P of P conversations); English E, plain L, not translated N; marked on K of K pages`. Either line fails the check when its rows are not built (`regions: not built: ...`, `unlisted: not built: ...`).
+- **Check strictness.** `regions` also fails on an empty `zone_groups` key, on groups with no shown name, and on a page whose `data-zone` is not the stage's stored chapter; the build prints `zone groups: 0 rows: ...`, exits 1 and keeps a good stored key. `unlisted` needs on every page the expected plot headings (one on a plot page, the page's plots on a list page) and the stored `data-row` set of those plots, in both genders; the `lore:` line's markup and link counts now include the unlisted texts (unchanged on the real pack: 0 unknown tags). The `english:` line's page count rises by 808 (the unlisted pages in both genders: 15,031 on the real pack).
+
+## Search (WEB-5)
+
+Search over the site's English text: `/search?q=&kind=&page=`, a box in the nav of every page, built from the rows already
+in the cache. Counts only below (MEASURED, 1 run, hot-update pack).
+
+- **Store version 7.** It adds one FTS5 table, `search(kind UNINDEXED, url UNINDEXED, title, body)` (tokenizer `unicode61 remove_diacritics 2`, prefix
+  indexes of 1, 2 and 3 characters), and the meta keys `search_version`, `search_source` and `search_built_at`. **Code from before this branch
+  cannot open the cache once it is upgraded to 7** (it accepts versions up to 6 and refuses 7 with "move the file aside"); keep a copy of `site.db` if the
+  older branch is still needed. A SQLite without FTS5 makes the upgrade raise `StoreError` naming FTS5 and leaves the file as it was (the `.venv` Python
+  3.12 and uv's 3.11 both have SQLite 3.54.1 with FTS5).
+- **Upgrade rule (as WEB-2).** Only a command that writes upgrades a file: `build` (any part) and `account` once it has measured. `serve`, `check` and the usage
+  errors open it with `upgrade=False`, so a version 1 to 4 file still becomes 5, and a file at 5 or 6 is not touched; `/search` on such a file says the cache
+  has no index and names `tools.web build --part search`, and `check` prints `search: not built: ...` and exits 1. `build --part search` upgrades an older file to 7.
+- **Build.** `tools.web build --part search` makes only the index; it reads no pack or engine, so no staleness gate applies, and `--stage`, `--limit` or `--hero`
+  exit 2 before anything is upgraded or cleared. Every other build that ends with exit 0 or 1 ends by rebuilding the index and printing `search: D docs in T s`
+  (`--part all` builds it last). The whole table is replaced in one transaction, after every document is made; a failure (a stored row a page rule cannot read, or a
+  document with a CJK character) prints one line, keeps the old index and what the build itself stored, and makes the exit code at least 1. `--rebuild --part search`
+  clears nothing before the new rows exist. `tools.web account` writes no source of the index (`account` rows are never indexed), so it does not make it stale.
+- **What is indexed.** One document is `(kind, url, title, body)`; each text goes through the helper its page uses and is stripped to plain text, so an indexed
+  text is what its page shows (a miss, a placeholder or an empty text is not indexed; control characters are removed).
+
+  | Kind | One document per | Page |
+  |---|---|---|
+  | `hero` | hero (title and description; a hero with no shown text has its name only) | `/hero/<id>` |
+  | `skill` | hero: skill names and `ep` texts, each distinct text once, and the season skills | `/hero/<id>` |
+  | `glossary` | keyword with text (picture-only and no-text keys are not indexed) | `/glossary#k-KEY` |
+  | `stat` | attribute with a shown name: name and description | `/stats#attr-KEY` |
+  | `guide` | section of the rendered `/guide`, and the default `/synergy` | `/guide#sN`, `/synergy` |
+  | `chapter` | chapter: its text and tip (its name is in the title only: the chapter page does not show it) | `/lore/chapter/<id>` |
+  | `line` | story line: step stories and details, plot summaries (a line with a shown name and no body is a document of its title) | `/lore/line/<id>` |
+  | `story` | hero with stories | `/hero/<id>` |
+  | `archive` | archive text, item story, case; one document of the zone headings | `/lore/archive/<group>`, `/lore/cases`, `/lore/archive` |
+  | `dialogue` | stored plot with a shown row: `Speaker: text` per row, the options of the choices its rows name, the skip text | `/lore/plot/<id>` |
+  | `unlisted` | plot outside the index; the title ends "(not yet listed in the game)" | `/lore/unlisted/<id>` |
+  | `stage` | stage and stage line: line label, stage number, each distinct enemy name, zone group name | `/stage/<id>`, `/line/<id>` |
+
+  **Not indexed:** the labels of attribute groups and artifact names (no page of the index holds them as text of their own). A text that differs by gender (`?g=f`) or by season state (`?text=mn`) goes into a second document at the variant URL holding only the differing texts; no text is
+  in two documents. The result page labels them "(female text)" and "(text outside the season)". A plot with only a skip text, or only hidden rows, has no document.
+  Document counts: 35,111 in all (hero 137, skill 270, glossary 56, stat 62, guide 8, chapter 13, line 745, story 135, archive 550, dialogue 21,901 of which 702
+  are female variants, unlisted 399, stage 10,835); 115,488 shown dialogue rows, all indexed. The CJK test is `gamelab.names.CJK`; full-width punctuation inside
+  English text (`！`, `？`, `￥`) is not CJK, so those documents are indexed.
+- **Query rules.** `parse_query`: the first 200 characters, split on whitespace, control characters removed, terms with no letter or digit dropped, the first 8 kept;
+  terms repeated (any case) are dropped before the cut, so `a a a a a a a a` is the query `a`; each term becomes the quoted word prefix `"term"*` (a `"` doubled), but a term with punctuation inside it (`valen's`) is the exact quoted phrase with no `*`, so it does not match `Valen: Safe`; all terms are required, so no user character is FTS5 syntax. Ranking is `bm25` with the
+  title weighted 8 to 1, then rowid; the snippet is FTS5's, 16 words, hits marked with two control characters that become `<mark>` only after the text is HTML-escaped.
+  Without `kind` the page shows the hit count of each kind and the best 5 (`find_top`, ranked in one pass); with `kind`, 50 a page. A page number that is not a whole
+  number from 1 to the last page is a 404. The query is echoed escaped.
+- **Lock.** `/search` runs under `app.lock` like every other page: it reads the one shared SQLite connection, which is opened for threads but not safe to use from
+  two at once. A query takes about 13 ms on the real index (MEASURED, 3 runs, whole page): the fixed check queries at most 87 ms, but the worst a reader can ask is `t a s i w h o m` (eight one-letter prefixes) on the last page of `kind=dialogue`: 849 ms; its first page takes 130 ms. Repeated terms are dropped first (`a a a a a a a a` is the query `a`, 66 ms), so the cost is the number of different terms and how deep the page is.
+- **A banner** says the index is older than the cache when the stored `search_source` (the row counts of the source tables, `built_at` and `synergy_store`) differs
+  from the cache now, and another banner when the stored `search_version` is not the indexer's own; the check fails on either.
+- **A failed index step** prints whether the old index stays (it has N docs) or is gone because a rebuild or another pack emptied it first. A cache without FTS5 makes `build` and `account` print `web: ...` and exit 2 with the file unchanged.
+- **The check line.** `search: D docs (hero H, ..., stage N); dialogue rows indexed X of X shown; sample M of M results open a page that holds every line of their body; slowest of 8
+  fixed queries T ms; docs holding CJK 0`. **X** counts the shown dialogue rows of the stored plots (the pages' own rule) that have their `Speaker: text` line in their
+  plot's document (and their female line in the `?g=f` one). **M** is up to 25 documents of each kind, evenly spaced by rowid, with a body: `server.route` answers 200
+  and the page's plain text holds every body line of the document (a dialogue line is also accepted without the colon the page does not print), and an `#anchor` is an `id`
+  on the page. **T is the whole `/search` page** (the query, the top 5 of each kind and the stale check; what a reader waits for), not `find` alone, for 8 fixed queries
+  (`the`, `and`, `you`, `with`, `will`, `not`, `a`, an invented word), the best of 3 runs of each so one busy moment does not fail the check. The line also rebuilds the documents from the cache (`search.docs`) and compares them, as `(kind, url, title, body)` rows, with the stored ones, and fails on a kind that has shown text in its source tables but no document (the check reads those tables on its own, not through the indexer's rules). The line passes when the index
+  is built and made from the cache as it is now, with the version of the indexer, no document missing or extra, X equals its total, M equals its total, T is under 200 ms and no document holds CJK; otherwise it prints `failed: sample:
+  <url>: <why>` lines, `search: not built: ...` or `search: the index is older than the cache: ...`, and `check` exits 1. The `english:` line does not count the search pages.
+- **Sizes** (MEASURED, 1 run): the index is 14.8 million characters; the cache grew from 170.0 MB to 221.6 MB (+51.6 MB). Building it takes 3.4 s.
+
+## Stage board (WEB-9)
+
+Since WEB-13 the stage page shows a picture of the team first; this board is its `?view=board` view, and the default view when there is no picture ("Stage page (WEB-13)"). The board is a `<section class="stagecard">`: the pill, a subline, the hex board as inline SVG built by `gamelab/web/board.py` (`field_svg`, `team_html`; no image is generated, no PIL, no style attribute), the artifact tab and the team row. `static/board.css` is linked from the page body and styled for the dark theme. The pieces:
+
+- **Positions.** Enemies stand on the cell the engine's first tick stored; the team on the squares of its saved placement (`squares` key). A team saved without squares shows the Team row and "Squares not saved"; nothing is guessed. A stage with no winner shows the enemy board and the 13 squares empty.
+- **Portraits.** `build --part stages` stores the `art` key (`gamelab/web/art.py`: paths, version, level base); `/art/<kind>/<id>` (`unit`, `faction`, `fairy`, `frame`, `strip`) serves the PNG through `art.png_file`, which `/pic/<key>` shares: a file must be under the art root (a symlink out is refused), at most 4 MiB, at least 24 bytes, start with the PNG signature and have `IHDR`. A cache without the key draws tokens without images and one sentence naming the build. The page modules import no PIL; the thread that draws the team pictures does (`tools.share_card`, WEB-13).
+- **Which team.** `/stage/<id>?file=<name>&rank=<n>` (the replay API's keys) draws another saved team; both keys or none, else 404. A key with an empty value counts as not given (`?rank=` and `?file=&rank=` draw the best team; `?file=a.json&rank=` and `?file=&rank=1` are 404): the server drops blank values for every route. `/stage/<id>?team=<token>` stands alone (with `file` or `rank` it is 404): the token is 12 hex digits of a hash of the file name and rank (`pages.team_token`). The "Saved teams" table has no File column; each row carries `data-team="<token>"`, links `?team=<token>` and says "shown above" on the drawn team. The replay button carries `data-stage` and the drawn team's `data-team` token, and the replay API takes `{"team": token}` (or `file` and `rank`). When a replay is done the script swaps the subline, the team facts and the Saved teams table from that team's own `?team=<token>` page, never from the page's own address (on the plain address the server draws the best team, which may have changed); if the best team is no longer the one on view, one line links to it ("Another team is now the best one: show it.").
+- **Numbers.** HP, attack and damage use `board.short` with the full value in `title`; the 88 attributes stay in `<details>`.
+- **The check's board line.** It reads each rendered page back and compares it with a source the page did not compute (the cache rows, the saved winner, the art folder, and for two meta keys the pack). HTML comments are dropped first, and a page must hold exactly one `svg.field`.
+  - Enemies: every foe token's id, the six-corner `hex foe` outlines and the `hex sq` square outlines are placed together against the stored cells and the saved `squares` key (the odd-r formula written again in `check.py`, at the scale the page's own tile width gives, up to one shift of the whole board for all of them, so the squares anchor the enemies). Every token rectangle must lie inside the viewBox, the face image must have the rectangle's box, and the name anchors must lie inside it.
+  - Files: every unit shown as an enemy tile, an own token or a team card needs both its portrait and its faction file in the art folder; portrait and faction URLs are compared with the art map, and names (enemy tiles, own tokens, team cards) with the names table.
+  - Teams: the team cards against the winner's units in order (one team row), own tokens against the units on saved squares (ids, places, portraits, factions, names, framing), and the Saved teams rows against the candidates. A page with no saved winner must show no team. For each saved winner the read model's units must be the winner's (hero order, and the saved slots when there are any). A team counts as "squares not saved" only when it has no saved slots, no stored battle matched and no unit has a square; every other team must have a square for every unit, on the board.
+  - Pack: `tools.web check` also passes the pack's art map and squares (`tools.web.pack_board`, the function the build stores them from) and compares the cache's `art` and `squares` keys with them. `run_check` called without a pack compares nothing (most tests call it so).
+  - A team with no stored battle (the verdict is not `matched`) is read from its saved order and slots alone: the read model lists its heroes only, with the squares of the first slots, so the check compares them with the heroes' part of the slots (`slots[:heroes]`; the slots beyond are the subordinates' and pets'). Such a team shows its heroes only until its battle is in the store.
+  - A cache without an `art` or `squares` key is named as not built.
+- **Not read by the check.** The line makes no claim about these; a test covers an item only where one is named (tests opened, not guessed):
+  - the pill number and the `board.css` link (`tests/test_web_server.py` `StageCard.test_the_card_replaces_the_board_and_keeps_the_team_sentences`);
+  - the subline's wins, now and damage (`StageCard.test_subline_shows_wins_now_and_short_damage_and_the_status_without_a_winner`);
+  - the artifact tab ("No artifact" only when the record shows none, "Artifact not recorded" when it does not say: `StageCard.test_artifact_none_with_and_without_the_template`, `test_artifact_icon_only_when_its_file_exists`);
+  - the replay button's team token (`Teams.test_both_keys_draw_that_team_and_the_button_carries_its_file_and_rank`); a chip without art as text (`Teams.test_a_candidate_with_no_run_has_no_button_and_a_chip_without_art_is_text`);
+  - the level text's markup on the board (`tests/test_web_board.py` `FieldTest.test_level`; the check reads the number of every own hero tile, WEB-10, but not that a person can read it, see the WEB-10 section), and the lattice, the faction icon's and the level text's place inside their token (`DrawingTest`, three inputs, with `test_u1_no_lattice_path_fails` and `test_u2_faction_icon_outside_its_token_fails`);
+  - whether the `/art/` route answers: the check reads the art map and the files on disk, never the route (`ArtRoute.test_every_kind_is_served_as_png_with_its_bytes` and the other `ArtRoute` tests cover the route);
+  - the `?file=&rank=` views for everything but levels and frames: the `board:` line draws the best team only (the `levels:` line of WEB-10 reads every saved team's view) (`Teams.test_both_keys_draw_that_team_and_the_button_carries_its_file_and_rank`, `Teams.test_blank_keys_count_as_not_given`);
+  - token tooltips (`title`): a unit with no English name is "an unnamed unit", never its codename (`StageCard.test_a_unit_whose_status_is_not_en_shows_its_codename_never_han`);
+  - pet ids, and the squares of a matched team without saved slots: both come from the stored battle through the read model, and the check has no second source for them;
+  - no test found for: the Saved teams table's Now and Damage columns, chip pictures with art, hero links, a Saved teams table on a stage with no candidate, an extra image drawn over a token, the enemy lineups against the pack (that is the build, which takes minutes), and whether a browser paints the markup (the screenshots are the check for that).
+- **Levels and quality frames (WEB-10).** The team row and the own tokens now show them for the heroes of the drawn team; see "Hero levels on the stage board (WEB-10)" below.
+- **Check line** (counted from the rendered pages, printed last): `board: N of M stage pages draw every enemy of the lineup on the hex board; portraits X of Y enemy tiles (not in the art folder Z); team row on R of W pages with a saved winner; team on the board T of W (squares not saved S); own tokens on their cells P of Q; saved teams table on A of B stages with a candidate`. It exits 1, with a `failed:` line before it, on: a cache with no `art` or no `squares` key (`not built`); a page whose enemy tokens, hexes or squares differ from the cache (id or place, one `svg.field`, tokens framed by the viewBox); a tile whose image, faction image or name is not the unit's; a shown unit with no portrait or faction file in the art folder (so Z must be 0); a page with no saved winner that shows a team; a winner page whose team row is not the winner's units in order; a team whose own tokens differ from the units on saved squares; a saved team whose read-model units are not the winner's (order or squares); a team saved with squares that are not all on the board; a Saved teams table that is not the candidates; and, in `tools.web check`, an art map or squares that are not the pack's.
+
+## Hero levels on the stage board (WEB-10)
+
+What the page shows. Each own hero of the drawn team, on its team-row card and on its board token, gets `Lvl. N` and a
+quality frame behind the portrait. Pets, subordinates and enemies get neither. `N` is `tools.formation_card.display_level`
+(the share card's own function) of the record's level and season level and the art map's level base (the `art` key's
+`level_base`); under an attribute rule whose season-growth flag is false the season level counts as 0, because the
+engine plays it so (MEASURED; that the game's own screen shows the same number
+there is ASSUMED). The frame is `/art/frame/<quality>` when the file exists, else none.
+A hero with no record shows neither and the page does not guess one. A cache with no art map shows neither and no sentence.
+
+Which records. `gamelab/web/levels.py` (`team`) picks, in this order, `battle`, `login`, `captures` or `newest`, and the
+page prints one sentence under the team with the tag in `data-levels` (`none` when there is no login list or the rule has
+no flag in it: the sentence then says so and no tile shows a level). The wording is in `pages._levels_text`. A stored
+battle's hero records are read without protobuf (`gamelab.wire` with the field numbers stored in the login list), because
+the server must not load the host. READ IN CODE: `levels.team`, `pages.team_levels`. When a team resolved to `newest`, its
+own records are not held and the sentence says why (a what-if, no `account` key and no usable folder, a login not in the
+list, a capture folder the file lists with no login in the list, logins that differ for a hero of the team). `captures`
+needs a login in the list for every folder the result file names, because a login of one folder alone can hold other values
+than the team was played with. When the team has a stored battle and the file has a non-empty `what_if`, the sentence says
+the records are the login's roster with upgrades applied (`levels.team` returns `what_if`).
+
+The login list. `tools.web account CAPTURES...` stores every login of the account in the capture folders and the account
+folders as meta key `account_levels` (JSON, no uid; the rosters are stored once each) in the same transaction as the account
+rows, and prints `levels:` (how often the engine played the login's level, season level and quality) and `logins:`
+(counts). Account rows are now version 2: `level`, `epLevel` and `quality` are the login's and `played` holds what the
+unit had. `/account` refuses rows of another version and names the command; the hero page leaves its account section out for
+such rows and names nothing. Pass every capture folder on each run: the stored list is replaced, not added to, so a run with
+fewer folders drops the logins of the others, and a team whose file lists a folder with no login then resolves to `newest`
+(with the reason on the page) instead of showing another folder's values. Run it again after every new capture. A cache that still holds version 1 rows makes the check's `roster:` line fail until it is run once; a cache with
+no `account_levels` key makes `levels:` print `no login list in the cache` and pass as long as no tile shows a level or a
+frame. The store version is unchanged (7).
+
+The check's `roster:` line (printed before `levels:`). `roster_lines` renders `/account` once and compares every row's quality,
+level and season level with the newest roster of the login list, which the rows did not come from. The shape:
+
+```
+roster: N account rows of version 2 under rule R; the engine played the login's level A, season level B, quality C of N; /account lists D of N with the newest login's quality, level and season level
+```
+
+It exits 1 on: rows of another version; rows with no login list; a page that does not render or a check that raises; a row or cell
+that cannot be read; a duplicate, missing or extra row; a value that is not the newest roster's; a name cell whose `/hero/<id>` link
+is not the row's `data-hero` hero or whose text is not `hero_pages.hero_label` of it; the first four header texts not being Hero,
+Quality, Level, Season level in the order the cells are read; and a newest login in the list whose time is not the cache's
+`account_login_ms`. A, B and C are counted and do not fail. With no account rows it prints `no account rows` and passes when the
+page lists none.
+
+The check's `levels:` line (printed between `roster:` and `board:`). `gamelab/web/check.py` `levels_lines` renders the page of
+every saved team of every stage with a saved winner (the default page for the best, `?file=&rank=` for the others; these
+views are not added to the `english:` page count,
+and the check switches the picture off while it renders them, so none is drawn for this line) and compares each tile with records it derives itself: the stored
+battle's hero blobs through its own query on the history store, decoded by the pack's protobuf class (`tools.web check`
+passes the decoder), else the login list by the rules above written out again in the check, then `display_level`. It reads
+back each card's and token's level text and frame URL and `data-levels`. HTML comments are dropped first. The shape:
+
+```
+levels: N saved teams on M stages: levels from the stored battle A, the login the file names B, the logins of the file's captures C, the newest login D; shown on X of Y team-row heroes and Z of U board heroes (no record R); quality frames F of G (no frame file H); stored hero records equal the pack schema's decode P of Q and the named login's S of T
+```
+
+It exits 1, with `  failed:` lines before the line, on: a view that does not render; a stage with a winner and no candidate; a team row whose
+units, levels or frames differ from the expected ones (a level or frame twice, "nan", a mark the pattern cannot read, a tile
+missing or extra: the tiles read are compared with the tiles the saved winner and the saved squares call for, so an empty match
+is never "equal"); own tokens that differ the same way, or an enemy token that shows a level or frame; a `data-levels` that is
+not the expected source; an attribute rule with no flag in the login list; a stored hero record that the decoder cannot read,
+that `levels.hero_record` reads differently from the decoder in any of the nine fields, or that differs from the login its file
+names (no what-if) in any of the nine fields. An own token's quality frame image must have exactly the token rectangle's x, y,
+width and height and its level text's x and y must lie inside the rectangle (a number that cannot be read fails). With the pack's
+season-growth flags (`tools.web check` passes `account.use_ep_map` of the pack's rules) a login list whose flag for any of them
+differs or is missing fails, and the expected level uses the pack's flag; called without them (`use_ep` None) nothing is compared.
+"The newest login", "no record" and "no frame file" are counted and do not fail.
+No login list passes only when no tile shows a level or a frame; no art map prints `no portrait map` and passes only when none
+does. The check takes about 130 s.
+
+Not read by the check (tests opened, not guessed):
+- that a person can read the level text on the picture (`board.css` `.lv` rules, no test);
+- the wording and dates of the levels sentence: `tests/test_web_server.py` `TeamLevels.test_each_source_draws_its_levels_and_its_one_paragraph` and `test_the_captures_sentence_for_several_logins` hold the text, the check reads only the tag;
+- the picture's levels (the `formation cards:` line compares those of the best team);
+- that the game's own screen shows the same number (ASSUMED);
+- the `captures` and `login` teams are compared with the same stored login list the page uses, so wrong values inside that list for an older login are not seen (stored battles and the newest login do have a second source: the history store and the `account` rows);
+- extra text on a card under another class (a tile is read by its own `lv` and `frame` marks);
+- the account page's wording, and the `account` command's two output lines (`tests/test_web_account.py`);
+- the CSS: that the frame sits behind the portrait is the order of the markup, which the check does not read.
+
+## One named account (ENV-2 step 9)
+
+- `account --acct NAME` reads the login through `tools.accounts.read_account` and stores `account_name` (the name, never a uid) with the rows, in the same transaction. A second account replaces the first one's rows and prints `replaced the account rows of NAME`. Two accounts and no choice, an unregistered account when a registry exists, and a capture with no stage battle of the account exit 2.
+- `Site` resolves the account at run time from `account_name` and the registry (`gamelab.web.data.resolve_account`): a cache with no `account_name` belongs to the `unlabelled` account, and with no registry there is no filter. It drops saved results that fail `gamelab.accounts.result_is_of`, and its share folder is `share/<name>/` (flat with no name).
+- `/account` shows `Account: NAME`.
+- `check` prints `saved teams of another account on the board: 0 of N` before the `roster:` line (N is every winning team of the saved results the site holds) and fails on any other count.
+
+## Stage page (WEB-13)
+
+The stage page is a header, a card column and folding panels. Everything is built in `gamelab/web/pages.py`
+(`season_line`, `stage_heading`, `stage_nav`, `panel`) with `static/stage.css` and `static/stage.js`; the server still loads no Lua.
+
+- **Two views of the formation.** `/stage/<id>` shows the drawn team as a picture (design A, the OPT-56 share card), with a
+  link per hero and a "Board view" link under it. `/stage/<id>?view=board` shows the HTML board ("Stage board (WEB-9)"),
+  with a "Picture view" link; any other `view` value is 404. `?team=` and `?file=&rank=` work in both. The board is also
+  what the default view shows when the stage has no winner, when no picture can be made (About: `No picture: <why>.`) and
+  while one is being drawn. The page holds no `/share/` link; the route stays.
+- **What is on the picture.** `gamelab/web/stage_cards.py` builds the card at request time from the cache files and hands it
+  to `tools.redraw_cards.picture`, the one rule (it drew the share pictures); the server loads no lupa, host or protobuf.
+
+  | Part | From |
+  |---|---|
+  | Units and squares | The stored battle; else the result's own squares; else the squares of the battle template the search started from (the page says so) |
+  | Second units, pets | The stored battle; else the template, pets only when the rule's `pets_rule` flag is true |
+  | Hero records (tier, charms and the rest) | As the board picks them (`levels.team`); the login list in the cache |
+  | Artifact | The winner's; else the stored battle's; else the template's (the Best team panel says so) |
+  | Enemies | The `enemies` row of the cache |
+  | Card tables, names, tier frames | `card_tables.json` beside `site.db` and the art folder |
+
+  `build --part stages` writes `card_tables.json` (now with `pets_rule`) and `card_templates.json` (the templates of the
+  captures). A team with no stored battle needs both, and without them the page shows the board and names the command.
+- **What the web layer changes in the card.** The title is the page's heading and there is no result line (it prints a line
+  id, and a new win count would redraw the picture). A unit with no English name is `an unnamed unit`. Hero levels are the
+  board's (`pages.team_levels`, which applies the rule's season-growth flag), none where the board shows none.
+- **Its name is its content.** `<digest>` is a hash of the whole card and the design version: units, squares, levels, tiers,
+  charms, artifact, enemies, title, records source and footer (with the levels' date). Wins, damage, rank and "latest
+  check" are not in it. The picture a team had before is removed once its new one exists (`_index.json`) unless another team still has the same picture.
+- **Drawing.** On the one background thread of `gamelab/web/mode_cards.py`, when a page first needs the picture. The
+  default view waits up to 1.5 s (`PICTURE_WAIT`), then shows the board, says it is drawing and asks for a look every
+  2 s; the board view queues the drawing, does not wait, and links "Picture view". Temporary files carry the process and
+  drawer in their names, so two servers on one folder do not collide. Files go to `WORK/share-modes/_stage/<digest>.webp` (WebP quality 80, 1080 px) and are served by
+  `/stage-card/<digest>.webp`, outside the page lock, with `Cache-Control: private, max-age=31536000, immutable`; every
+  other response stays `no-store`.
+- **Live.** Everything under the header is `<div id="live" data-refresh="30">` (2 while drawing); `static/live.js` fetches
+  the page again and swaps it when it changed, keeping the scroll position and the open folds (`data-key`). Pressing "Run
+  this team again" marks its output `data-live-hold`, and nothing is swapped from then until the page is left.
+- **Check lines.** `tools.web check` renders each stage page as the board view for the older lines, and the default view of
+  each stage with a winner for this one, printed after `board:`:
+  `formation cards: N of M best teams show the design A picture (the board instead K); P of N pictures open as WebP 1080 px wide; C of N are the card of the page's team (units, squares, levels, artifact, enemies); live area on A of B stage pages`.
+  It builds each card again and compares its digest with the URL. It then compares the card's units and their squares with
+  the stored battle, else with the winner's squares or the pack's template, the pets by the pack's `pets_rule` and the second
+  units by the pack's card tables; every placed unit's cell with the `squares` row; the levels with the board view's; the
+  artifact with the page's, else the template's; and the enemies with the cache's row. It fails when a count is not all, when
+  a card file differs from what the pack gives, or when a page shows the board for a reason other than the saved result's
+  own (a non-empty what-if, which is listed and passes). After `modes:` two lines that never fail count the mode pages'
+  pictured teams (with why the others are not) and the files in the picture folder. Not read: how a picture looks, whether
+  the scripts run, the cache header and the 1.5 s wait. `tools.web cards` builds the card of every saved team without
+  drawing, and exits 1 when a best team's card cannot be built.
+- **Updated and old.** A stage re-checked by a new search can hold another search's team in another result file. The
+  default view of `/stage/<id>` (no `team`, `file` or `rank`) shows it in a second card under the best, as its own `?team=`
+  view draws it (picture loaded lazily; its board while there is no picture). The board view has one board.
+  - **The date** of a result file is `runs.started_at` of the run that wrote it (`Site.searched_at`: the newest finished
+    lineup run whose `--json` names the file). A file with no such run, or no history store, is undated. An undated file counts as older than a dated one.
+    That is ASSUMED: those files were saved before the history store.
+  - **The rule** (`data.other_search`): each other file speaks through its first team in the read model's order, unless
+    that is the same team as the best (order, squares, artifact, level). The newest earlier one is shown, a dated one
+    before an undated one; with none earlier, the oldest later one. Two undated files or two equal times give neither. Which
+    team is best stays the read model's order; this code ranks nothing by wins or damage.
+  - **Tags**, the first line of a card (dates in UTC, as in the header; when both cards' searches fall on one date, each
+    also says the time, `D Mon YYYY, HH:MM UTC`):
+
+    | Card | Tag |
+    |---|---|
+    | best, the other is earlier | `Updated: searched DATE` |
+    | other, earlier, dated | `Earlier formation: searched DATE. details` |
+    | other, earlier, undated | `Earlier formation: saved before searches were dated. details` |
+    | best, the other is later | `Best: searched DATE`, or `Best: saved before searches were dated` |
+    | other, later | `Later search (DATE): not better than the team above. details` |
+    | a named view of a team that differs from the best | `A saved team, not the best one. show the best team` |
+    | one search only, or a named view of the best team saved by another file | no tag |
+
+    `details` links to that team's `?team=` view. Saved results has a `Searched` column (`-` when undated).
+  - **Check line**, after `formation cards:`: `second cards: N of M stages whose saved results hold another search's team
+    show it under the best (earlier E, later L), each the picture of that team's own view; K other pages with a best team
+    show one card`, with `(N of them
+    has another team, but neither search is dated)` when such stages exist. It derives the expected card with its own query of the history store and its own copy of the rule, then
+    reads the page's `stagecard` blocks: the card, its `data-rel`, its `details` link and its picture's URL against the
+    own view's. It fails on a missing, wrong or unexpected second card. A board in its place passes only when the own view
+    shows the board for a reason that belongs to that result. Not read: the tags and dates, the second card's units against
+    the team's (only the own view's picture), whether that file opens, and the lazy loading.
+- **Known limit.** A picture drawn while an art file is missing keeps the fallback shape until the team's card changes.
+
+- **Header.** A season line, the heading, and Back, the line's position and Next. The season line is the stored title and
+  name (`<b>TITLE</b> (NAME)`; one text when only one is kept or both are equal; `Season id N` when none is), plus the dates in
+  UTC (`D Mon YYYY to D Mon YYYY`, `from D Mon YYYY` when there is no usable end, none when there is no start). The heading is
+  our label (`Season Phantimal Stage 1234`):
+
+  | Kind (`tools.stage_lines`) | Base | "Season " prefix |
+  |---|---|---|
+  | `regular AFK` | `AFK` | when the season is not the main game's |
+  | `regular Phantimal` | `Phantimal` | when the season is not the main game's |
+  | `Season Apex` | `Apex` | when the season is not the main game's |
+  | `Phantimal Apex` | `Phantimal Apex` | never |
+  | any other kind | the kind's text | never |
+
+  A stage with no kind or no number is headed `Stage <stage id>`.
+- **Next and back.** The nearest lower and higher stage ID of the same season and line (a stage's number is its ID minus the
+  line's first ID plus 1, so ID order is number order; gaps are skipped; MEASURED, 1 query: 10 lines, 10,825 stages, 0 gaps).
+  At the first or last stage the button is a disabled `span`. The left and right arrow keys follow the two links
+  (`static/stage.js`; ignored with a modifier key, a repeat, or focus in a field).
+- **Card column.** The card sits in a `.cards` wrapper capped at 45rem in `static/stage.css` (not in `board.css`). The page
+  has no stage pill: the heading says the stage. The subline reads "Won N of M test battles, latest check N of M, DAMAGE in
+  total, levels as of DATE" (the date only when the team's levels come from a dated login). The artifact tab shows the
+  artifact's name and level and nothing else.
+- **Panels** (every block a `<details class="panel">`): Best team or Saved team (open), Saved teams (open up to 6 rows),
+  Enemies (open), Saved results (open up to 6 files), About this stage (closed). The open panels use player words
+  (names, levels, health, attack, "test battles"; the stat table is folded under "All stats", with the client's English stat
+  names where the cache has them). The About panel holds every internal word: ids, battle group and attribute rule, the
+  line label with its tag, the stored seed list, engine and file names, "Match to stored battles", cell coordinates,
+  the season's `OpenTs`, `CloseTs` and `ClientCloseTs`, and the notes about missing cache keys. The old sentences are there
+  byte for byte, because the check and the tests read them.
+- **Empty states.** No team: no Best team and no Saved teams panel (the card's subline says "not searched" or "searched, no
+  winner"). No lineup row: the Enemies panel says so and the card draws the empty squares. A cache with no `seasons` key: the
+  season line reads `Season id N` and About says to run the stages build.
+- **Check line** (`gamelab/web/check.py` `head_lines`, printed after `regions:`):
+  `stage head: N of M stage pages show their season, line title and number and link the previous and next stage of their line;
+  season named on A, dated on B; first or last of a line C`. It reads each page's header back and compares it with the stored
+  season row, the stage rows and the check's own copy of the heading table above. It fails on a page that does not match, a
+  cache with no `seasons` key, and a key with no kept name.
+- **Not read by the check.** The CSS (widths, sticky rows, the phone layout of Saved teams and Enemies), the arrow keys, the folds, the
+  panel texts and the replay button's words. Tests cover the folds and texts (`tests/test_web_server.py` `Panels`, `StageHead`).
+- **The `seasons` key.** `build --part stages` stores `{"<season type>": {name, name_status, title, title_status, open, close,
+  client_close, main}}`; a table that does not load leaves the stored key as it was and the build exits 1.
+
+## Game modes (WEB-12)
+
+`/modes` and `/modes/<account>/<result>` show the saved results of the searches for Dream Hunt, Dream Realm, Dura's Trials, Legend Trial and the Union Campaign, and the lineup to copy into the game. The nav has a "Modes" link. `gamelab/web/modes.py` lists `WORK/modes/<account>/*.json` and reads the files on every request (no build, no restart: a result a running search just saved shows on the next load); `gamelab/web/modes_pages.py` draws. The boards are the stage page's (`board.field_svg`, `board.team_html`, the art map, `pages.names_of`): hex board with portraits, English names, the 13 square outlines, the artifact name and icon, and a text list "name: square N".
+
+- **Shapes read**: a Dream Hunt file (`teams`, `group`, `best_of`, `scores`, `start`, `validation`), a Dream Realm climb file (`boss`, `teams`, `damage` per seed, `validation` with means), and a lineup file (`inputs.battle.kind`, `stages`: `ranking`, `placed`, `artifacts`, read with `data.winners` as the stage pages do). Anything else, a file that is not JSON (a half-written one), one nested too deeply to read, a mode it does not know, a name outside `[A-Za-z0-9_-]` or a file over 16 MiB is listed under "Files that could not be used" with its reason; it never breaks a page.
+- **Best.** Every team any file scored is one entry, whatever kind of run the file was (a Dream Hunt file holds the searched team and the start team; a Dream Realm climb file the same; a Dream Realm lineup file one team per boss). The same team in several files is one entry. Its numbers are the held-out ones (a validation on other seeds) when any file has them for that team, else the file's own; the row and the card say which ("checked on N other seeds", or "on the N search seeds, not checked on other seeds yet"). Seeds whose battles failed are not counted. Groups: Dream Hunt one week group at one standard level; Dream Realm one boss at one standard level, whatever the file kind (a lineup file's damage is a sum over its seeds and is shown and ranked as the mean per seed); a tower floor (its lineup files, ranked by wins, then mean damage per seed). **Within a group an entry with held-out numbers ranks above any entry without** (the sets of seeds are not comparable); each set ranks on its own numbers (kills then lower time; damage); only an exact tie goes to the later login, then the later file (a later login only has stronger heroes, so it never ranks by itself). An unchecked entry that looks better on the search seeds than the best is listed second with the sentence saying so. Never best: a team with no numbers, a team with a hero the account does not own, a team with a hero whose hire has expired. These are listed under "Other results" with the reason.
+- **Results saved without a placement** (the tower files whose `place_skipped` is true): the file holds the heroes only. They were played on the squares of the account's own saved formation (`tools.lineup.default_slots`: the stage-battle template's hero squares, each subordinate on its own square, the pets on `tpl["pet_start"]`) and with the pets of the rule (`team_pets`, which runs the engine), and none of that is in the file or in the cache: it comes from a capture's battle template. So it cannot be rebuilt exactly here (READ IN CODE tools/lineup.py `split_slots`, `default_slots`, `_play`, `_team_pets`). The page says "Squares not saved", draws no board, lists the heroes and the subordinates the cache knows (named, "square not saved"), and says a camp pet fought when the file's rule adds pets. A subordinate left without a saved square on a placed team is named in a note too.
+- **Roster and hires.** `.venv/bin/python -m tools.web roster --acct NAME CAPTURES...` writes `WORK/modes/state/roster-NAME.json` (hero ids, hired heroes with their start ts, hire length, artifact ids; no uid or name) from the newest login. A hired hero is usable until `ts + RentDurationDays * 86400 < now`, and with the length unknown every hire counts as expired (READ IN CODE hu_game_common1.lua 282948-282962). The roster file's write is a temporary file renamed over it (a page never reads half of it). The page says which login the roster is from; a newer login is picked up by the refresh below, not warned about. Without the file the page checks ownership against the cache's newest login when the cache is that account's (hires not checked), else not at all, and says so under the account's name.
+- **Made before your last level-up.** A lineup result whose `inputs.account.login_ms` is before the account's newest login (the files' own, and the cache's `account_login_ms` when the cache is this account's) says so. Dream Hunt plays standard levels and never says it. A Dream Realm result also carries a standard level; the rule follows the maintainer's wording and exempts Dream Hunt only.
+- **Extra units.** The first squares of a team are its heroes'; the rest are the heroes' subordinates in hero order (`heroes.subs` in the cache; ASSUMED order) and the pets (each pet carries its own slot). A square with no known unit is drawn as "extra unit" with a sentence.
+- **Safety.** GET and HEAD only, the loopback host check, the site's CSP. The URL never reaches the file system: account and result are looked up in the folder listing, and only a listed name is opened from the listing's own path (`../`, `%2f`, a name with `.json`, an unlisted name: 404). The pages refresh every 30 s through `static/live.js` (a same-origin `fetch` and `<script src>`, allowed by `default-src 'self'; script-src 'self'`): it swaps `#live` when it changed and keeps the scroll position and the open `<details>`. A `<meta refresh>` would lose the scroll position.
+- **Roster refresh by itself.** When the saved sessions (`captures/streams/*`, `modes/state/fetch-*`, `records/sessions/*`) hold material newer than an account's roster file and than the last try, `serve` runs `tools.web roster --acct NAME` in a background child (`gamelab/web/refresh.py`, one child chain at a time for all accounts), and `tools.web account --acct NAME ... --account-from <fetch folders>` after it when the roster's login changed and the site cache is that account's. Local files only: no login, no adb. The page says "Updating your heroes from your latest login" and refreshes every 4 s while it runs; a failure is said in plain words and its stamp is kept in `modes/state/refresh-NAME.json`, so it is not retried until newer material arrives. The server loads no lupa. `tools.web roster` also reads the fetch folders of the work folder by default (`--account-from` overrides), minus offline-server runs.
+- **Stored battles (battle times, recovered squares).** `gamelab/web/battle_facts.py` (evidence in its docstring) asks the history store, read only, through the index `battles_by_uid (uid, grp, rule, result)`: one query per floor, in a background thread, when a result file names a floor not asked about; the answer is folded per team (sorted hero ids) and account state into `WORK/web/battle_facts.json`, which the pages read (no page queries the store). A tower or Union Campaign row says "average winning battle X s" (the mean `battle_secs` of the stored winning battles of that team: more than the file's own test battles, so the number is a different sample; where damage is not the score the fastest win is the best team, but the ranking key in `tools/lineup.py` is unchanged). A result saved without squares gets its squares, pet and artifact back only when every stored winning battle of that team on that floor agrees on one arrangement and one artifact; the page says so, otherwise it says the squares are not saved. A floor is asked again when its result file is newer than the time it was last asked, so a rerun shows by itself.
+- **Floors of one tower in one row.** In Dura's Trials and Legend Trial, neighbouring floors of one tower won by the same team (same heroes and artifact) are one row, with the team's portraits and a link to the first floor's page. Floors at or below the account's finished floor (`progress` of the roster file, read by `tools.web roster` the way `tools.modes` reads it: the newest `tower` panel reply's `towerEntries`, Dura's `maxFinishedFloor`) go in a closed "Floors you've passed" fold; a run is cut where the finished floor falls; with no progress nothing is folded. The tower id of a range is the `tid` of the `mode_names` towers.
+- **Towers are won by speed.** A Dura's Trials, Legend Trial or Union Campaign result says "won N of M test battles, average winning battle X s" (the time when the stored battles are known) in the list, the page head and the picture's line; the damage is in Details. Dream Realm keeps damage. A floor of a run says "The same team won floors A to B" and whether the squares, pet and artifact are the same on all of them or which floors differ. A grouped row shows 48 px portraits side by side (one line also at 390 px, where its cells stack).
+- **Check line.** `tools.web check` prints `modes: N of M result files render`: each file is requested as a page (`check.modes_lines`); it renders when the file has no error of its own and its page holds a team card. A file that does not is named with its reason and the check exits 1; an account's files are read once, and a file that is not valid JSON and was saved less than 10 s ago (a search writing it) is left out and counted (`; S being written, skipped`). Numbers past 1e30 and ids past 2**31 count as not numbers, so no value can overflow a page. Tests: `tests/test_web_modes.py` (made-up ids in a temporary folder).
+- **Words, not ids (WEB-12, round 3).** Outside one closed `Details` fold at the bottom of each page, every word is one a player knows: no file name, group, rule, seed, square number, standard level or unit id (a test renders every page from made-up files and fails on any of them). Titles read `Legend Trial: <tower name>, floor 999`, `Dura's Trials: <tower name>, floor 888`, `Dream Realm: <boss name>, Endless` (the top level of a boss) or `..., level 5`, and `Dream Hunt: <the five bosses>` with each field headed by its boss. Damage reads `123 billion damage (average of 10 fresh test battles)` (floors and damage made up). The names are built into the cache by `tools.web build` (the `mode_names` meta key, `build.read_mode_names` / `mode_names_meta`; READ IN CODE configs `DreamBoss`, `BattleGroupName`, `BossRaceSchedule` with the monster of each field via `BattleField` and `BattleMonsterWave`, `Tower` with `TowerFloor`, `IdolTower` with `IdolTowerFloor`; a tower stage id is its range's first id plus the floor offset), translated through `gamelab.names`; the server only reads the key. An id with no name says "name not known yet" and the id sits in `Details`. Accounts `acctN` read "Account N".
+- **Twins, turrets, illusions.** `gamelab/web/extra_units.py` (evidence in its docstring): unit 84 is Elijah (blue ring, left half of the shared portrait) and 5016 is Lailah (pink ring, right half), because the game's art map gives both the same file; Zanie's 5021 and 5027 are "Turret 1" and "Turret 2" with a line that the game does not show which is which; 5013 is "Phraesto's illusion"; any other extra unit is "<hero>'s second unit". The real portrait has blue hair on its left half and pink on its right (tested when the art is in the work folder).
+- **Team pictures (WEB-12, point 3).** A team with saved squares is drawn as design A, the OPT-56 picture (`tools.share_card.draw` over `tools.card_rules.build_card`), not as the page's own board. `gamelab/web/mode_cards.py` builds the card from the result file, the cache's `squares` row and the account's stored hero records (`gamelab.web.levels`, as `tools.redraw_cards` does for a saved result): no battle, no lupa. The config tables come from `card_tables.json` beside `site.db`, which `tools.web build` writes (`build.store_card_tables`). The picture is a WebP named by a digest of the card and the design version, written once to `WORK/share-modes/<account>/` (atomic; `ensure_outside_repo`) on one background thread, and served by `/modes-card/<account>/<digest>.webp` (a listed account, 16 hex digits; outside the page lock and cacheable, as the stage pictures). While it is drawn the page says so and refreshes every 4 s. Shown at most 720 px wide (the file is 1080). A Dream Hunt page has one picture per field headed by its boss; the boss stands in the enemy strip. A result with no saved squares draws the team row only, and a cache that is not this account's (the hero records would be another account's) keeps the page's own board, with the reason in Details. MEASURED: the twins have separate battle icons (`Unit.IconInBattle`, `spui_child1_herohead_84` and `spui_child2_...`), so on the picture they are two portraits without cutting the shared one; `card_rules.unit_label` gives Zanie's turrets "Turret 1/2" and Phraesto's second unit "Phraesto's illusion" (`gamelab/web/extra_units.py`). A level the result file does not save draws no "+" on the artifact tab.

@@ -1,0 +1,65 @@
+# Derived output must live outside the repo (GAMELAB_WORK_DIR); these catch accidents
+reports/
+work/
+out/
+dumps/
+captures/
+il2cpp/
+protos/
+*.log
+
+# Builds and game files
+*.ipa
+*.apk
+*.xapk
+*.apks
+*.obb
+*.exe
+*.dll
+*.so
+*.dex
+global-metadata.dat
+UnityFramework
+*.unity3d
+*.ab
+*.bundle
+*.assets
+*.resS
+*.bytes
+*.luac
+*.bin
+*.dat
+
+# Schemas and traffic extracted from the game
+*.pb
+*.desc
+*.protoset
+*.pcap
+*.pcapng
+*.har
+
+# Media
+*.png
+*.jpg
+*.wav
+*.ogg
+*.mp4
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+# temporary worktrees of a session's subagents (AGENTS.md section 3)
+.claude/worktrees/
+.pytest_cache/
+# one machine's own notes and settings for agents (AGENTS.md section 9)
+CLAUDE.local.md
+.claude/settings.local.json
+# macOS folder metadata
+.DS_Store
+# battle stores and model files (OPT-21): they live in the work folder
+*.db
+*.sqlite
+*.sqlite3
+*.pkl
+*.joblib

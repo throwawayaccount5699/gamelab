@@ -1,0 +1,363 @@
+# Design notes
+
+## Ground rules
+
+- Everything runs from **your own copy** of the game and stays on **your machine**. Game files, derived data,
+  captures and reports that quote game data are never committed, uploaded or shared ([data-policy.md](data-policy.md)).
+- Live servers: allowed since the maintainer decision of 2026-12-06 below (earlier: offline only). FairPlay decryption and certificate-pinning
+  are out of scope (the IPA is `cryptid 0`). If something is encrypted, record it below under "Open blockers" and
+  stop: the maintainer decides. Exception: the game's asset encryption (see "Imported work").
+
+## Builds and where things are
+
+Unity's standard IL2CPP layouts. These are `ASSUMED` until `tools/inventory.py` confirms them on each build;
+replace each cell with what the inventory measured.
+
+| | `.apk` (Android) | `.ipa` (iOS) | `.exe` (Windows) |
+|---|---|---|---|
+| IL2CPP binary | `lib/arm64-v8a/libil2cpp.so` | `Payload/AFKJourney.app/Frameworks/UnityFramework.framework/UnityFramework`, arm64, **`cryptid 0` (not encrypted)**; main `AFKJourney` also `cryptid 0`. MEASURED (otool -l, 1 run) | `GameAssembly.dll` |
+| Metadata | `assets/bin/Data/Managed/Metadata/global-metadata.dat` | `Payload/AFKJourney.app/Data/Managed/Metadata/global-metadata.dat`, magic `0xFAB11BAF`, **version 29**, string table readable. MEASURED (1 run) | `<Name>_Data/il2cpp_data/Metadata/global-metadata.dat` |
+| Lua scripts | `split_BinaryAssets.apk!/assets/igame.pkg`, **identical to the IPA's** (sha256 `6a3f934b25c2`; LD-8). On a device the client also has a hot-updated pack in its data folder (LD-12) | Runtime: PUC **Lua 5.4.7** (version string in UnityFramework) behind a **tolua** bridge (`toluaL_ref`, `tolua_addlstring` in metadata). No loose `.lua` files. The scripts are **11,197 Lua 5.4 bytecode chunks in `Data/Raw/igame.pkg`** (143,583,384 bytes; index `igame.pkg.bin`), each Blowfish-encrypted around an LZ4 container; `python -m tools.decode_pkg` writes them to `WORK/igame/` (11,198 entries, 0 failed; MEASURED, 1 run; LD-7). The key is read from `WORK/keys/asset.key`. The 10,871 UnityFS bundles (10,869 packed back to back in the 116 `Data/Raw/aa/iOS/*.lpak` files, plus 2 catalog bundles; engine version blanked to `0.0.0`), 930,985 objects, hold no Lua and no schemas (`tools.scan_bundles`, MEASURED, 1 run; an earlier run read only the first bundle of each file) | |
+| Schemas | `<inventory + find_descriptors: C# descriptors in metadata, .pb/.proto in assets>` | Loaded at run time by **lua-protobuf** (`pb` modules in UnityFramework). 0 descriptors in the IPA's 754 files and in the 930,985 objects of its 10,871 bundles; no C# protobuf library. They are `Pb/igame.pbe` inside `igame.pkg`: 214 files, 3,224 messages, 577 top-level enums, extracted to `WORK/protos` by `tools.find_descriptors` after `tools.decode_pkg` (LD-3). The C++ protobuf-lite in UnityFramework is the LIM chat SDK's (`im.v2.*`) | |
+| Language text | Downloaded, not in the APK: `files/data/Config/AutoGenConfigBytes/LanguageDb{CN,EN}.bytes` in the app data (unencrypted; key = XXH64 of the Chinese source string; `gamelab.langdb`), plus an older `Config/LanguageDb{CN,EN}.luae` (game container, Lua table keyed by the Chinese text). Copied to `WORK/android/device-files/files-data/` (LD-14) | not in the IPA (LD-14) | |
+| Measured | `com.farlightgames.igame.gp` 1.8.22 (10899; Android's numbering of the iOS 1.8.21 release, per the maintainer), split APKs bundled as `afk-game/AFKJourney-1.8.22-android.apks` (sha256 `dec81f8a9db2`), metadata v29, metadata sha256 `f9bfcd58ae0e`, `libil2cpp.so` `1a494ade6871` | Unity 2021.3.48f1, `com.farlightgames.igame.ios` 1.8.21 (2179), metadata v29, metadata sha256 `53bea571c518`, ipa sha256 `2c1d1f464342` | |
+
+Reference build for binary work: **iOS IPA 1.8.21**. Maintainer decision (2026-12-01): the project works on the IPA only;
+the APK and EXE are shelved, and LD-8 with them, until the maintainer reopens them. **Changed later on 2026-12-01:**
+the APK is reopened for live testing on the maintainer's emulator ([emulator.md](emulator.md)), and LD-8 with it; the
+EXE stays shelved. Its binaries are not FairPlay-encrypted (`cryptid 0`; the project did not decrypt them), so it can be read
+directly.
+
+**The IPA is a modified build.** `UnityFramework` and `global-metadata.dat` match the hashes above, and every fact about
+the game itself comes from them, from `Data/Raw/` or from the game's own scripts.
+
+### SIM-10 device natives
+
+The client runs its hex, map, path and vector helpers for battles as native C++ behind Lua wrappers. The hosted engine
+stands in for them in Lua by default; `gamelab/sim/native.py` instead maps the game's own library into a CPU emulator
+(unicorn, ARM64) and calls its functions there. `tools.replay_battles --natives device` replays battles with them.
+
+Device mode reads the library `lib/arm64-v8a/libigame.so` from `split_config.arm64_v8a.apk` in memory (never extracted) and
+registers the six battle modules through its exported `igame_module_register`. It refuses the IPA's `UnityFramework`, which
+is modified. The IPA stays the reference build for everything else, and the Mach-O path stays for
+`tools.check_native selfcheck` and the synthetic tests.
+
+## Imported work
+
+The imported notes and tools (in `afk-work/completed-work/`) are earlier work on the same build (the IPA,
+`global-metadata.dat` and `UnityFramework` match the hashes above; MEASURED, 1 run). They are read-only input. Their
+claims carry the tag `IMPORTED (<file>)` until they are measured again, and then take the usual tags. Comments that
+mention "the other group" mean earlier work by this project's own author; it is covered by the same licence.
+
+- **Maintainer decision (2026-12-01), replacing "no key search" (LD-7):** the imported decoded output may be used, and a
+  decoder for the game's asset encryption (`.jsone`, `igame.pkg`) may live in `tools/`. The key is read at run time
+  from `WORK/keys/`; it is never committed, posted or quoted, and tests use a synthetic key.
+- **Maintainer decision (2026-12-01), request encryption (SRV):** the key and mode of the client's request
+  encryption (`encrypt.aes_encode` in `UnityFramework`) may be read from the binary, so the offline server can
+  decrypt requests on loopback. Same rules as the asset key: kept in `WORK/keys/`, read at run time, never
+  committed, posted or quoted; tests use a synthetic key. Tracked as LD-9.
+- **Maintainer decision (2026-12-01), startup pipeline (SRV, LD-11):** the offline server may answer the client's
+  startup pipeline: the publisher calls and downloads the client makes before it opens the gate connection
+  (`ed.VersionControlStep`: mystical code, SDK login, server list...). Scope as recorded: over **plain HTTP** to the
+  addresses the emulator's network redirects to the offline server, on loopback or `--lan` only, never forwarding
+  to the official services. Answering the HTTPS entries would mean the emulator trusting a certificate of ours,
+  which the protection scope leaves out (AGENTS.md, hard rules): not covered by this decision; record and stop if
+  a step needs it. Content that comes from an own-session capture stays in `WORK/`, never committed.
+- **Maintainer decision (2026-12-01), replies and automation (SRV-8, given in session):** (1) the offline server
+  may answer requests that have no handler with the official server's reply from the maintainer's own captures
+  (`gamelab/server/replay.py`, built from `WORK/captures` at run time, never committed; hand-written handlers
+  take precedence). (2) adb input to the maintainer's own client on the emulator may run while it talks to the
+  official servers, to automate warm starts and test runs (`tools.emu launch --online`, `tap`, `swipe`, `key`).
+  Still forbidden then: sending, crafting or replaying messages to the official servers, and simulator-driven live PvP
+  (lifted by the decision of 2026-12-06 below).
+- **Maintainer decision (2026-12-02), automated play online (SRV-15, given in session):** any AdbAutoPlayer command,
+  Arena and Supreme Arena included, may drive the maintainer's own client on the emulator while it talks to the
+  official servers, so that captures record the server's replies (for the replay store, SRV-8) and battles (SIM-2):
+  `tools.capture_run <name> <command>...`, which runs `tools.autoplay <command> --online` inside `tools.emu capture`.
+  The traffic is the client's own, driven by taps; the rest of decision (2) above stands.
+- **Maintainer decision (2026-12-04), records screens (OPT-23, given in session):** adb taps may open the battle
+  records screen of a stage on the maintainer's own client while it talks to the official servers and a capture
+  records, so that captures hold the stage records the client asks for (`btrecord`, for the optimizer's history
+  store). The requests are the client's own, driven by taps, with a
+  pause between taps and a cap per run; the rest of decision (2) above stands.
+- **Maintainer decision (2026-12-06), live servers (given in session):** the "offline only" rule is lifted.
+  Tools may send requests to the official servers as the maintainer's own account, for example to fetch stage
+  records directly instead of tapping the records screen (OPT-30, which supersedes OPT-23). Requests are built
+  with the client's own code path from the game files: the Lua send order, `network.sign` (LD-10) and the AES
+  layer (LD-9), with the keys read from `WORK/keys/` at run time and never committed.
+- **Where things go:** decoded scripts, config tables, schemas and dumps stay in the work folder. Facts move into
+  `docs/` in our own words, and code moves into `gamelab/` and `tools/` once it carries no key and no game data.
+
+## Order of work
+
+1. **Inventory** the IPA (`python -m tools.inventory ../afk-game/<game>.ipa`: name it, since the bare command
+   inventories every build in `afk-game/`). Record metadata versions, where Lua lives and in what
+   form (LD-7), and whether any binary is encrypted. Comparing builds (LD-8):
+   `python -m tools.inventory ../afk-game/<apk>.apks`.
+   Then `python -m tools.scan_bundles` looks inside the Unity bundles for Lua and schema TextAssets (LD-7, LD-3),
+   and `python -m tools.decode_pkg` decodes the script pack and `.jsone` configs into `WORK/igame/` (needs the key
+   in `WORK/keys/asset.key`).
+   `python -m tools.mix_pkg` builds a pack that is one decoded pack with named entries from another (SIM-11: a record is
+   replayed on the scripts of its battle-server version; the result lives in `WORK/packs/`).
+   `python -m tools.replay_all` replays every recorded battle on its version's pack (the mapping is `gamelab/packs.py`, SIM-13).
+2. **Schemas** (`python -m tools.find_descriptors`), plus your own Il2CppDumper or
+   Cpp2IL run into `WORK/il2cpp/` for class names, message ID tables and the network layer (LD-2, LD-3).
+3. **Transport** (LD-4): capture one session (your own traffic, on your own device), find the frame header with
+   `tools/decode_frames.py`, and record it in [protocol/transport.md](protocol/transport.md). An iPhone capture over
+   USB is split per connection by `python -m tools.pcap_streams <capture>` and read with
+   `python -m tools.decode_frames <stream> --game` (flag, AES with the LD-9 key, signature, zlib, catalog IDs).
+   Maintainer decision 2026-12-01: passive captures of the maintainer's own session are allowed (they were
+   shelved before); they stay in `WORK/captures/` and only counts and flags are quoted.
+4. **Catalog**: fill [protocol/messages.md](protocol/messages.md) from IDs, schemas and captures (PROTO items).
+   - `python -m tools.capture_coverage` (PROTO-8): decodes every capture in `WORK/captures/streams`, `WORK/records/sessions` and `WORK/modes/state` under the schemas with
+     the strict detector (`gamelab/strict.py`), counts frames by channel, compares the IDs with the catalog, and with
+     `--update --as-of DATE` writes the statuses and `decoded:` markers into `docs/protocol/messages.md`. It is the
+     only writer of those cells; `scripts/pr_gate.py` prints its summary.
+   - `python -m tools.catalog_doc` (PROTO-8): parses the catalog table (no game files), prints the totals and exits 1
+     when the Totals paragraph disagrees with the table; `--fix-totals --as-of DATE` rewrites the paragraph.
+   - `python -m tools.battle_catalog` (PROTO-11): `actions` lists the C->S, S->C and push actions whose payload reaches a
+     battle type, with a role read off the types (`204` on the hot-update 1463096 schemas); `measured` counts every
+     `msg.BtData` in the official gate streams by module, action and mode; `tables` lists the config columns that hold
+     `BattleGroup` ids with their modes, in the hosted runtime; `rows` writes the table of
+     [protocol/battles.md](protocol/battles.md) and `check` checks that doc against itself and, with `--protos`,
+     against the schemas (`97 of 97` rows). `rows` also writes its counts to `catalog/battle-seen.tsv` in
+     the work folder; the other commands write only to stdout.
+   - `python -m tools.plain_streams` (PROTO-9): attributes the plain `http` and `other` streams of the same captures
+     to the chat SDK, the publisher's startup call or the Android Java stack, prints counts by label and port
+     (`35 of 35 plain streams attributed`), exits 1 when a stream is unattributed. It writes nothing and is not in the
+     gate. Rules and evidence: [protocol/transport.md](protocol/transport.md), "Traffic that is not the game protocol".
+5. **Server**: implement messages in the order the client sends them, up to the features in scope (SRV items).
+6. **Simulator**: find the battle code (LD-1), the RNG (LD-5) and the number type (LD-6); write the rules; validate
+   them against recorded battles (SIM items). `python -m tools.check_hits` checks
+   the ported hit formulas (`gamelab/sim/rules_hit.py`) call by call against the game's own engine run headless.
+   Since that host exists, it is the simulator; port further only for a named need (AGENTS.md, "Read the game
+   before you record it").
+   `python -m tools.opt_bench` measures the formation search (`tools.optimize`) and `tools.lineup`'s ranking against
+   exhaustive search on fixed benchmark cases, exhaustive battles cached in `WORK/opt-bench/` (OPT-9).
+   `python -m tools.share_image` draws a team on a stage the way the game's formation screen does
+   (`tools.formation_card`), with the art `python -m tools.hero_art` decodes into `WORK/art/`: the device's
+   downloaded `data/ui/icon/` files (an LZ4 + ASTC container) and the APK's `Common` sprite atlas (OPT-14).
+   OPT-56: the picture is design A (`tools.share_card`, pieces in `tools.card_parts`, rules in `tools.card_rules`, config
+   tables in `tools.card_tables`; none is in `stage_pngs.CODE_FILES`), `python -m tools.hero_art frames` writes the card geometry
+   and tier frames to `WORK/art/card_frames.json`, `python -m tools.redraw_cards` redraws the saved pictures from what is
+   stored with no battle (backups in `share-old/`), and `python -m tools.share_card sample` draws the charm cases; see
+   [sim/optimizer.md](sim/optimizer.md#share-picture-opt-56).
+   `python -m tools.stage_pngs <stage> [...]` (OPT-15) is the one command from a stage ID to a PNG of every winning
+   team: it runs `tools.lineup` (saved to `WORK/lineup/<stage>-<key>.json`, not rerun while the key, a hash of the
+   options, the day's buff, the template and the pack, is unchanged) and draws each winner with `tools.share_image`
+   into `WORK/share/<stage>/`. `tools.phase_buff` gives the daily Apex buff for a date (`--buff-date` of all three).
+   `python -m tools.records` (OPT-22) harvests the server's stage records (1019/1, 1019/3) from the captures into the history store, replays them (`check`) and plays their formations with this account's heroes (`transfer`); see [optimizer.md](sim/optimizer.md#server-records-opt-22).
+   `gamelab/client/` and `tools/fetch_records.py` (OPT-30) run the game's own Lua network layer in the hosted runtime and fetch stage records from the server (`plan`, `run`, `check`); see [protocol/transport.md](protocol/transport.md#sending-as-the-client) and [sim/optimizer.md](sim/optimizer.md#record-formations-as-candidates-opt-26).
+   `python -m tools.modes` (OPT-32) plays the game modes through `tools.lineup`: `check <capture folders>` rebuilds every own
+   Dream Realm, Dura's Trials and Legend Trial battle from its capture's template and login and compares it with
+   the server's result and damage; `fetch plan|run --panel dream-realm|legend-trial|dura` opens the mode panels through the
+   client's own path (plan sends nothing); `dream-realm <captures> --date D [--account-from none] [--boss-group G --level L] -- <lineup options>`
+   resolves the day's boss (group, level and std level as the client picks them) and searches teams for the most damage, then
+   prints the best found per seed against the best recorded own battle of that boss; `dura <captures> [--date D --tower T
+   --from-floor A --to-floor B] -- <lineup options>` finds, per open floor of the day's tower (cap from IdolTowerPeriod), a team
+   that wins; `legend-trial <captures> [--date D --tower TYPE --from-floor A --to-floor B] -- <lineup options>` (OPT-35) does the same for
+   the open Legend Trial towers (floors, unlock phase and race limit read from TowerFloor/BattlePrLimit; pool filtered by `Unit.UnitRace`). Results go to `WORK/modes/`.
+   `python -m tools.arena` (OPT-42) rebuilds a local-arena battle from the opponent list the client was shown: `check [DIR ...]` counts how many of the captured challenges the builders reproduce (BtData, opponent team, own player and team, replay); `play [DIR ...] [--account-from DIR] [--list newest|all] [--seeds K]` plays each distinct list entry against the saved attack formation through the hosted engine (both placements of a hero on two squares); `fetch plan|run [--what oppos history]` reads the open challenge and the arena history through `ArenaSession`, which sends only `openPanel`, `queryOppo`, `queryHis` and `queryBtRecord` (never `refreshOppo`, which spends a ticket); `--live` is the maintainer's to order. Sessions and results go to `<main work>/arena/`. See [sim/optimizer.md](sim/optimizer.md#arena-opponents-opt-42).
+   `python -m tools.nearby` (OPT-44) finds a winner for a stage from the nearest winners (lower or higher, lower first on a tie) of its line: `plan STAGE...` prints the sources and the 21- and 126-team rungs and starts nothing; `run STAGE... [--fallback full|none] [common options] [-- fallback options]` plays each rung as `tools.stage_pngs <stage> --pool <heroes> --place 0` and falls back to the plain command; `backtest` counts, over the history store opened read-only, how often the pool holds a winner. It changes no existing file. See [sim/optimizer.md](sim/optimizer.md#nearby-winners-first-opt-44).
+   `python -m tools.ladder` (OPT-66) plays the stored record formations of the stages ahead with the account's newest login and says how far copying climbs: `plan` prints the stages in scope and the battles a run would play and starts nothing; `run` (`--ahead N`, default 30, `--all`, `--lines`, `--stage`, `--rerun`) plays every formation that fits on 3 seeds, one stage a worker task, and writes `<main work>/ladder/<acct>/stages/<Stage ID>.json` (`--out-dir` for another folder), skipping stages whose file is fresh; `report` (`--verbose`) prints the reach of each line from those files; `check` compares the pooled play with `tools.records transfer`. The pick in a file is what `tools.played --want` reads. See [sim/optimizer.md](sim/optimizer.md#record-ladder-opt-66).
+   `python -m tools.synergy measure` (WEB-3) reads the history store read-only and prints, from the complete searches in it, how many hero uplift and pair synergy intervals exclude zero and a back-test of three team rankings (uplift, uplift and pairs, teams that won most); it plays no battle and prints counts only (hero ids with `--verbose` or in `--json`, in the work folder). See [sim/optimizer.md](sim/optimizer.md#hero-uplift-and-pair-synergy-web-3).
+   `python -m tools.winprob` (OPT-46) estimates the win probability of each saved winner on seeds the search did not use, with an exact interval and the expected attempts: `starts` checks that the host on each captured start's own seed gives what followed; the default command anchors each team's stored battle, plays `--seeds` fresh seeds (`--workers`, `--plan`, `--partial`, `--server-seeds`) and writes `WORK/winprob/<file>.json`, report-only (nothing in `WORK/lineup`, `WORK/share` or the store); see [optimizer.md](sim/optimizer.md#win-probability-of-a-saved-winner-opt-46).
+   `python -m tools.frontier` (OPT-45) ranks account-wide upgrades by whether they flip the first blockers of the stage lines in progress: `report` counts the blockers and how stale the saved verdicts are, `levers` and `check` test the lever catalog (`tools/levers.py`) against the config and the logins, `rank` and `cheapest` (`--plan` prints the size, `--show` the stored pairs) play a fixed list of saved formations and write only the `frontier/` folder of the hot-update work folder; see [optimizer.md](sim/optimizer.md#frontier-and-account-wide-what-ifs-opt-45).
+   `tools/run_cost.py` (OPT-28) is what `tools.lineup` and `tools.stage_pngs` use to size a run: battle counts and a time estimate from the options (`--plan`, `--fit`), the default worker count, progress lines, sleep detection and the keep-awake hold; see [optimizer.md](sim/optimizer.md#run-size-and-cost-opt-28).
+   Every battle `tools.lineup`, `tools.stage_pngs` and the `tools.share_image` command line (OPT-24) play is logged
+   to the battle history store (OPT-21, [optimizer.md](sim/optimizer.md#battle-history-opt-21)); the store has no cap
+   (maintainer decision 2026-12-04).
+   `python -m tools.mode_smoke` (SIM-15) asks, per single-field battle mode, whether the hosted engine plays a fight (own waves, else a team opponent) and names the cause for every group that does not: `--per-mode N`, `--all`, `--mode M`, `--seed S`, `--no-pending`, `--json PATH`; the rule is the "Battle modes in the host" row of [sim/rules.md](sim/rules.md).
+   `python -m tools.multi_field` (SIM-16) builds a multi-field group's rounds from the config (one team per round: `fields`, `rounds`, `message`) and checks the rule against every recorded battle of the loaded pack; `tools.mode_smoke --fields multi` plays those groups; the rule is the "Multi-field battles" row of [sim/rules.md](sim/rules.md).
+   `python -m tools.check_subs --acct NAME --stage S` (OPT-58) plays each roster hero that has a `Unit.SubordinateID` with every subordinate unit on a square of its own and counts the units the engine puts on the squares the request gave; counts only, no uid.
+   `python -m tools.check_stage` (SRV-16) checks the offline server's campaign-battle builders against the captures: start replies, rebuilt input rounds and end exchanges, counts only (docs/server/README.md "Campaign battle").
+   `python -m tools.mystical check [FILE]` (SRV-3) tests the client's startup file before the client sees it: container decodes, header digest equals XXH64 of the payload, payload compiles as Lua (never run); counts and yes/no only, exit 0 only when 3 of 3. A pass shows a valid container holding Lua, not that the file is the startup file. `python -m tools.mystical fetch` (SRV-3, route A, maintainer-approved 2026-12-18) obtains the file with exactly one plain-HTTP GET to the single `http://` entry of `cdn_list` in `Game.json`, the head built as the client's own (path from `startup.code_path`, `?v=floor(now/900)?t=<ms>`, Host, `Accept: */*`, `Accept-Encoding: deflate, gzip`; equal to 7 of 7 captured heads). It needs `--yes-live` (`--dry-run` prints the request with the host masked and sends nothing), never retries or follows a redirect, refuses to replace an existing file without `--force`, and installs the file in `WORK/mystical/` only when `check` is 3 of 3 (otherwise it keeps `mystical.codee.rejected`). The host is read from the client's config at run time and is never printed or committed. `python -m tools.srv_run --cold` is the unattended cold start against the offline server (docs/server/README.md "Cold start").
+
+## External tools
+
+Programs outside Python that the work uses. They are never committed. Agents ask the user before installing one
+(AGENTS.md, section 3) and add a row once it has been used.
+
+**They live on the tools drive** (ENV-1, 2026-12-04), so any Apple-silicon Mac runs the project. Its tools folder (`GAMELAB_TOOLS_DIR`, else the link `~/.local/gamelab-tools`) holds
+self-contained arm64 builds, none linked against Homebrew (`otool -L` shows system libraries only):
+
+| Path in the tools folder | What | Linked from |
+|---|---|---|
+| `node-v22.23.4-darwin-arm64/` | official nodejs.org tarball build (`process.release.sourceUrl`) | `~/.local/node`, `~/.local/bin/{node,npm,npx}` |
+| `java/jdk-25.0.5.1.jdk/` | Oracle's `jdk-25.0.5.1`, the whole bundle (`Contents/Home` is `JAVA_HOME`) | `~/Library/Java/JavaVirtualMachines/` (so `/usr/libexec/java_home` finds it) |
+| `ghidra/ghidra_12.1.4_PUBLIC/`, `ghidra/ghidra_12.2_PUBLIC/` | the release folders as they were, 12.1.4 with its self-built macOS decompiler | `~/ghidra` |
+| `bin/gh`, `bin/cpp2il` | release binaries (cpp2il ad-hoc signed) | `~/.local/bin/` |
+| `npm-cache/` | npm cache (`npm_config_cache`) holding `rea-agents@6.8.0`, so `npx` starts REA offline | set by `scripts/rea_mcp.sh` |
+| `claude-memory/` | Claude Code's memory for a main checkout (worktrees keep theirs per Mac) | `~/.claude/projects/<the checkout's path, every character but letters and digits as ->/memory` |
+
+`sh scripts/setup_machine.sh TOOLS_DIR` makes the links (once per Mac, safe to run again; a real file in a link's place is
+renamed `<name>.local-backup-<timestamp>`, never deleted; `--print` shows them and changes nothing). TOOLS_DIR may be
+left out when `GAMELAB_TOOLS_DIR` or the link `~/.local/gamelab-tools`, which it also makes, names the folder. It links
+MuMuPlayer and AdbAutoPlayer into `~/Applications` from `GAMELAB_APPS_DIR`, else from `Applications` beside the tools
+folder (a real app there is kept), runs the MuMuPlayer and AdbAutoPlayer data linker if
+needed (it copies a Mac's emulator data onto the drive's `Applications/Portable Data` when the drive has none),
+`uv sync` (needs the network once per Mac: Python 3.12 and the wheels go to uv's cache in `$HOME`, and `.venv` is
+rebuilt when the Mac's username differs) and `git config core.hooksPath .githooks`, then lists what is left by
+hand: `gh auth login`, `gh auth setup-git`, restart Claude Code. No credential is on the drive (`gh` keeps its
+login in the Mac's keychain).
+
+| Tool | Used for | Version used | Install | Output goes to |
+|---|---|---|---|---|
+| Python | everything | 3.11+ (3.12.16 used; 3.11.18 for the gate's second compile) | `uv sync` installs the version in `.python-version` if missing (AGENTS.md, section 3); `scripts/setup_machine.sh` adds 3.11 with `uv python install 3.11` for `scripts/pr_gate.py` | |
+| `uv` | builds `.venv` from `pyproject.toml` and `uv.lock` (`uv sync`), and the Python it needs; CI pins the same version | 0.13.10 | release tarball into `~/.local/bin` | |
+| `gh` | coordination issue, pull requests; `scripts/session_start.py` | 2.106.0 | release binary in the tools folder's `bin/`, linked into `~/.local/bin`; `gh auth login` and `gh auth setup-git` per Mac | |
+| UnityPy (pip, pinned) | `tools.scan_bundles`: TextAssets inside Unity bundles, and descriptors in any bundle object (LD-3, LD-7); `tools.hero_art`: atlas sprites (OPT-14). texture2ddecoder (1.0.6, pinned in `pyproject.toml`) decodes the device's ASTC icons there | 1.25.4 | `pyproject.toml` | `afk-work/bundles/` |
+| cryptography, lz4 (pip, pinned) | `gamelab/pkg.py`: Blowfish and LZ4 blocks of the game's asset container (LD-7) | 50.0.2, 4.4.5 | `pyproject.toml` | `afk-work/igame/` |
+| macOS `unzip`, `otool`/`nm`/`c++filt` (Xcode CLT), `ar`/`tar`, `strings` | IPA listing, Mach-O `cryptid`, exported native symbols (LD-1, LD-2, LD-7) | macOS 27.2 stock | built in | `afk-work/ios-ipa/` |
+| Cpp2IL | class and method names from the IL2CPP binary + metadata (LD-1, LD-2) | 2022.1.0-pre-release.21 (OSX-ARM64) | release binary in the tools folder's `bin/`, linked into `~/.local/bin`; on macOS it is killed at launch until ad-hoc signed (`codesign -s - -f`). Run: `--force-binary-path <UnityFramework> --force-metadata-path <global-metadata.dat> --force-unity-version 2021.3.48f1 --output-as diffable-cs`; add `--use-processor attributeinjector` for method addresses (LD-4) | `afk-work/il2cpp/` |
+| Il2CppDumper | `dump.cs` with method RVAs, `script.json` (every method address, string-literal slots), `stringliteral.json`, `il2cpp.h` struct layouts (LD-1, LD-2) | 6.7.46 on .NET 6.0.36 (imported, run on iOS 1.8.21) | maintainer-supplied | `afk-work/il2cpp/il2cpp_dump/` |
+| Ghidra | the imported analysed project of `UnityFramework` (601,467 functions, named from Il2CppDumper's method addresses) | 12.2 (`ghidra_12.2_PUBLIC_20261016`), JDK 25, for that project; 12.1.4 (`ghidra_12.1.4_PUBLIC_20260921`, zip SHA-256 `ddac49f9…d2d4db` as published) for REA | official release zip, unpacked in the tools folder's `ghidra/` | `ghidra_project/` in the imported project folder |
+| unluac | translates the game's Lua 5.4 bytecode to readable Lua (the imported `lua_source/`) | jar sha256 `98be0fa84ac7` (no version in its manifest) | imported copy | `tools/` in the imported project folder |
+| REA (MCP server) | `inspect_il2cpp_metadata` with the binary: types, methods and method addresses as an evidence bundle; `inspect_analysis_view` to query it (LD-2) | as connected to the session, provider version not recorded | MCP server `rea` in Claude Code; the default route for binary questions (AGENTS.md section 5). Ghidra-backed queries need the settings in [REA with Ghidra](#rea-with-ghidra). CLI for one-off commands only: `npx -y rea-agents@6.8.0 <command> --json` | `afk-work/rea/` |
+| `llvm-objdump` (Xcode) | method bodies in `UnityFramework`'s separate `il2cpp` code section, which `otool -tV` (only `__text`) skips (LD-1, LD-4, LD-5); its output feeds `tools.il2cpp_xref` (which methods load a string literal) | Xcode stock | `xcrun llvm-objdump -d --no-show-raw-insn --section=il2cpp` (about 20M lines, 50 s) | scratch, not kept |
+| `rvictl` + `tcpdump` | passive capture of your own iPhone's traffic over USB (LD-4): `rvictl -s <UDID>` adds `rvi0`, then `sudo tcpdump -i rvi0 -s 0 -U -w <WORK>/captures/<name>.pcap 'tcp port 10000 or tcp port 80'`. The file is a classic pcap header followed by pcapng blocks, which `tools.pcap_streams` reads | tcpdump 4.99.1 (Apple 161), macOS 27.2.1 stock; device UDID from `xcrun devicectl list devices` | built in; tcpdump needs root | `afk-work/captures/` |
+| MuMuPlayer Pro (macOS) + its bundled `adb` 1.0.41, in-VM `tcpdump` 4.9.2 and `iptables` | Android client for live testing: offline runs against the server, passive own-session captures, pulling the APK (LD-11, LD-12, SRV-2) | 1.4.11, Android 12 arm64 VM, root | maintainer-installed on the tools drive; setup in [emulator.md](emulator.md) | `afk-game/` (APK), `afk-work/android/`, `afk-work/captures/` |
+| `<Wireshark>` | your own traffic captures (LD-4) | `<version>` | `<how>` | `afk-work/captures/` |
+
+### REA with Ghidra
+
+REA drives our own **Ghidra 12.1.4** (`ghidra/ghidra_12.1.4_PUBLIC` in the tools folder, JDK 25) headless for decompilation, xrefs,
+callers and data types. REA 6.8.0 runs Ghidra 12.1.x only: READ IN CODE (rea-agents 6.8.0
+`dist/ghidra/GhidraReleasePolicy.js`, `SUPPORTED_GHIDRA_VERSION = "12.1.4"`, other 12.1 builds "compatible",
+anything else "unsupported"). Ghidra 12.2 stays installed beside it for the imported project, which 12.1.4
+cannot open ("created with a newer version of Ghidra", MEASURED 1 run on a copy).
+
+The repository's `.mcp.json` starts `rea` through `scripts/rea_mcp.sh`, which sets the settings below for the
+machine it runs on (`scripts/rea_mcp.sh --print-env` shows them; any already set in the environment win), and
+`.claude/settings.json` sets `MCP_TOOL_TIMEOUT`. The server reads them once at start, so restart the client after
+a change. Check from a session with `binary_session` `{}` (`result.tool_availability`), and from a terminal with
+`scripts/rea_mcp.sh doctor --provider ghidra --json`.
+
+| Setting | Value here | Why |
+|---|---|---|
+| `GHIDRA_INSTALL_DIR` | the tools folder's `ghidra/ghidra_12.1.4_PUBLIC`, else `~/ghidra/ghidra_12.1*` | without it REA searches `PATH` for a launcher and may find none |
+| `JAVA_HOME` | the tools folder's `java/jdk-25*.jdk/Contents/Home`, else `/usr/libexec/java_home -v 25` | GUI-started clients do not inherit the shell's `PATH` Java |
+| `PATH`, `npm_config_cache` | the tools folder's Node (else `~/.local/node`) first; the tools folder's `npm-cache/`, else npm's default cache | `npx` needs Node, and the cache lets it start `rea-agents@6.8.0` with no network |
+| `REA_GHIDRA_SEED_FILE` | `afk-work/rea/UnityFramework.seeds`, written by `tools.rea_seeds` from Il2CppDumper's `script.json` (341,252 method names) | REA applies the names before auto-analysis, so a fresh 12.1.4 analysis comes up named. REA 6.8.0 reads no project-path or checkpoint setting (READ IN CODE: no `REA_GHIDRA_PROJECT_PATH` or `REA_GHIDRA_CHECKPOINT_DIR` anywhere in its `dist/`; an earlier version of this table listed them as ASSUMED). Format rules in `tools/rea_seeds.py`; REA's own parser accepts all 341,252 lines |
+| `GHIDRA_HEADLESS_MAXMEM` | `8G` | `UnityFramework` is far larger than the 2G default in `support/analyzeHeadless`, which reads this variable |
+| `REA_GHIDRA_STARTUP_TIMEOUT_MS` | `86400000` (24 h) | default 330 s covers import plus auto-analysis; a fresh analysis of this binary needs much more (maintainer decision 2026-12-08: no time limit for the first Ghidra import of UnityFramework, which exceeded 3600 s). Changeable live with `update_analysis_settings` `ghidra.startup_timeout_ms` |
+| `REA_GHIDRA_DECOMPILE_TIMEOUT_SECONDS` | e.g. `120` | without it, one function whose decompile outlasts the tool call cancels the whole session |
+| `MCP_TOOL_TIMEOUT` (Claude Code's, ms) | `86400000` in `.claude/settings.json`, equal to the startup timeout | the earlier "times out at 30 s" was this client deadline hitting the first, lazily started Ghidra query |
+
+Other points:
+
+- Pass `provider_id: "ghidra"` to `open_binary` when another provider (Hopper) could also take the target.
+- macOS: the official release zip has no macOS native decompiler. Built for 12.1.4 in
+  `Ghidra/Features/Decompiler/src/decompile/cpp` with `make ghidra_opt` and `make sleigh_opt` as separate goals
+  (together, or `decomp_opt`, they pull in BFD sources that need `bfd.h`), each with
+  `ARCH_TYPE="-arch arm64" ADDITIONAL_FLAGS="-mmacosx-version-min=11.0 -w"` (the Makefile defaults to x86_64), then
+  copied to `build/os/mac_arm_64/decompile` and `sleigh`. Ask the user before installing (AGENTS.md, section 3).
+- REA 6.8.0 keeps each session's Ghidra project in a private folder under `$TMPDIR` (`rea-ghidra-*`: `project/`,
+  `home/`, `cache/`) and removes it at `close_binary`; it reads no setting for that location (READ IN CODE,
+  rea-agents 6.8.0 `dist/mcp/binary-*.js`, `ghidraSessionRoot`, `ghidraRuntimePaths`). So there is no analysis
+  cache to keep on the drive; the seed file in `afk-work/rea/` is what saves the naming work.
+- The first `open_binary` of `UnityFramework` runs a full analysis (no reuse of the 12.2 project); keep the
+  startup timeout, and prefer one long session over reopening the binary.
+- A Ghidra session holds one program; `close_binary` before switching targets, and export evidence first.
+- The startup cost stays with whichever query comes first: open the binary and run one cheap query
+  (`search_procedures`) before the question you care about.
+
+## Architecture
+
+```
+gamelab/wire.py, descriptor.py, framing.py      shared, no game knowledge
+        │                    │
+        ▼                    ▼
+gamelab/server/        gamelab/sim/
+ offline.py             engine.py  (fixed loop, pluggable Rules, digest)
+ registry.py            rng.py     (candidate generators, f32)
+ startup.py             (plain-HTTP answer for the startup file)
+ handlers/<feature>.py  rules_<name>.py (the game's formulas, once known)
+```
+
+The game itself (LD-1, iOS 1.8.21, provisional): C# owns the socket and framing and hands Lua raw `(Id, bytes)`
+messages (READ IN CODE). Lua (tolua bridge, lua-protobuf) decodes them and runs the battle rules (by elimination:
+the scripts are unreadable, LD-7), calling native C++ helpers for hex geometry, pathfinding, rounding and a map RNG.
+C#'s battle classes only handle presentation.
+
+The local stage browser (WEB-1, [web/README.md](web/README.md)) is a read side beside both: `gamelab/names.py` (English
+text rules), `gamelab/web/` (`probe.py` reads the enemy lineup from the engine's first tick, `build.py` and `store.py`
+fill the cache, `data.py` the read model, `pages.py` and `server.py` the loopback site, `jobs.py` and `replay_child.py`
+the replay in a child process, `check.py` the counts; WEB-2: `clientlua.py` the client's text in a build runtime,
+`heroes.py` the stat grid, `hero_pages.py` the hero pages) and `tools/names.py`, `tools/web.py` (`build`, `check`, `serve`).
+It writes one folder, `WORK/web/` (`site.db`, SQLite in WAL mode, `user_version` 2; built per pack, about 7.5 minutes for the stages and 50 s for the heroes,
+resumable), and imports nothing from `gamelab/sim/` beyond the hosted runtime's public functions.
+
+Learning helpers for the optimizer (OPT-53, [sim/optimizer.md](sim/optimizer.md#learned-move-order-opt-53)):
+`gamelab/learn/` (pure Python: the learned move order, the stored damage tables, the example rows and the picture
+reader), `tools/learn.py` (the move-order back-test) and `tools/examples.py` (lineup pictures to example rows).
+
+The daily list (OPT-67): `tools/today.py` reads every counter of the account's replies on disk, runs the client's own
+counter manager on them in the hosted runtime of `tools.info`, and prints the free daily and weekly counters of the modes
+that are open (`list`) or tests the counter rule on every state (`check`). `tools/today_rows.py` is the pure part: finding
+the counters, the row states, the tables of roles and entrances. The rule is in [sim/rules.md](sim/rules.md), "Period and
+interval counters". Neither sends a request.
+
+The server loads its schemas from `WORK/protos` at run time, so no game-derived schema is committed. Each handler
+reads and writes messages by field number, using the catalog.
+
+## Repeated work and its command (ENV-4)
+
+One row per chore; `scripts/cmds.py --chores` counts the rows whose command exists. A planned command is listed before it
+is built and counts as missing until its file exists.
+
+| Chore | Command |
+|---|---|
+| Session start | `scripts/session_start.py` |
+| Gate | `scripts/pr_gate.py` |
+| Find a command | `scripts/cmds.py WORD` |
+| Quiet run | `scripts/q.py` |
+| Issue row and claim | `scripts/issue_row.py` |
+| Publish a finished item as one commit with its pull request; merge (`land PR`) and comment there (`comment PR FILE`) | `scripts/publish.py item BRANCH --message FILE --body-file FILE` |
+| Open, edit or comment a pull request of a private repository | `scripts/pr_open.py` |
+| CI wait and merge by fast-forward push in a private repository | `scripts/land.py PR --merge` |
+| Report block | `scripts/pr_gate.py --report` |
+| Personal check of a text before it is posted (the hooks check commits and pushes) | `scripts/check_personal.py --text FILE` |
+| Personal check of the hosted texts | `scripts/check_personal.py --github` |
+| Local list of personal strings, for a new machine, account or contributor | `scripts/check_personal.py --seed` |
+| A measurement, a fix, a lead's result, a plan or review findings into the private notes (then `scripts/notes.py push -m TEXT`) | `scripts/notes.py add KIND FILE` |
+| Archive branch carried over as one commit | `scripts/carry.py start BRANCH --base-ref REF` |
+| Is a repository's past on GitHub clean before it goes public (branches, tags, runs, replaced commits, features) | `scripts/flip_check.py all --ids FILE` |
+| Something private was published: back to private at once (`--drill` changes nothing, `status` counts who may have it) | `scripts/incident.py private --repo OWNER/NAME` |
+| After-battle check | `python -m tools.played FOLDER --want FILE --acct NAME` |
+| Result table | `python -m tools.show FILE` |
+| Login diff | `python -m tools.info diff --acct NAME` |
+| Open schedules | `python -m tools.info schedules --acct NAME` |
+| Boss names | `python -m tools.info bosses --acct NAME` |
+| What is open today | `python -m tools.today list --acct NAME` |
+| Counter rule check | `python -m tools.today check --acct NAME` |
+| Re-score a saved lineup | `python -m tools.modes dream-hunt --teams FILE --budget 0` |
+| Record ladder (after a new login) | `python -m tools.ladder run --acct NAME` |
+| Fetch queue | `python -m tools.fetch_queue plan QUEUE` |
+| Site restart | `scripts/site_restart.py` |
+| Mode play by AdbAutoPlayer | `python -m tools.capture_run` |
+| Stages not yet passed, again | `python -m tools.rerun plan --acct NAME` |
+
+## Analysis contract
+
+Rules that the shared parsers rely on, each with how it was confirmed. Protocol rules are in
+[protocol/transport.md](protocol/transport.md) and battle rules in [sim/rules.md](sim/rules.md).
+
+| Rule | Contract | Confirmed by |
+|---|---|---|
+| Descriptor boundaries | An embedded FileDescriptorProto starts with field 1 (name ending in `.proto`) and is extended field by field while it parses | Synthetic tests (`tests/test_find_descriptors.py`) and the official parser (`tests/test_descriptor.py`). On the game (iOS 1.8.21): 214 of 214 in `Pb/igame.pbe` recovered byte-exact, and all build in one official descriptor pool (LD-3) |
+| Framed descriptor sets | A file that splits exactly into (u32le length, FileDescriptorSet) records is read by that framing, not scanned; a scan lets a descriptor run on into the next record's length bytes | Synthetic test with a length byte that parses as field 9 (`tests/test_find_descriptors.py`). On the game: `Pb/igame.pbe`, 214 records, ends exactly; the scan overshot on 10 and lost 1 |
+| Extension-only files | A FileDescriptorProto that defines only extensions (custom options) is a schema file too | Synthetic test; on the game `gogo.proto` and `optx/optx.proto` |
+
+## Open blockers
+
+- **Chat SDK payloads (PROTO-9) look encrypted.** 46 of 46 payload lengths are multiples of 8 (30 HTTP bodies, 16 link
+  sides; MEASURED), which fits a block cipher of 8-byte blocks; the cipher is ASSUMED. Recorded and stopped: whether chat
+  is in scope is the maintainer's decision.
+- **Client requests are AES-encrypted** (iOS 1.8.21,
+  LD-4, LD-9, protocol/transport.md). Every client message of 16
+  bytes or more is encrypted by the native `encrypt.aes_encode`, with a key fixed in `UnityFramework`; Lua passes no
+  key. The server must decrypt requests to answer them, under the
+  request-encryption decision ("Imported work"). Replies need no key (the client decrypts only frames flagged encrypted).
+- **Maintainer decision (2026-12-16), automated input for captures:** the maintainer allowed automated adb input (taps, screen control) to take captures on their own client; the hosted client sending campaign starts itself is not approved.
+- **Maintainer decision (2026-12-17), startup file (SRV-3, LD-11):** the offline server may serve the client's own downloaded startup file (`mystical.codee`) from `WORK/mystical/` at run time, unchanged, over plain HTTP on loopback (`--startup-file`, `gamelab/server/startup.py`). The file stays in `WORK/`, never committed or posted; no chunk of our own and no edit of the file (LD-11, 2026-12-01). `tools.mystical check` (SRV-3) tests a file before the client sees it.

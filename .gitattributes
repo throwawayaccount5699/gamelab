@@ -1,0 +1,5 @@
+# Same bytes on every OS and disk: LF in the repository and in checkouts.
+* text=auto eol=lf
+# The hook and shell scripts must keep LF, or "sh\r: not found" on Linux/macOS.
+.githooks/* text eol=lf
+*.sh text eol=lf

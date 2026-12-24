@@ -1,0 +1,470 @@
+"""Drive the Android build in an Android emulator over adb: status, network isolation, capture, logs (SRV-2).
+
+    python -m tools.emu status
+    python -m tools.emu isolate on|off           # offline mode: the game's UID reaches only loopback and the Mac
+    python -m tools.emu redirect on|off [--server-port 10000]  # gate + world-map -> the Mac; needs isolation
+    python -m tools.emu launch [--online]        # cold start; without --online it refuses unless isolated
+    python -m tools.emu tap X Y | swipe X1 Y1 X2 Y2 [MS] | key NAME   # adb input (screen pixels, keycodes)
+    python -m tools.emu stop
+    python -m tools.emu capture start|stop <name>  # passive tcpdump in the VM -> WORK/captures/android-<name>.pcap
+    python -m tools.emu logcat <name>            # the game's log so far -> WORK/emu-logs/<name>.txt
+    python -m tools.emu screenshot <name>        # -> WORK/emu-logs/<name>.png
+    python -m tools.emu pull-pack                # the hot-update igame.pkg + .bin -> WORK/android/hotupdate-<patch>/
+
+Why: the real client runs in MuMuPlayer (Android 12, root adb), and live testing needs the same few adb steps
+again and again (LD-11, LD-12, SRV-3, PROTO-5). MEASURED (MuMuPlayer 1.4.11 on a Mac,
+1 run each): `adb shell` is already root; `tcpdump` 4.9.2 and `iptables` with `-m owner` are on the device;
+`10.0.2.2:<port>` in the VM reaches the Mac's `127.0.0.1:<port>`; `tcpdump -i wlan0` writes link type 1
+(Ethernet), which `tools.pcap_streams` reads; with the isolation below the launched client made no outside
+connection and held `files/data/igame.pkg` open (LD-12).
+
+Rules (AGENTS.md, section 1, and the maintainer's capture decision in docs/design.md):
+- Offline mode = `isolate on`. The game's UID gets an iptables chain that lets through loopback and `10.0.2.2`
+  (the Mac) and rejects everything else, IPv4 and IPv6, and DNS (53, 853) is rejected for every UID, so no
+  packet reaches the official servers.
+- Own-session mode (isolation off): passive capture and logs, and, by maintainer decision (2026-12-01, SRV-8),
+  adb input to the maintainer's own client (`launch --online`, `tap`, `swipe`, `key`) to automate warm starts
+  and test runs. The tool never sends, crafts or replays messages to the official servers.
+- The app is never modified. Everything the tool writes goes to the work folder.
+
+Settings: GAMELAB_ADB (default: the adb bundled with MuMuPlayer.app in ~/Applications, then /Applications, else
+`adb` on PATH), GAMELAB_ADB_SERIAL (default 127.0.0.1:16384, VM 0), GAMELAB_PACKAGE (default
+com.farlightgames.igame.gp).
+"""
+import argparse
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from gamelab.paths import work_dir  # noqa: E402
+
+# MuMuPlayer's bundled adb, where the app may be (scripts/setup_machine.sh links ~/Applications to the tools drive).
+MUMU_ADBS = tuple(str(apps / "MuMuPlayer.app/Contents/MacOS/MuMuEmulator.app/Contents/MacOS/tools/adb")
+                  for apps in (Path.home() / "Applications", Path("/Applications")))
+MUMU_ADB = next((c for c in MUMU_ADBS if Path(c).is_file()), MUMU_ADBS[0])  # one path, for tools.accounts
+SERIAL = os.environ.get("GAMELAB_ADB_SERIAL", "127.0.0.1:16384")
+PACKAGE = os.environ.get("GAMELAB_PACKAGE", "com.farlightgames.igame.gp")
+HOST_GW = "10.0.2.2"  # the Mac's loopback as seen from the VM (MEASURED, 1 run)
+CHAIN = "AFK_ISO"
+DNS_PORTS = (53, 853)
+CAPTURE_FILTER = "tcp and not port 5555 and not port 17408 and not port 18432"  # adbd, MuMu services (MEASURED)
+DEVICE_PCAP = "/data/local/tmp/gamelab-capture.pcap"
+DEVICE_PID = "/data/local/tmp/gamelab-capture.pid"
+
+
+def adb_path():
+    if os.environ.get("GAMELAB_ADB"):
+        return os.environ["GAMELAB_ADB"]
+    for c in MUMU_ADBS:
+        if Path(c).is_file():
+            return c
+    found = shutil.which("adb")
+    if not found:
+        sys.exit("no adb: set GAMELAB_ADB")
+    return found
+
+
+def adb(*args, check=True):
+    """Run adb against the emulator; returns stdout as text."""
+    r = subprocess.run([adb_path(), "-s", SERIAL, *args], capture_output=True, text=True)
+    if check and r.returncode != 0:
+        sys.exit(f"adb {' '.join(args)} failed: {r.stderr.strip() or r.stdout.strip()}")
+    return r.stdout.replace("\r\n", "\n")
+
+
+def sh(command, check=False):
+    return adb("shell", command, check=check)
+
+
+def connect():
+    subprocess.run([adb_path(), "connect", SERIAL], capture_output=True, text=True)
+    if sh("getprop sys.boot_completed").strip() != "1":
+        sys.exit(f"emulator at {SERIAL} not booted: start MuMuPlayer (VM 0) first")
+
+
+# --- pure helpers (unit-tested) ---
+
+def parse_uid(dumpsys):
+    m = re.search(r"\buserId=(\d+)", dumpsys)
+    return int(m.group(1)) if m else None
+
+
+def parse_version(dumpsys):
+    name = re.search(r"\bversionName=(\S+)", dumpsys)
+    code = re.search(r"\bversionCode=(\d+)", dumpsys)
+    return (name.group(1) if name else None, int(code.group(1)) if code else None)
+
+
+def isolate_commands(uid, on):
+    """Shell commands that turn offline-mode isolation for `uid` on or off. Idempotent both ways."""
+    cmds = []
+    for ipt, extra in (("iptables", [f"iptables -A {CHAIN} -d {HOST_GW} -j RETURN"]), ("ip6tables", [])):
+        jump = f"OUTPUT -m owner --uid-owner {uid} -j {CHAIN}"
+        dns = [f"OUTPUT -p {p} --dport {port} -j REJECT" for p in ("udp", "tcp") for port in DNS_PORTS]
+        if on:
+            cmds += [f"{ipt} -N {CHAIN} 2>/dev/null", f"{ipt} -F {CHAIN}",
+                     f"{ipt} -A {CHAIN} -o lo -j RETURN", *[e.replace("iptables", ipt) for e in extra],
+                     f"{ipt} -A {CHAIN} -p tcp -j REJECT --reject-with tcp-reset",
+                     f"{ipt} -A {CHAIN} -j REJECT",
+                     f"{ipt} -C {jump} 2>/dev/null || {ipt} -I {jump.replace('OUTPUT', 'OUTPUT 1', 1)}"]
+            cmds += [f"{ipt} -C {r} 2>/dev/null || {ipt} -I {r.replace('OUTPUT', 'OUTPUT 1', 1)}" for r in dns]
+        else:
+            cmds += [f"while {ipt} -D {jump} 2>/dev/null; do :; done",
+                     f"{ipt} -F {CHAIN} 2>/dev/null", f"{ipt} -X {CHAIN} 2>/dev/null"]
+            cmds += [f"while {ipt} -D {r} 2>/dev/null; do :; done" for r in dns]
+    return cmds
+
+
+def output_ok(rules, uid):
+    """`iptables -S OUTPUT`: the UID's jump and the DNS rejects come before every other rule."""
+    ours = [f"-A OUTPUT -m owner --uid-owner {uid} -j {CHAIN}"]
+    ours += [f"-A OUTPUT -p {p} -m {p} --dport {port} -j REJECT" for p in ("udp", "tcp") for port in DNS_PORTS]
+    lines = [line for line in rules.splitlines() if line.startswith("-A OUTPUT ")]
+    head = lines[:len(ours)]
+    return all(any(line.startswith(want) for line in head) for want in ours)
+
+
+TCP_RESET = f"-A {CHAIN} -p tcp -j REJECT --reject-with tcp-reset"
+
+
+def chain_ok(rules, allowed):
+    """`iptables -S AFK_ISO`: only the allowed RETURN rules (and LOG rules, and the TCP reset, which is itself a
+    reject), ending in REJECT. TCP is reset rather than refused with ICMP: an ICMP error is only a soft error to
+    an open TCP socket, so a client cut off mid-session kept retransmitting on its dead connection instead of
+    opening a new one (MEASURED, 1 run, SRV-3)."""
+    lines = [line for line in rules.splitlines() if line.startswith(f"-A {CHAIN} ")]
+    if not lines or not lines[-1].startswith(f"-A {CHAIN} -j REJECT"):
+        return False
+    return all(line in allowed or " -j LOG" in line or line == TCP_RESET for line in lines[:-1])
+
+
+V4_ALLOWED = (f"-A {CHAIN} -o lo -j RETURN", f"-A {CHAIN} -d {HOST_GW}/32 -j RETURN")
+V6_ALLOWED = (f"-A {CHAIN} -o lo -j RETURN",)
+
+
+def is_isolated(output_v4, output_v6, uid, chain_v4="", chain_v6=""):
+    """True only if, in both families, the UID's jump and the DNS rejects lead OUTPUT and the chain lets through
+    nothing but loopback (and, for IPv4, the Mac) before it rejects."""
+    return (output_ok(output_v4, uid) and output_ok(output_v6, uid)
+            and chain_ok(chain_v4, V4_ALLOWED) and chain_ok(chain_v6, V6_ALLOWED))
+
+
+def reject_count(chain_listing):
+    """Packets counted by the final REJECT of `iptables -L AFK_ISO -n -v -x`; None if absent."""
+    for line in chain_listing.splitlines():
+        parts = line.split()
+        if len(parts) > 2 and parts[2] == "REJECT":
+            return int(parts[0])
+    return None
+
+
+def outside_connections(proc_net_tcp, uid):
+    """Remote addresses of the UID's TCP sockets in /proc/net/tcp that are neither listening nor local."""
+    out = []
+    for line in proc_net_tcp.splitlines()[1:]:
+        f = line.split()
+        if len(f) < 8 or f[7] != str(uid) or f[3] == "0A":
+            continue
+        ip_hex = f[2].split(":")[0].upper()
+        if ip_hex == "00000000000000000000000001000000":  # ::1 (tcp6 words are little-endian)
+            continue
+        if len(ip_hex) == 32 and ip_hex.startswith("0000000000000000FFFF0000"):  # ::ffff:a.b.c.d
+            ip_hex = ip_hex[24:]
+        if len(ip_hex) == 8:
+            ip = ".".join(str(int(ip_hex[i:i + 2], 16)) for i in (6, 4, 2, 0))
+            if ip.startswith("127.") or ip == HOST_GW:
+                continue
+        out.append(f[2])
+    return out
+
+
+# --- commands ---
+
+NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+
+
+def safe_name(name):
+    """Output names become file names in the work folder: letters, digits, '.', '_', '-' only, no path."""
+    if not NAME.fullmatch(name) or ".." in name:
+        sys.exit(f"bad name {name!r}: use letters, digits, '.', '_' or '-' (no path)")
+    return name
+
+
+HOSTS = "/system/etc/hosts"
+HOSTS_BACKUP = "/data/local/tmp/gamelab-hosts.orig"
+HOSTS_TAG = "# gamelab-offline"
+
+
+def redirect_targets(game_json):
+    """(hostnames, ports) of the gate and world-map entries in Game.jsone (`host.gate`, `host.aoi`, "host:port").
+    Hostnames go to /etc/hosts; every port gets a DNAT rule, which also covers the literal-IP entries."""
+    names, ports = set(), set()
+    for entry in game_json["host"]["gate"] + game_json["host"]["aoi"]:
+        host, port = entry.rsplit(":", 1)
+        ports.add(int(port))
+        if not re.fullmatch(r"[\d.]+", host):
+            names.add(host)
+    return sorted(names), sorted(ports)
+
+
+def redirect_commands(uid, names, ports, on, server_port=10000):
+    """Shell commands that send the game's gate and world-map connections to the offline server on the Mac
+    (10.0.2.2:server_port, whatever port the config names: one unprivileged server takes them all), or undo it."""
+    dnat = [f"OUTPUT -p tcp --dport {p} -m owner --uid-owner {uid} -j DNAT --to-destination {HOST_GW}:{server_port}"
+            for p in ports]
+    if not on:  # every DNAT rule of the UID, whatever port it was installed with
+        return [f"iptables -t nat -S OUTPUT | grep -- '--uid-owner {uid} -j DNAT' | sed 's/^-A //' | "
+                f"while read -r r; do iptables -t nat -D $r; done",
+                f"test -f {HOSTS_BACKUP} && cp {HOSTS_BACKUP} {HOSTS} && rm {HOSTS_BACKUP}; true"]
+    lines = "\\n".join(f"{HOST_GW} {n}  {HOSTS_TAG}" for n in names)
+    return ([f"iptables -t nat -C {r} 2>/dev/null || iptables -t nat -I {r.replace('OUTPUT', 'OUTPUT 1', 1)}"
+             for r in dnat]
+            + [f"test -f {HOSTS_BACKUP} || cp {HOSTS} {HOSTS_BACKUP}",
+               f"grep -v '{HOSTS_TAG}' {HOSTS_BACKUP} > {HOSTS}",
+               f"printf '{lines}\\n' >> {HOSTS}"])
+
+
+def game_uid():
+    uid = parse_uid(sh(f"dumpsys package {PACKAGE} | grep -m1 userId"))
+    if uid is None:
+        sys.exit(f"{PACKAGE} is not installed on {SERIAL}")
+    return uid
+
+
+def isolated(uid):
+    return is_isolated(sh("iptables -S OUTPUT"), sh("ip6tables -S OUTPUT"), uid,
+                       sh(f"iptables -S {CHAIN} 2>/dev/null"), sh(f"ip6tables -S {CHAIN} 2>/dev/null"))
+
+
+def account_of_serial(serial=None, settings=None):
+    """The registered account whose serial is `serial` (default SERIAL), or None. `settings` as
+    `gamelab.accounts.settings()`."""
+    from gamelab import accounts
+    try:
+        settings = accounts.settings() if settings is None else settings
+    except accounts.AccountError:
+        return None
+    return next((n for n, e in sorted(settings.items()) if e.get("serial") == (serial or SERIAL)), None)
+
+
+def serial_refusal(settings=None, env=None):
+    """The reason every command exits 2, or None: two or more registered accounts have a serial and
+    GAMELAB_ADB_SERIAL is unset, so VM 0 would be a guess. Never raises, never exits (the import stays safe)."""
+    from gamelab import accounts
+    env = os.environ if env is None else env
+    if env.get("GAMELAB_ADB_SERIAL"):
+        return None
+    try:
+        settings = accounts.settings() if settings is None else settings
+    except accounts.AccountError as e:
+        return str(e)
+    named = sorted(n for n, e in settings.items() if e.get("serial"))
+    if len(named) < 2:
+        return None
+    return (f"{len(named)} accounts have an emulator serial ({', '.join(named)}) and GAMELAB_ADB_SERIAL is unset: "
+            "set it to the serial of the emulator to use (python -m tools.accounts list)")
+
+
+def cmd_status(_):
+    connect()
+    uid = game_uid()
+    name, code = parse_version(sh(f"dumpsys package {PACKAGE} | grep -m2 -E 'versionName|versionCode'"))
+    pid = sh(f"pidof {PACKAGE}").strip()
+    print(f"account: {account_of_serial() or 'none registered for this serial'}")
+    print(f"device {SERIAL}: Android {sh('getprop ro.build.version.release').strip()}, root: "
+          f"{'yes' if 'uid=0' in sh('id') else 'no'}")
+    print(f"game {PACKAGE} {name} ({code}), uid {uid}, running: {pid or 'no'}")
+    print(f"isolation (offline mode): {'ON' if isolated(uid) else 'off'}; "
+          f"rejected so far: {reject_count(sh(f'iptables -L {CHAIN} -n -v -x 2>/dev/null'))}")
+    print(f"capture running: {'yes' if sh(f'cat {DEVICE_PID} 2>/dev/null').strip() else 'no'}")
+    if pid:
+        conns = outside_connections(sh("cat /proc/net/tcp /proc/net/tcp6"), uid)
+        print(f"game TCP connections outside loopback and the Mac: {len(conns)}")
+    return 0
+
+
+def cmd_isolate(args):
+    connect()
+    uid = game_uid()
+    if args.state == "off" and sh(f"pidof {PACKAGE}").strip():
+        sys.exit("the game is running: `python -m tools.emu stop` first, so it cannot go online")
+    if args.state == "off" and (sh(f"test -f {HOSTS_BACKUP} && echo y").strip()
+                                or f"--uid-owner {uid} -j DNAT" in sh("iptables -t nat -S OUTPUT")):
+        sys.exit("redirect is on: `python -m tools.emu redirect off` first")
+    sh("; ".join(isolate_commands(uid, args.state == "on")))
+    state = isolated(uid)
+    print(f"isolation for uid {uid}: {'ON' if state else 'off'}")
+    return 0 if state == (args.state == "on") else 1
+
+
+def cmd_redirect(args):
+    import json
+    connect()
+    uid = game_uid()
+    if args.state == "on" and not isolated(uid):
+        sys.exit("isolation is off: run `python -m tools.emu isolate on` first (offline mode only)")
+    config = work_dir("igame") / "jsone" / "Game.json"
+    if not config.is_file():
+        sys.exit(f"no {config}: run tools.decode_pkg first (the hosts come from the game's own config)")
+    with open(config, encoding="utf-8") as f:
+        names, ports = redirect_targets(json.load(f))
+    sh("; ".join(redirect_commands(uid, names, ports, args.state == "on", args.server_port)))
+    tagged = sh(f"grep -c '{HOSTS_TAG}' {HOSTS}").strip() or "0"
+    rules = sh("iptables -t nat -S OUTPUT").count(f"--uid-owner {uid} -j DNAT")
+    if args.state == "off":
+        print(f"redirect off: {tagged} host entries and {rules} DNAT rules left for uid {uid}")
+        return 0 if tagged == "0" and rules == 0 else 1
+    print(f"redirect on: {tagged} host names -> {HOST_GW}; ports {ports} of uid {uid} -> "
+          f"{HOST_GW}:{args.server_port} ({rules} DNAT rules). "
+          f"Run `python -m gamelab.server.offline --port {args.server_port}`.")
+    return 0
+
+
+def cmd_launch(args):
+    connect()
+    uid = game_uid()
+    if args.online:
+        if isolated(uid) or sh(f"test -f {HOSTS_BACKUP} && echo y").strip() \
+                or f"--uid-owner {uid} -j DNAT" in sh("iptables -t nat -S OUTPUT"):
+            sys.exit("--online needs isolation and redirect off (`redirect off`, then `isolate off`), or the client "
+                     "would reach only loopback and the offline server")
+    elif not isolated(uid):
+        sys.exit("isolation is off: `isolate on` first, or `launch --online` to start it against the official "
+                 "servers (a warm start; maintainer decision 2026-12-01)")
+    sh(f"am force-stop {PACKAGE}")  # always a cold start: a running client would only bring itself to the front
+    activity = sh(f"cmd package resolve-activity --brief {PACKAGE}").strip().splitlines()[-1]
+    print(sh(f"am start -n {activity}").strip())
+    return 0
+
+
+def input_args(cmd, values):
+    """`adb shell input ...` arguments for tap/swipe/key, checked so nothing but numbers or a keycode name passes."""
+    if cmd == "key":
+        if len(values) != 1 or not re.fullmatch(r"[A-Z0-9_]{1,40}", values[0].upper()):
+            raise ValueError("key takes one keycode name, e.g. BACK")
+        return ["keyevent", "KEYCODE_" + values[0].upper().removeprefix("KEYCODE_")]
+    want = {"tap": (2,), "swipe": (4, 5)}[cmd]
+    if len(values) not in want or not all(re.fullmatch(r"\d{1,5}", v) for v in values):
+        raise ValueError(f"{cmd} takes {' or '.join(map(str, want))} whole numbers")
+    return [cmd, *values]
+
+
+def cmd_input(args):
+    connect()
+    try:
+        argv = input_args(args.cmd, args.values)
+    except ValueError as e:
+        sys.exit(str(e))
+    adb("shell", "input", *argv)
+    print(f"input {' '.join(argv)}")
+    return 0
+
+
+def cmd_stop(_):
+    connect()
+    sh(f"am force-stop {PACKAGE}")
+    print("stopped" if not sh(f"pidof {PACKAGE}").strip() else "still running")
+    return 0
+
+
+def cmd_capture(args):
+    safe_name(args.name)
+    connect()
+    if args.action == "start":
+        if sh(f"cat {DEVICE_PID} 2>/dev/null").strip():
+            sys.exit("a capture is already running: `capture stop <name>` first")
+        sh(f"rm -f {DEVICE_PCAP}; (setsid nohup tcpdump -i wlan0 -s 0 -U -w {DEVICE_PCAP} '{CAPTURE_FILTER}' >/dev/null 2>&1 & "
+           f"echo $! > {DEVICE_PID})")
+        time.sleep(1)
+        print(f"capturing on wlan0 (pid {sh(f'cat {DEVICE_PID}').strip()})")
+        return 0
+    pid = sh(f"cat {DEVICE_PID} 2>/dev/null").strip()
+    if not pid:
+        sys.exit("no capture running")
+    sh(f"kill -INT {pid}; sleep 1; rm -f {DEVICE_PID}")
+    dest = work_dir("captures") / f"android-{safe_name(args.name)}.pcap"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    adb("pull", DEVICE_PCAP, str(dest))
+    sh(f"rm -f {DEVICE_PCAP}")
+    print(f"-> {dest} ({dest.stat().st_size} bytes); split with `python -m tools.pcap_streams {dest}`")
+    return 0
+
+
+def cmd_logcat(args):
+    connect()
+    pid = sh(f"pidof {PACKAGE}").strip().split()
+    text = adb("logcat", "-d", *(["--pid", pid[0]] if pid else []))
+    dest = work_dir("emu-logs") / f"{safe_name(args.name)}.txt"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with open(dest, "w", encoding="utf-8", newline="\n") as f:
+        f.write(text)
+    print(f"-> {dest} ({len(text.splitlines())} lines{'' if pid else ', all processes: the game is not running'})")
+    return 0
+
+
+def cmd_screenshot(args):
+    connect()
+    dest = work_dir("emu-logs") / f"{safe_name(args.name)}.png"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    data = subprocess.run([adb_path(), "-s", SERIAL, "exec-out", "screencap", "-p"], capture_output=True).stdout
+    dest.write_bytes(data)
+    print(f"-> {dest} ({len(data)} bytes)")
+    return 0
+
+
+def cmd_pull_pack(_):
+    connect()
+    files = sh(f"ls /data/data/{PACKAGE}/files/").split()
+    patch = next((m.group(1) for f in files if (m := re.fullmatch(r"igame_patch_(\d+)\.kv", f))), "unknown")
+    dest = work_dir("android") / f"hotupdate-{patch}"
+    dest.mkdir(parents=True, exist_ok=True)
+    for name in ("igame.pkg", "igame.pkg.bin"):
+        adb("pull", f"/data/data/{PACKAGE}/files/data/{name}", str(dest / name))
+    print(f"-> {dest}; decode with `python -m tools.decode_pkg {dest} --out <WORK>/igame-hotupdate-{patch}`")
+    return 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("status").set_defaults(fn=cmd_status)
+    p = sub.add_parser("isolate")
+    p.add_argument("state", choices=("on", "off"))
+    p.set_defaults(fn=cmd_isolate)
+    p = sub.add_parser("redirect")
+    p.add_argument("state", choices=("on", "off"))
+    p.add_argument("--server-port", type=int, default=10000, help="the offline server's port on the Mac")
+    p.set_defaults(fn=cmd_redirect)
+    p = sub.add_parser("launch")
+    p.add_argument("--online", action="store_true", help="start against the official servers (warm start)")
+    p.set_defaults(fn=cmd_launch)
+    for name in ("tap", "swipe", "key"):
+        p = sub.add_parser(name)
+        p.add_argument("values", nargs="+")
+        p.set_defaults(fn=cmd_input, cmd=name)
+    sub.add_parser("stop").set_defaults(fn=cmd_stop)
+    p = sub.add_parser("capture")
+    p.add_argument("action", choices=("start", "stop"))
+    p.add_argument("name", nargs="?", default="session")
+    p.set_defaults(fn=cmd_capture)
+    for name, fn in (("logcat", cmd_logcat), ("screenshot", cmd_screenshot)):
+        p = sub.add_parser(name)
+        p.add_argument("name")
+        p.set_defaults(fn=fn)
+    sub.add_parser("pull-pack").set_defaults(fn=cmd_pull_pack)
+    args = ap.parse_args(argv)
+    why = serial_refusal()
+    if why:
+        print(f"emu: {why}", file=sys.stderr)
+        return 2
+    return args.fn(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

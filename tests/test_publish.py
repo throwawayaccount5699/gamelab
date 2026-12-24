@@ -1,0 +1,458 @@
+"""scripts/publish.py: the one way to the public repository (ENV-7). Nothing here reaches GitHub: `gh` is a stand-in on
+PATH, and git is the real one behind a wrapper that turns the repository's address into a bare one in a temporary folder.
+The personal check is the real one with made-up files. Every login, token and value is made up."""
+import contextlib
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+import publish  # noqa: E402
+
+TOKEN = "made-up-token-of-the-owner"
+OTHER = "made-up-token-of-plain-git"
+OWNER = "Made-Up-Owner"
+MAIL = f"7+{OWNER}@users.noreply.github.com"
+URL = f"https://github.com/{OWNER}/x" ".git"
+NOTE = "A made-up line of the notes with a figure, 17 of 23 of something, long enough to be known again."
+MESSAGE = "ENV-9: a made-up thing\n\nWhy it is made up.\n"
+
+GIT = """#!/bin/sh
+case "$1" in
+  remote) exec "$REAL_GIT" "$@" ;;
+  credential) printf 'username=x\\npassword=%s\\n' "$DEFAULT_GIT"; exit 0 ;;
+esac
+printf 'git' >> "$LOG"; printf ' %s' "$@" >> "$LOG"; printf ' [%s]\\n' "$GH_TOKEN" >> "$LOG"
+exec "$REAL_GIT" -c "url.$BARE.insteadOf=$URL" "$@"
+"""
+GH = """#!{python} -I
+import json, os, subprocess, sys
+a, token = sys.argv[1:], os.environ.get("GH_TOKEN", "")
+state = json.load(open(os.environ["STATE"], encoding="utf-8"))
+with open(os.environ["LOG"], "a", encoding="utf-8") as f:
+    f.write("gh " + " ".join(a) + f" [{{token}}] {{os.environ.get('GH_REPO', '')}}\\n")
+if a[:2] == ["auth", "token"]:
+    if a[-1] != "{owner}" or not state["signed_in"]:
+        sys.exit("no oauth token found")
+    print("{token}")
+elif a[:2] == ["api", "user"]:
+    who = state["token_of" if token == "{token}" else "default_git" if token else "default"]
+    print(who if "--jq" in a else json.dumps({{"login": who, "id": 7}}))
+elif a[0] == "api" and token == "{token}":
+    print(state["full_name"])
+elif a[:2] == ["pr", "list"] and token == "{token}" and not state["pr_fails"]:
+    at = subprocess.run(["git", "ls-remote", "origin", "refs/heads/" + a[a.index("--head") + 1]], capture_output=True,
+                        text=True).stdout[:40]
+    print(json.dumps([{{"url": "https://example.com/pull/" + n, "headRefOid": at if n == "7" else "0" * 40,
+                       "isCrossRepository": n == "9"}} for n in state["open"]]))
+elif a[:2] == ["pr", "create"] and state["create_fails"]:
+    sys.exit("connection reset")
+elif a[0] == "pr" and token == "{token}" and not state["pr_fails"]:
+    if "--body-file" in a:
+        open(os.environ["LOG"] + ".body", "wb").write(open(a[a.index("--body-file") + 1], "rb").read())
+    print("https://example.com/pull/7")
+else:
+    sys.exit("HTTP 500")
+"""
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name).resolve()
+        bin_, self.work, notes = self.tmp / "bin", self.tmp / "work", self.tmp / "notes"
+        for folder in (bin_, self.work / "keys", self.work / "publish", notes / "docs"):
+            folder.mkdir(parents=True)
+        for name, text in (("git", GIT), ("gh", GH.format(python=sys.executable, owner=OWNER, token=TOKEN))):
+            (bin_ / name).write_text(text, encoding="utf-8")
+            (bin_ / name).chmod(0o755)
+        self.login = self.work / "keys" / "publish.login"
+        self.login.write_text(OWNER + "\n", encoding="utf-8")
+        for name, text in (("list", "listedword\n"), ("values", "7654321 412 938\n"), ("replies", "98765\n")):
+            (self.tmp / name).write_text(text, encoding="utf-8")
+        (notes / "docs" / "findings.md").write_text(NOTE + "\n", encoding="utf-8")
+        self.log = self.tmp / "log"
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "GH_", "GITHUB_"))}
+        env.update(PATH=f"{bin_}{os.pathsep}{os.environ['PATH']}", REAL_GIT=shutil.which("git"), LOG=str(self.log),
+                   STATE=str(self.tmp / "state"), DEFAULT_GIT=OTHER, BARE=str(self.tmp / "public.git"), URL=URL,
+                   GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GAMELAB_WORK_DIR=str(self.work),
+                   GAMELAB_NOTES_DIR=str(notes), GAMELAB_PERSONAL_LIST=str(self.tmp / "list"),
+                   GAMELAB_ACCOUNT_VALUES=str(self.tmp / "values"), GAMELAB_REPLY_VALUES=str(self.tmp / "replies"))
+        self.repo = self.tmp / "repo"
+        for patch in (mock.patch.dict(os.environ, env, clear=True),
+                      mock.patch.object(publish.issue_row, "ROOT", self.repo)):
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.state()
+        self.git("init", "-q", "--bare", "-b", "main", "public.git", cwd=self.tmp)
+        self.git("init", "-q", "-b", "main", "repo", cwd=self.tmp)
+        self.git("remote", "add", "origin", URL)
+        self.root = self.commit("root", "a line\n")
+        self.git("push", "-q", "origin", "main")
+        self.git("switch", "-q", "-c", "env-9-thing")
+        self.commit("wip: by listedword, half done", "a line\nhalf\n")
+        self.commit("wip", "a line\none\ntwo\n")
+        self.message, self.body = self.tmp / "message", self.tmp / "body"
+        self.message.write_text(MESSAGE, encoding="utf-8")
+        self.body.write_bytes(b"A clean text.\r\nend")
+        self.read()
+
+    def state(self, **kw):
+        state = {"signed_in": True, "default": "someone", "default_git": "someone", "token_of": OWNER, "full_name": f"{OWNER}/x",
+                 "pr_fails": False, "create_fails": False, "open": [], **kw}
+        Path(os.environ["STATE"]).write_text(json.dumps(state), encoding="utf-8")
+
+    def git(self, *a, cwd=None):
+        who = {f"GIT_{r}_{k}": v for r in ("AUTHOR", "COMMITTER") for k, v in (("NAME", "wip"), ("EMAIL", "w@example.com"))}
+        p = subprocess.run(["git", *a], cwd=cwd or self.repo, env={**os.environ, **who}, capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return p.stdout.strip()
+
+    def commit(self, message, text):
+        (self.repo / "file.txt").write_text(text, encoding="utf-8")
+        self.git("add", "file.txt")
+        self.git("commit", "-q", "-m", message)
+        return self.git("rev-parse", "HEAD")
+
+    def tree(self):
+        return self.git("rev-parse", "env-9-thing^{tree}")
+
+    def read(self, tree=None, added=2, of=None, gating=0):
+        (self.work / "publish" / "env-9-thing.read").write_text(
+            f"tree {tree or self.tree()}\nread {added} of {of or added} added lines, {gating} gating\n", encoding="utf-8")
+
+    def public(self, ref="env-9-thing"):
+        """The commit of a public branch, or ""."""
+        return self.git("for-each-ref", "--format=%(objectname)", f"refs/heads/{ref}", cwd=self.tmp / "public.git")
+
+    def run_(self, *argv):
+        """(exit code, everything printed); the token is in none of it, in no command line and in no file."""
+        out = io.StringIO()
+        self.log.write_text("", encoding="utf-8")  # the calls of this run only
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            try:
+                code = publish.main([str(a) for a in argv])
+            except SystemExit as e:
+                code = e.code
+        self.lines = self.log.read_text(encoding="utf-8").splitlines()
+        self.assertNotIn(TOKEN, out.getvalue())
+        self.assertFalse([name for name, value in os.environ.items() if TOKEN in value])
+        for line in self.lines:
+            self.assertNotIn(TOKEN, line.rpartition(" [")[0])
+        for file in (f for folder in (self.repo, self.work, self.tmp / "public.git") for f in folder.rglob("*")):
+            if file.is_file():
+                self.assertNotIn(TOKEN.encode(), file.read_bytes(), file)
+        return code, out.getvalue()
+
+    def item(self, *more):
+        return self.run_("item", "env-9-thing", "--message", self.message, *(more or ("--body-file", self.body)))
+
+    def asked(self):
+        return any(line.startswith("gh auth token") for line in self.lines)
+
+    def refused(self, code, says, *more, asked=False):
+        before = self.public()
+        got, out = self.item(*more)
+        self.assertEqual((got, self.public(), self.asked()), (code, before, asked), out)
+        self.assertIn(says, out)
+        self.assertFalse([line for line in self.lines if line.startswith("gh pr") or " push " in line])
+
+
+class ItemTest(Base):
+    def test_an_item_is_one_commit_with_its_pull_request(self):
+        code, out = self.item("--body-file", self.body, "--draft")
+        self.assertEqual(code, 0, out)
+        commit = self.public()
+        self.assertEqual(self.git("log", "--format=%P|%an|%ae|%cn|%ce|%ad|%cd|%B", "--date=format:%z", "-1", commit),
+                         f"{self.root}|{OWNER}|{MAIL}|{OWNER}|{MAIL}|+0000|+0000|{MESSAGE.strip()}")
+        self.assertEqual(self.git("rev-parse", commit + "^{tree}"), self.tree())
+        self.assertNotIn("listedword", self.git("log", "--format=%B", commit))  # the unfinished commits stay here
+        created = [line for line in self.lines if line.startswith("gh pr")]
+        self.assertEqual(len(created), 1)
+        self.assertTrue(created[0].startswith(
+            "gh pr create --base main --head env-9-thing --title ENV-9: a made-up thing --body-file "), created)
+        self.assertTrue(created[0].endswith(f"body.md --draft [{TOKEN}] {OWNER}/x"), created)
+        self.assertEqual(Path(f"{self.log}.body").read_bytes(), self.body.read_bytes())
+        self.assertIn("https://example.com/pull/7", out)
+
+    def test_the_token_goes_only_to_the_calls_that_need_it(self):
+        self.assertEqual(self.item()[0], 0)
+        got = {line.split(" [")[0].replace("-c credential.helper= -c credential.helper=!gh auth git-credential ", "")
+               .split()[1] for line in self.lines if f"[{TOKEN}]" in line}
+        self.assertEqual(got, {"fetch", "ls-remote", "push", "api", "pr"})
+
+    def test_no_login_file_exits_3_and_names_it(self):
+        self.login.unlink()
+        self.refused(3, "WORK/keys/publish.login")
+        self.assertEqual(self.lines, [])
+
+    def test_gh_has_no_credential_for_the_login(self):
+        self.state(signed_in=False)
+        self.refused(5, "no credential for the login", asked=True)
+
+    def test_a_token_that_is_not_of_the_named_login(self):
+        self.state(token_of="someone")
+        self.refused(5, "not the one named", asked=True)
+
+    def test_a_plain_git_or_gh_must_not_be_able_to_write(self):
+        self.state(default=OWNER.lower())  # what a plain gh uses
+        self.refused(2, "a plain git or gh here")
+        self.state(default_git=OWNER)  # what a plain git uses
+        self.refused(2, "a plain git or gh here")
+
+    def test_origin_must_be_the_public_repository(self):
+        for flags in ((), ("--push",)):
+            self.git("remote", "set-url", *flags, "origin", "https://github.com/" "someone/x.git")
+            self.refused(2, "origin is not")
+        self.git("config", "--unset", "remote.origin.pushurl")
+        self.git("remote", "set-url", "origin", URL)
+        self.state(full_name=f"{OWNER}/renamed")
+        self.refused(2, "another repository", asked=True)
+
+    def test_a_branch_that_is_public_with_another_commit(self):
+        self.git("push", "-q", "origin", f"{self.root}:refs/heads/env-9-thing")
+        self.refused(1, "never replaced", asked=True)
+
+    def test_a_run_that_stopped_after_the_push_is_repeated(self):
+        self.state(create_fails=True, open=["8", "9"])  # neither is this one
+        code, out = self.item()
+        self.assertEqual(code, 5)
+        self.assertIn("pushed without a pull request: run the same command again", out)
+        first = self.public()
+        self.state()
+        self.assertEqual((self.item()[0], self.public()), (0, first))
+        self.assertFalse([line for line in self.lines if " push " in line])
+
+    def test_a_lost_answer_is_asked_for(self):
+        self.state(create_fails=True, open=["8", "7"])
+        code, out = self.item()
+        self.assertEqual(code, 0, out)
+        self.assertIn("https://example.com/pull/7\n", out)
+        self.state(pr_fails=True)
+        code, out = self.item()
+        self.assertEqual(code, 5)
+        self.assertIn("NOT KNOWN whether its pull request was opened", out)
+        self.assertNotIn("without a pull request", out)
+
+    def test_added_lines_that_git_would_not_count(self):
+        (self.repo / ".gitattributes").write_text("*.txt -diff\n*.dat diff\n", encoding="utf-8")
+        self.git("add", ".gitattributes")
+        self.commit("wip", "a line\none\ntwo\n" + "three\n")
+        self.read(added=2)  # what a plain numstat counts: the attributes alone
+        self.refused(1, "no report on all 5 added lines")
+        self.read(added=5)
+        (self.repo / "é.dat").write_bytes(b"a\0b\n")
+        self.git("add", "é.dat")
+        self.git("commit", "-q", "-m", "wip")
+        self.read(added=6)
+        self.refused(1, "'é.dat' is a binary file")
+
+    def test_a_fix_is_one_commit_on_top(self):
+        self.assertEqual(self.item()[0], 0)
+        first = self.public()
+        self.commit("wip fix", "a line\none\nthree\n")
+        self.read(added=1)
+        self.message.write_text("ENV-9: a fix\n", encoding="utf-8")
+        self.refused(1, "no report on all 2 added lines")  # without --fix it is the whole item again
+        code, out = self.item("--fix")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.git("rev-list", self.public()).split()[1:], [first, self.root])
+        self.assertFalse([line for line in self.lines if line.startswith("gh pr")])
+
+    def test_a_fix_of_a_branch_that_someone_changed(self):
+        self.assertEqual(self.item()[0], 0)
+        first = self.public()
+        self.git("push", "-q", "-f", "origin", "env-9-thing")
+        self.git("update-ref", "refs/remotes/origin/env-9-thing", first)  # what this checkout last saw
+        self.commit("wip fix", "a line\none\nthree\n")
+        self.read(added=1)
+        self.refused(1, "never replaced", "--fix", asked=True)
+
+    def test_the_read_must_be_of_this_tree_and_whole(self):
+        for kw in ({"tree": "0" * 40}, {"added": 1}, {"added": 1, "of": 2}, {"gating": 1}):
+            self.read(**kw)
+            self.refused(1, "no report on all 2 added lines")
+        (self.work / "publish" / "env-9-thing.read").unlink()
+        self.refused(1, "no report")
+
+    def test_an_empty_body_or_message(self):
+        self.body.write_text(" \n", encoding="utf-8")
+        self.refused(2, "the body is empty")
+        self.body.write_text("text\n", encoding="utf-8")
+        for text, says in (("\n", "the message is empty"), ("\ntext\n", "first line"), ("x" * 257, "first line")):
+            self.message.write_text(text, encoding="utf-8")
+            self.refused(2, says)
+
+    def test_a_finding_in_a_text_or_in_the_files(self):
+        self.body.write_text("by listedword\n", encoding="utf-8")
+        self.refused(1, "body:1: listed string [L1]")
+        self.body.write_text("text\n", encoding="utf-8")
+        self.message.write_text("ENV-9: x\n\nit has 7654321\n", encoding="utf-8")
+        self.refused(1, "message:3")
+        self.message.write_text(MESSAGE, encoding="utf-8")
+        self.commit("wip", "a line\none\nlistedword\n")
+        self.read()
+        self.refused(1, "the personal check of the commit did not pass", asked=True)
+
+    def test_game_data_in_the_commit_but_not_in_the_checkout(self):
+        self.git("switch", "-q", "main")
+        self.git("switch", "-q", "-c", "env-9-data", "env-9-thing")
+        (self.repo / "x.txt").write_text("ab" * 600 + "\n", encoding="utf-8")  # a long hex run
+        self.git("add", "x.txt")
+        self.git("commit", "-q", "-m", "wip")
+        self.git("branch", "-q", "-f", "env-9-thing")
+        self.git("switch", "-q", "main")
+        self.assertFalse((self.repo / "x.txt").exists())
+        self.read(added=3)
+        self.refused(1, "x.txt: long hex/base64 run", asked=True)
+
+    def test_a_data_check_that_is_missing_or_fails(self):
+        bad = self.tmp / "bad.py"
+        bad.write_text("import sys\nsys.exit(7)\n", encoding="utf-8")
+        for script in (self.tmp / "absent.py", bad):
+            with mock.patch.object(publish.land, "GAME_DATA", script):
+                self.refused(2, "the game data check of the commit did not pass", asked=True)
+
+    def test_a_check_that_cannot_compare_exits_3(self):
+        for name in ("list", "values", "replies"):
+            (self.tmp / name).rename(self.tmp / "away")
+            self.refused(3, "could not compare")
+            (self.tmp / "away").rename(self.tmp / name)
+        os.environ["GAMELAB_NOTES_DIR"] = str(self.tmp / "none")
+        self.refused(3, "could not compare")
+
+    def test_a_checkout_that_is_not_clean_or_a_branch_that_is_none(self):
+        (self.repo / "new").write_text("x", encoding="utf-8")
+        self.refused(2, "not clean")
+        (self.repo / "new").unlink()
+        for branch, says in (("main", "main is not an item"), ("absent", "no such commit"), ("../x", "no such commit")):
+            code, out = self.run_("item", branch, "--message", self.message, "--body-file", self.body)
+            self.assertEqual((code, self.asked()), (2, False))
+            self.assertIn(says, out)
+
+    def test_main_that_the_branch_does_not_descend_from(self):
+        self.git("switch", "-q", "main")
+        moved = self.commit("another item", "a line\nzero\n")
+        self.git("push", "-q", "origin", "main")
+        self.git("update-ref", "refs/remotes/origin/main", self.root)  # not seen here yet
+        self.refused(8, "main has moved", asked=True)
+        self.assertEqual(self.git("rev-parse", "origin/main"), moved)
+        self.refused(8, "rebase needed")
+
+    def test_an_item_that_changes_nothing(self):
+        self.commit("back", "a line\n")
+        self.refused(2, "changes nothing")
+
+
+class LandTest(Base):
+    def test_without_the_notes_checkout_or_the_issue_nothing_is_pushed(self):
+        with mock.patch.object(publish.land, "land") as land:
+            os.environ["GAMELAB_NOTES_DIR"] = str(self.tmp / "none")
+            code, out = self.run_("land", "7")
+            self.assertEqual((code, self.lines), (2, []))
+            self.assertIn("no notes checkout", out)
+            os.environ["GAMELAB_NOTES_DIR"] = str(self.tmp / "notes")  # a folder whose issue gh cannot read
+            self.assertEqual((self.run_("land", "7")[0], self.asked()), (5, False))
+        land.assert_not_called()
+
+    def land(self, head):
+        """(exit code, output, the environments gh was asked with, the done step) of `land` for a green pull request."""
+        self.git("push", "-q", "-f", "origin", f"{head}:refs/pull/7/head")
+        views, real, done = [], publish.issue_row.run_gh, mock.Mock(return_value=0)
+
+        def run_gh(folder, args, input=None, env=None):
+            if args[:2] != ("pr", "view"):
+                return real(folder, args, input, env)
+            views.append(env)
+            return json.dumps({"headRefName": "env-9-thing", "state": "MERGED" if self.public("main") == head else "OPEN", 
+                               "isDraft": False, "mergeable": "MERGEABLE", "headRefOid": head,
+                               "baseRefName": "main", "title": "ENV-9: x",
+                               "statusCheckRollup": [{"name": "a", "status": "COMPLETED", "conclusion": "SUCCESS"}]})
+        with mock.patch.object(publish.issue_row, "run_gh", run_gh), \
+                mock.patch.object(publish.issue_row, "issue_number", lambda: "1"), \
+                mock.patch.object(publish.issue_row, "main", done):
+            code, out = self.run_("land", "#7", "--finish")
+        return code, out, views, done
+
+    def test_land_pushes_the_head_and_the_done_step_has_no_token(self):
+        self.assertEqual(self.item()[0], 0)
+        head = self.public()
+        code, out, views, done = self.land(head)
+        self.assertEqual((code, self.public("main")), (0, head), out)
+        self.assertEqual(views, [{"GH_TOKEN": TOKEN, "GH_REPO": f"{OWNER}/x"}] * 4)
+        self.assertTrue([line for line in self.lines if " push " in line and line.endswith(f"[{TOKEN}]")])
+        done.assert_called_once_with(["done", "ENV-9", "7"])  # run_ has seen that this process never held the token
+
+    def not_landed(self, head, says):
+        code, out, _, done = self.land(head)
+        self.assertEqual((code, self.public("main")), (1, self.root), out)
+        self.assertIn(says, out)
+        done.assert_not_called()
+
+    def test_a_head_that_no_one_read_is_not_merged(self):
+        self.assertEqual(self.item()[0], 0)
+        first = self.public()
+        self.read(tree="0" * 40)
+        self.not_landed(first, "no report on all 2 added lines")
+        (self.work / "publish" / "env-9-thing.read").unlink()
+        self.not_landed(first, "no report on all 2 added lines")
+
+    def test_a_commit_that_was_added_elsewhere_is_not_merged(self):
+        self.assertEqual(self.item()[0], 0)
+        first = self.public()
+        ours, web = (OWNER, MAIL), ("GitHub", "noreply@" "github.com")
+        self.commit("wip", "a line\none\nadded on the web\n")
+        self.read(added=1)  # even with a report
+        for author, committer in ((ours, web), (web, ours), ((OWNER, web[1]), ours)):
+            who = {f"GIT_{r}_{k}": v for r, pair in (("AUTHOR", author), ("COMMITTER", committer))
+                   for k, v in zip(("NAME", "EMAIL"), pair)}
+            p = publish.run_git("commit-tree", self.tree(), "-p", first, "-m", "x", env={**who, "TZ": "UTC"})
+            self.assertEqual(p.returncode, 0, p.stderr)
+            with mock.patch.object(publish, "check_commit", return_value=subprocess.CompletedProcess([], 0, "", "")):
+                self.not_landed(p.stdout.strip(), "was not made by scripts/publish.py")
+            who = {f"GIT_{r}_{k}": v for r in ("AUTHOR", "COMMITTER") for k, v in zip(("NAME", "EMAIL"), ours)}
+            top = publish.run_git("commit-tree", self.tree(), "-p", p.stdout.strip(), "-m", "x",
+                                  env={**who, "TZ": "UTC"}).stdout.strip()
+            with mock.patch.object(publish, "check_commit", return_value=subprocess.CompletedProcess([], 0, "", "")):
+                self.not_landed(top, "was not made by scripts/publish.py")  # one of ours on top does not hide it
+
+    def test_a_fix_is_merged_with_the_report_on_the_fix(self):
+        self.assertEqual(self.item()[0], 0)
+        self.commit("wip fix", "a line\none\nthree\n")
+        self.read(added=1)
+        self.assertEqual(self.item("--fix")[0], 0)
+        head = self.public()
+        code, out, _, _ = self.land(head)
+        self.assertEqual((code, self.public("main")), (0, head), out)
+
+    def test_gh_failing_exits_5(self):
+        self.state(pr_fails=True)
+        with mock.patch.object(publish.issue_row, "issue_number", lambda: "1"):
+            code, out = self.run_("land", "7")
+        self.assertEqual((code, self.public("main")), (5, self.root))
+        self.assertIn("gh pr view failed", out)
+
+
+class CommentTest(Base):
+    def test_a_comment_is_posted_after_its_check(self):
+        code, out = self.run_("comment", "7", self.body)
+        self.assertEqual((code, out), (0, "https://example.com/pull/7\n"))
+        self.assertTrue(self.lines[-1].startswith("gh pr comment 7 --body-file "))
+        self.assertTrue(self.lines[-1].endswith(f"[{TOKEN}] {OWNER}/x"))
+        self.assertEqual(Path(f"{self.log}.body").read_bytes(), self.body.read_bytes())
+        self.body.write_text(NOTE + "\n", encoding="utf-8")
+        code, out = self.run_("comment", "7", self.body)
+        self.assertEqual((code, self.lines), (1, []))
+        self.assertIn("body:1", out)
+
+
+if __name__ == "__main__":
+    unittest.main()

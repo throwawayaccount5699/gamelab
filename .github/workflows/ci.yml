@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  no-game-data:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: No game data tracked (extension, size, magic bytes, inside archives)
+        run: python3 -I scripts/check_no_game_data.py
+
+  personal:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0  # the check reads the event's commits
+      - name: Nothing personal in the tree or the new commits, and every commit noreply and in UTC
+        run: python3 -I scripts/check_personal.py --ci
+
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.13.10"
+          python-version: ${{ matrix.python-version }}
+          enable-cache: true
+      # --locked: fail if pyproject.toml and uv.lock disagree, instead of resolving again.
+      - run: uv sync --locked
+      - run: uv run --locked python -m compileall -q gamelab tools tests scripts
+      # No game data on the runner: tests that need it skip when GAMELAB_WORK_DIR is unset.
+      - run: uv run --locked python -m pytest -q

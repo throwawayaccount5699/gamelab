@@ -1,0 +1,10 @@
+{
+ "seed": 12345,
+ "max_turns": 50,
+ "units": [
+  {"uid": 1, "side": 0, "hp": 120, "atk": 34, "defense": 12, "spd": 14},
+  {"uid": 2, "side": 0, "hp": 90, "atk": 41, "defense": 8, "spd": 18},
+  {"uid": 11, "side": 1, "hp": 150, "atk": 28, "defense": 15, "spd": 10},
+  {"uid": 12, "side": 1, "hp": 80, "atk": 45, "defense": 6, "spd": 20}
+ ]
+}

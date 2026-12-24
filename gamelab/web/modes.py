@@ -1,0 +1,589 @@
+"""The saved game-mode results of `WORK/modes/<account>/*.json`, read at request time (WEB-12).
+
+Why: a search for Dream Hunt, Dream Realm, Dura's Trials, Legend Trial or the Union Campaign writes one JSON file per run
+to `WORK/modes/<account>/`. The `/modes` pages list them and draw the lineup to copy into the game. Nothing here is built
+into the site cache: every request lists the folder and reads the files again, so a result a running search has just
+saved shows on the next load. The module imports no lupa, PIL or protobuf and touches no database.
+
+The shapes (READ IN CODE tools/modes.py `dream_hunt` doc, tools/lineup.py `stages` documents):
+- A Dream Hunt file (`teams` list): `group` (the week's group), `std_level`, `teams` (per field: `artifact`, `heroes`, `squares`),
+  `scores` (per field, per seed), `best_of` ({kills, cost_ms, points, seed}), `battles` (0 for a re-score), `validation`
+  (a held-out run, or null), `start`, `final`. A file with only `teams` is a bare team list.
+- A lineup file (`inputs` and `stages`): `inputs.battle.kind` names the mode (`dream-realm`, `dura`, `legend-trial`,
+  `union-campaign`), `inputs.account.login_ms` the login whose roster it was played with, and each stage holds `ranking`,
+  `placed` (order, `slots`, `pets`) and `artifacts`. The winning team of a stage is `gamelab.web.data.winners` (a pure
+  copy of `tools.stage_pngs.winners`), as the stage pages read it.
+- Slots: the first `len(heroes)` entries are the heroes' squares in order; the rest are the extra units of heroes that have
+  them (subordinates, in hero order) and the pets (each pet carries its own slot). ASSUMED for the order of subordinates;
+  `python -m tools.web check` counts how many files agree (`modes:` line).
+
+"Best" (WEB-12): Dream Hunt ranks every team any file scored (the searched team and the start
+team, whatever kind of run the file was) by (kills, then lower time) within one week's group, on the held-out numbers when
+the team has them, else on its own; the same team in several files is one entry. Dream Realm ranks by damage within one boss
+group and standard level; a tower floor by (wins, damage). A team with a hero the account does not own, or whose hire has
+expired (`team_problems`), is never best; a lineup result played with an older login than another one for the same group
+is not best either. They are listed under "other results" with the reason. Every file is read defensively: a half-written
+or unreadable one is listed with its reason and never raises.
+"""
+import json
+import math
+import os
+import re
+from pathlib import Path
+
+from gamelab.web import data
+
+MODES = (("dream-hunt", "Dream Hunt"), ("dream-realm", "Dream Realm"), ("dura", "Dura's Trials"),
+         ("legend-trial", "Legend Trial"), ("union-campaign", "Union Campaign"))
+LABEL = dict(MODES)
+TOWERS = ("dura", "legend-trial", "union-campaign")
+ACCOUNT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$")
+STEM = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,100}$")
+MAX_BYTES = 16 * 1024 * 1024
+SKIP_FOLDERS = ("state",)  # `modes/state/` holds fetched streams, not an account
+
+
+BOUND = 1e30  # a number past this is not a result: it would overflow `float` in the short-number form
+
+
+def num(v):
+    """`v` when it is a finite int or float of at most `BOUND` in size (a bool is not one), else None."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    try:
+        return v if abs(v) <= BOUND and math.isfinite(v) else None
+    except OverflowError:
+        return None
+
+
+def ints(v):
+    """`v` as a list of ints (each at most 2**31 in size) when it is one (bool excluded), else None."""
+    if not isinstance(v, list) or any(isinstance(x, bool) or not isinstance(x, int) or abs(x) > 2 ** 31 for x in v):
+        return None
+    return list(v)
+
+
+def one_int(v):
+    """`v` when it is a plain int of at most 2**31 in size (not a bool), else None."""
+    return v if isinstance(v, int) and not isinstance(v, bool) and abs(v) <= 2 ** 31 else None
+
+
+def accounts(root):
+    """Sorted account folder names under `root` (a folder with a safe name; `state` is not one). [] when `root` is missing."""
+    try:
+        with os.scandir(root) as it:
+            return sorted(e.name for e in it if ACCOUNT.match(e.name) and e.name not in SKIP_FOLDERS
+                          and e.is_dir(follow_symlinks=False))
+    except (OSError, TypeError):
+        return []
+
+
+def files(root, account):
+    """Sorted `.json` file names of one account folder ([] for an unknown account): the only names a page may open."""
+    if account not in accounts(root):
+        return []
+    try:
+        with os.scandir(Path(root) / account) as it:
+            return sorted(e.name for e in it if e.name.endswith(".json") and e.is_file(follow_symlinks=False))
+    except OSError:
+        return []
+
+
+def _blank(account, file):
+    stem = file[:-5]
+    return {"account": account, "file": file, "name": stem if STEM.match(stem) else None, "mtime": None, "size": None,
+            "error": None, "mode": None, "role": None, "key": None, "score": None, "score_text": "", "login_ms": None,
+            "std_level": None, "group": None, "teams": [], "notes": [], "reason": None, "best": False, "variants": [],
+            "problems": [], "problem_list": [], "why": None, "tech": [], "uid": None, "state": None, "score_plain": None, "seed_list": []}
+
+
+def read(root, account, file):
+    """One result as a dict (`_blank`'s keys); `error` is set, and nothing else is trusted, for a file that cannot be used."""
+    res = _blank(account, file)
+    path = Path(root) / account / file
+    try:
+        st = path.stat()
+        res["mtime"], res["size"] = st.st_mtime, st.st_size
+        if st.st_size > MAX_BYTES:
+            res["error"] = f"file too large ({st.st_size} bytes)"
+            return res
+        with open(path, encoding="utf-8") as f:
+            doc = json.load(f)
+    except OSError as ex:
+        res["error"] = f"cannot be read ({type(ex).__name__})"
+        return res
+    except ValueError as ex:  # JSONDecodeError and UnicodeDecodeError: a half-written file lands here
+        res["error"] = f"not valid JSON, maybe still being written ({type(ex).__name__})"
+        return res
+    except (RecursionError, MemoryError, OverflowError) as ex:  # nested or sized past what the reader takes
+        res["error"] = f"too deeply nested or too large to read ({type(ex).__name__})"
+        return res
+    if res["name"] is None:
+        res["error"] = "the file name has characters this site does not serve"
+        return res
+    try:
+        _shape(res, doc)
+    except Exception as ex:  # a value of a kind this module did not expect (RecursionError, OverflowError too): say so
+        res.update(error=f"unexpected content ({type(ex).__name__})", mode=None, teams=[], role=None, variants=[], notes=[])
+    return res
+
+
+def _shape(res, doc):
+    if not isinstance(doc, dict):
+        res["error"] = "not a JSON object"
+    elif isinstance(doc.get("stages"), dict) and isinstance(doc.get("inputs"), dict):
+        _lineup(res, doc)
+    elif isinstance(doc.get("teams"), list) and isinstance(doc.get("boss"), int) and not isinstance(doc.get("boss"), bool):
+        _climb(res, doc)
+    elif isinstance(doc.get("teams"), list):
+        _hunt(res, doc)
+    else:
+        res["error"] = "unknown shape: no `teams` and no `inputs` with `stages`"
+
+
+def damage_text(v):
+    """A damage number in words a player reads: `300 billion`, `1.2 trillion`, `45 thousand`, `812`. Never a long run of digits."""
+    v = num(v)
+    if v is None:
+        return "unknown"
+    a = abs(v)
+    for limit, word in ((1e12, "trillion"), (1e9, "billion"), (1e6, "million"), (1e3, "thousand")):
+        if a >= limit:
+            x = v / limit
+            return (f"{x:.0f}" if abs(x) >= 100 else f"{x:.1f}".rstrip("0").rstrip(".")) + " " + word
+    return f"{v:.0f}"
+
+
+def battles_text(n, fresh=False, kind="best"):
+    """`best of 10 fresh test battles`, `average of 1 test battle`: what a number was made from."""
+    unit = ("fresh " if fresh else "") + ("test battle" if n == 1 else "test battles")
+    return f"{kind} of {n} {unit}"
+
+
+# ---- Dream Hunt
+def _field_result(sc, idx):
+    """The predicted result text of one field from its per-seed score list."""
+    if isinstance(sc, dict):
+        sc = [sc]
+    if not isinstance(sc, list) or not sc or not all(isinstance(s, dict) for s in sc):
+        return ""
+    kills = [num(s.get("kills")) or 0 for s in sc]
+    n_kill = sum(1 for k in kills if k >= 1)
+    times = [s["cost_ms"] for s in sc if (num(s.get("kills")) or 0) >= 1 and num(s.get("cost_ms")) is not None]
+    head = f"In the {len(sc)} test {'battle' if len(sc) == 1 else 'battles'} run while improving the team, this boss was "
+    if not n_kill:
+        return head + "never beaten"
+    return head + f"beaten {n_kill} {'time' if n_kill == 1 else 'times'}" + (f", fastest {min(times) / 1000:.1f} s" if times else "")
+
+
+def played(seeds, failed):
+    """The number of seeds in `seeds` that are not in `failed` (a seed whose battles failed was not played)."""
+    seeds = seeds if isinstance(seeds, list) else []
+    failed = failed if isinstance(failed, list) else []
+    return sum(1 for x in seeds if x not in failed)
+
+
+def _numbers(best, n, fields, tries=None):
+    """{"score", "short", "n"} from a `best_of` dict (kills and time: ranked by kills, then lower time), or None when it
+    holds no usable kills and time. `fields` is the number of fields the kills are out of."""
+    if isinstance(best, dict) and num(best.get("kills")) is not None and num(best.get("cost_ms")) is not None:
+        return {"score": (best["kills"], -best["cost_ms"]), "n": n, "kind": "hunt", "tries": tries,
+                "short": f"{best['kills']:g} of {fields} bosses beaten, {best['cost_ms'] / 1000:.1f} s in total"}
+    return None
+
+
+def _damage_numbers(mean, n):
+    """The same for a damage mean (Dream Realm: ranked by damage)."""
+    return ({"score": (mean,), "n": n, "kind": "damage", "short": f"{damage_text(mean)} damage"}
+            if num(mean) is not None else None)
+
+
+def _variant(res, doc, which):
+    """One team a Dream Hunt file scored: `which` is `teams` (the searched team) or `start` (the team it started from).
+    None when the file holds no readable fields for it."""
+    src = doc if which == "teams" else doc.get("start")
+    if not isinstance(src, dict) or not isinstance(src.get("teams"), list):
+        return None
+    seeds = doc.get("seeds") if isinstance(doc.get("seeds"), list) else []
+    best = src.get("best_of") if isinstance(src.get("best_of"), dict) else None
+    idx = seeds.index(best.get("seed")) if best and best.get("seed") in seeds else None
+    scores = src.get("scores")
+    if not isinstance(scores, list):
+        fin = doc.get("final") if isinstance(doc.get("final"), dict) else {}
+        scores = fin.get("scores") if isinstance(fin.get("scores"), list) else []
+    fields, notes = [], []
+    for f, t in enumerate(src["teams"], 1):
+        if not isinstance(t, dict) or ints(t.get("heroes")) is None:
+            notes.append(f"Field {f} has no readable team.")
+            continue
+        fields.append({"title": f"Field {f}", "field": f, "heroes": ints(t["heroes"]), "slots": ints(t.get("squares")), "pets": [],
+                       "artifact": one_int(t.get("artifact")),
+                       "artifact_level": None, "template_artifact": False,
+                       "result": _field_result(scores[f - 1] if f - 1 < len(scores) else None, idx)})
+    if not fields:
+        return None
+    val = doc.get("validation") if isinstance(doc.get("validation"), dict) else None
+    vpart = val.get("best" if which == "teams" else "start") if val else None
+    vseeds = val.get("seeds") if val and isinstance(val.get("seeds"), list) else []
+    tries = one_int(doc.get("attempts"))  # READ IN CODE tools/team_split.best_of_index: the median best of `attempts` tries
+    tries = tries if tries and tries > 0 else None
+    held = (_numbers(vpart.get("best_of"), played(vseeds, val.get("failed_seeds")), len(fields), tries)
+            if isinstance(vpart, dict) else None)
+    own = _numbers(best, played(seeds, doc.get("failed_seeds")), len(fields), tries)
+    return _finish(which, fields, notes, own, held, "dream-hunt", (res["group"], res["std_level"]),
+                   f"week group {res['group']}, standard level {res['std_level']}")
+
+
+def _finish(which, fields, notes, own, held, mode, gkey, gtext):
+    sig = (mode, gkey) + tuple((t["artifact"], tuple(t["heroes"]), tuple(t["slots"] or ())) for t in fields)
+    return {"which": which, "label": "searched team" if which == "teams" else "start team", "teams": fields, "notes": notes,
+            "own": own, "held": held, "sig": sig, "mode": mode, "gkey": gkey, "gtext": gtext}
+
+
+def _climb(res, doc):
+    """A Dream Realm climb file (`boss`, `teams`, `damage` per seed, `start`, `validation` with means): the searched team and
+    the start team, each with the mean damage over its seeds (the held-out mean when the file validated it)."""
+    res["mode"] = "dream-realm"
+    std = num(doc.get("std_level"))
+    res["std_level"] = int(std) if std else None
+    boss = one_int(doc["boss"])
+    if boss is None:
+        res["error"] = "the boss id is not a usable number"
+        return
+    res["group"] = boss
+    val = doc.get("validation") if isinstance(doc.get("validation"), dict) else None
+    vn = played(val.get("seeds"), val.get("failed_seeds")) if val else 0
+    out = []
+    for which, src in (("teams", doc), ("start", doc.get("start"))):
+        if not isinstance(src, dict) or not isinstance(src.get("teams"), list):
+            continue
+        fields = []
+        for f, t in enumerate(src["teams"], 1):
+            if isinstance(t, dict) and ints(t.get("heroes")) is not None:
+                fields.append({"title": f"Boss {boss}", "stage": boss, "heroes": ints(t["heroes"]), "slots": ints(t.get("squares")),
+                               "pets": [], "artifact": one_int(t.get("artifact")),
+                               "artifact_level": None, "template_artifact": False, "result": ""})
+        dmg = src.get("damage")
+        vals = [d for d in dmg if num(d) is not None] if isinstance(dmg, list) else []
+        own = _damage_numbers(sum(vals) / len(vals), len(vals)) if vals else None
+        vpart = val.get("best" if which == "teams" else "start") if val else None
+        held = _damage_numbers(vpart.get("mean"), vn) if isinstance(vpart, dict) and vn else None
+        for t in fields:
+            t["result"] = (own or held or {"short": ""})["short"]
+        if fields:
+            out.append(_finish(which, fields, [], own, held, "dream-realm", dream_key(boss, res["std_level"]),
+                               dream_text(boss, res["std_level"])))
+    res["variants"] = out
+    if not out:
+        res["error"] = "no team with a readable hero list"
+        return
+    res["teams"], res["notes"] = out[0]["teams"], []
+    res["role"] = "search" if (num(doc.get("battles")) or 0) > 0 else ("validation" if val else "start")
+
+
+def dream_key(boss, std):
+    """One Dream Realm boss at one standard level is one group, whatever kind of file scored a team for it."""
+    return ("dream-realm", boss, std)
+
+
+def dream_text(boss, std):
+    return f"boss {boss}, standard level {std}"
+
+
+def _hunt(res, doc):
+    res["mode"] = "dream-hunt"
+    group, std = one_int(doc.get("group")), num(doc.get("std_level"))
+    res["group"] = group
+    res["std_level"] = int(std) if std is not None else None
+    res["variants"] = [v for v in (_variant(res, doc, "teams"), _variant(res, doc, "start")) if v]
+    if not res["variants"]:
+        res["error"] = "no field with a readable hero list"
+        return
+    first = res["variants"][0]
+    res["teams"], res["notes"] = first["teams"], list(first["notes"])
+    battles = num(doc.get("battles"))
+    if first["own"] is None and first["held"] is None:
+        res["role"] = "teams"
+    elif battles and battles > 0:
+        res["role"] = "search"
+    elif isinstance(doc.get("validation"), dict):
+        res["role"] = "validation"
+    else:
+        res["role"] = "start"
+    if doc.get("stop") == "interrupted":
+        res["notes"].append("The run was stopped early: this is the best team it had found.")
+
+
+# ---- lineup files (Dream Realm, the towers)
+def _same(a, b):
+    return sorted(a) == sorted(b)
+
+
+def _lineup(res, doc):
+    inputs = doc["inputs"]
+    battle = inputs.get("battle") if isinstance(inputs.get("battle"), dict) else {}
+    kind = battle.get("kind")
+    if kind not in LABEL or kind == "dream-hunt":
+        res["error"] = f"unknown mode {kind!r}" if isinstance(kind, str) else "no battle kind in `inputs.battle`"
+        return
+    res["mode"] = kind
+    std = num(battle.get("std_level"))
+    res["std_level"] = int(std) if std else None
+    acct = inputs.get("account") if isinstance(inputs.get("account"), dict) else {}
+    res["login_ms"] = int(acct["login_ms"]) if num(acct.get("login_ms")) is not None else None
+    sl = inputs.get("seed_list")
+    res["seed_list"] = [x for x in sl if isinstance(x, int) and not isinstance(x, bool) and abs(x) < 2 ** 63][:64] if isinstance(sl, list) else []
+    res["uid"] = one_int(acct.get("uid"))  # the history store's key of the account (never shown)
+    res["state"] = acct["state"] if isinstance(acct.get("state"), str) and len(acct["state"]) < 64 else None
+    pets_rule = inputs.get("pets") is True  # READ IN CODE tools/lineup.py `_play`: the rule adds the camp pet and its subordinate
+    ids, wins, damage, seeds, stage_teams = [], 0, 0, 0, []
+    for sid in sorted(doc["stages"], key=lambda s: (0, int(s)) if str(s).isdigit() and len(str(s)) < 12 else (1, str(s))):
+        sdoc = doc["stages"][sid]
+        try:
+            cands = data.winners(sdoc, 0)
+            cands = [w for w in cands if num(w["damage"]) is not None and num(w["wins"]) is not None
+                     and num(w["seeds"]) is not None and w["seeds"] > 0]
+        except Exception:  # a stage document of a shape this module does not know
+            cands = []
+        if not cands:
+            res["tech"].append(f"stage {sid} has no result")
+            continue
+        if kind == "dream-realm":
+            cands.sort(key=lambda w: -w["damage"])
+        w = cands[0]
+        placed = next((p for p in sdoc.get("placed", []) if isinstance(p, dict) and isinstance(p.get("team"), list)
+                       and _same(p["team"], w["team"])), {})
+        heroes, slots = ints(w["order"]), ints(w["slots"]) if w["slots"] is not None else None
+        pets = [(p["tid"], p["slot"]) for p in placed.get("pets") or [] if isinstance(p, dict)
+                and one_int(p.get("tid")) is not None and one_int(p.get("slot")) is not None]
+        if heroes is None:
+            res["tech"].append(f"stage {sid} has no readable hero list")
+            continue
+        ids.append(str(sid))
+        wins, damage, seeds = wins + w["wins"], damage + w["damage"], seeds + w["seeds"]
+        title = {"dream-realm": "Boss", "dura": "Floor", "legend-trial": "Floor", "union-campaign": "Stage"}[kind] + f" {sid}"
+        if kind in TOWERS:
+            m = re.search(r"-t(\d+)-f(\d+)$", res["name"] or "")
+            if m:
+                title += f" (tower {m.group(1)}, floor {m.group(2)} by the file name)"
+        mean = w["damage"] / w["seeds"]
+        stage_teams.append((sid, {"title": title, "heroes": heroes, "slots": slots, "pets": pets, "artifact": w["artifact"],
+                                  "artifact_level": w["level"], "template_artifact": w["artifact"] is None,
+                                  "pets_rule": pets_rule and not pets,
+                                  "result": f"won {w['wins']:g} of {w['seeds']:g} test battles, {damage_text(mean)} damage on average",
+                                  "stage": int(sid) if str(sid).isdigit() and len(str(sid)) < 12 else None,
+                                  "group": one_int(sdoc.get("group")), "rule": one_int(sdoc.get("rule")),
+                                  "wins": w["wins"], "seeds": w["seeds"], "plain": f"won {w['wins']:g} of {w['seeds']:g} test battles",
+                                  "damage": w["damage"]}, w))
+    res["teams"] = [t for _, t, _ in stage_teams]
+    if not res["teams"]:
+        res["role"] = "empty"
+        return
+    res["role"] = "result"
+    res["group"] = ", ".join(ids)
+    if kind == "dream-realm":  # a boss is one group whatever the file: these join the entries of the climb files
+        res["variants"] = []
+        for sid, team, w in stage_teams:
+            boss = int(sid) if str(sid).isdigit() and len(str(sid)) < 12 else None
+            if boss is None:
+                res["tech"].append(f"stage {sid} is not a boss id")
+                continue
+            own = _damage_numbers(w["damage"] / w["seeds"], int(w["seeds"]))
+            v = _finish("teams", [team], [], own, None, "dream-realm", dream_key(boss, res["std_level"]),
+                        dream_text(boss, res["std_level"]))
+            v["wins"] = w["wins"]
+            res["variants"].append(v)
+        res["role"] = "search"
+        return
+    res["key"] = (kind, tuple(ids), None)
+    mean = damage / seeds
+    res["score"] = (wins, mean)
+    res["score_text"] = f"won {wins:g} of {seeds:g} test battles, {damage_text(mean)} damage on average"
+    res["score_plain"] = f"won {wins:g} of {seeds:g} test battles"  # the towers and the Union Campaign are won by speed, not damage
+    if res["tech"]:
+        res["notes"].append("Some stages of this file could not be used (see Details).")
+
+
+# ---- the roster: who the account owns, who it only hired
+HIRE_DAY_SECONDS = 86400
+
+
+def read_roster(root, account):
+    """The roster file `tools.web roster --acct NAME` wrote (`<modes>/state/roster-<account>.json`: `heroes` ids, `hired`
+    {hero id: start ts in seconds}, `hire_days`, `login_ms`), as {"heroes": set, "hired": {int: int}, "hire_days": int|None,
+    "login_ms", "source"}; None when the file is missing or unusable."""
+    try:
+        with open(Path(root) / "state" / f"roster-{account}.json", encoding="utf-8") as f:
+            doc = json.load(f)
+        heroes = ints(doc["heroes"])
+        hired = {int(k): int(v) for k, v in (doc.get("hired") or {}).items()}
+        days = doc.get("hire_days")
+        prog = {}
+        for kind, rows in (doc.get("progress") or {}).items():  # finished floors per tower, as `tools.web roster` read them
+            if kind == "legend-trial" and isinstance(rows, dict) and isinstance(rows.get("levels"), dict) and num(rows.get("season")):
+                prog[kind] = {"season": int(rows["season"]),
+                              "levels": {str(k): int(v) for k, v in rows["levels"].items() if num(v) and 0 <= v < 100000}}
+            elif kind == "dura" and isinstance(rows, dict):
+                prog[kind] = {"levels": {str(k): int(v) for k, v in rows.items() if num(v) and 0 <= v < 100000}}
+        return {"progress": prog, "heroes": set(heroes), "hired": hired, "hire_days": int(days) if num(days) else None,
+                "login_ms": doc.get("login_ms") if num(doc.get("login_ms")) else None,
+                "source": "the roster file of the newest login"}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
+def team_problem_list(heroes, roster, now):
+    """`team_problems` as [(kind, hero id)], kind `expired` (a hired hero whose hire ended) or `missing` (not on the roster)."""
+    if roster is None:
+        return []
+    out = []
+    for h in sorted(set(heroes)):
+        if h in roster["hired"]:
+            days = roster["hire_days"]
+            if days is None or roster["hired"][h] + days * HIRE_DAY_SECONDS < now:
+                out.append(("expired", h))
+        elif h not in roster["heroes"]:
+            out.append(("missing", h))
+    return out
+
+
+def team_problems(heroes, roster, now):
+    """Why a team of `heroes` cannot be played by the account, as texts; [] when it can, or when there is no roster to
+    check against. The hire rule is the client's (READ IN CODE, as `tools.accounts.expired_hires`:
+    `ed.HeroRentData.IsExpired`, hu_game_common1.lua): a hero in
+    `voidRent.heroes` is usable until `ts + RentDurationDays * 86400 < now`, and with the length unknown every hire counts
+    as expired (ASSUMED). A hired hero is hired even when the roster lists it."""
+    return [f"hero {h} is hired and the hire has expired" if kind == "expired" else f"hero {h} is not on the account's roster"
+            for kind, h in team_problem_list(heroes, roster, now)]
+
+
+# ---- best and other
+def _basis_text(e):
+    """What the entry's number was made from, in words a player reads."""
+    n, kind = e["basis_n"], ("average" if e["mode"] == "dream-realm" else "best")
+    tries = (e["held"] if e["basis"] == "held" else e["own"] or {}).get("tries") if e["mode"] != "dream-realm" else None
+    if tries and tries > 1:  # a Dream Hunt number is the typical best of `tries` tries, measured over `n` test battles
+        unit = ("fresh " if e["basis"] == "held" else "") + ("test battle" if n == 1 else "test battles")
+        return f"typical best of {tries} tries, measured over {n} {unit}" + ("" if e["basis"] == "held" else ", not yet checked on fresh ones")
+    if e["basis"] == "held":
+        return battles_text(n, True, kind)
+    return battles_text(n, False, kind) + ", not yet checked on fresh ones"
+
+
+def _hunt_entries(results, roster, now):
+    """One entry per distinct team set (mode, group, and each field's artifact, heroes and squares) over every file that
+    scored a Dream Hunt or Dream Realm team, whatever kind of run the file was. Its numbers are the held-out ones (a
+    validation on other seeds) when any file has them for this team (the one with most seeds), else the file's own; `basis`
+    says which. Within a group an entry with held-out numbers ranks above any entry without (the two sets of seeds are not
+    comparable); each set ranks on its own numbers (kills then lower time; damage), and a login's time and then the file's
+    time break an exact tie (a later login only has stronger heroes, so it never ranks by itself). The best entry is the
+    first of that order whose team the account can play. An entry without held-out numbers that looks better on the search
+    seeds than the best says so."""
+    by_sig = {}
+    for r in results:
+        if r["error"]:
+            continue
+        for v in r["variants"]:
+            e = by_sig.setdefault(v["sig"], {"sig": v["sig"], "mode": v["mode"], "group": v["gtext"], "std_level": r["std_level"],
+                                             "sources": [], "own": None, "held": None, "variant": None})
+            e["sources"].append((r["file"], v["which"], r["role"]))
+            for kind in ("own", "held"):
+                n = v[kind]
+                if n is not None and (e[kind] is None or (n["n"], r["mtime"] or 0) > (e[kind]["n"], e[kind]["mtime"])):
+                    e[kind] = dict(n, file=r["file"], which=v["which"], mtime=r["mtime"] or 0, variant=v, res=r)
+            if e["variant"] is None:
+                e["variant"], e["res"] = v, r
+    entries = []
+    for e in by_sig.values():
+        src = e["held"] or e["own"]
+        e["basis"] = "held" if e["held"] else ("own" if e["own"] else None)
+        if src:
+            e.update(basis_n=src["n"], score=src["score"], source=(src["file"], src["which"]), mtime=src["mtime"],
+                     variant=src["variant"], res=src["res"])
+            e["score_text"] = f"{src['short']} ({_basis_text(e)})"
+        else:
+            e.update(score=None, score_text="", source=(e["res"]["file"], e["variant"]["which"]), mtime=e["res"]["mtime"] or 0,
+                     basis_n=0)
+        e["login"] = e["res"]["login_ms"] or 0
+        e["group_key"] = (e["mode"], e["variant"]["gkey"])
+        heroes_of = [h for f in e["sig"][2:] for h in f[1]]
+        e["problems"] = team_problems(heroes_of, roster, now)
+        e["problem_list"] = team_problem_list(heroes_of, roster, now)
+        e["best"], e["reason"], e["why"] = False, None, None
+        entries.append(e)
+    by_group = {}
+    for e in entries:
+        if e["score"] is None:
+            e["reason"], e["why"] = "no result saved for this team", ("noscore",)
+        elif e["problems"]:
+            e["reason"], e["why"] = "never best: " + "; ".join(e["problems"]), ("problems",)
+        else:
+            by_group.setdefault(e["group_key"], []).append(e)
+    for rows in by_group.values():
+        win = max(rows, key=lambda e: (e["basis"] == "held", e["score"], e["login"], e["mtime"]))
+        win["best"] = True
+        for e in rows:
+            if e is win:
+                continue
+            e["reason"], e["why"] = f"beaten by the team of {win['source'][0]}", ("beaten",)
+            if e["basis"] == "own" and win["basis"] == "held":
+                e["reason"], e["why"] = f"not checked on other seeds yet; the best one was ({win['source'][0]})", ("unchecked", False)
+                if win["own"] is not None and e["own"]["score"] > win["own"]["score"]:
+                    e["reason"] += ": it looks better on the search seeds, so check it on other seeds"
+                    e["why"] = ("unchecked", True)
+    entries.sort(key=lambda e: -e["mtime"])
+    return entries
+
+
+def classify(results, roster=None, now=0):
+    """Mark `best` on the best result of each group in place, and set `reason` on every other one; returns the entries
+    (`_hunt_entries`: Dream Hunt and Dream Realm teams, one group per week or per boss and standard level). A tower floor
+    is the group of its lineup files: ranked by (wins, mean damage per seed), then the later login, then the file's time,
+    and skipped as best when its team has a hero the account cannot play (`team_problems`)."""
+    entries = _hunt_entries(results, roster, now)
+    groups = {}
+    for r in results:
+        if r["error"]:
+            r["reason"], r["why"] = r["error"], ("error",)
+        elif r["variants"]:
+            r["reason"] = None
+        elif r["role"] == "result":
+            heroes_of = [h for t in r["teams"] for h in t["heroes"]]
+            r["problems"] = team_problems(heroes_of, roster, now)
+            r["problem_list"] = team_problem_list(heroes_of, roster, now)
+            if r["problems"]:
+                r["reason"], r["why"] = "never best: " + "; ".join(r["problems"]), ("problems",)
+            else:
+                groups.setdefault(r["key"], []).append(r)
+        else:
+            r["reason"], r["why"] = "no stage in it has a result", ("nostage",)
+    for rows in groups.values():
+        win = max(rows, key=lambda r: (r["score"], r["login_ms"] or 0, r["mtime"] or 0))
+        win["best"] = True
+        for r in rows:
+            if r is not win:
+                r["reason"], r["why"] = f"beaten by {win['file']} for the same group", ("beaten",)
+    return entries
+
+
+def stale(res, newest_login):
+    """True when a lineup result was played with a login older than the account's newest one (Dream Hunt plays standard levels)."""
+    return (res["mode"] not in (None, "dream-hunt") and res["login_ms"] is not None and newest_login is not None
+            and res["login_ms"] < newest_login)
+
+
+def read_all(root, account):
+    """Every file of one account folder, read now (not yet classified)."""
+    return [read(root, account, f) for f in files(root, account)]
+
+
+def load_account(root, account, roster=None, now=0):
+    """(results, entries) of one account folder, read now."""
+    results = read_all(root, account)
+    return results, classify(results, roster, now)
+
+
+def newest_result_login(results):
+    """The newest login time (ms) the account's own files name, or None."""
+    logins = [r["login_ms"] for r in results if r["login_ms"] is not None]
+    return max(logins) if logins else None

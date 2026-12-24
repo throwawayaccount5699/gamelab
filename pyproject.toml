@@ -1,0 +1,33 @@
+# Dependencies of the analysis tools. `uv sync` builds .venv/ from uv.lock (AGENTS.md, section 3).
+# Add a package with `uv add <name>==<version>` (it updates uv.lock); write the reason in the comment beside it.
+[project]
+name = "afk-simulator"
+version = "0"
+requires-python = ">=3.11"
+dependencies = [
+    # opens Unity asset bundles in tools.scan_bundles (LD-3, LD-7)
+    "UnityPy==1.25.4",
+    # the game's asset container (gamelab/pkg.py, tools.decode_pkg, LD-7): Blowfish, and LZ4 blocks
+    "cryptography==50.0.2",
+    "lz4==4.4.5",
+    # a real Lua 5.4 VM: checks gamelab.sim.rng.EdRand against Lua semantics, and hosts the battle Lua
+    "lupa==2.8",
+    # draws the formation share card (tools.share_image, OPT-6); also installed by UnityPy
+    "pillow==13.0.0",
+    # the game's schemas at run time: gamelab.sim.host builds and checks battle messages with it (also
+    # tools.replay_battles, tools.lineup); tests cross-check gamelab.descriptor against it
+    "protobuf==5.29.3",
+    # decodes the device's ASTC icons in tools.hero_art (OPT-14); also installed by UnityPy
+    "texture2ddecoder==1.0.6",
+    # CPU emulator: gamelab.sim.native runs the iOS binary's own native battle helpers (SIM-10; maintainer approved 2026-12-08)
+    "unicorn==2.1.4",
+]
+
+[dependency-groups]
+dev = [
+    "pytest==8.3.4",
+]
+
+[tool.uv]
+# A folder of tools and modules run from the repository root, not a package to build or install.
+package = false

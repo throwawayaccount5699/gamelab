@@ -1,0 +1,9 @@
+#!/bin/sh
+# Refuses a commit whose identity is not a GitHub noreply one in UTC (ENV-7). pre-commit and prepare-commit-msg run this
+# file too, so the message to the user is here once. Install with: sh scripts/install_hooks.sh
+python3 -I scripts/check_personal.py --identity || {
+    code=$?
+    # 3: the check had nothing to compare with, and has said what cures that
+    [ $code -eq 3 ] || echo "commit refused: commit with TZ=UTC in the environment, and run sh scripts/install_hooks.sh for the identity" >&2
+    exit $code
+}

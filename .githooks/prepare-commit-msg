@@ -1,0 +1,4 @@
+#!/bin/sh
+# The identity check for cherry-pick, revert and rebase (ENV-7): git runs neither pre-commit nor commit-msg for them
+# (MEASURED, git 2.54.0), only this hook. `--no-verify` does not skip it. Install with: sh scripts/install_hooks.sh
+exec sh "$(dirname "$0")/pre-merge-commit"

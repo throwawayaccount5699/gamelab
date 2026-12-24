@@ -1,0 +1,4 @@
+This marker file identifies the root of the source tree.
+
+Tools refuse to write game-derived output (extracted files, caches, reports that quote
+game data) anywhere below a directory that contains this file. See docs/data-policy.md.

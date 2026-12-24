@@ -1,0 +1,82 @@
+/* The stage card (WEB-9 step 5): scoped to .stagecard and svg.field. Colours are tools.formation_card's constants (the
+   share PNG): background (38,30,58) to (92,64,96), enemy red (236,96,64), own green (120,220,120), cream team panel
+   (240,226,190), red artifact tab (200,70,62). No @import, no external URL. It sits on site.css's dark theme and
+   overrides its global `svg text` and `svg .foe/.own/.sq` rules. */
+.stagecard {
+  margin: 1rem 0; padding: 1rem; border: 2px solid var(--gold-dim, #8f7436); border-radius: var(--radius, 8px);
+  background: linear-gradient(180deg, #261e3a 0%, #5c4060 100%); box-shadow: var(--shadow, none);
+}
+.stagecard .pill {
+  display: block; width: max-content; max-width: 100%; margin: 0 auto; padding: .35rem 1.6rem; border-radius: 999px;
+  background: rgba(24, 18, 30, .8); color: #faf4e6; font: 700 1.5rem Georgia, "Palatino Linotype", serif; text-align: center;
+}
+.stagecard .sub { margin: .5rem 0 .8rem; text-align: center; color: #dccee6; }
+.stagecard .muted { color: #cbbfd8; margin: .5rem 0 0; }
+.stagecard svg.field { display: block; width: 100%; height: auto; }
+svg.field .lat { fill: none; stroke: rgba(235, 225, 210, .24); stroke-width: 2; }
+svg.field .hex { stroke-width: 3; }
+svg.field .hex.foe { fill: rgba(232, 90, 60, .43); stroke: #ec6040; }
+svg.field .hex.own { fill: rgba(240, 226, 190, .47); stroke: #78dc78; }
+svg.field .hex.sq { fill: none; stroke: #78dc78; stroke-opacity: .55; }
+svg.field .tok { fill: none; stroke: none; }
+svg.field .tok .tb { fill: #6e5a96; stroke: none; }
+svg.field .tok.foe .tb { fill: #60343c; stroke: #ec6040; stroke-width: 2; }
+svg.field .tok .ns { fill: rgba(20, 12, 24, .72); stroke: none; }
+svg.field text { font-size: inherit; text-anchor: middle; fill: #fff; stroke: none; paint-order: stroke; }
+svg.field .tok .nm { font-weight: 600; fill: #fff; }
+/* WEB-10: a dark outline keeps the level readable on the bright quality frames; em scales with the token's font size. */
+svg.field .tok .lv { fill: #ffe9a8; font-weight: 700; text-anchor: end; stroke: #140c18; stroke-width: .3em; stroke-linejoin: round; paint-order: stroke; }
+svg.field a { cursor: pointer; }
+svg.field a:hover .tb { stroke: #fff; stroke-width: 2; }
+.stagecard .team {
+  display: flex; flex-wrap: wrap; gap: 8px; margin: 1rem 0 .4rem; padding: .8rem; border-radius: var(--radius, 8px);
+  background: #f0e2be; color: #2a2116;
+}
+.stagecard .team .artifact {
+  flex: 0 0 100%; display: flex; align-items: center; gap: .6rem; width: max-content; max-width: 100%; padding: .4rem 1rem;
+  border: 3px solid #faeadc; border-radius: 16px; background: #c8463e; color: #fff6ee; font-weight: 700;
+}
+.stagecard .team .artifact img { width: 44px; height: 44px; border-radius: 8px; }
+.stagecard .team .artifact .muted, .stagecard .team .artifact .lv { color: #ffe9d0; margin: 0; }
+.stagecard .hcard {
+  position: relative; flex: 0 0 calc((100% - 48px) / 7); min-width: 88px; aspect-ratio: 1 / 1.4; overflow: hidden;
+  border-radius: 10px; background: #6e5a96; color: #fff;
+}
+.stagecard .hcard.pet { flex-basis: calc((100% - 48px) / 7 * .8); min-width: 70px; opacity: .95; }
+.stagecard .hcard a { position: absolute; inset: 0; color: inherit; text-decoration: none; }
+.stagecard .hcard img { position: absolute; display: block; }
+.stagecard .hcard img.frame, .stagecard .hcard img.face { inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.stagecard .hcard img.fac { top: 4px; left: 4px; width: 26%; height: auto; }
+.stagecard .hcard .lv { position: absolute; top: 4px; right: 6px; color: #ffe9a8; font-weight: 700; font-size: 12px;
+  text-shadow: -1px -1px 0 #140c18, 1px -1px 0 #140c18, -1px 1px 0 #140c18, 1px 1px 0 #140c18, 0 0 3px #140c18, 0 0 5px #140c18; }
+.stagecard .hcard .nm {
+  position: absolute; left: 0; right: 0; bottom: 0; padding: 3px 4px; background: rgba(20, 12, 24, .75); color: #fff;
+  font-size: 13px; font-weight: 600; text-align: center; overflow-wrap: anywhere;
+}
+@media (max-width: 40rem) { .stagecard { padding: .6rem; } .stagecard .hcard { flex-basis: calc((100% - 24px) / 4); } }
+/* The "Saved teams" table of the stage page (WEB-9 step 6): hero chips and the drawn row. */
+table.teams .chip { display: inline-block; width: 36px; height: 36px; margin-right: 3px; border-radius: 6px; object-fit: cover;
+  background: #6e5a96; vertical-align: middle; font-size: 9px; overflow: hidden; }
+table.teams tr.drawn > td { background: #2d2a1c; }
+/* WEB-12: two units that share one portrait (the twins): each draws its own half, with a blue or a pink ring. */
+.stagecard .hcard img.face.half-l, .stagecard .hcard img.face.half-r { inset: 0 auto 0 0; width: 200%; height: 100%; object-position: 50% 30%; }
+.stagecard .hcard img.face.half-r { left: -100%; }
+.stagecard .hcard.ring-blue::after, .stagecard .hcard.ring-pink::after { content: ""; position: absolute; inset: 0; border-radius: 10px; pointer-events: none; }
+.stagecard .hcard.ring-blue::after { border: 4px solid #4aa8ff; }
+.stagecard .hcard.ring-pink::after { border: 4px solid #ff7ab8; }
+svg.field .tok .rg { fill: none; stroke-width: 4; }
+svg.field .tok.ring-blue .rg { stroke: #4aa8ff; }
+svg.field .tok.ring-pink .rg { stroke: #ff7ab8; }
+/* WEB-12: a team picture of a mode page (design A, 1080 px wide) shown at most 720 px wide. */
+.stagecard img.modecard { display: block; width: 100%; max-width: 720px; height: auto; margin: .6rem auto; border-radius: 10px; }
+
+/* a grouped tower row (WEB-12): five small portraits in one line, the name under each */
+.mini-team { display: flex; flex-wrap: nowrap; gap: 6px; margin-top: .35rem; }
+.mini { display: flex; flex-direction: column; align-items: center; width: 56px; flex: 0 0 56px; }
+.mini img, .mini .mini-blank { width: 48px; height: 48px; border-radius: 50%; object-fit: cover; background: #2a2236; }
+.mini .mini-nm { font-size: 11px; line-height: 1.2; max-width: 56px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@media (max-width: 40rem) {  /* a grouped row on a phone: its cells stack, the five portraits keep one line, the text goes under them */
+  .modes-list tr[data-group] { display: block; }
+  .modes-list tr[data-group] td { display: block; border: 0; padding: .2rem .5rem; }
+  .modes-list:has(tr[data-group]) tr:first-child { display: none; }  /* the column names mean nothing once the cells stack */
+}

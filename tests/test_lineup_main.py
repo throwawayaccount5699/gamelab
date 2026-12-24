@@ -1,0 +1,554 @@
+"""OPT-26 step 2: tools.lineup.main end to end on fakes, and the unseeded run pinned.
+
+Synthetic: the fake Lua, host and account of the patches below stand in for the decoded pack and the captures, so the
+test runs on a bare runner. The pinned digests are of this fake world's output, not of game data. The fake battle
+(`fake_run`) wins only with hero 6 on square 1, so no ranked team wins every seed and `--place-when needed` places.
+`run` is reused by later steps: extra argv is appended to the base one, `env` is applied to os.environ.
+"""
+import contextlib
+import hashlib
+import io
+import json
+import os
+import re
+import tempfile
+import unittest
+from collections import Counter
+from pathlib import Path
+from unittest import mock
+
+from gamelab.server import codec
+from gamelab.sim import host
+from gamelab.paths import REPO_ROOT
+from tools import lineup, lineup_seeds, phase_buff, records, run_cost
+from tests.test_lineup_history import BtData, Hero, UID, make_data, make_team
+from tests.test_lineup_history import FakeLua as HistoryLua
+from tests.test_lineup_squares import CELLS
+from tests.test_records import put_record
+
+# OPT-31 steps 2 and 3 re-pinned all six (step 3: a pet of one unit leaves a start square to the heroes; step 2: the screen range follows the fewest pet units). Pinned before OPT-26 touched tools/; re-pinned ("out") for OPT-30 step 7: the default
+# --seed-from is records, which adds the record lines of an empty store to the output (the documents are unchanged).
+PINS = {
+    ("always", "json"): "6970aa695c7cb590",
+    ("always", "out"): "fdc05b1ba490cf50",
+    ("needed", "json"): "66bb9978cbaac910",
+    ("needed", "out"): "616ea9ca494363f9",
+}
+
+# origin/main's "out" pins: `--seed-from none` must reproduce them exactly (the old output, no record lines).
+NONE_OUT = {"always": "343ee1f55d1271fc", "needed": "a0555a0d35b4d03a"}
+
+# OPT-31 step 2: the values above before the plan's screen range followed the fewest pet units: a run with every team's
+# fewest pets at 2 (the template's two) must reproduce them.
+OPT29_PINS = {
+    ("always", "json"): "0a90ed4d4a856c6b",
+    ("always", "out"): "acc9fe7602e23a01",
+    ("needed", "json"): "5e52c199a14584e2",
+    ("needed", "out"): "86e62aa8c6f9a4f5",
+}
+OPT29_NONE_OUT = {"always": "826672c3202e4dfb", "needed": "3f8fb9dc637449fc"}
+
+SUBS = {}
+
+
+class _Hero:
+    def __init__(self, tid):
+        self.tid = tid
+        self.gs = 100 - tid
+
+    def SerializeToString(self):
+        return Hero(tid=self.tid, level=3).SerializeToString()
+
+
+class _Fairy:
+    def __init__(self, tid, level):
+        self.tid, self.level = tid, level
+
+
+class _User:
+    def __init__(self):
+        self.heroes = [_Hero(t) for t in range(1, 9)]
+        self.fairies = [_Fairy(30, 4), _Fairy(31, 2)]
+        self.uid = UID
+
+
+class _Up:
+    def __init__(self):
+        self.fields = {0: mock.Mock()}
+        self.fields[0].self = {"teamID": 1, "slotUnits": make_team()["self"]["slotUnits"],
+                               "fairies": [{"uid": UID, "fairyID": 30}]}
+
+
+class FakeLua(HistoryLua):
+    def eval(self, code):
+        if "SubordinateID" in code:
+            return lambda h: str(SUBS.get(h) or "")
+        return super().eval(code)
+
+
+def fake_run(lua, msg, ults=None):
+    units = msg["input"]["rounds"][0]["self"]["slotUnits"]
+    heroes = [(u["slotID"], u["unitKey"]["player"]["hid"]) for u in units if "player" in u["unitKey"]]
+    dmg = sum(s * h for s, h in heroes)
+    dmg += sum(2 * u["slotID"] for u in units if "campPet" in u["unitKey"])
+    dmg += msg["data"]["seed"] % 7
+    won = (1, 6) in heroes
+    return {"result": 1 if won else 2, "damage": dmg, "battleSecs": 1}
+
+
+def fake_init(work, data_bytes, team, roster_bytes, ults="backstage", log=None):
+    lineup._W.clear()
+    lineup._W.update(lua=FakeLua(), host=host, data=BtData.FromString(data_bytes), hero=Hero, team=team,
+                     roster=roster_bytes, look=None, ults=ults, site="team", log=None)
+    if log:
+        lineup._open_log(log)
+
+
+class FakePool:
+    def __init__(self, workers, initializer=None, initargs=()):
+        self.initializer, self.initargs = initializer, initargs
+
+    def __enter__(self):
+        self.initializer(*self.initargs)
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def map(self, fn, tasks, chunksize=1):
+        return [fn(t) for t in tasks]
+
+
+def _lua_shape(d):
+    return {"seed": d.seed} if isinstance(d, BtData) else d
+
+
+def make_acc():
+    return {"user": _User(), "user_ms": 2, "user_dir": "c", "uid": UID, "note": "account acct1",
+            "deployed": Counter({1: 3, 2: 3, 3: 2, 4: 2, 5: 1, 6: 1}), "up": _Up(), "data": make_data(),
+            "template_ms": 1, "template_dir": "c"}
+
+
+def base_argv(out):
+    return ["caps", "--stage", "1", "--history", "off", "--buff-date", "template", "--account", "template",
+            "--artifacts", "30,31", "--place", "2", "--place-top", "2", "--place-moves", "8", "--pet-top", "1",
+            "--workers", "1", "--json", str(out)]
+
+
+def run(extra_argv=(), env=None, setup=None, patches=()):
+    """tools.lineup.main on the fakes: (rc, stdout text, the --json document). The history store is `<tmp>/history`
+    (GAMELAB_HISTORY_DIR); `setup(store folder)` runs before main (OPT-26: build the store); `patches` are
+    (object, name, value) set for the run."""
+    with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as st:
+        out = Path(tmp) / "out.json"
+        po = lambda *a, **k: st.enter_context(mock.patch.object(*a, **k))
+        po(host, "available", return_value=True)
+        po(host, "pool", return_value=None)
+        po(codec, "request_key", return_value=b"k")
+        po(host, "lua_shape", side_effect=_lua_shape)
+        po(host, "new_runtime", side_effect=lambda: FakeLua())
+        po(host, "load")
+        po(lineup, "read_account", return_value=make_acc())
+        po(lineup, "stage_rows", side_effect=lambda ids, lua=None: {s: (1, 2, 7, "t") for s in ids})
+        po(lineup, "use_camp_pet", return_value=True)
+        po(lineup, "square_cells", side_effect=lambda lua, s: dict(CELLS))
+        po(lineup, "artifact_rows", return_value={})
+        po(lineup, "pack_hash", return_value="p")
+        po(lineup, "_init", fake_init)
+        po(lineup, "ProcessPoolExecutor", FakePool)
+        po(phase_buff, "stage_season_line", return_value=(108, 7))
+        po(run_cost, "load_warning", return_value=None)
+        po(host, "run", side_effect=fake_run)
+        st.enter_context(mock.patch.dict(lineup._W, clear=True))
+        for obj, name, value in patches:
+            po(obj, name, value)
+        if setup:
+            setup(Path(tmp) / "history")
+        full = {"GAMELAB_WORK_DIR": tmp, "GAMELAB_HISTORY_DIR": str(Path(tmp) / "history"), "GAMELAB_KEEP_AWAKE": "0", "GAMELAB_PROGRESS_SECS": "0",
+                "GAMELAB_ENGINE_STDOUT": "1", **(env or {})}
+        st.enter_context(mock.patch.dict(os.environ, full))
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = lineup.main(base_argv(out) + list(extra_argv))
+        doc = json.loads(out.read_text(encoding="utf-8")) if out.exists() else None
+        return rc, buf.getvalue(), doc
+
+
+def norm_out(text):
+    lines = [x for x in text.splitlines() if not x.startswith(("saved ", "run cost:"))]
+    # ENV-2 step 10: the account line reads "account acct1; login ..." (the note), not "account: uid 5; ..."; the pins
+    # are of the text with the old wording
+    lines = [x.replace("account acct1; login", "account: uid 5; login") for x in lines]
+    return re.sub(r"\d+s\b", "Ns", "\n".join(lines))
+
+
+def norm_doc(doc):
+    """The document without the measured wall-clock seconds of the cost sites (the only field that differs per run)."""
+    doc = json.loads(json.dumps(doc))
+    for site in doc["inputs"]["cost"]["sites"].values():
+        site.pop("seconds", None)
+    return doc
+
+
+def digest(s):
+    return hashlib.sha256(s.encode("utf-8")).hexdigest()[:16]
+
+
+class MainUnseeded(unittest.TestCase):
+    def test_run_shape_always(self):
+        rc, _, doc = run(["--place-when", "always"])
+        self.assertEqual(rc, 0)
+        st = doc["stages"]["1"]
+        self.assertEqual(len(st["ranking"]), 6)
+        self.assertEqual(len(st["placed"]), 2)
+        self.assertNotIn("seeds", st)
+        for p in st["placed"]:
+            self.assertEqual(len(p["slots"]), 6)
+            self.assertIn("pet_search", p)
+            ent = [a for a in st["artifacts"] if a["order"] == p["order"]]
+            self.assertEqual(len(ent), 1)
+            self.assertEqual(len(ent[0]["ranking"]), 2)
+
+    def test_needed_places(self):
+        rc, _, doc = run(["--place-when", "needed"])
+        self.assertEqual(rc, 0)
+        st = doc["stages"]["1"]
+        self.assertFalse(st["place_skipped"])
+        self.assertTrue(st["placed"])
+
+    def test_two_runs_equal_and_pinned(self):
+        for when in ("always", "needed"):
+            with self.subTest(when=when):
+                a, b = run(["--place-when", when]), run(["--place-when", when])
+                self.assertEqual(norm_doc(a[2]), norm_doc(b[2]))
+                self.assertEqual(norm_out(a[1]), norm_out(b[1]))
+                self.assertEqual(digest(json.dumps(norm_doc(a[2]), sort_keys=True)), PINS[(when, "json")])
+                self.assertEqual(digest(norm_out(a[1])), PINS[(when, "out")])
+
+    def test_writes_only_in_temp_folder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            before = set(Path.cwd().iterdir())
+            run(["--place-when", "always"], env={"GAMELAB_WORK_DIR": tmp})
+            self.assertEqual(set(Path.cwd().iterdir()), before)
+
+
+# OPT-31 step 1: worlds that must not change (pinned before that step, `--seed-from none`): no pet, and two pets.
+UNCHANGED_PINS = {
+    ("none", "always"): ("21870de3f06cd5e6", "b45dec1628b9c113"),
+    ("none", "needed"): ("a369dc2b50671e29", "d0326688cd1cf813"),
+    ("two", "always"): ("3f0d68f032b5153c", "740de19f7739064d"),
+    ("two", "needed"): ("140bba2ec52e7976", "135809a24ae4b7da"),
+}
+
+
+class MainUnchangedWorlds(unittest.TestCase):
+    def test_none_and_two_pet_worlds_unchanged(self):
+        fns = {"none": lambda lua, heroes, rule, subs=(): (), "two": lambda lua, heroes, rule, subs=(): (9001, 9002)}
+        for world, fn in fns.items():
+            for when in ("always", "needed"):
+                with self.subTest(world=world, when=when):
+                    rc, text, doc = run(["--place-when", when, "--seed-from", "none"], patches=[(lineup, "team_pets", fn)])
+                    self.assertEqual(rc, 0)
+                    placed = doc["stages"]["1"]["placed"]
+                    self.assertTrue(placed)
+                    for p in placed:
+                        if world == "none":
+                            self.assertEqual(p["pets"], [])
+                            self.assertEqual(len(p["slots"]), 5)
+                        else:
+                            self.assertEqual(len(p["pets"]), 2)
+                            self.assertEqual(len(set(p["slots"])), 7)
+                    want_json, want_out = UNCHANGED_PINS[(world, when)]
+                    self.assertEqual(digest(json.dumps(norm_doc(doc), sort_keys=True)), want_json)
+                    self.assertEqual(digest(norm_out(text)), want_out)
+
+
+class MainFewestGuard(unittest.TestCase):
+    def test_two_pets_everywhere_reproduces_opt29_pins(self):  # OPT-31 step 2
+        patches = [(lineup, "fewest_pets", lambda lua, teams, rows, tpl: {s: 2 for s in rows}),
+                   (lineup, "open_squares", lambda to_place, pets_of, free_all, pet_start=():
+                    {(p[0], tuple(p[3])): free_all[p[0]] for p in to_place if not pets_of[(p[0], tuple(p[3]))]})]
+        for when in ("always", "needed"):
+            with self.subTest(when=when):
+                rc, text, doc = run(["--place-when", when], patches=patches)
+                self.assertEqual(rc, 0)
+                self.assertEqual(digest(json.dumps(norm_doc(doc), sort_keys=True)), OPT29_PINS[(when, "json")])
+                self.assertEqual(digest(norm_out(text)), OPT29_PINS[(when, "out")])
+                rc, text, doc = run(["--place-when", when, "--seed-from", "none"], patches=patches)
+                self.assertEqual(digest(json.dumps(norm_doc(doc), sort_keys=True)), OPT29_PINS[(when, "json")])
+                self.assertEqual(digest(norm_out(text)), OPT29_NONE_OUT[when])
+
+
+# ---- OPT-26 step 6: --seed-from records ----
+WIN = [["hero", 6, 1, None], ["hero", 1, 8, None], ["hero", 2, 10, None], ["hero", 3, 4, None],
+       ["hero", 4, 5, None], ["pet", 9001, 7, None]]  # hero 6 on square 1: the fake battle's win
+LOSE = [["hero", 1, 8, None], ["hero", 2, 10, None], ["hero", 3, 4, None], ["hero", 4, 5, None],
+        ["hero", 5, 12, None], ["pet", 9001, 7, None]]
+SEED = ["--seed-from", "records"]
+
+
+def store(*forms, grp=1):
+    """setup for `run`: one record per (id, units) of `forms` in group `grp`."""
+    def make(folder):
+        with records.open_store(folder) as st:
+            for rid, units in forms:
+                put_record(st.db, rid, grp, units)
+            st.db.commit()
+    return make
+
+
+def placed_by_team(doc):
+    return {tuple(p["team"]): p for p in doc["stages"]["1"]["placed"]}
+
+
+def cost_battles(doc, site):
+    return doc["inputs"]["cost"]["sites"].get(site, {}).get("battles", 0)
+
+
+class MainRecords(unittest.TestCase):
+    def test_none_ignores_store(self):
+        boom = mock.Mock(side_effect=AssertionError("store read"))
+        for when in ("always", "needed"):
+            with self.subTest(when=when):
+                rc, out, doc = run(["--place-when", when, "--seed-from", "none"], setup=store(("a", WIN)),
+                                   patches=[(lineup_seeds, "load_formations", boom)])
+                self.assertEqual(rc, 0)
+                self.assertEqual(digest(json.dumps(norm_doc(doc), sort_keys=True)), PINS[(when, "json")])
+                self.assertEqual(digest(norm_out(out)), NONE_OUT[when])
+                self.assertNotIn("record candidates", out)
+                self.assertNotIn("records fetched", out)
+        boom.assert_not_called()
+
+    def test_no_store_and_other_group_equal_none(self):
+        base = run(["--place-when", "always"])[2]
+        for name, setup in (("no store", None), ("other group", store(("a", WIN), grp=9))):
+            with self.subTest(name):
+                rc, out, doc = run(["--place-when", "always", *SEED], setup=setup)
+                self.assertEqual(rc, 0)
+                self.assertEqual(norm_doc(doc), norm_doc(base))
+                self.assertIn("records: no formation of these stages' groups in the history store", out)
+        with tempfile.TemporaryDirectory() as tmp:  # nothing created without a store
+            run(["--place-when", "always", *SEED], env={"GAMELAB_HISTORY_DIR": str(Path(tmp) / "h")})
+            self.assertFalse((Path(tmp) / "h").exists())
+
+    def test_always_winning_formation(self):
+        base = run(["--place-when", "always"])[2]
+        rc, out, doc = run(["--place-when", "always", *SEED], setup=store(("a", WIN)))
+        self.assertEqual(rc, 0)
+        st = doc["stages"]["1"]
+        team = [1, 2, 3, 4, 6]
+        self.assertEqual(sum(r["team"] == team for r in st["ranking"]), 1)
+        mine = [p for p in st["placed"] if p["team"] == team]
+        self.assertEqual(len(mine), 1)
+        self.assertEqual(mine[0]["wins"], 3)
+        self.assertEqual(mine[0]["order"], [6, 1, 2, 3, 4])
+        got = placed_by_team(doc)
+        for t, p in placed_by_team(base).items():
+            self.assertGreaterEqual((got[t]["wins"], got[t]["damage"]), (p["wins"], p["damage"]))
+        self.assertEqual(len(st["artifacts"]), len(st["placed"]))
+        self.assertEqual({tuple(a["order"]) for a in st["artifacts"]}, {tuple(p["order"]) for p in st["placed"]})
+        b = {tuple(r["team"]): r for r in base["stages"]["1"]["ranking"]}
+        for r in st["ranking"]:
+            if tuple(r["team"]) in b:
+                self.assertEqual(r, b[tuple(r["team"])])
+        self.assertEqual(st["records"]["candidates"], 1)
+        self.assertIn("records, stage 1: 1 formations", out)
+
+    def test_needed_winning_formation_skips_search(self):
+        rc, out, doc = run(["--place-when", "needed", *SEED], setup=store(("a", WIN)))
+        self.assertEqual(rc, 0)
+        st = doc["stages"]["1"]
+        self.assertTrue(st["place_skipped"])
+        self.assertEqual(cost_battles(doc, "screen"), 0)
+        self.assertEqual(cost_battles(doc, "search"), 0)
+        self.assertIn("stage 1 placement: skipped, a record candidate wins every seed", out)
+        self.assertEqual([p["team"] for p in st["placed"]], [[1, 2, 3, 4, 6]])
+        self.assertEqual(st["placed"][0]["wins"], 3)
+
+    def test_needed_losing_formation_equals_none(self):
+        base = run(["--place-when", "needed"])[2]
+        rc, _, doc = run(["--place-when", "needed", *SEED], setup=store(("a", LOSE)))
+        self.assertEqual(rc, 0)
+        self.assertFalse(doc["stages"]["1"]["place_skipped"])
+        self.assertEqual(doc["stages"]["1"]["placed"], base["stages"]["1"]["placed"])
+        self.assertEqual(doc["stages"]["1"]["records"]["lost"], 1)
+
+    def test_owned_hero_outside_pool_with_sub_and_pet(self):
+        units = [["hero", 6, 1, None], ["hero", 7, 8, None], ["hero", 1, 10, None], ["hero", 2, 4, None],
+                 ["hero", 3, 5, None], ["sub", 5007, 6, 7], ["pet", 9001, 7, None]]
+        with mock.patch.dict(SUBS, {7: 5007}):
+            rc, _, doc = run(["--place-when", "always", *SEED], setup=store(("a", units)))
+        self.assertEqual(rc, 0)
+        mine = placed_by_team(doc)[(1, 2, 3, 6, 7)]
+        self.assertEqual(mine["order"], [6, 7, 1, 2, 3])
+        self.assertEqual(len(mine["slots"]), 7)
+        self.assertEqual(mine["slots"][0], 1)
+        self.assertEqual(len(mine["pets"]), 1)
+
+    def test_winners_of_the_document(self):
+        from tools import stage_pngs
+        _, _, doc = run(["--place-when", "always", *SEED], setup=store(("a", WIN)))
+        st = doc["stages"]["1"]
+        w = [x for x in stage_pngs.winners(st) if x["team"] == [1, 2, 3, 4, 6]]
+        self.assertEqual(len(w), 1)
+        p = placed_by_team(doc)[(1, 2, 3, 4, 6)]
+        self.assertEqual(w[0]["order"], [6, 1, 2, 3, 4])
+        self.assertEqual(w[0]["slots"], p["slots"])
+        self.assertEqual(len(w[0]["slots"]), 6)
+
+    def test_seed_max_zero(self):
+        rc, _, doc = run(["--place-when", "always", *SEED, "--seed-max", "0"], setup=store(("a", WIN)))
+        self.assertEqual(rc, 0)
+        self.assertEqual(doc["stages"]["1"]["records"]["searched"], 0)
+        self.assertEqual(cost_battles(doc, "record-search"), 0)
+        self.assertEqual(placed_by_team(doc)[(1, 2, 3, 4, 6)]["wins"], 3)
+
+    def test_store_inside_repository_exits_before_battle(self):
+        inside = REPO_ROOT / "never-created-history"
+        calls = mock.Mock()
+        with self.assertRaises(SystemExit) as cm:
+            run(SEED, env={"GAMELAB_HISTORY_DIR": str(inside)}, patches=[(host, "run", calls)])
+        self.assertNotEqual(cm.exception.code, 0)
+        calls.assert_not_called()
+        self.assertFalse(inside.exists())
+
+    def test_two_runs_equal(self):
+        a = run(["--place-when", "always", *SEED], setup=store(("a", WIN), ("b", LOSE)))
+        b = run(["--place-when", "always", *SEED], setup=store(("a", WIN), ("b", LOSE)))
+        self.assertEqual(norm_doc(a[2]), norm_doc(b[2]))
+        self.assertEqual(norm_out(a[1]), norm_out(b[1]))
+
+    def test_inputs_records_is_seed_key(self):
+        from tools import stage_pngs
+        _, _, doc = run(["--place-when", "always", *SEED], setup=store(("a", WIN), ("b", LOSE)))
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "history"
+            store(("a", WIN), ("b", LOSE))(folder)
+            forms = lineup_seeds.load_formations({1}, folder)
+        args = mock.Mock(seed_from="records", seed_max=3)
+        self.assertIsNotNone(doc["inputs"]["records"])
+        self.assertEqual(doc["inputs"]["records"], stage_pngs.seed_key(args, 1, forms))
+
+    def test_search_squares_by_pets(self):
+        """Every record candidate searches all 13 squares, with or without pets (OPT-29); the template here has pet
+        start square 7."""
+        seen = []
+        real = lineup.search_rounds
+
+        def spy(ex, starts, progress, site=None):
+            seen.extend((site, st[3], st[5]) for st in starts)
+            return real(ex, starts, progress, site)
+        real_pets = lineup.team_pets
+        nopet = lambda lua, heroes, rule, subs=(): () if 5 in heroes else real_pets(lua, heroes, rule, subs)
+        rc, _, doc = run(["--place-when", "always", *SEED], setup=store(("a", WIN), ("b", LOSE)),
+                         patches=[(lineup, "search_rounds", spy), (lineup, "team_pets", nopet)])
+        self.assertEqual(rc, 0)
+        rec = {order: fr for site, order, fr in seen if site == "record-search"}
+        self.assertEqual(set(rec), {(6, 1, 2, 3, 4), (1, 2, 3, 4, 5)})
+        self.assertIn(7, rec[(6, 1, 2, 3, 4)])  # with a pet: every square
+        self.assertIn(7, rec[(1, 2, 3, 4, 5)])  # without: the pet start square too
+        self.assertEqual(len(rec[(6, 1, 2, 3, 4)]), 13)
+        self.assertEqual(len(rec[(1, 2, 3, 4, 5)]), 13)
+
+
+# ---- OPT-29 step 2: a team with no camp pet searches every square ----
+LINE = "pet start squares: "
+
+
+class MainOpenSquares(unittest.TestCase):
+    """Teams containing hero 1 have no camp pet in this fake world; the template's pet start squares are 7 and 13."""
+
+    def go(self, extra=(), nopet_if=lambda heroes: 1 in heroes):
+        seen = []
+        real, real_pets = lineup.search_rounds, lineup.team_pets
+
+        def spy(ex, starts, progress, site=None):
+            seen.extend((site, st[3], len(st[5])) for st in starts)
+            return real(ex, starts, progress, site)
+        pets = lambda lua, heroes, rule, subs=(): () if nopet_if(heroes) else real_pets(lua, heroes, rule, subs)
+        out = run(["--place-when", "always", *extra], patches=[(lineup, "search_rounds", spy), (lineup, "team_pets", pets)])
+        return out, seen
+
+    def test_mixed_teams(self):
+        (rc, text, doc), seen = self.go()
+        self.assertEqual(rc, 0)
+        starts = {order: n for site, order, n in seen if site is None}
+        self.assertEqual(starts[(1, 3, 4, 5, 6)], 13)
+        self.assertEqual(starts[(2, 3, 4, 5, 6)], 12)  # OPT-31: a pet of one unit leaves a start square
+        placed = placed_by_team(doc)
+        free = placed[(1, 3, 4, 5, 6)]
+        self.assertEqual(free["pets"], [])
+        self.assertEqual(len(free["slots"]), 5)
+        self.assertTrue(set(free["slots"]) & set(make_team()["pet_start"]))  # best squares include a pet start square
+        one = placed[(2, 3, 4, 5, 6)]
+        self.assertNotEqual(one["pets"], [])
+        self.assertEqual(len(set(one["slots"])), 6)
+        self.assertEqual(sum(l.startswith(LINE) for l in text.splitlines()), 2)
+        self.assertEqual(sum(l == LINE + "1 of 2 placed teams have no camp pet; their heroes were placed over every"
+                             " square of the stage" for l in text.splitlines()), 1)
+        self.assertEqual(sum(l == LINE + "1 of 2 placed teams have a camp pet of one unit; their heroes were also"
+                             " placed over the start square it leaves empty" for l in text.splitlines()), 1)
+
+    def test_all_petless_pet_search_off(self):
+        (rc, text, _), seen = self.go(["--pet-search", "off"], lambda heroes: True)
+        self.assertEqual(rc, 0)
+        self.assertEqual({n for site, _, n in seen if site is None}, {13})
+        self.assertIn(LINE + "2 of 2 placed", text)
+
+    def test_all_with_two_unit_pets_no_line(self):
+        two = lambda lua, heroes, rule, subs=(): (9001, 9002)
+        seen = []
+        real = lineup.search_rounds
+
+        def spy(ex, starts, progress, site=None):
+            seen.extend((site, len(st[5])) for st in starts)
+            return real(ex, starts, progress, site)
+        rc, text, _ = run(["--place-when", "always"], patches=[(lineup, "search_rounds", spy), (lineup, "team_pets", two)])
+        self.assertEqual({n for site, n in seen if site is None}, {11})
+        self.assertNotIn(LINE, text)
+
+    def test_all_with_one_unit_pets(self):
+        (rc, text, _), seen = self.go(nopet_if=lambda heroes: False)
+        self.assertEqual({n for site, _, n in seen if site is None}, {12})
+        self.assertIn(LINE + "2 of 2 placed teams have a camp pet of one unit; their heroes were also placed over the"
+                      " start square it leaves empty", text)
+        self.assertNotIn("have no camp pet", text)
+
+    def test_one_unit_pet_search_off_keeps_pet_on_first_start(self):
+        (rc, text, doc), _ = self.go(["--pet-search", "off"], lambda heroes: False)
+        self.assertEqual(rc, 0)
+        for p in doc["stages"]["1"]["placed"]:
+            self.assertEqual(len(set(p["slots"])), 6)
+            self.assertEqual(p["slots"][-1], make_team()["pet_start"][0])
+
+    def test_all_and_swap_make_no_new_call_and_no_line(self):
+        for mode in ("all", "swap"):
+            with self.subTest(mode=mode):
+                calls = []
+
+                def spy(task):
+                    calls.append(task)
+                    return lineup._team_pets(task[1], task[0])
+                rc, text, _ = run(["--place-when", "always", "--place-search", mode],
+                                  patches=[(lineup, "_pets_of", spy)])
+                # the one existing call after placement asks the placed teams only: 2 teams, no earlier batch
+                self.assertEqual(len(calls), 2)
+                self.assertNotIn(LINE, text)
+
+    def test_needed_skipped_stage_no_call_no_line(self):
+        calls = []
+        real = lineup._pets_of
+        win = lambda lua, msg, ults=None: {"result": 1, "damage": 1, "battleSecs": 1}
+        rc, text, doc = run(["--place-when", "needed"], patches=[(host, "run", win), (lineup, "_pets_of", lambda t: calls.append(t) or real(t))])
+        self.assertTrue(doc["stages"]["1"]["place_skipped"])
+        self.assertEqual(calls, [])
+        self.assertNotIn(LINE, text)
+
+    def test_two_runs_equal(self):
+        a, b = self.go()[0], self.go()[0]
+        self.assertEqual(norm_doc(a[2]), norm_doc(b[2]))
+        self.assertEqual(norm_out(a[1]), norm_out(b[1]))
+
+
+if __name__ == "__main__":
+    unittest.main()
