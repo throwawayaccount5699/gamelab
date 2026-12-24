@@ -7,6 +7,10 @@ game's servers and everything that draws.
 Transport is macOS File Sharing (SMB) on the LAN; the run-only PC session does not
 load REA (AGENTS.md section 3); the PC's battles are logged into the history store.
 
+The PC needs no agent of its own: the Mac can operate it headless over SSH, through Tailscale
+([Over SSH](#over-ssh-env-8)). Code and files go over SSH too, and the SMB route below is then the fallback. Which
+simulations the PC runs stays the maintainer's decision.
+
 ## Rules
 
 - **Same commit on both machines.** `tools.stage_pngs` keys every saved result with a digest of its code files
@@ -20,6 +24,8 @@ load REA (AGENTS.md section 3); the PC's battles are logged into the history sto
 - Never copy the live `battles.db` (SQLite in use); use the snapshot's backup copy.
 
 ## PC setup (once)
+
+Over SSH, use the commands of [Over SSH](#over-ssh-env-8) for steps 3 to 5.
 
 1. Install Git for Windows and `uv` (not older than the version CI uses). Set `PYTHONUTF8=1` for the user. `gh` is
    not needed: the PC fetches code with git's credential manager and never commits or pushes (its hooks refuse a commit:
@@ -50,6 +56,158 @@ load REA (AGENTS.md section 3); the PC's battles are logged into the history sto
    ignores spool-only, so also read the first run's summary line: it must read `history: spool kept for another
    machine`. If it does not, stop.
 6. Turn idle sleep off while a batch runs (power settings), and keep the PC on mains power.
+
+## Over SSH (ENV-8)
+
+MEASURED on Windows 11, except where it says ASSUMED. Replace the placeholders: `<user>` and
+`<pc>` are the PC's Windows user and its Tailscale name, PCROOT is the folder of setup step 2 (`scp` wants it with
+forward slashes), PCPY is explained under the code step. Never commit their real values.
+
+### Turn SSH on (once, on the PC, as administrator)
+
+Run this block in PowerShell opened as Administrator:
+
+```powershell
+Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0
+Set-Service sshd -StartupType Automatic; Start-Service sshd
+Set-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -Profile Any -RemoteAddress '<tailscale-range>'
+$k = 'C:\ProgramData\ssh\administrators_authorized_keys'
+Add-Content $k '<public key of the Mac>'
+icacls $k /inheritance:r /grant 'Administrators:F' /grant 'SYSTEM:F'
+whoami
+```
+
+- The first two lines install Windows' built-in SSH server and start it, now and at every boot.
+- The firewall line lets only Tailscale addresses reach it, on any network profile. `<tailscale-range>` is the IPv4
+  range Tailscale gives its devices, in CIDR form (Tailscale's documentation names it).
+- The key lines put the Mac's public key in the file Windows reads for an administrator account, and `icacls` leaves
+  only administrators and the system with access to that file.
+- `whoami` prints the user name for `<user>`.
+
+### Send a command, start a long run, read it back
+
+Shell functions for the Mac (paste them; the remote shell is cmd, so scripts go encoded and need no quoting):
+
+```sh
+PC='<user>@<pc>'
+pc() {   # run the PowerShell script on standard input on the PC
+  ssh -o BatchMode=yes "$PC" powershell -NoProfile -EncodedCommand \
+    "$( (echo '$ProgressPreference="SilentlyContinue"'; cat) | iconv -t UTF-16LE | base64 | tr -d '\n')"
+}
+pcrun() {   # pcrun NAME MODULE [ARG...]: start a module detached on the PC
+  local name=$1; shift
+  pc <<E
+\$n = '$name'; \$r = 'PCROOT\runs'
+if (Test-Path "\$r\\\$n.cmd") { 'name already used'; exit 1 }
+New-Item -ItemType Directory -Force \$r | Out-Null
+@"
+@echo off
+cd /d PCROOT\gamelab
+set PYTHONUTF8=1
+.venv\Scripts\python -u -m $* > \$r\\\$n.log 2>&1
+echo %ERRORLEVEL% > \$r\\\$n.exit
+"@ | Set-Content -Encoding ascii "\$r\\\$n.cmd"
+\$p = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{CommandLine = "cmd /c \$r\\\$n.cmd"}
+"started, pid \$(\$p.ProcessId), return \$(\$p.ReturnValue)"
+E
+}
+pclook() {   # pclook NAME: the last lines and the exit code
+  pc <<E
+Get-Content 'PCROOT\runs\\$1.log' -Tail 5 -Encoding utf8
+if (Test-Path 'PCROOT\runs\\$1.exit') { "exit " + (Get-Content 'PCROOT\runs\\$1.exit') } else { 'still running' }
+E
+}
+```
+
+- One short command: `pc <<'E'`, then `Set-Location PCROOT\gamelab` and
+  `.venv\Scripts\python -m tools.history stats`, then `E`.
+- A long run: `pcrun NAME tools.<module> ARGS`, later `pclook NAME`. The process is created by the Windows management
+  service, not by the SSH session, so it goes on when the session ends and leaves its exit code (MEASURED).
+- To stop a run: `taskkill /T /F /PID <pid>` with the pid `pcrun` printed; it ends the whole process tree.
+- Idle sleep must be off on the PC (setup step 6); nothing here holds it off.
+
+### Code: a git bundle
+
+The PC needs no GitHub login this way: the Mac sends the commits. The same commands update the PC later.
+
+```sh
+git fetch origin && git bundle create gamelab.bundle origin/main
+scp -q gamelab.bundle "$PC:PCROOT/staging/"
+pc <<'E'
+if (-not (Test-Path PCROOT\gamelab)) { git init -q -b main PCROOT\gamelab }
+Set-Location PCROOT\gamelab
+git fetch -q PCROOT\staging\gamelab.bundle refs/remotes/origin/main
+git switch -q --detach FETCH_HEAD
+git rev-parse HEAD
+$env:UV_CACHE_DIR = 'PCROOT\uv-cache'; $env:UV_PYTHON_INSTALL_DIR = 'PCROOT\uv-python'
+cmd /c "uv sync --locked --python PCPY 2>&1"
+E
+```
+
+`git clone` of this bundle gives an empty clone, because it holds only the remote-tracking name; hence init and fetch.
+**PCPY is the real folder of a Python 3.12 that `uv` installed** (`cpython-3.12.<n>-...\python.exe`), not the
+`cpython-3.12-...` link beside it. Windows refuses to follow that link in an SSH session (`untrusted mount point`, os
+error 448), and a `.venv` built on it fails with `uv trampoline failed to spawn Python child process`.
+`UV_PYTHON_INSTALL_DIR` set to another folder makes `uv` keep the real path. If `.venv` was already built on the link,
+run `uv venv --clear --python PCPY` first, with the same two variables.
+
+### Files: single archives with checksums
+
+On the Mac, into the snapshot folder ("Snapshot on the Mac" below), from the folder that holds `afk-work`:
+`COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata --exclude .DS_Store -L -cf <snapshot>/NAME.tar PATHS`. `-L` archives what a link
+points to. The paths start at `afk-work/` or `afk-work-hotupdate/`, so every archive extracts in PCROOT.
+
+| Archive | Holds |
+|---|---|
+| `igame-hotupdate.tar` | `afk-work-hotupdate/igame` |
+| `igame.tar` | `afk-work/igame`, and `Pb` of each `afk-work/igame-hotupdate-*` |
+| `pack-<version>.tar` | `afk-work/packs/<version>/igame`, one per older pack that recorded battles need |
+| `work.tar` | `afk-work`: `protos`, `captures/streams`, `records/sessions`, `modes`, `ladder`, `arena`, `learn/examples`, `frontier`, `stage_lines.json`; `afk-work-hotupdate`: `run_cost`, `frontier`; in both: `hero_names.json`, `artifact_names.json`, the English language table (`gamelab.names.LANG_FILE`) |
+| `lineup.tar` | `lineup` of both folders (saved results) |
+| `keys.tar` | `keys/request.key` and `keys/*.uid`, for both folders and the packs |
+| `history/battles.db` | the history store, through the backup API |
+
+The set comes from the files that `tools.replay_all` and `stage_pngs --plan` open (MEASURED with an audit hook)
+and from the paths the other simulation tools name (READ IN CODE). An account's e-mail, password, signing key,
+asset key and emulator list are left out: no simulation reads them, and the PC never logs in.
+
+```sh
+scp -q *.tar *.txt SHA256SUMS history/battles.db "$PC:PCROOT/staging/"
+pc <<'E'
+Set-Location PCROOT\staging
+$ok = 0; $n = 0
+foreach ($l in Get-Content SHA256SUMS) { $h, $f = $l -split '  ', 2; $n++; $p = Split-Path $f -Leaf
+  if ((Get-FileHash -Algorithm SHA256 $p).Hash.ToLower() -eq $h) { $ok++ } else { "BAD $f" } }
+"$ok of $n files verified"
+E
+```
+
+Only when all are verified: `C:\Windows\System32\tar.exe -xf staging\NAME.tar -C PCROOT` for each archive, move
+`battles.db` to `afk-work\history\`, create `afk-work\history\SPOOL_ONLY` (setup step 5) and delete
+`staging\keys.tar`.
+
+### Smoke check over SSH
+
+Run each line on both machines, on the same commit (on the PC through `pc`, the long ones through `pcrun`). The PC is
+ready when it prints what the Mac prints:
+
+| Command | What must be the same |
+|---|---|
+| `python -c "from tools import stage_pngs, history; print(stage_pngs.code_digest(), history.engine_digest())"` | both digests |
+| `python -c "from tools import lineup; print(lineup.pack_hash())"` | the hash of the pack |
+| `python -m tools.replay_all` | the whole output, with its line `M of N recorded battles reproduce exactly` |
+| `python -m tools.stage_pngs --plan --effort quick --top 3 --min-wins 99 <stage>` | the line `1 stages: S saved, T to search` and the battle counts; workers and times differ |
+
+`tools.replay_all` is what `scripts/pr_gate.py --sim` runs; the gate itself does not run on Windows. With more than
+one account registered, `stage_pngs` needs `--acct NAME`.
+
+To measure the PC's speed, run one stage without `--plan` and with `--history off`, then move its output out of the
+folders the hand-back reads (for example to `afk-work\pc-smoke\`).
+
+### Results back
+
+ASSUMED (not run over SSH): "Hand-back" and "Spool shipping" below hold, with `scp` of one archive and its sha256 in
+place of the share.
 
 ## Snapshot on the Mac
 
