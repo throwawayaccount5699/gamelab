@@ -284,7 +284,8 @@ class GateTest(unittest.TestCase):
                 pc.in_step(None, pc.SCOPES["gate"])
             self.refused(e.exception.code, "(R10)")
             link.unlink()
-            link.symlink_to(self.work / "nowhere")  # pc.py lets this one pass
+            link.mkdir()  # a real folder: Path.glob() of Python 3.11 leaves out a dead link that is the pattern itself
+            (link / "dead").symlink_to(self.work / "nowhere")  # pc.py lets this one pass
             self.assertTrue(pc.in_step(None, pc.SCOPES["gate"]).left)
         self.assertEqual(self.run_gate()[0], 0)
         self.assertEqual(self.calls(), (0, 1))
