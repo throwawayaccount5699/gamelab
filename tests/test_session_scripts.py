@@ -144,6 +144,14 @@ class SessionScripts(unittest.TestCase):
         self.assertEqual(pr_gate.replay_counts(out),
                          "60 of 100 exact (current 200008: 50 of 50); 40 not played (no pack: v100010)")
 
+    def test_replay_counts_names_the_battles_equal_in_every_number(self):
+        out = ("100 recorded battles; btSvrVersion counts {}; current 200008\n  200008: 50 of 50 reproduce exactly\n"
+               "60 of 100 recorded battles reproduce exactly\n"
+               "59 of 100 recorded battles equal in every number (1234 numbers compared)\n"
+               "played 60 of 100 enumerated battles; not played 40 (no pack: v100010)\n")
+        self.assertEqual(pr_gate.replay_counts(out), "60 of 100 exact, deep 59 of 100 (current 200008: 50 of 50); "
+                                                     "40 not played (no pack: v100010)")
+
     def run_sim_gate(self, argv, work, replay_result=(True, "replay_battles: PASS 1 of 1 exact"), env=None):
         calls = []
         def fake_step(name, cmd, *a, **k):

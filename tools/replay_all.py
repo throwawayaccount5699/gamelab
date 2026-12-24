@@ -4,7 +4,8 @@ Why: the hosted engine runs one pack per process and a battle reproduces only on
 version (`gamelab.packs`), so the total needs one `tools.replay_battles --captures --pack NAME` child per pack, each
 with `GAMELAB_WORK_DIR` set to that pack's folder. This parent starts them, checks that they enumerated the same
 battles, and merges their output into the line shapes `scripts/pr_gate.replay_counts` reads. A missing pack is "not
-played" and counts against the total.
+played" and counts against the total. The line under the exact total sums the children's battles equal in every number
+and the numbers they compared (SIM-19, `tools.replay_battles.deep_diffs`).
 
     .venv/bin/python -m tools.replay_all [--work DIR]
 
@@ -58,6 +59,9 @@ def parse(out):
         modes = ast.literal_eval(lines[emode][len("enumerated by mode "):])
         mine = next(i for i, l in enumerate(lines) if re.match(r"^\d+ of \d+ recorded battles reproduce exactly$", l))
         t = re.match(r"^(\d+) of (\d+) recorded", lines[mine])
+        deep = next(filter(None, (re.match(r"^(\d+) of (\d+) recorded battles equal in every number "
+                                           r"\((\d+) numbers compared\)$", l) for l in lines)))
+        d, deep_of, leaves = map(int, deep.groups())
         pl = next(re.match(r"^played (\d+) of (\d+) enumerated battles; not played (\d+)", l)
                   for l in lines if l.startswith("played "))
     except (StopIteration, AttributeError, ValueError, SyntaxError, IndexError):
@@ -80,9 +84,12 @@ def parse(out):
         return None
     if int(pl.group(1)) != int(t.group(2)) or int(pl.group(2)) != e:
         return None
+    if deep_of != int(t.group(2)) or d > int(t.group(1)):
+        return None
     return {"header": lines[a:b + 1], "E": e, "counts": counts, "current": m.group(3),
             "nonmatch": [l for l in lines[b + 2:by] if not l.endswith(": match")], "rows": rows,
-            "modes": modes, "mrows": mrows, "m": int(t.group(1)), "n": int(t.group(2))}
+            "modes": modes, "mrows": mrows, "m": int(t.group(1)), "n": int(t.group(2)),
+            "d": d, "leaves": leaves}
 
 
 def scrub(line):
@@ -163,6 +170,8 @@ def main(argv=None):
         out.append(f"  {mo}: {a} of {first['modes'][mo]} reproduce exactly" + (f" ({e} errors)" if e else "")
                    + ("" if k == 0 else " (no pack)" if b == 0 else f" ({k} no pack)"))
     out.append(f"{M} of {E} recorded battles reproduce exactly")
+    out.append(f"{sum(p['d'] for p in got.values())} of {E} recorded battles equal in every number "
+               f"({sum(p['leaves'] for p in got.values())} numbers compared)")
     out.append(f"played {P} of {E} enumerated battles; not played {E - P}"
                + (f" (no pack: {', '.join(nopack)})" if nopack else ""))
     print("\n".join(out))

@@ -28,7 +28,7 @@ when a capture frame has an unknown field; it says SKIPPED, and passes, when the
 on the script pack of its battle-server version (gamelab/packs.py), and a battle whose pack is missing is counted as
 not played, against the total. --base extracts origin/main with `git archive` into a temporary folder outside the
 repo and runs the same command there with the same work folder. Battle lines are not printed, only counts (no player
-data).
+data). `deep D of E` in that line counts the battles equal in every number (SIM-19); it does not decide the gate.
 """
 import argparse
 import re
@@ -191,13 +191,16 @@ def coverage():
 
 
 def replay_counts(out):
-    """The total and the current battle-server version's count, e.g. '9 of 30 (current 200008: 8 of 12)'."""
+    """The total and the current battle-server version's count, e.g.
+    '9 of 30 exact, deep 9 of 30 (current 200008: 8 of 12)'; no deep part when the output has no such line."""
     total = re.search(r"(\d+ of \d+) recorded battles reproduce exactly", out)
     cur = re.search(r"current (\d+)", out)
     cur_n = cur and re.search(rf"^\s*{cur.group(1)}: (\d+ of \d+)", out, re.M)
     if not total:
         return out.splitlines()[-1] if out else ""
-    line = f"{total.group(1)} exact" + (f" (current {cur.group(1)}: {cur_n.group(1)})" if cur_n else "")
+    deep = re.search(r"^(\d+ of \d+) recorded battles equal in every number", out, re.M)
+    line = f"{total.group(1)} exact" + (f", deep {deep.group(1)}" if deep else "") + (
+        f" (current {cur.group(1)}: {cur_n.group(1)})" if cur_n else "")
     miss = re.search(r"^played \d+ of \d+ enumerated battles; not played (\d+) \((no pack: .*)\)$", out, re.M)
     return line + (f"; {miss.group(1)} not played ({miss.group(2)})" if miss else "")
 

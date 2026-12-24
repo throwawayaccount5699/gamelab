@@ -1,7 +1,7 @@
 """Replay the battles in a captured gate session through the hosted engine and count how many reproduce (SIM-2).
 
     GAMELAB_WORK_DIR=<work folder whose igame/ is the pack the battles ran on> \\
-        python -m tools.replay_battles <gate _dn.bin stream> [...] [--save] [--current-only] [--units]
+        python -m tools.replay_battles <gate _dn.bin stream> [...] [--save] [--current-only] [--units] [--deep]
 
 Why: the SIM goal is "given recorded battle inputs, reproduce the recorded outcome". The server's replies carry
 both. Every reply message that holds a `msg.BtData` (the battle input: mode, seed, group, both sides) next to a
@@ -30,6 +30,9 @@ played and counted; SIM-11). The report counts versions apart.
 the units whose end state (hp%, mp%, damage dealt, heal done; BtOutputRound selfDyns / oppoDyns) differs, which
 narrows down where a battle went its own way. `--save` writes each battle (a BtMsg with the
 server's output) to WORK/battles/<stream>/<frame>-<n>.pb, n counting the battles within one frame. Prints counts and per-battle lines with no player data.
+The line `D of M recorded battles equal in every number (L numbers compared)` counts the exact battles whose whole
+output message equals the server's, field by field (SIM-19). Two fields have a rule of their own, "version label" and
+"control": see `deep_diffs`. Only counts are printed without `--deep`, which lists the differing numbers.
 """
 import argparse
 import gc
@@ -120,6 +123,57 @@ def unit_diffs(out, o):
     return rows
 
 
+def _is_default(v):
+    """Whether v is what an unset proto3 field reads as: None, 0, False, an empty text or list, or a dict of defaults."""
+    if isinstance(v, dict):
+        return all(_is_default(x) for x in v.values())
+    if isinstance(v, (int, float)):
+        return v == 0
+    return v is None or (isinstance(v, (list, tuple, str, bytes)) and len(v) == 0)
+
+
+def deep_diffs(out, want):
+    """Every number of the battle output compared: `(leaves, diffs)`, the count of leaves compared and a list of
+    `(path, engine value, server value)` in walk order. `out` is the engine's output (`host.run`), `want` the server's
+    message as `host.lua_shape` gives it. An absent value equals its type's default; lists compare by position.
+
+    Two fields have a rule of their own:
+    - version label: `btSvrVersion` is left out, the engine writes its pack's `ed.battleCheckVersion` there
+      (docs/sim/rules.md "Every-number verdict");
+    - control: left out while the engine's value is absent, the verifier path (`ed.RunBattleLogically`) never assigns it.
+
+    shortcut: a sub-message that is set but holds only defaults equals an absent one."""
+    leaves, diffs = 0, []
+
+    def walk(a, b, path):
+        nonlocal leaves
+        for kind, empty in ((dict, {}), ((list, tuple), [])):
+            if not isinstance(a, kind) and not isinstance(b, kind):
+                continue
+            if any(not isinstance(x, kind) and not _is_default(x) for x in (a, b)):
+                leaves += 1
+                diffs.append((path, a, b))
+                return
+            a, b = (x if isinstance(x, kind) else empty for x in (a, b))
+            if kind is dict:
+                for k in sorted(set(a) | set(b), key=str):
+                    walk(a.get(k), b.get(k), f"{path}.{k}" if path else str(k))
+                return
+            if len(a) != len(b):
+                diffs.append((path + ".len", len(a), len(b)))
+            for i in range(max(len(a), len(b))):
+                walk(a[i] if i < len(a) else None, b[i] if i < len(b) else None, f"{path}[{i}]")
+            return
+        if path == "btSvrVersion" or (path == "control" and _is_default(a)):
+            return
+        leaves += 1
+        if a != b and not (_is_default(a) and _is_default(b)):
+            diffs.append((path, a, b))
+
+    walk(out, want, "")
+    return leaves, diffs
+
+
 def capture_streams(root, key):
     """Every official gate connection under `root` (SIM-12): `(streams, counts, other_ports, damaged)`.
 
@@ -190,6 +244,8 @@ def main(argv=None):
     ap.add_argument("--units", action="store_true",
                     help="for each battle that differs, list the units whose end state (hp%%, mp%%, damage, heal) "
                          "differs from the server's")
+    ap.add_argument("--deep", action="store_true",
+                    help="for each battle whose numbers differ, list the differing numbers")
     ap.add_argument("--natives", choices=("host", "device"), default="host",
                     help="host: the Lua originals and the host's stand-ins (default); device: the Android "
                          "libigame.so's own natives under emulation (SIM-10; read from the APK, see gamelab.sim.native)")
@@ -285,6 +341,7 @@ def main(argv=None):
     print(f"{len(found)} recorded battles; btSvrVersion counts {dict(versions)}; current {current}")
     per_version, per_kind, per_mode, lua = defaultdict(Counter), defaultdict(Counter), defaultdict(Counter), None
     big, devices, t0, errors = 0, [], time.monotonic(), Counter()
+    deep_n = leaf_n = 0
     for stream, i, path, d, o, n in found:
         msg = battle_msg(bt_msg_cls, d, o)
         if args.save:
@@ -299,9 +356,11 @@ def main(argv=None):
                 devices.append(native.load_device(lua))
             else:
                 host.load(lua)
+        leaves, diffs = 0, None
         try:
             out = host.run(lua, host.lua_shape(msg))
             got = outcome_of_engine(out)
+            leaves, diffs = deep_diffs(out, host.lua_shape(o))
             verdict = "match" if got == outcome_of_proto(o) else "differ"
         except Exception as e:  # a Lua error leaves the engine mid-battle: start a new runtime
             big += host.astar_big_sorts(lua)  # read it before the runtime is dropped
@@ -311,10 +370,20 @@ def main(argv=None):
         per_version[o.btSvrVersion][verdict] += 1
         per_kind[kind][verdict] += 1
         per_mode[d.mode][verdict] += 1
-        print(f"  {tags[stream] + ' ' if tags else ''}#{i} {kind} mode {d.mode} v{o.btSvrVersion}: {verdict}" + (f" ({got})" if verdict == "error" and args.natives == "device" else ""))
-        if args.units and verdict == "differ":
+        deep_n += verdict == "match" and not diffs
+        leaf_n += leaves
+        unequal = verdict == "match" and bool(diffs)
+        print(f"  {tags[stream] + ' ' if tags else ''}#{i} {kind} mode {d.mode} v{o.btSvrVersion}: {verdict}"
+              + (f", {len(diffs)} numbers differ" if unequal else "")
+              + (f" ({got})" if verdict == "error" and args.natives == "device" else ""))
+        if args.units and (verdict == "differ" or unequal):
             for r_i, side, u, e, sv in unit_diffs(out, o):
                 print(f"      round {r_i} {side} {u}: engine {e}, server {sv}")
+        if args.deep and diffs:
+            for where, e, sv in diffs[:40]:
+                print(f"      {where}: engine {e!r}, server {sv!r}")
+            if len(diffs) > 40:
+                print(f"      +{len(diffs) - 40} more")
     for title, table in (("by btSvrVersion", per_version), ("by message", per_kind), ("by mode", per_mode)):
         print(title)
         for k in sorted(table):
@@ -325,6 +394,7 @@ def main(argv=None):
             print(f"enumerated by mode {dict(sorted(enumerated_modes.items()))}")
     total = sum(sum(c.values()) for c in per_version.values())
     print(f"{sum(c['match'] for c in per_version.values())} of {total} recorded battles reproduce exactly")
+    print(f"{deep_n} of {total} recorded battles equal in every number ({leaf_n} numbers compared)")
     if args.captures:
         left = versions - Counter(v for v, c in per_version.items() for _ in range(sum(c.values())))
         print(f"played {total} of {enumerated_n} enumerated battles; not played {enumerated_n - total}"

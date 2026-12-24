@@ -100,6 +100,7 @@ mention "the other group" mean earlier work by this project's own author; it is 
    `python -m tools.mix_pkg` builds a pack that is one decoded pack with named entries from another (SIM-11: a record is
    replayed on the scripts of its battle-server version; the result lives in `WORK/packs/`).
    `python -m tools.replay_all` replays every recorded battle on its version's pack (the mapping is `gamelab/packs.py`, SIM-13).
+   `python -m tools.record_deep all` does the same for the stored records and compares every number of the output (SIM-19).
 2. **Schemas** (`python -m tools.find_descriptors`), plus your own Il2CppDumper or
    Cpp2IL run into `WORK/il2cpp/` for class names, message ID tables and the network layer (LD-2, LD-3).
 3. **Transport** (LD-4): capture one session (your own traffic, on your own device), find the frame header with
@@ -356,6 +357,8 @@ is built and counts as missing until its file exists.
 | Capture peek | `python -m tools.emu capture peek NAME` |
 | Game route | `python -m tools.macro run ROUTE --acct NAME` |
 | Stages not yet passed, again | `python -m tools.rerun plan --acct NAME` |
+| Every stored record, every number | `python -m tools.record_deep all --jobs N` |
+| Record check progress | `python -m tools.record_deep summary` |
 
 ## Analysis contract
 

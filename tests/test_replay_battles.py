@@ -131,7 +131,7 @@ class MainOutput(unittest.TestCase):
         out = io.StringIO()
         with mock.patch.object(host, "available", return_value=True), mock.patch.object(host, "pool", return_value=pool), \
                 mock.patch.object(host, "new_runtime", return_value=object()), mock.patch.object(host, "load"), \
-                mock.patch.object(host, "lua_shape", return_value={}), mock.patch.object(host, "run", side_effect=run), \
+                mock.patch.object(host, "run", side_effect=run), \
                 mock.patch.object(host, "astar_big_sorts", return_value=0), \
                 mock.patch.object(native, "available", return_value=natives_available), \
                 mock.patch.object(native, "load_device", return_value=device), \
@@ -162,6 +162,7 @@ class MainOutput(unittest.TestCase):
             "by message", "  .reply: 1 of 1 reproduce exactly",
             "by mode", "  0: 1 of 1 reproduce exactly", "enumerated by mode {0: 1}",
             "1 of 1 recorded battles reproduce exactly",
+            "1 of 1 recorded battles equal in every number (3 numbers compared)",
             "open lists of 24 or more nodes: 0"])
 
     def test_device_mode_prints_natives_and_counts_each_distinct_error(self):
@@ -353,6 +354,91 @@ class MainOutput(unittest.TestCase):
         self.assertEqual(names, ["00003-01.pb"])
 
 
+class DeepOutput(unittest.TestCase):
+    """The every-number total, the battle line's count and `--deep` (SIM-19), through MainOutput's faked `main`."""
+    MORE = {"result": 1, "damage": 50, "rounds": [], "verifySecs": 9}  # verifySecs is not in the hand-built schema
+    run_main, battles = MainOutput.run_main, MainOutput.battles
+
+    def setUp(self):
+        self.pool = _descriptor_pool()
+
+    def lines(self, *argv, run=None, n=1):
+        return self.run_main(["x.bin", *argv], self.battles() * n, run or [self.MORE] * n)[0]
+
+    def rows(self, lines):
+        return [l for l in lines if l.startswith("      ")]
+
+    def test_a_match_with_another_number_is_counted_apart(self):
+        lines = self.lines()
+        self.assertIn("  #3 .reply mode 0 v5: match, 1 numbers differ", lines)
+        i = lines.index("1 of 1 recorded battles reproduce exactly")
+        self.assertEqual(lines[i + 1], "0 of 1 recorded battles equal in every number (4 numbers compared)")
+
+    def test_deep_lists_the_number(self):
+        self.assertEqual(self.rows(self.lines("--deep")), ["      verifySecs: engine 9, server None"])
+
+    def test_a_battle_that_differs(self):
+        off = {"result": 1, "damage": 49, "rounds": []}
+        lines = self.lines("--deep", run=[off])
+        self.assertIn("  #3 .reply mode 0 v5: differ", lines)
+        self.assertIn("0 of 1 recorded battles equal in every number (3 numbers compared)", lines)
+        self.assertEqual(self.rows(lines), ["      damage: engine 49, server 50"])
+
+    def test_a_play_that_raises(self):
+        lines = self.lines("--deep", run=[RuntimeError("boom")])
+        self.assertIn("  #3 .reply mode 0 v5: error", lines)
+        self.assertIn("0 of 1 recorded battles equal in every number (0 numbers compared)", lines)
+        self.assertEqual(self.rows(lines), [])
+
+    def test_deep_stops_at_40_rows(self):
+        many = {"result": 1, "damage": 50, "rounds": [], **{f"x{i:02d}": 1 for i in range(45)}}
+        rows = self.rows(self.lines("--deep", run=[many]))
+        self.assertEqual(rows, [f"      x{i:02d}: engine 1, server None" for i in range(40)] + ["      +5 more"])
+
+    def test_units_of_a_battle_without_rounds(self):
+        lines = self.lines("--units")
+        self.assertIn("  #3 .reply mode 0 v5: match, 1 numbers differ", lines)
+        self.assertEqual(self.rows(lines), [])
+
+    def test_units_of_an_exact_battle_with_differences(self):
+        f = descriptor_pb2.FileDescriptorProto()
+        self.pool.FindFileByName("t.proto").CopyToProto(f)
+        T = descriptor_pb2.FieldDescriptorProto
+
+        def add(m, name, num, typ, type_name=None, label=T.LABEL_OPTIONAL):
+            m.field.add(name=name, number=num, type=typ, type_name=type_name, label=label)
+        for name, sub, kind in (("Player", "hid", None), ("UnitKey", "player", ".msg.Player"), ("Pct", "hpPct", None),
+                                ("Dyn", "pct", ".msg.Pct"), ("Stat", "damage", None)):
+            add(f.message_type.add(name=name), sub, 1, T.TYPE_MESSAGE if kind else T.TYPE_INT64, kind)
+        pct, stat = (next(m for m in f.message_type if m.name == n) for n in ("Pct", "Stat"))
+        add(pct, "mpPct", 2, T.TYPE_INT64)
+        add(stat, "heal", 2, T.TYPE_INT64)
+        unit = f.message_type.add(name="Unit")
+        for i, (name, kind) in enumerate((("unitKey", "UnitKey"), ("dyn", "Dyn"), ("stat", "Stat")), 1):
+            add(unit, name, i, T.TYPE_MESSAGE, f".msg.{kind}")
+        rnd = next(m for m in f.message_type if m.name == "BtOutputRound")
+        for i, name in enumerate(("selfDyns", "oppoDyns"), 20):
+            add(rnd, name, i, T.TYPE_MESSAGE, ".msg.Unit", T.LABEL_REPEATED)
+        self.pool = descriptor_pool.DescriptorPool()
+        self.pool.Add(f)
+        battles = self.battles()
+        u = battles[0][3].rounds.add(result=1, damage=50).selfDyns.add()
+        u.unitKey.player.hid, u.dyn.pct.hpPct, u.stat.damage = 3, 90, 50
+        engine = {"result": 1, "damage": 50, "rounds": [{"result": 1, "damage": 50, "selfDyns": [
+            {"unitKey": {"player": {"hid": 3}}, "dyn": {"pct": {"hpPct": 90}}, "stat": {"damage": 49}}]}]}
+        lines = self.run_main(["x.bin", "--units"], battles, [engine])[0]
+        self.assertIn("  #3 .reply mode 0 v5: match, 1 numbers differ", lines)
+        self.assertEqual(self.rows(lines),
+                         ["      round 1 selfDyns player:3: engine (90, 0, 49, 0), server (90, 0, 50, 0)"])
+
+    def test_no_rows_without_deep(self):
+        self.assertEqual(self.rows(self.lines()), [])
+
+    def test_two_battles_one_equal(self):
+        lines = self.lines(run=[{"result": 1, "damage": 50, "rounds": []}, self.MORE], n=2)
+        self.assertIn("1 of 2 recorded battles equal in every number (7 numbers compared)", lines)
+
+
 def _captures_pool():
     """The battle schema of _descriptor_pool plus cs.Dn and push.Push, each carrying a Reply and a Records."""
     p = _descriptor_pool()
@@ -440,7 +526,7 @@ class CapturesMode(unittest.TestCase):
         out = io.StringIO()
         with mock.patch.object(host, "available", return_value=True), mock.patch.object(host, "pool", return_value=self.pool), \
                 mock.patch.object(host, "new_runtime", return_value=object()), mock.patch.object(host, "load"), \
-                mock.patch.object(host, "lua_shape", return_value={}), mock.patch.object(host, "run", self.run_calls), \
+                mock.patch.object(host, "run", self.run_calls), \
                 mock.patch.object(host, "astar_big_sorts", return_value=0), \
                 mock.patch.object(native, "available", return_value=True), \
                 mock.patch.object(native, "load_device", return_value=device), \
@@ -486,6 +572,7 @@ class CapturesMode(unittest.TestCase):
             "  list.records[0]: 1 of 1 reproduce exactly", "  list.records[1]: 1 of 1 reproduce exactly",
             "by mode", "  0: 4 of 4 reproduce exactly", "enumerated by mode {0: 4}",
             "4 of 4 recorded battles reproduce exactly",
+            "4 of 4 recorded battles equal in every number (12 numbers compared)",
             "played 4 of 4 enumerated battles; not played 0",
             "open lists of 24 or more nodes: 0"])
         self.assertEqual(self.run_calls.call_count, 4)
@@ -574,6 +661,7 @@ class CapturesMode(unittest.TestCase):
             "0 recorded battles; btSvrVersion counts {}; current None",
             "by btSvrVersion", "by message", "by mode", "enumerated by mode {}",
             "0 of 0 recorded battles reproduce exactly",
+            "0 of 0 recorded battles equal in every number (0 numbers compared)",
             "played 0 of 0 enumerated battles; not played 0",
             "open lists of 24 or more nodes: 0"])
         self.assertEqual(self.rc, 0)
@@ -599,7 +687,7 @@ class CapturesMode(unittest.TestCase):
         import pr_gate
         self.layout()
         out = "\n".join(self.run_main(self.args()))
-        self.assertEqual(pr_gate.replay_counts(out), "4 of 4 exact (current 5: 4 of 4)")
+        self.assertEqual(pr_gate.replay_counts(out), "4 of 4 exact, deep 4 of 4 (current 5: 4 of 4)")
 
     def test_work_folder_enumerates_without_damage(self):
         from tools import capture_coverage as cc

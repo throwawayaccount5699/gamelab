@@ -17,9 +17,11 @@ HEADER = ("captures: 2 folders, 3 connections: gate 1, own server 0, aoi 0, tls 
           "gate streams with battles: 1 of 1; battles 3 (3 distinct)\n")
 
 
-def child(counts, mine, rows, bad=(), header=HEADER, current=None, total=None, modes=None, mode_rows=None):
+def child(counts, mine, rows, bad=(), header=HEADER, current=None, total=None, modes=None, mode_rows=None,
+          deep=None, leaves=0):
     """Hand-written `replay_battles --captures --pack` output; `rows` are the version-table lines, `modes` the
-    enumerated battles per mode and `mode_rows` the by-mode lines (default: every battle is mode 1)."""
+    enumerated battles per mode and `mode_rows` the by-mode lines (default: every battle is mode 1),
+    `deep` the battles equal in every number (default: the exact count) and `leaves` the numbers compared."""
     total = sum(counts.values()) if total is None else total
     modes = ({1: total} if total else {}) if modes is None else modes
     if mode_rows is None:
@@ -32,6 +34,7 @@ def child(counts, mine, rows, bad=(), header=HEADER, current=None, total=None, m
             + "by btSvrVersion\n" + "".join(r + "\n" for r in rows) + "by message\n  x.y: 1 of 1 reproduce exactly\n"
             + "by mode\n" + "".join(r + "\n" for r in mode_rows) + f"enumerated by mode {modes}\n"
             + f"{m} of {n} recorded battles reproduce exactly\n"
+            + f"{m if deep is None else deep} of {n} recorded battles equal in every number ({leaves} numbers compared)\n"
             + f"played {n} of {total} enumerated battles; not played {total - n}\n"
             + "open lists of 24 or more nodes: 0\n")
 
@@ -89,9 +92,57 @@ class T(unittest.TestCase):
             "by btSvrVersion", "  1: 1 of 1 reproduce exactly", "  6: 2 of 2 reproduce exactly",
             "by mode", "  1: 3 of 3 reproduce exactly",
             "3 of 3 recorded battles reproduce exactly",
+            "3 of 3 recorded battles equal in every number (0 numbers compared)",
             "played 3 of 3 enumerated battles; not played 0"])
         self.assertEqual(rc, 0)
-        self.assertEqual(pr_gate.replay_counts("\n".join(out)), "3 of 3 exact (current 6: 2 of 2)")
+        self.assertEqual(pr_gate.replay_counts("\n".join(out)), "3 of 3 exact, deep 3 of 3 (current 6: 2 of 2)")
+
+    A_ROWS, B_ROWS = ["  1: 1 of 1 reproduce exactly"], ["  6: 2 of 2 reproduce exactly"]
+
+    def deep_line(self, name, old, new):
+        """The exit message when the every-number line of pack `name`'s child has `old` replaced by `new`."""
+        self.make("hotupdate"), self.make("v6")
+        outs = self.two()
+        text = outs[name][1]
+        self.assertIn(old, text)
+        outs[name] = (0, text.replace(old, new), "")
+        return self.exit_msg(outs)
+
+    def test_deep_counts_are_summed(self):
+        self.make("hotupdate"), self.make("v6")
+        a = child({1: 1, 6: 2}, 1, self.A_ROWS, deep=1, leaves=10)
+        b = child({1: 1, 6: 2}, 2, self.B_ROWS, deep=2, leaves=20)
+        _, out = self.run_all(self.two(a, b))
+        i = out.index("3 of 3 recorded battles reproduce exactly")
+        self.assertEqual(out[i + 1], "3 of 3 recorded battles equal in every number (30 numbers compared)")
+
+    def test_no_deep_line(self):
+        self.assertEqual(self.deep_line("hotupdate", "1 of 1 recorded battles equal in every number (0 numbers compared)\n", ""),
+                         "replay_all: pack hotupdate: output does not parse")
+
+    def test_deep_count_above_the_exact_count(self):
+        self.make("hotupdate"), self.make("v6")
+        b = child({1: 1, 6: 2}, 2, ["  6: 1 of 2 reproduce exactly"], mode_rows=["  1: 1 of 2 reproduce exactly"], deep=2)
+        self.assertEqual(self.exit_msg(self.two(b=b)), "replay_all: pack v6: output does not parse")
+
+    def test_deep_line_of_another_number_of_battles(self):
+        self.assertEqual(self.deep_line("hotupdate", "1 of 1 recorded battles equal", "1 of 2 recorded battles equal"),
+                         "replay_all: pack hotupdate: output does not parse")
+
+    def test_a_match_with_other_numbers_is_listed_under_its_pack(self):
+        self.make("hotupdate"), self.make("v6")
+        row = "  s1 #0 x.y mode 1 v6: match, 2 numbers differ"
+        b = child({1: 1, 6: 2}, 2, self.B_ROWS, bad=[row + "\n"], mode_rows=["  1: 2 of 2 reproduce exactly"], deep=1)
+        _, out = self.run_all(self.two(b=b))
+        i = next(k for k, l in enumerate(out) if l.startswith("pack v6"))
+        self.assertEqual(out[i + 1], row)
+        self.assertIn("2 of 3 recorded battles equal in every number (0 numbers compared)", out)
+
+    def test_deep_total_counts_the_battles_of_a_missing_pack(self):
+        self.make("hotupdate")
+        rc, out = self.run_all({"hotupdate": (0, child({1: 1, 6: 2}, 1, self.A_ROWS, leaves=10), "")})
+        self.assertIn("1 of 3 recorded battles equal in every number (10 numbers compared)", out)
+        self.assertEqual(rc, 1)
 
     def test_one_differs(self):
         self.make("hotupdate"), self.make("v6")
