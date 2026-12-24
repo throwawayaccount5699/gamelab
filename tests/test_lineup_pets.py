@@ -9,6 +9,7 @@ import itertools
 import unittest
 from unittest import mock
 
+from gamelab.sim.search_key import Score
 from tests import real_captures
 from tools import lineup
 from tests.test_lineup_squares import CELLS
@@ -337,7 +338,9 @@ class Placement(unittest.TestCase):
 
 
 class PetStage(unittest.TestCase):
-    """OPT-27 step 4: `pet_placements`, `search_pets` and the options, on a fake pool and a made-up score."""
+    """OPT-27 step 4: `pet_placements`, `search_pets` and the options, on a fake pool and a made-up score.
+    `self.score(placement)` is the fake engine: None (a host error) or (win 0 or 1 a seed, the damage over the 2 seeds
+    [, the milliseconds over the 2 seeds, OPT-65]); `scored` is the Score the search makes of it."""
     SQ = tuple(range(1, 14))
     HEROES = (1, 2, 3, 4, 5)
 
@@ -352,15 +355,15 @@ class PetStage(unittest.TestCase):
             stage.screened.append(c)
             stage.sites.append(site)
             sc = stage.score(c)
-            return (s, o, c, seed, None, 0) if sc is None else (s, o, c, seed, 1, sc[1])
+            return (s, o, c, seed, None, 0, 0) if sc is None else (s, o, c, seed, 1, sc[1], (sc[2:] or (0,))[0])
 
         def play_search(task):
             s, g, r, o, c, seed, *site = task
             stage.sites.append(site[0] if site else "search")
             sc = stage.score(c)  # None: a host error; else (wins 0 or 1 a seed, the damage split over 2 seeds)
             if sc is None:
-                return s, o, c, seed, None, 0
-            return s, o, c, seed, 1 if sc[0] else 0, sc[1] / 2
+                return s, o, c, seed, None, 0, 0
+            return s, o, c, seed, 1 if sc[0] else 0, sc[1] / 2, (sc[2:] or (0,))[0] / 2
 
         class Ex:
             def map(self, fn, tasks, chunksize=1):
@@ -372,7 +375,12 @@ class PetStage(unittest.TestCase):
                 return [play_slots(t) for t in tasks]
         self.ex = Ex()
 
-    def run_stage(self, heroes=HEROES, pets=(9002, 9001), top=2, budget=100, base_score=(0, 5), t=None,
+    @staticmethod
+    def scored(sc):
+        """The Score of a made-up score over the 2 seeds of the fake pool."""
+        return Score(2 * bool(sc[0]), (sc[2:] or (0,))[0] if sc[0] else 0, sc[1])
+
+    def run_stage(self, heroes=HEROES, pets=(9002, 9001), top=2, budget=100, base_score=Score(0, 0, 5), t=None,
                   hero_scores=None, progress=None):
         t = t or self.t
         order = tuple(heroes)
@@ -386,7 +394,7 @@ class PetStage(unittest.TestCase):
         """What `_main` does: the stages `pets_to_search` returns get their `pets_of` entries into `search_pets`."""
         order, pets = tuple(self.HEROES), (9002, 9001)
         sl = lineup.default_slots(self.t, order)
-        placed = [(s, order, order, (w, 5), 1, sl, 3) for s, w in wins_by_stage]
+        placed = [(s, order, order, Score(w, 1000 * w, 5), 1, sl, 3) for s, w in wins_by_stage]
         stages = lineup.pets_to_search(placed, place_when, n_seeds)
         pets_of = {(s, order): pets for s, _ in wins_by_stage}
         got, info = lineup.search_pets(self.ex, placed, self.t, {k: v for k, v in pets_of.items() if k[0] in stages},
@@ -398,7 +406,7 @@ class PetStage(unittest.TestCase):
         placed, stages, got, info, pets_of, order, sl = self.gated([(1, 3)], "needed")
         self.assertEqual(stages, [])
         self.assertEqual((self.screened, self.rounds, info), ([], [], {}))
-        self.assertIsNone(lineup.pet_search_json(info.get((1, order))))
+        self.assertIsNone(lineup.pet_search_json(info.get((1, order)), True))
         self.assertEqual(got[0][5], sl)  # short, n slots
         self.assertEqual(len(lineup.full_slots(self.t, order, got[0][5], pets_of[(1, order)])), len(order) + 2)
         self.assertEqual(lineup.pet_skip_lines(placed, stages, pets_of),
@@ -432,8 +440,8 @@ class PetStage(unittest.TestCase):
         self.assertEqual(lineup.pet_skip_lines(placed, stages, {}), [])
 
     def test_one_seed(self):
-        self.assertEqual(lineup.pets_to_search([(1, (), (), (1, 5), 1, (), 1)], "needed", 1), [])
-        self.assertEqual(lineup.pets_to_search([(1, (), (), (0, 5), 1, (), 1)], "needed", 1), [1])
+        self.assertEqual(lineup.pets_to_search([(1, (), (), Score(1, 9, 5), 1, (), 1)], "needed", 1), [])
+        self.assertEqual(lineup.pets_to_search([(1, (), (), Score(0, 0, 5), 1, (), 1)], "needed", 1), [1])
 
     def test_empty_placed(self):
         self.assertEqual(lineup.pets_to_search([], "needed", 3), [])
@@ -493,7 +501,7 @@ class PetStage(unittest.TestCase):
         self.score = lambda c: (0, 5) if c[-2:] == (9, 7) else (0, 1)
         (placed, info), sl = self.run_stage()
         self.assertEqual(placed[0][5], sl + (9, 7))
-        self.assertEqual(placed[0][3], (0, 5))
+        self.assertEqual(placed[0][3], Score(0, 0, 5))
         i = info[(1, self.HEROES)]
         self.assertIsNone(i["from"])
         self.assertEqual(i["final"], i["start"])
@@ -508,13 +516,36 @@ class PetStage(unittest.TestCase):
         self.score = lambda c: (0, 5)
         (placed, info), sl = self.run_stage()
         self.assertEqual(placed[0][5], sl + (9, 7))
-        self.assertEqual(placed[0][3], (0, 5))
+        self.assertEqual(placed[0][3], Score(0, 0, 5))
+
+    def test_only_a_strictly_greater_score_replaces_the_base(self):  # OPT-65
+        base = Score(2, 40000, 10)
+        key = (1, self.HEROES)
+        self.score = lambda c: (1, 10, 40000)  # every placement ties the base exactly
+        (placed, info), sl = self.run_stage(base_score=base)
+        self.assertEqual((placed[0][5], placed[0][3], info[key]["from"]), (sl + (9, 7), base, None))
+        self.score = lambda c: (1, 10, 40000) if c[-2:] == (9, 7) else (1, 99, 50000)  # more damage, but slower
+        (placed, info), sl = self.run_stage(base_score=base)
+        self.assertEqual((placed[0][5], placed[0][3], info[key]["from"]), (sl + (9, 7), base, None))
+        self.score = lambda c: (1, 1, 30000) if c[-2:] == (1, 2) else (1, 10, 40000)  # one faster, with less damage
+        (placed, info), sl = self.run_stage(base_score=base)
+        self.assertEqual((placed[0][5], placed[0][3]), (sl + (1, 2), Score(2, 30000, 1)))
+        self.assertEqual((info[key]["start"], info[key]["final"], info[key]["from"]),
+                         (base, Score(2, 30000, 1), sl + (1, 2)))
+        self.score = lambda c: (0, 10 ** 9, 1)  # no win elsewhere: any damage and any time lose to the base's wins
+        (placed, info), sl = self.run_stage(base_score=base)
+        self.assertEqual((placed[0][5], placed[0][3]), (sl + (9, 7), base))
+
+    def test_a_base_score_as_a_plain_tuple_raises(self):
+        self.score = lambda c: (0, 6)
+        with self.assertRaises(TypeError):
+            self.run_stage(base_score=(0, 5))
 
     def test_better_score_replaces_base_and_counts_are_added(self):
         self.score = lambda c: (0, 6 if c[-2:] != (9, 7) else 5)
         (placed, info), sl = self.run_stage()
         i = info[(1, self.HEROES)]
-        self.assertGreater(placed[0][3], (0, 5))
+        self.assertGreater(placed[0][3], Score(0, 0, 5))
         self.assertNotEqual(placed[0][5][-2:], (9, 7))
         self.assertEqual(placed[0][4], 1 + i["placements"])
         self.assertEqual(placed[0][6], 3 + i["battles"])
@@ -541,12 +572,12 @@ class PetStage(unittest.TestCase):
             (placed, info), sl = self.run_stage(budget=30)
             base = sl + (9, 7)
             cands = [c for c in lineup.pet_placements(sl, 2, self.SQ) if c != base]
-            shot = {c: (True, table(c)[1] / 2) for c in cands}  # res == 1 on the fake screen
+            shot = {c: Score(1, 0, table(c)[1]) for c in cands}  # res == 1 on the fake screen
             best = sorted(cands, key=lambda c: shot[c], reverse=True)[:2]
-            win, score, n = base, (0, 5), 55
+            win, score, n = base, Score(0, 0, 5), 55
             for c in [base] + best:
-                known = (0, 5) if c == base else None
-                b, scores = lineup.local_search(c, self.SQ, table, 30, known)
+                known = Score(0, 0, 5) if c == base else None
+                b, scores = lineup.local_search(c, self.SQ, lambda q: self.scored(table(q)), 30, known)
                 n += len(scores) - (known is not None)
                 if scores[b] > score:
                     win, score = b, scores[b]
@@ -563,9 +594,9 @@ class PetStage(unittest.TestCase):
             table = lambda c, seed=seed: (0, random.Random(repr((seed, c))).randint(0, 6))
             self.score = table
             sl = lineup.default_slots(self.t, order)
-            hero_eval = lambda s_, table=table: (0, table(s_ + (9, 7))[1])  # the same battle, pets on their start squares
+            hero_eval = lambda s_, table=table: self.scored(table(s_ + (9, 7)))  # the same battle, pets on their start squares
             _, hscores = lineup.local_search(sl, free_hero, hero_eval, 30)
-            base = (0, table(sl + (9, 7))[1])
+            base = self.scored(table(sl + (9, 7)))
             self.rounds.clear(), self.screened.clear()
             (want, winfo), _ = self.run_stage(budget=30, base_score=base)
             n_plain = sum(len(r) for r in self.rounds)
@@ -573,7 +604,7 @@ class PetStage(unittest.TestCase):
             (got, ginfo), _ = self.run_stage(budget=30, base_score=base, hero_scores={(1, order): hscores})
             n_reuse = sum(len(r) for r in self.rounds)
             # expected: the base search's visited placements that the hero phase had scored (not the base itself)
-            _, visited = lineup.local_search(sl + (9, 7), self.SQ, table, 30, base)
+            _, visited = lineup.local_search(sl + (9, 7), self.SQ, lambda q: self.scored(table(q)), 30, base)
             reused = len((set(visited) & {k + (9, 7) for k in hscores}) - {sl + (9, 7)})
             total += reused
             self.assertEqual((got[0][3], got[0][5]), (want[0][3], want[0][5]), seed)  # score and squares unchanged
@@ -594,7 +625,7 @@ class PetStage(unittest.TestCase):
         sl = lineup.default_slots(self.t, order)
         free_hero = [q for q in self.SQ if q not in (9, 7)]
         self.score = lambda c: (0, 5)  # a tie everywhere
-        _, hscores = lineup.local_search(sl, free_hero, lambda s_: (0, 5), 30)
+        _, hscores = lineup.local_search(sl, free_hero, lambda s_: Score(0, 0, 5), 30)
         (_, info), _ = self.run_stage(top=0, budget=10, hero_scores={(1, order): hscores})
         i = info[(1, order)]
         self.assertGreater(i["reused"], 0)
@@ -603,15 +634,15 @@ class PetStage(unittest.TestCase):
     def test_search_squares_returns_the_winning_starts_scores(self):
         class Ex:
             def map(self, fn, tasks, chunksize=1):
-                return [(t[0], tuple(t[3]), t[4], t[5], 1, 1) for t in tasks]
+                return [(t[0], tuple(t[3]), t[4], t[5], 1, 1, 0) for t in tasks]
         t = {"subs": {}, "hero_slots": [8, 10, 4, 5, 12], "pet_start": None}
         team, out = (1, 2, 3, 4, 5), {}
         free = lineup.front_to_back(CELLS, range(1, 14))
-        placed = lineup.search_squares(Ex(), [(1, 2, 3, team, [7])], {1: free}, t, {(1, team): (1, 1)}, [7], 1, 10,
-                                       {1: CELLS}, None, out)
+        placed = lineup.search_squares(Ex(), [(1, 2, 3, team, [7])], {1: free}, t, {(1, team): Score(1, 0, 1)}, [7], 1,
+                                       10, {1: CELLS}, None, out)
         sc = out[(1, team)]
         self.assertIn(placed[0][5], sc)
-        self.assertEqual(set(sc.values()), {(1, 1)})
+        self.assertEqual(set(sc.values()), {Score(1, 0, 1)})
         self.assertLessEqual(len(sc), 10)
 
     # progress: the time left includes the pet stage
@@ -638,11 +669,11 @@ class PetStage(unittest.TestCase):
 
         class Ex:
             def map(self, fn, tasks, chunksize=1):
-                return [(t[0], tuple(t[3]), t[4], t[5], 1, 1) for t in tasks]
+                return [(t[0], tuple(t[3]), t[4], t[5], 1, 1, 0) for t in tasks]
         t = {"subs": {}, "hero_slots": [8, 10, 4, 5, 12], "pet_start": None}
         free = lineup.front_to_back(CELLS, range(1, 14))
-        lineup.search_squares(Ex(), [(1, 2, 3, (1, 2, 3, 4, 5), [7])], {1: free}, t, {(1, (1, 2, 3, 4, 5)): (1, 1)}, [7],
-                              1, 10, None, rec, None, 1000)
+        lineup.search_squares(Ex(), [(1, 2, 3, (1, 2, 3, 4, 5), [7])], {1: free}, t,
+                              {(1, (1, 2, 3, 4, 5)): Score(1, 0, 1)}, [7], 1, 10, None, rec, None, 1000)
         (screen, _, l1), (search, _, l2) = rec.calls
         self.assertEqual(l1, 1 * 1 * (1 + 1) * 10 + 1000)  # the hero search to come plus the pet stage
         self.assertEqual((search, l2), ("search", 1000))
@@ -658,11 +689,11 @@ class PetStage(unittest.TestCase):
     def test_host_error_scores_as_a_loss(self):
         self.score = lambda c: None
         (placed, info), sl = self.run_stage(budget=5)
-        self.assertEqual((placed[0][5], placed[0][3]), (sl + (9, 7), (0, 5)))
+        self.assertEqual((placed[0][5], placed[0][3]), (sl + (9, 7), Score(0, 0, 5)))
         self.assertIsNone(info[(1, self.HEROES)]["from"])
         got = lineup.search_rounds(self.ex, [(1, 9, 9, self.HEROES, sl + (9, 7), self.SQ, (11, 12), 3, None)],
                                    lineup.run_cost.Progress(interval=0))
-        self.assertEqual(set(got[0][1].values()), {(0, 0)})
+        self.assertEqual(set(got[0][1].values()), {Score()})  # a loss with no damage and no time
 
     def test_starts_end_in_different_rounds(self):
         self.score = lambda c: (0, 0)  # a tie everywhere: no start moves
@@ -678,8 +709,8 @@ class PetStage(unittest.TestCase):
 
         def play(task):
             seen.append(lineup._W["site"])
-            return task[0], task[3], task[5], None, 0
-        with mock.patch.object(lineup, "_play", play):
+            return task[0], task[3], task[5], None, 0, 0
+        with mock.patch.object(lineup, "_battle", play):
             lineup._play_search((1, 1, 2, (1, 2), (8, 10), 7))
             lineup._play_search((1, 1, 2, (1, 2), (8, 10), 7, "pet-search"))
         self.assertEqual(seen, ["search", "pet-search"])
@@ -739,10 +770,15 @@ class PetOutputs(unittest.TestCase):
         self.assertEqual(got[0]["row"], lineup.row_of(CELLS, 9))
         self.assertEqual(lineup.pets_json(tpl, CELLS, order, (3, 1, 2, 4, 6, 7), ()), [])
         self.assertEqual([p["slot"] for p in lineup.pets_json(tpl, CELLS, order, (3, 1, 2, 4, 6, 7), (9002, 9001))], [13, 5])
-        self.assertIsNone(lineup.pet_search_json(None))
-        self.assertEqual(lineup.pet_search_json({"start": (2, 50), "final": (3, 60), "from": None, "placements": 4,
-                                                 "battles": 9}),
+        self.assertIsNone(lineup.pet_search_json(None, True))
+        info = {"start": Score(2, 80000, 50), "final": Score(3, 99000, 60), "from": None, "placements": 4, "battles": 9}
+        # a damage run: the row as it was before OPT-65; a run ranked by time: `ms` beside it
+        self.assertEqual(lineup.pet_search_json(info, False),
                          {"start": {"wins": 2, "damage": 50}, "from": None, "placements": 4, "battles": 9})
+        self.assertEqual(lineup.pet_search_json(info, True),
+                         {"start": {"wins": 2, "damage": 50, "ms": 80000}, "from": None, "placements": 4, "battles": 9})
+        with self.assertRaises(AttributeError):  # a start still held as (wins, damage)
+            lineup.pet_search_json({**info, "start": (2, 50)}, True)
 
     def test_full_slots_is_n_plus_p_with_pets_and_unchanged_without(self):
         tpl_ = {"subs": {}, "hero_slots": [], "pet_start": (13, 5)}

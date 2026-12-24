@@ -24,12 +24,14 @@ pack the client runs, as scripts/pr_gate.py does):
    buff of its own season.
 3. Every team of the saved ranking with wins >= `--min-wins` (default 1) of the seeds is drawn: in its best slot
    order when the search placed it, else in pool order, with the best artifact when the artifact phase ran, else
-   the template's. The file is `WORK/share/<stage>/<rank>-<wins>of<seeds>-<team>.png` (rank by wins, then damage,
-   of the order and artifact drawn). `WORK/share/<stage>/index.json` holds the key the PNGs belong to and lists
+   the template's. The file is `WORK/share/<stage>/<rank>-<wins>of<seeds>-<team>.png` (rank by wins, then the lower
+   battle time when the file holds it (OPT-65, `gamelab.sim.search_key.row_key`), then damage, of the order and
+   artifact drawn). `WORK/share/<stage>/index.json` holds the key the PNGs belong to and lists
    exactly the PNGs on disk: PNGs of the same key that are still selected are kept (`--rerun` draws them again), any
    other PNG of the folder (an older key, a team that `--min-wins` or a new ranking no longer selects) is removed,
    also when nothing is selected.
-4. A table lists rank, team in slot order, artifact, wins, damage and the PNG.
+4. A table lists rank, team in slot order, artifact, wins, secs (the mean seconds of a won battle; blank for a file
+   saved without the time), damage and the PNG.
 5. OPT-28 step 5: a first pass over all stages on one runtime computes each stage's buff, pets, key and saved path
    (any stage error stops the run before a search), prints `N stages: S saved, T to search`, and the time range of the
    T searches (the plan lineup.main prints for the first searched stage, times T; one call, `--plan` makes its own) with a finish time. `--plan` prints that and stops:
@@ -63,6 +65,7 @@ from pathlib import Path
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from gamelab.sim import search_key  # noqa: E402
 from tools import accounts, lineup, lineup_seeds, run_cost  # noqa: E402
 
 
@@ -127,26 +130,37 @@ def _same_team(a, b):
     return sorted(a) == sorted(b)
 
 
+def _take(w, row, **more):
+    """`w` gets the score of the saved row it is drawn with: wins, damage, and `ms` when the row has it (a run that
+    ranked by time, OPT-65), plus `more`. A row without `ms` leaves `w` without one."""
+    w.pop("ms", None)
+    w.update(more, wins=row["wins"], damage=row["damage"], **({"ms": row["ms"]} if "ms" in row else {}))
+
+
 def winners(stage_doc, min_wins=1):
     """Winning teams of one stage of a tools.lineup `--json` file, best first, as dicts of rank, team (pool order),
-    order (the slot order drawn), slots (its squares, OPT-18; None = the template's), artifact (id, or None for the template's), level, wins, seeds, damage. Each team
+    order (the slot order drawn), slots (its squares, OPT-18; None = the template's), artifact (id, or None for the template's), level, wins, seeds, damage,
+    and `ms` (the milliseconds of the won seeds) when the row drawn has it (OPT-65). Each team
     is drawn in its placed order when the search placed it, else in pool order, with the best of the template's own
     placed score and the artifact phase's ranking (the template's on a tie), so a losing artifact is not drawn. The
-    score is that of what is drawn, and a team qualifies when it has wins >= `min_wins`."""
+    score is that of what is drawn, and a team qualifies when it has wins >= `min_wins`. Rows compare and sort by
+    `search_key.row_key`: wins, then less `ms` when the rows have it, then damage; a file saved without `ms` ranks by
+    wins, then damage, as it always did."""
     out = []
     for r in stage_doc["ranking"]:
         w = {"team": r["team"], "order": r["team"], "slots": None, "artifact": None, "level": None, "wins": r["wins"],
              "seeds": r["seeds"], "damage": r["damage"]}
+        _take(w, r)
         p = next((p for p in stage_doc.get("placed", []) if _same_team(p["team"], r["team"])), None)
         if p:
-            w.update(order=p["order"], slots=p.get("slots"), wins=p["wins"], damage=p["damage"])
+            _take(w, p, order=p["order"], slots=p.get("slots"))
             a = next((a for a in stage_doc.get("artifacts", []) if a["order"] == p["order"]), None)
             for c in (a["ranking"] if a else []):
-                if (c["wins"], c["damage"]) > (w["wins"], w["damage"]):
-                    w.update(artifact=c["artifact"], level=c["level"], wins=c["wins"], damage=c["damage"])
+                if search_key.row_key(c) > search_key.row_key(w):
+                    _take(w, c, artifact=c["artifact"], level=c["level"])
         if w["wins"] >= min_wins:
             out.append(w)
-    out.sort(key=lambda w: (-w["wins"], -w["damage"]))
+    out.sort(key=search_key.row_key, reverse=True)
     for i, w in enumerate(out, 1):
         w["rank"] = i
     return out
@@ -504,11 +518,13 @@ def _draw(args, ctx, info, argv):
         lineup.history_finish(run)
     sync_folder(out_dir, k, {png.name for _, png, _ in rows})
     print(f"stage {stage}: {len(rows)} winning teams (wins >= {args.min_wins} of {args.seeds} seeds)")
-    print(f"  {'rank':>4}  {'order':<26} {'artifact':<12} {'wins':>6} {'damage':>9}  png")
+    print(f"  {'rank':>4}  {'order':<26} {'artifact':<12} {'wins':>6} {'secs':>6} {'damage':>9}  png")
     heroes, artifacts = english_names()
     for w, png, note in rows:
         art = f"{w['artifact']} lv {w['level']}" if w["artifact"] else "template's"
+        secs = search_key.secs(w)
         print(f"  {w['rank']:>4}  {str(w['order']):<26} {art:<12} {w['wins']:>3}/{w['seeds']:<2} "
+              f"{'' if secs is None else format(secs, '.1f'):>6} "
               f"{w['damage'] / w['seeds'] / 1e9:>8,.1f}B  {png} [{note}]")
         line = names_line(w, heroes, artifacts)
         if line:

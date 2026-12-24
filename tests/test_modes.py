@@ -2444,7 +2444,8 @@ HUNT_ROUNDS = [([1, 2], {1: 1, 2: 2}, {}, [None, None], 50), ([3, 4], {3: 1, 4: 
                ([5, 6], {5: 1, 6: 2}, {}, [None, None], 0)]
 
 
-def run_hunt(argv, entries=None, rounds=None, battle=True, registry=None, owned=None, limits=None):
+def run_hunt(argv, entries=None, rounds=None, battle=True, registry=None, owned=None, limits=None,
+             extra_patches=()):
     """main(["dream-hunt", "cap", *argv]) with the game and the account made up: (exit code, stdout, stderr). Three
     fields (field 2 has an NPC, hero 7, on square 13), heroes 1-12 (power 100 times the id), artifacts 50-52."""
     from types import SimpleNamespace as N
@@ -2478,7 +2479,7 @@ def run_hunt(argv, entries=None, rounds=None, battle=True, registry=None, owned=
                mock.patch.object(modes, "HuntScorer", FakeSearchScorer),
                mock.patch.object(modes, "hunt_newest_battle", return_value=bt),
                mock.patch.object(modes, "recorded_team", side_effect=lambda o, k: rs[k]),
-               contextlib.redirect_stderr(err), contextlib.redirect_stdout(out)]
+               contextlib.redirect_stderr(err), contextlib.redirect_stdout(out), *extra_patches]
     with contextlib.ExitStack() as stack:
         for p in patches:
             stack.enter_context(p)
@@ -4175,3 +4176,115 @@ class DreamShareStart(unittest.TestCase):
         self.assertEqual(parse("dream-realm", "cap", "--search", "climb", "--teams", "f.json", "--examples", "2"), "bad")
         self.assertEqual(parse("dream-realm", "cap", "--search", "climb", "--examples", "-1"), "bad")
         self.assertEqual(parse("dream-realm", "cap", "--examples", "2"), "bad")
+
+
+def _without_template(user_ms):
+    """A patch that runs the real `round_state` on the helper's made-up account with its template taken away (a login
+    and no own `stage.startBattleRound`). `user_ms` 0 and 5 reach the two branches of `play_account`'s default mode."""
+    from tools import modes
+    real = modes.round_state
+    return mock.patch.object(modes, "round_state", lambda acc: real(
+        {**acc, "user_ms": user_ms, "up": None, "data": None, "template_ms": None, "note": "account acct1"}))
+
+
+class BestTeam(unittest.TestCase):
+    """OPT-65 step 1.4: `best_team` reads a saved stage by `search_key.row_key`; what it returns is unchanged."""
+
+    @staticmethod
+    def row(team, wins, damage, ms=None):
+        return {"team": team, "wins": wins, "seeds": 3, "damage": damage, **({} if ms is None else {"ms": ms})}
+
+    def test_a_file_without_ms_gives_wins_then_damage_as_before(self):
+        from tools import modes
+        r = self.row
+        stage = {"ranking": [r([1], 2, 999), r([2], 3, 10), r([3], 3, 40)], "placed": [r([4], 3, 40), r([5], 3, 30)]}
+        old = max(stage["ranking"] + stage["placed"], key=lambda x: (x["wins"], x["damage"]))
+        self.assertEqual(modes.best_team(stage), (old["team"], old["wins"], old["damage"]))
+        self.assertEqual(modes.best_team(stage), ([3], 3, 40))  # a tie keeps the first: the ranking's before the placed
+        self.assertEqual(modes.best_team({"ranking": [r([1], 0, 5)], "placed": []}), ([1], 0, 5))
+
+    def test_a_timed_file_gives_the_faster_team_at_equal_wins(self):
+        from tools import modes
+        r = self.row
+        stage = {"ranking": [r([1], 3, 900, 240000), r([2], 3, 100, 120000), r([6], 2, 9999, 1000)],
+                 "placed": [r([1], 3, 50, 90000), r([2], 3, 60, 90000)]}
+        self.assertEqual(modes.best_team(stage), ([2], 3, 60))  # the fastest; of two as fast, the one with more damage
+        self.assertEqual(len(modes.best_team(stage)), 3)        # (team, wins, damage): the time is not returned
+
+    def test_an_empty_stage_raises_as_before(self):
+        from tools import modes
+        with self.assertRaises(ValueError):
+            modes.best_team({"ranking": [], "placed": []})
+
+
+class NoTemplateCommands(unittest.TestCase):
+    """OPT-65 step 1.2: the three callers of `round_state` that do not check for a template first stop with the
+    named line and exit 1 (the code `tools.lineup` gives), instead of an AttributeError's traceback."""
+
+    LINE = "modes: no stage.startBattleRound of account acct1 in the captures\n"
+
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        self.addCleanup(self.td.cleanup)
+        self.folder = Path(self.td.name) / "modes"
+
+    def patches(self, user_ms):
+        from tools import modes
+        return [_without_template(user_ms), mock.patch.object(modes, "results_folder", return_value=self.folder)]
+
+    def stopped(self, got):
+        code, _, err = got
+        self.assertEqual(code, 1)
+        self.assertEqual(err, self.LINE)  # the named line alone: no traceback, no uid
+        self.assertEqual(list(Path(self.td.name).iterdir()), [])  # the results folder is not even made
+
+    def test_dream_hunt(self):
+        for user_ms in (0, 5):
+            for argv in ((), ("--show",)):
+                with self.subTest(user_ms=user_ms, argv=argv):
+                    self.stopped(run_hunt(["--date", "2026-12-18", "--seeds", "2", *argv],
+                                          extra_patches=self.patches(user_ms)))
+                    self.assertEqual(FakeSearchScorer.made, [])
+
+    def test_dream_realm_show_of_the_climb(self):
+        for user_ms in (0, 5):
+            with self.subTest(user_ms=user_ms):
+                self.stopped(run_climb(["--search", "climb", "--show"], extra_patches=self.patches(user_ms)))
+        # `--show` of the enumerating search builds no team: it never asked for the template, and still does not
+        code, _, err = run_climb(["--show"], extra_patches=self.patches(5))
+        self.assertEqual((code, err), (0, ""))
+
+    def test_dream_realm_climb(self):
+        for user_ms in (0, 5):
+            with self.subTest(user_ms=user_ms):
+                self.stopped(run_climb(["--search", "climb", "--seeds", "2"], extra_patches=self.patches(user_ms)))
+                self.assertEqual(FakeDreamScorer.made, [])
+
+    def test_refuse_exits_1_with_the_line_and_keeps_its_other_two_exits(self):
+        from tools import modes
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as c:
+            modes.refuse(lineup.NoTemplate("no stage.startBattleRound of account acct1 in the captures"))
+        self.assertEqual((c.exception.code, err.getvalue()), (1, self.LINE))
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as c:
+            modes.refuse(modes.accounts.registry.AccountError("x"))
+        self.assertEqual(c.exception.code, 2)
+        with self.assertRaises(SystemExit) as c:
+            modes.refuse(ValueError("x"))
+        self.assertEqual(c.exception.code, "x")
+
+    def test_check_still_counts_a_login_without_a_template_itself(self):
+        from tools import modes
+        battle = (0, "s", 1, Path("p"), SimpleNamespace(mode=14, groupID=1), SimpleNamespace(result=1, damage=2))
+        with mock.patch("gamelab.sim.host.available", return_value=True), \
+                mock.patch("gamelab.sim.host.pool", return_value=mock.MagicMock()), \
+                mock.patch("gamelab.sim.host.new_runtime"), mock.patch("gamelab.sim.host.load"), \
+                mock.patch.object(modes.codec, "request_key", return_value=b""), \
+                mock.patch("google.protobuf.message_factory.GetMessageClass"), \
+                mock.patch.object(modes, "own_battles", return_value=[battle]), \
+                mock.patch.object(modes.accounts, "read_account", return_value={"data": None}), \
+                mock.patch.object(modes.lineup, "play_account") as play, \
+                contextlib.redirect_stdout(io.StringIO()):
+            total = modes.check(["cap"])
+        self.assertEqual(total[14]["no template"], 1)
+        play.assert_not_called()

@@ -60,7 +60,9 @@ The in-game
 battle speed (1x-4x) is view only; the engine runs without a view.
 
 Phase 1 plays every team on `--phase1-seeds` seeds (default 1: the captured battle's); phase 2 replays the `--top`
-best on `--seeds` seeds. Score: (wins, damage). A team can lose the capture's seed and win
+best on `--seeds` seeds. Score (OPT-65, gamelab.sim.search_key.Score): wins, then the lower battle time of the won
+seeds (the engine's `rounds[].battleMs`), then damage; `--score damage` plays every battle as a win with no time, so
+its order is by damage. A team can lose the capture's seed and win
 most others (SIM-6), so one
 phase-1 seed can drop it before phase 2; `--phase1-seeds 3` plays every team on all three.
 The stage's phase buffs: the line's field skill (e.g. skill 152 of caster 4005) is in `BattleField.EffectList`,
@@ -94,7 +96,7 @@ squares and their order both matter. Search per team of the `--place` best: (a) 
 squares (C(13,5) = 1,287; C(13,6) = 1,716 with a subordinate), the team's heroes in pool order onto the squares sorted front to back, one seed (the
 capture's); (b) local search from the `--place-top` best of the screen and from the template's squares: moves are
 swapping two heroes' squares or moving one hero to a free square, first improvement in a fixed order, scored on the
-phase-2 seeds by (wins, damage), until no move improves or `--place-moves` placements are scored. One start is one
+phase-2 seeds by the same score, until no move improves or `--place-moves` placements are scored. One start is one
 task (a worker runs its search on its own runtime), the screen is one battle a task. The result codes, as the other
 phases: `result == 1` is a win (`_rank`), a host error counts as a loss with no damage. Restarts are the
 screen's top, never random: the search is deterministic.
@@ -150,6 +152,8 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from gamelab.framing import Framing  # noqa: E402
 from gamelab.server import codec  # noqa: E402
+from gamelab.sim import search_key  # noqa: E402
+from gamelab.sim.search_key import Score  # noqa: E402
 from tools import history, run_cost, what_if  # noqa: E402
 
 PUSH = 0x06
@@ -383,9 +387,17 @@ TEMPLATE_PARTS = {
 }
 
 
+class NoTemplate(ValueError):
+    """The account has no stage template: the captures hold a login of it and no own `stage.startBattleRound`
+    (`read_account`'s `data` is None). A ValueError, so a caller's `except ValueError` still catches it (OPT-65)."""
+
+
 def refresh_account(data, user):
     """(copy of BtData `data` whose player-wide parts (ACCOUNT_PARTS) of `self.players[0]` come from Dn_User `user`,
-    {part: "changed" | "same" | "template (<why>)"}). The rest stays the template's (TEMPLATE_PARTS)."""
+    {part: "changed" | "same" | "template (<why>)"}). The rest stays the template's (TEMPLATE_PARTS). Raises
+    NoTemplate when `data` is None."""
+    if data is None:
+        raise NoTemplate("no stage.startBattleRound in the captures")
     d = type(data).FromString(data.SerializeToString())
     p = d.self.players[0]
     status = {}
@@ -429,7 +441,10 @@ def refresh_account(data, user):
 def play_account(acc, mode="newest"):
     """(BtData to play, {part: source}) from read_account's `acc` (with a template). `mode`: "newest" (default) takes
     the player-wide parts from the login only when its server time is later than the template's (the template, a
-    battle reply, is then the server's newer state); "login" always, "template" never."""
+    battle reply, is then the server's newer state); "login" always, "template" never. Raises NoTemplate when the
+    account has no template (`acc["data"]` None), whatever the mode."""
+    if acc["data"] is None:
+        raise NoTemplate(f"no stage.startBattleRound of {acc['note']} in the captures")
     if mode == "login" or (mode == "newest" and (acc["user_ms"] or 0) > (acc["template_ms"] or 0)):
         return refresh_account(acc["data"], acc["user"])
     why = {"template": "--account template", "newest": "template newer than login"}.get(mode, mode)
@@ -1007,12 +1022,37 @@ def full_slots(tpl, order, slots, pets):
     return list(sq) + list(ps)
 
 
-def pet_search_json(info):
-    """`placed[].pet_search` of the JSON from `search_pets`' info of one team: None when the pet stage did not run."""
+def pet_search_json(info, timed):
+    """`placed[].pet_search` of the JSON from `search_pets`' info of one team: None when the pet stage did not run.
+    `start` is the base's Score as `search_key.row` writes it (with `ms` when `timed`), without the seed count, which
+    this row never held."""
     if not info:
         return None
-    return {"start": {"wins": info["start"][0], "damage": info["start"][1]}, "from": info["from"],
-            "placements": info["placements"], "battles": info["battles"]}
+    start = search_key.row(info["start"], 0, timed)
+    del start["seeds"]
+    return {"start": start, "from": info["from"], "placements": info["placements"], "battles": info["battles"]}
+
+
+def secs_text(score, timed):
+    """`, 41.2 s` after the wins and damage of a printed score: the mean seconds of a won battle (`search_key.secs`).
+    Nothing for a run not ranked by time, and nothing for a score without a win."""
+    secs = search_key.secs(search_key.row(score, 0, timed))
+    return "" if secs is None else f", {secs:.1f} s"
+
+
+def fastest_line(stage, scores, n_seeds):
+    """The line that says what the time key changed on `stage`, or None. `scores` are the Scores of its scored teams
+    (a placed row in place of the team's ranking row). With two or more that win every seed: the mean seconds a battle
+    of the fastest, and of the one with the most damage (the first of equals). That one is the most-damage team among
+    the teams the time key let into the later phases (and any added from records), not the best of a run ranked by
+    (wins, damage)."""
+    won = [sc for sc in scores if n_seeds > 0 and sc.wins >= n_seeds]
+    if len(won) < 2:
+        return None
+    fast = min(sc.ms for sc in won) / 1000 / n_seeds  # every one of `won` has n_seeds wins
+    most = max(won, key=lambda sc: sc.damage).ms / 1000 / n_seeds
+    return (f"stage {stage} fastest win: {fast:.1f} s a battle; the team with the most damage wins in"
+            f" {most:.1f} s")
 
 
 def twin_link(cells, slots, units, elijah, lailah, held=None):
@@ -1250,10 +1290,13 @@ def _log(stage, group, rule, seed, heroes, slots, d, self_team, msg, ults, swap,
         spool.close()
 
 
-def _play(task):
-    """(stage, group, rule, team, seed[, (artifact id, level)[, slots]]) -> (stage, team, seed, result, damage);
+def _battle(task):
+    """(stage, group, rule, team, seed[, (artifact id, level)[, slots]]) -> (stage, team, seed, result, damage, ms);
     result None when the host fails. Without an artifact the template's is played; `slots` (one square per hero, OPT-18)
-    replaces the template's hero slots."""
+    replaces the template's hero slots. `ms` (OPT-65) is the battle's time, the engine's `rounds[].battleMs` summed:
+    0 on a host error, and 0 under `--score damage` (no time in that score). The engine's output of this battle stays
+    in `_W["out"]`: None while the battle runs and after a host error."""
+    _W["out"] = None
     stage, group, rule, heroes, seed, *artifact = task
     slots = artifact[1] if len(artifact) > 1 else None
     tpl = _W["team"]
@@ -1281,7 +1324,7 @@ def _play(task):
             host.load(_W["lua"])
             _log(stage, group, rule, seed, heroes, slots, d, self_team, None, _W.get("ults", "backstage"),
                  bool(artifact and artifact[0]), None, f"{type(e).__name__}: {e}"[:500])
-            return stage, tuple(heroes), seed, None, 0
+            return stage, tuple(heroes), seed, None, 0, 0
     taken = {u["slotID"]: u for u in self_team["slotUnits"]}
     for sid, _, sq in npcs[group, k]:  # before any battle: the client keeps heroes off an NPC's square (OPT-47 step 9c)
         if sq in taken:
@@ -1314,17 +1357,26 @@ def _play(task):
         out = host.run(lua, msg, ults=ults)
         _log(stage, group, rule, seed, heroes, slots, d, self_team, msg, ults, swap, out, None)
         res = out.get("result", 0)
+        ms = sum(r.get("battleMs") or 0 for r in out.get("rounds") or ())
         if _W.get("score") == "damage":
             # shortcut: Dream Realm battles have no loss that matters, the score is damage; every played battle counts
-            # as a win, so ranking by (wins, damage) ranks by damage (the history row above keeps the true result)
-            res = 1
-        return stage, tuple(heroes), seed, res, out.get("damage", 0)
+            # as a win with no time, so ranking by (wins, time, damage) ranks by damage (the history row above keeps
+            # the true result)
+            res, ms = 1, 0
+        done = stage, tuple(heroes), seed, res, out.get("damage", 0), ms
+        _W["out"] = out
+        return done
     except Exception as e:  # a Lua error leaves the runtime mid-battle: start a new one
         _W["lua"] = host.new_runtime()
         host.load(_W["lua"])
         _log(stage, group, rule, seed, heroes, slots, d, self_team, msg, ults, swap, None,
              f"{type(e).__name__}: {e}"[:500])
-        return stage, tuple(heroes), seed, None, 0
+        return stage, tuple(heroes), seed, None, 0, 0
+
+
+def _play(task):
+    """`_battle` without the time: (stage, team, seed, result, damage), what every caller outside the search reads."""
+    return _battle(task)[:5]
 
 
 def _play_hero(task):
@@ -1381,11 +1433,12 @@ def _twin_ratios_at(task):
 
 
 def _play_slots(task):
-    """(stage, group, rule, team, slots, seed) -> (stage, team, slots, seed, result, damage): one battle of the screen."""
+    """(stage, group, rule, team, slots, seed) -> (stage, team, slots, seed, result, damage, ms): one battle of the
+    screen."""
     stage, group, rule, heroes, slots, seed, *site = task
     with _site(site[0] if site else "screen"):
-        st, t, sd, res, dmg = _play((stage, group, rule, heroes, seed, None, slots))
-    return st, t, slots, sd, res, dmg
+        st, t, sd, res, dmg, ms = _battle((stage, group, rule, heroes, seed, None, slots))
+    return st, t, slots, sd, res, dmg, ms
 
 
 def _play_search(task):
@@ -1393,8 +1446,8 @@ def _play_search(task):
     the site defaults to `search`."""
     stage, group, rule, heroes, slots, seed, *site = task
     with _site(site[0] if site else "search"):
-        st, t, sd, res, dmg = _play((stage, group, rule, heroes, seed, None, slots))
-    return st, t, slots, sd, res, dmg
+        st, t, sd, res, dmg, ms = _battle((stage, group, rule, heroes, seed, None, slots))
+    return st, t, slots, sd, res, dmg, ms
 
 
 def search_rounds(ex, starts, progress, site=None):
@@ -1415,7 +1468,7 @@ def search_rounds(ex, starts, progress, site=None):
         played = iter(progress.over(ex.map(_play_search, tasks, chunksize=1)))
         again = {}
         for i in want:
-            score = _rank([(st, t, sd, res, dmg) for st, t, _, sd, res, dmg in
+            score = _rank([(st, t, sd, res, dmg, ms) for st, t, _, sd, res, dmg, ms in
                            (next(played) for _ in starts[i][6])])[0][1]
             try:
                 again[i] = runs[i].send(score)
@@ -1501,8 +1554,8 @@ def search_squares(ex, to_place, free, tpl, known, seeds, top, budget, cells=Non
     shot = {}
     later = len(to_place) * len(seeds) * (1 + top) * budget  # the search to come, at most
     progress.phase("screen", len(screen), later + after)
-    for s, t, sl, _, res, dmg in progress.over(ex.map(_play_slots, screen, chunksize=4)):
-        shot[(s, t, sl)] = (res == 1, dmg)
+    for s, t, sl, _, res, dmg, ms in progress.over(ex.map(_play_slots, screen, chunksize=4)):
+        shot[(s, t, sl)] = Score().add(res, dmg, ms)
     starts = []
     for s, g, r, t, _ in to_place:
         tpl_slots = default_slots(tpl, t)
@@ -1568,8 +1621,8 @@ def search_pets(ex, placed, tpl, pets_of, free_all, seeds, top, budget, rows, pr
     shot = {}
     # the search to come, at most: run_cost's bound, len(jobs) x (1 + top) starts x budget x seeds
     progress.phase("pet-screen", len(screen), later + len(jobs) * (1 + top) * budget * len(seeds))
-    for s, t, c, _, res, dmg in progress.over(ex.map(_play_slots, screen, chunksize=4)):
-        shot[(s, t, c)] = (res == 1, dmg)
+    for s, t, c, _, res, dmg, ms in progress.over(ex.map(_play_slots, screen, chunksize=4)):
+        shot[(s, t, c)] = Score().add(res, dmg, ms)
     starts, info, out = [], {}, {}
     for s, g, r, o, sl, base, pets, known, prior in jobs:
         best = sorted((k for k in shot if k[:2] == (s, o)), key=lambda k: shot[k], reverse=True)  # stable: ties keep order
@@ -1603,9 +1656,9 @@ def search_pets(ex, placed, tpl, pets_of, free_all, seeds, top, budget, rows, pr
 
 
 def _evaluate(stage, group, rule, seeds):
-    """Order -> (wins, damage) over `seeds` on this worker's runtime, scored like phase 2 (_rank)."""
+    """Order -> its Score over `seeds` on this worker's runtime, scored like phase 2 (_rank)."""
     def evaluate(order):
-        return _rank(_play((stage, group, rule, order, seed)) for seed in seeds)[0][1]
+        return _rank(_battle((stage, group, rule, order, seed)) for seed in seeds)[0][1]
     return evaluate
 
 
@@ -1619,9 +1672,9 @@ def _place(task):
 
 
 def _play_artifact(task):
-    """(artifact, stage, group, rule, team, seed[, slots]) -> (artifact, *_play result)."""
+    """(artifact, stage, group, rule, team, seed[, slots]) -> (artifact, stage, team, seed, result, damage, ms)."""
     with _site("artifact"):
-        return (task[0], *_play(task[1:6] + (task[0],) + task[6:]))
+        return (task[0], *_battle(task[1:6] + (task[0],) + task[6:]))
 
 
 def artifact_candidates(owned, season_of, template_id, given=None):
@@ -1637,14 +1690,13 @@ def artifact_candidates(owned, season_of, template_id, given=None):
 
 
 def best_artifacts(results, prefer=None):
-    """_play_artifact results -> {(stage, order): [(artifact, (wins, damage), host errors)]}, best first, scored like
+    """_play_artifact results -> {(stage, order): [(artifact, Score, host errors)]}, best first, scored like
     phase 2 (a host error is a loss with no damage, counted apart so it is not read as one). Ties go to `prefer`
     (the template's artifact), then to the lower id: when no candidate changes the result (e.g. a group with
     `NoLeaderSkill`, where _GetTeamFairies skips the artifact), the template's stays first instead of the lowest id."""
     score, errors = {}, Counter()
-    for art, stage, order, _, res, dmg in results:
-        w, d = score.get((stage, order, art), (0, 0))
-        score[(stage, order, art)] = (w + (res == 1), d + dmg)
+    for art, stage, order, _, res, dmg, ms in results:
+        score[(stage, order, art)] = score.get((stage, order, art), Score()).add(res, dmg, ms)
         errors[(stage, order, art)] += res is None
     out = {}
     for (stage, order, art), sc in sorted(score.items(), key=lambda x: x[0][2]):
@@ -1655,12 +1707,11 @@ def best_artifacts(results, prefer=None):
 
 
 def best_orders(results):
-    """_play results of every order of each team -> {(stage, frozenset(team)): (best order, (wins, damage), orders)},
+    """_battle results of every order of each team -> {(stage, frozenset(team)): (best order, Score, orders)},
     scored like phase 2 (_rank); ties keep the order played first (permutations start at the pool order)."""
     score = {}
-    for stage, order, _, res, dmg in results:
-        w, d = score.get((stage, order), (0, 0))
-        score[(stage, order)] = (w + (res == 1), d + dmg)
+    for stage, order, _, res, dmg, ms in results:
+        score[(stage, order)] = score.get((stage, order), Score()).add(res, dmg, ms)
     best = {}
     for (stage, order), sc in score.items():
         key = (stage, frozenset(order))
@@ -1910,24 +1961,24 @@ def fit_lines(minutes, totals, source, allowance_note=""):
 
 
 def teams_to_place(ranked, place, place_when, n_seeds):
-    """The teams of one stage's phase-2 `ranked` ([(team, (wins, damage))], best first) whose slots are searched:
-    the best `place`; with `needed`, none when the best team already wins every seed (a host error is a loss, as in
-    _rank, so it never makes a team look won)."""
+    """The teams of one stage's phase-2 `ranked` ([(team, Score)], best first) whose slots are searched:
+    the best `place`; with `needed`, none when the best team already wins every seed, whatever its time (a host error
+    is a loss, as in _rank, so it never makes a team look won)."""
     if place <= 0:
         return []
-    if place_when == "needed" and ranked and ranked[0][1][0] >= n_seeds:
+    if place_when == "needed" and ranked and ranked[0][1].wins >= n_seeds:
         return []
     return [t for t, _ in ranked[:place]]
 
 
 def pets_to_search(placed, place_when, n_seeds):
     """The stages (sorted) of `placed` whose pet stage runs. `always`: every stage in `placed`; `needed`: only the
-    stages where no placed row wins every seed (row[3] is (wins, damage)), as `teams_to_place` skips such a stage's
+    stages where no placed row wins every seed (row[3] is its Score), as `teams_to_place` skips such a stage's
     placement."""
     stages = sorted({p[0] for p in placed})
     if place_when != "needed":
         return stages
-    return [s for s in stages if not any(p[0] == s and p[3][0] >= n_seeds for p in placed)]
+    return [s for s in stages if not any(p[0] == s and p[3].wins >= n_seeds for p in placed)]
 
 
 def pet_later(counts):
@@ -1979,8 +2030,9 @@ def add_run_options(ap):
                          "before the group's mode is known); mode 94 (Dream Hunt) is only correct there, other "
                          "multi-field modes are untested on the default pack. K of 1 is the same as no option")
     ap.add_argument("--score", choices=("win", "damage"), default="win",
-                    help="win (default): rank by wins, then damage; damage: every played battle counts as a win, so"
-                         " the ranking is by damage (Dream Realm); --place-when then defaults to always")
+                    help="win (default): rank by wins, then the lower battle time of the won seeds, then damage"
+                         " (OPT-65); damage: every played battle counts as a win with no time, so the ranking is by"
+                         " damage (Dream Realm); --place-when then defaults to always")
     ap.add_argument("--pool", default=None, metavar="T1,T2,...",
                     help="the hero pool is exactly these heroes (tids of the roster) in this order; not with --extra")
     ap.add_argument("--place-when", choices=("always", "needed"), default=None,
@@ -2597,11 +2649,11 @@ def _main(argv, on_plan, stack):
         with ProcessPoolExecutor(args.workers, initializer=_init_worker, initargs=init) as ex:
             n_team = plan["counts"]["team"]["battles"]
             prog.phase("team", n_team, sum(c["at_most"] or 0 for k, c in plan["counts"].items() if k != "team"))
-            phase1 = list(prog.over(ex.map(_play, [(s, r[0], r[1], t, seed) for s, r in rows.items() for t in teams
-                                                   for seed in seeds[:args.phase1_seeds]], chunksize=4)))
+            phase1 = list(prog.over(ex.map(_battle, [(s, r[0], r[1], t, seed) for s, r in rows.items() for t in teams
+                                                     for seed in seeds[:args.phase1_seeds]], chunksize=4)))
             best = {s: [t for t, _ in _rank(r for r in phase1 if r[0] == s)[:args.top]] for s in rows}
-            phase2 = list(prog.over(ex.map(_play, [(s, rows[s][0], rows[s][1], t, seed) for s in rows for t in best[s]
-                                                   for seed in seeds])))
+            phase2 = list(prog.over(ex.map(_battle, [(s, rows[s][0], rows[s][1], t, seed) for s in rows for t in best[s]
+                                                     for seed in seeds])))
             ranked2 = {s: _rank(r for r in phase2 if r[0] == s) for s in rows}
             t0 = time.monotonic()
             scored, rec_won = {}, set()
@@ -2620,13 +2672,13 @@ def _main(argv, on_plan, stack):
             skipped = {s: args.place > 0 and not any(p[0] == s for p in to_place) for s in rows}
             have = {(p[0], p[3]) for p in to_place}
             appended = sum(1 for s, es in scored.items() for t in {e[0].team for e in es}
-                           if (s, t) not in have and max(e[2][0] for e in es if e[0].team == t) >= 1)
+                           if (s, t) not in have and max(e[2].wins for e in es if e[0].team == t) >= 1)
             art_n = (len(to_place) + appended) * len(arts) * len(seeds)  # what the artifact phase will play
             if args.place_search == "all":
                 tasks = [(s, g, r, o, seed) for s, g, r, t, _ in to_place
                          for o in itertools.permutations(t) for seed in seeds]
                 prog.phase("all", len(tasks), art_n)
-                placed = best_orders(prog.over(ex.map(_play, tasks, chunksize=4)))
+                placed = best_orders(prog.over(ex.map(_battle, tasks, chunksize=4)))
                 placed = [(s, t, *placed[(s, frozenset(t))]) for s, _, _, t, _ in to_place]
             elif args.place_search == "swap":
                 prog.phase("swap", plan["counts"]["swap"]["at_most"] if "swap" in plan["counts"] else 0, art_n,
@@ -2705,6 +2757,7 @@ def _main(argv, on_plan, stack):
     if not_saved and not_saved.startswith("could not write"):
         print(f"warning: run cost rates not saved: {not_saved}", file=sys.stderr)
     saved = {}
+    timed = args.score == "win"  # OPT-65: the run ranked by time, so its rows carry `ms` and its lines the seconds
     if cands is not None:
         for line in lineup_seeds.summary_lines(rec_info, len(seeds), rec_secs):
             print(line)
@@ -2717,38 +2770,39 @@ def _main(argv, on_plan, stack):
         wins1 = sum(r[3] == 1 for r in p1)
         print(f"stage {s} (line {line}, {name}; group {group}, rule {rule}): phase 1 ({args.phase1_seeds} seeds)"
               f" wins {wins1} of {len(p1)} battles ({sum(r[3] is None for r in p1)} host errors)")
-        for t, (w, d) in ranked2[s][:10]:
-            print(f"  {w} of {len(seeds)} wins, damage {d / len(seeds) / 1e9:,.1f}B: {list(t)}")
+        for t, sc in ranked2[s][:10]:
+            print(f"  {sc.wins} of {len(seeds)} wins, damage {sc.damage / len(seeds) / 1e9:,.1f}B"
+                  f"{secs_text(sc, timed)}: {list(t)}")
         before = dict(ranked2[s])
         saved[s] = {"line": line, "name": name, "group": group, "rule": rule, "place_skipped": skipped[s],
                     "phase1": {"battles": len(p1), "wins": wins1, "host_errors": sum(r[3] is None for r in p1)},
-                    "ranking": [{"team": list(t), "wins": w, "seeds": len(seeds), "damage": d}
-                                for t, (w, d) in ranked2[s]],
-                    "placed": [{"team": list(t), "order": list(order), "wins": sc[0], "seeds": len(seeds),
-                                "damage": sc[1], "orders": n, "battles": b,
+                    "ranking": [{"team": list(t), **search_key.row(sc, len(seeds), timed)}
+                                for t, sc in ranked2[s]],
+                    "placed": [{"team": list(t), "order": list(order), **search_key.row(sc, len(seeds), timed),
+                                "orders": n, "battles": b,
                                 "slots": full_slots(team, order, sl, pets_of.get((s, order), ())),
                                 "rows": [row_of(grid[s], q) for q in full_slots(team, order, sl,
                                                                                 pets_of.get((s, order), ()))]
                                 if s in grid else None,
                                 "pets": pets_json(team, grid.get(s), order, sl, pets_of.get((s, order), ())),
-                                "pet_search": pet_search_json(pet_info.get((s, order))),
+                                "pet_search": pet_search_json(pet_info.get((s, order)), timed),
                                 "twin": link_of(team, order, sl, grid[s], ratios.get((s, order)),
                                                 pets_of.get((s, order), ())) if s in grid else {}}
                                for ps, t, order, sc, n, sl, b in placed if ps == s],
                     "artifacts": [{"order": list(order),
-                                   "ranking": [{"artifact": a, "level": lv, "wins": w, "seeds": len(seeds),
-                                                "damage": d, "host_errors": err}
-                                               for (a, lv), (w, d), err in by_art[(s, order)]]}
+                                   "ranking": [{"artifact": a, "level": lv,
+                                                **search_key.row(sc, len(seeds), timed), "host_errors": err}
+                                               for (a, lv), sc, err in by_art[(s, order)]]}
                                   for ps, _, order, _, _, _, _ in placed if ps == s and (s, order) in by_art]}
         if s in rec_info:
             saved[s]["records"] = rec_info[s]
         if s in flips:
             saved[s]["flip"] = flips[s]
         for _, t, order, sc, n, sl, b in (p for p in placed if p[0] == s):
-            w, d = sc
             print(f"  placed ({n} {'placements' if args.place_search == 'squares' else 'orders'}, {b} battles):"
-                  f" {w} of {len(seeds)} wins, damage"
-                  f" {d / len(seeds) / 1e9:,.1f}B (pool order {before[t][0]}, {before[t][1] / len(seeds) / 1e9:,.1f}B):"
+                  f" {sc.wins} of {len(seeds)} wins, damage"
+                  f" {sc.damage / len(seeds) / 1e9:,.1f}B{secs_text(sc, timed)} (pool order {before[t].wins},"
+                  f" {before[t].damage / len(seeds) / 1e9:,.1f}B{secs_text(before[t], timed)}):"
                   f" {list(order)}")
             if args.place_search == "squares":
                 print(f"    squares {list(sl)} (row 1 = front, row {max(row_of(grid[s], z) for z in grid[s])} = back): "
@@ -2762,9 +2816,10 @@ def _main(argv, on_plan, stack):
                            else f"start {list(pi['from'][n_u:])}")
                     print("    pet squares: " + ", ".join(
                         f"pet {t}@{q} row {row_of(grid[s], q)}" for t, q in zip(pets_of[(s, order)], ps))
-                          + f" (start squares {list(team['pet_start'][:len(ps)])}, score {pi['start'][0]} of"
-                          f" {len(seeds)} wins, {pi['start'][1] / len(seeds) / 1e9:,.1f}B; final {sc[0]} of"
-                          f" {len(seeds)} wins, {sc[1] / len(seeds) / 1e9:,.1f}B from {won};"
+                          + f" (start squares {list(team['pet_start'][:len(ps)])}, score {pi['start'].wins} of"
+                          f" {len(seeds)} wins, {pi['start'].damage / len(seeds) / 1e9:,.1f}B"
+                          f"{secs_text(pi['start'], timed)}; final {sc.wins} of"
+                          f" {len(seeds)} wins, {sc.damage / len(seeds) / 1e9:,.1f}B{secs_text(sc, timed)} from {won};"
                           f" {pi['placements']} placements, {pi['battles']} battles)")
                 elif (s, order) in from_rec and len(sl) > len(team_units(team, order)):
                     n_u = len(team_units(team, order))
@@ -2777,15 +2832,21 @@ def _main(argv, on_plan, stack):
                     what = (f"{tw['n']} linked (with {tw['linked']} on {tw['between']})" if tw["between"]
                             else "2 linked (" + no_unit_reason(grid[s], tw["elijah"], tw["lailah"]) + ")")
                     print(f"    twin link: Elijah (84) on {tw['elijah']}, Lailah (5016) on {tw['lailah']}: {what}{bonus}")
+        if timed:
+            line_ = fastest_line(s, {**before, **{p[1]: p[3] for p in placed if p[0] == s}}.values(), len(seeds))
+            if line_:
+                print(line_)
         for _, _, order, sc, _, _, _ in (p for p in placed if p[0] == s and (s, p[2]) in by_art):
             ranked = by_art[(s, order)]
-            best, (w, d), _ = ranked[0]
-            print(f"  artifact for {list(order)} (template's: {sc[0]} of {len(seeds)} wins,"
-                  f" {sc[1] / len(seeds) / 1e9:,.1f}B): best {best[0]} lv {best[1]}"
-                  f" ({art_info.get(best[0], (0, ''))[1]}) {w} of {len(seeds)} wins, {d / len(seeds) / 1e9:,.1f}B")
-            for (a, lv), (w, d), err in ranked:
-                print(f"    {a} lv {lv} ({art_info.get(a, (0, ''))[1]}): {w} of {len(seeds)} wins,"
-                      f" {d / len(seeds) / 1e9:,.1f}B" + (f" ({err} host errors: not a result)" if err else ""))
+            best, top, _ = ranked[0]
+            print(f"  artifact for {list(order)} (template's: {sc.wins} of {len(seeds)} wins,"
+                  f" {sc.damage / len(seeds) / 1e9:,.1f}B{secs_text(sc, timed)}): best {best[0]} lv {best[1]}"
+                  f" ({art_info.get(best[0], (0, ''))[1]}) {top.wins} of {len(seeds)} wins,"
+                  f" {top.damage / len(seeds) / 1e9:,.1f}B{secs_text(top, timed)}")
+            for (a, lv), asc, err in ranked:
+                print(f"    {a} lv {lv} ({art_info.get(a, (0, ''))[1]}): {asc.wins} of {len(seeds)} wins,"
+                      f" {asc.damage / len(seeds) / 1e9:,.1f}B{secs_text(asc, timed)}"
+                      + (f" ({err} host errors: not a result)" if err else ""))
     if args.json:
         doc = {"inputs": {"stages": list(args.stage or ()), "captures": [str(c) for c in args.captures],
                           "ults": args.ults, "seeds": args.seeds, "phase1_seeds": args.phase1_seeds, "top": args.top,
@@ -2797,6 +2858,7 @@ def _main(argv, on_plan, stack):
                           "what_if": what_if_doc(applied),
                           **({"records": rec_key} if rec_key else {}),
                           **non_default_options(args),
+                          **({"key": search_key.KEY_TIME} if timed else {}),
                           **({"battle": {"kind": args.battle_kind, "std_level": args.std_level, "mode": battle_mode,
                                          **({"field": args.battle_field} if args.battle_field else {}),
                                          **({"npcs": {str(rows[s_][0]): [list(n) for n in n_]
@@ -2833,11 +2895,12 @@ def _main(argv, on_plan, stack):
 
 
 def _rank(results):
-    """_play results -> [(team, (wins, damage))], best first (a host error counts as a loss with no damage)."""
+    """_battle results (stage, team, seed, result, damage, ms) -> [(team, Score)], best first: more wins, then less
+    time over the won seeds, then more damage (a host error counts as a loss with no damage and no time). Stable:
+    equal scores keep the order played. A result without `ms` (a `_play` 5-tuple) raises."""
     score = {}
-    for _, t, _, res, dmg in results:
-        w, d = score.get(t, (0, 0))
-        score[t] = (w + (res == 1), d + dmg)
+    for _, t, _, res, dmg, ms in results:
+        score[t] = score.get(t, Score()).add(res, dmg, ms)
     return sorted(score.items(), key=lambda x: x[1], reverse=True)
 
 

@@ -181,6 +181,93 @@ class PlayAccount(unittest.TestCase):
         self.assertEqual(self.talents(acc, "newest")[0], [22, 23])
 
 
+class NoTemplate(unittest.TestCase):
+    """OPT-65 step 1.2: an account with a login and no own `stage.startBattleRound` (`data` None) stops with a named
+    error instead of `None.SerializeToString()`."""
+
+    NOTE = "account acct1"
+    LINE = "no stage.startBattleRound of account acct1 in the captures"
+
+    def acc(self, user_ms):
+        return {"user": login(), "user_ms": user_ms, "up": None, "data": None, "template_ms": None, "note": self.NOTE}
+
+    def test_play_account_without_a_template_raises_in_every_mode(self):
+        for mode in ("newest", "login", "template"):
+            for user_ms in (300, 0, None):  # "newest" reaches both of its branches
+                with self.subTest(mode=mode, user_ms=user_ms):
+                    with self.assertRaises(lineup.NoTemplate) as c:
+                        lineup.play_account(self.acc(user_ms), mode)
+                    self.assertEqual(str(c.exception), self.LINE)
+
+    def test_refresh_account_without_a_template_raises_no_template_not_attribute_error(self):
+        with self.assertRaises(lineup.NoTemplate) as c:
+            lineup.refresh_account(None, login())
+        self.assertEqual(str(c.exception), "no stage.startBattleRound in the captures")
+
+    def test_an_except_value_error_catches_it_and_prints_the_named_line(self):
+        self.assertTrue(issubclass(lineup.NoTemplate, ValueError))
+        try:
+            lineup.play_account(self.acc(300))
+        except ValueError as e:  # what a caller's existing handler does
+            text = f"{e}"
+        self.assertEqual(text, self.LINE)
+
+
+class GuardedCallers(unittest.TestCase):
+    """OPT-65 step 1.2: the callers that check `acc["data"] is None` themselves stop with their own text, as before,
+    and never reach `play_account` (the others: tests/test_modes.py, tests/test_frontier.py)."""
+
+    ACC = {"user": None, "user_ms": 5, "up": None, "data": None, "template_ms": None, "uid": 5, "name": None,
+           "note": "account acct1", "deployed": []}
+
+    def patches(self, stack, accounts):
+        stack.enter_context(mock.patch("gamelab.sim.host.available", return_value=True))
+        stack.enter_context(mock.patch("gamelab.sim.host.pool", return_value=None))
+        stack.enter_context(mock.patch("gamelab.server.codec.request_key", return_value=b""))
+        stack.enter_context(mock.patch.object(accounts, "read_account", return_value=dict(self.ACC)))
+        return stack.enter_context(mock.patch.object(lineup, "play_account"))
+
+    def test_share_image_raises_its_value_error(self):
+        import contextlib
+        from tools import share_image
+        with contextlib.ExitStack() as stack:
+            play = self.patches(stack, share_image.accounts)
+            with self.assertRaises(ValueError) as c:
+                share_image.units_on_field(["cap"], 1, [1])
+        self.assertIs(type(c.exception), ValueError)
+        self.assertEqual(str(c.exception), "no stage.startBattleRound of account acct1 in the captures")
+        play.assert_not_called()
+
+    def test_records_exits_with_its_line(self):
+        import contextlib
+        from tools import records
+        args = SimpleNamespace(captures=["cap"], acct=None, uid=None, account_from=None)
+        with contextlib.ExitStack() as stack:
+            play = self.patches(stack, records.accounts)
+            with self.assertRaises(SystemExit) as c:
+                records._setup(args)
+        self.assertEqual(c.exception.code, "no stage.startBattleRound of account acct1 in the captures")
+        play.assert_not_called()
+
+    def test_web_account_returns_2_with_its_line(self):
+        import contextlib
+        import io
+        from tools import accounts, web
+        args = SimpleNamespace(captures=["cap"], acct=None, uid=None, account_from=None)
+        store = mock.Mock(stale=mock.Mock(return_value=[]))
+        err = io.StringIO()
+        with contextlib.ExitStack() as stack:
+            play = self.patches(stack, accounts)
+            stack.enter_context(mock.patch.object(lineup, "pack_hash", return_value="P"))
+            stack.enter_context(mock.patch("tools.history.engine_digest", return_value="E"))
+            stack.enter_context(mock.patch("gamelab.accounts.load", return_value={}))
+            stack.enter_context(contextlib.redirect_stderr(err))
+            code = web._account(args, None, mock.Mock(), store)
+        self.assertEqual(code, 2)
+        self.assertTrue(err.getvalue().startswith("web: the account has no stage battle in the captures"), err.getvalue())
+        play.assert_not_called()
+
+
 def _u(uid):
     return SimpleNamespace(uid=uid)
 

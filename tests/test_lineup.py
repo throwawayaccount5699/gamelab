@@ -4,6 +4,7 @@ from collections import Counter
 
 from unittest import mock
 
+from gamelab.sim.search_key import Score
 from tools import lineup
 from tools.lineup import (_rank, add_config_subs, artifact_candidates, best_artifacts, best_orders, default_slots, hero_pool,
                           plan_shape, slot_units, sub_tids, team_units, template_team, tpl_units, twin_heroes)
@@ -22,30 +23,98 @@ class HeroPool(unittest.TestCase):
 
 
 class BestOrders(unittest.TestCase):
-    """Rows as _play returns them: (stage, order, seed, result, damage); result 1 = win, None = host error."""
+    """Rows as _battle returns them: (stage, order, seed, result, damage, ms); result 1 = win, None = host error."""
 
     def test_wins_then_damage_over_seeds(self):
-        rows = [(1, (5, 7), 1, 0, 90), (1, (5, 7), 2, 1, 50),   # 1 win, 140
-                (1, (7, 5), 1, 1, 10), (1, (7, 5), 2, 1, 20)]   # 2 wins, 30: more wins beat more damage
-        self.assertEqual(best_orders(rows), {(1, frozenset((5, 7))): ((7, 5), (2, 30), 2)})
+        rows = [(1, (5, 7), 1, 0, 90, 0), (1, (5, 7), 2, 1, 50, 0),   # 1 win, 140
+                (1, (7, 5), 1, 1, 10, 0), (1, (7, 5), 2, 1, 20, 0)]   # 2 wins, 30: more wins beat more damage
+        self.assertEqual(best_orders(rows), {(1, frozenset((5, 7))): ((7, 5), Score(2, 0, 30), 2)})
 
     def test_tie_keeps_first_order_and_stages_apart(self):
-        rows = [(1, (5, 7), 1, 1, 10), (1, (7, 5), 1, 1, 10), (2, (5, 7), 1, 0, 1), (2, (7, 5), 1, 0, 2)]
+        rows = [(1, (5, 7), 1, 1, 10, 500), (1, (7, 5), 1, 1, 10, 500), (2, (5, 7), 1, 0, 1, 500),
+                (2, (7, 5), 1, 0, 2, 100)]
         best = best_orders(rows)
-        self.assertEqual(best[(1, frozenset((5, 7)))], ((5, 7), (1, 10), 2))
-        self.assertEqual(best[(2, frozenset((5, 7)))], ((7, 5), (0, 2), 2))
+        self.assertEqual(best[(1, frozenset((5, 7)))], ((5, 7), Score(1, 500, 10), 2))
+        self.assertEqual(best[(2, frozenset((5, 7)))], ((7, 5), Score(0, 0, 2), 2))  # no win: the time is not counted
+
+    def test_equal_wins_the_faster_order_is_best_although_it_has_less_damage(self):  # OPT-65
+        rows = [(1, (5, 7), 1, 1, 900, 60000), (1, (5, 7), 2, 1, 900, 60000),
+                (1, (7, 5), 1, 1, 100, 40000), (1, (7, 5), 2, 1, 100, 40000),
+                (1, (5, 7), 3, 0, 0, 1), (1, (7, 5), 3, 0, 0, 1)]
+        self.assertEqual(best_orders(rows)[(1, frozenset((5, 7)))], ((7, 5), Score(2, 80000, 200), 2))
 
     def test_host_error_is_a_loss_with_no_damage_like_phase_2(self):
-        rows = [(1, (5, 7), 1, 1, 99), (1, (5, 7), 2, None, 0), (1, (7, 5), 1, 0, 1), (1, (7, 5), 2, 0, 1)]
-        self.assertEqual(best_orders(rows)[(1, frozenset((5, 7)))], ((5, 7), (1, 99), 2))
-        self.assertEqual(_rank(rows[:2]), [((5, 7), (1, 99))])
+        rows = [(1, (5, 7), 1, 1, 99, 700), (1, (5, 7), 2, None, 0, 0), (1, (7, 5), 1, 0, 1, 300),
+                (1, (7, 5), 2, 0, 1, 300)]
+        self.assertEqual(best_orders(rows)[(1, frozenset((5, 7)))], ((5, 7), Score(1, 700, 99), 2))
+        self.assertEqual(_rank(rows[:2]), [((5, 7), Score(1, 700, 99))])
 
     def test_phase_1_over_seeds_keeps_a_team_that_loses_only_the_first(self):
         # SIM-6: team A loses seed 1 (the capture's) badly and wins seeds 2-3; team B wins only seed 1.
-        rows = [(1, ("A",), 1, 2, 5), (1, ("A",), 2, 1, 50), (1, ("A",), 3, 1, 50),
-                (1, ("B",), 1, 1, 40), (1, ("B",), 2, 2, 9), (1, ("B",), 3, 2, 9)]
+        rows = [(1, ("A",), 1, 2, 5, 9), (1, ("A",), 2, 1, 50, 9), (1, ("A",), 3, 1, 50, 9),
+                (1, ("B",), 1, 1, 40, 9), (1, ("B",), 2, 2, 9, 9), (1, ("B",), 3, 2, 9, 9)]
         self.assertEqual(_rank(r for r in rows if r[2] == 1)[0][0], ("B",))  # one seed: B first
         self.assertEqual([t for t, _ in _rank(rows)], [("A",), ("B",)])
+
+
+class Rank(unittest.TestCase):
+    """OPT-65: `_rank` over _battle rows (stage, team, seed, result, damage, ms)."""
+
+    def test_equal_wins_the_faster_team_is_first_although_it_has_less_damage(self):
+        rows = [(1, ("slow",), 1, 1, 900, 70000), (1, ("slow",), 2, 1, 900, 70000),
+                (1, ("fast",), 1, 1, 100, 30000), (1, ("fast",), 2, 1, 100, 30100)]
+        self.assertEqual(_rank(rows), [(("fast",), Score(2, 60100, 200)), (("slow",), Score(2, 140000, 1800))])
+
+    def test_more_wins_beat_any_time(self):
+        rows = [(1, ("fast",), 1, 1, 100, 1000), (1, ("fast",), 2, 0, 100, 1000),
+                (1, ("slow",), 1, 1, 1, 89000), (1, ("slow",), 2, 1, 1, 89000)]
+        self.assertEqual([t for t, _ in _rank(rows)], [("slow",), ("fast",)])
+
+    def test_no_win_each_more_damage_is_first_and_the_time_of_a_loss_is_not_counted(self):
+        rows = [(1, ("a",), 1, 0, 10, 5000), (1, ("b",), 1, 2, 30, 90000), (1, ("c",), 1, 0, 20, 100)]
+        self.assertEqual(_rank(rows), [(("b",), Score(0, 0, 30)), (("c",), Score(0, 0, 20)), (("a",), Score(0, 0, 10))])
+
+    def test_host_error_is_a_loss_with_no_time(self):
+        rows = [(1, ("a",), 1, None, 0, 0), (1, ("a",), 2, 1, 7, 41000), (1, ("b",), 1, None, 0, 0)]
+        self.assertEqual(_rank(rows), [(("a",), Score(1, 41000, 7)), (("b",), Score())])
+
+    def test_equal_scores_keep_the_order_played(self):
+        rows = [(1, (t,), 1, 1, 5, 3000) for t in "cab"]
+        self.assertEqual([t for t, _ in _rank(rows)], [("c",), ("a",), ("b",)])
+
+    def test_a_play_5_tuple_raises(self):  # no silent default for a missing time
+        with self.assertRaises(ValueError):
+            _rank([(1, ("a",), 1, 1, 5)])
+
+    def test_damage_mode_order_is_by_damage_as_before(self):
+        # `--score damage`: _battle reports result 1 and ms 0 for every battle, so the order is the old (wins, damage)
+        dmg = {"a": (5, 9), "b": (20, 1), "c": (7, 7), "d": (14, 7)}
+        rows = [(1, (t,), i, 1, d, 0) for t, ds in dmg.items() for i, d in enumerate(ds)]
+        old = sorted(dmg, key=lambda t: (len(dmg[t]), sum(dmg[t])), reverse=True)
+        self.assertEqual([t[0] for t, _ in _rank(rows)], old)
+        self.assertEqual({sc.ms for _, sc in _rank(rows)}, {0})
+
+
+class PrintedTime(unittest.TestCase):
+    """OPT-65: the seconds after a printed score, and the line that says what the key changed on a stage."""
+
+    def test_secs_text_is_the_mean_of_the_won_battles_of_a_timed_run(self):
+        self.assertEqual(lineup.secs_text(Score(2, 82200, 9), True), ", 41.1 s")
+        self.assertEqual(lineup.secs_text(Score(3, 0, 9), True), ", 0.0 s")
+        self.assertEqual(lineup.secs_text(Score(0, 0, 9), True), "")       # no win: no time to print
+        self.assertEqual(lineup.secs_text(Score(2, 82200, 9), False), "")  # a damage run prints what it printed
+        with self.assertRaises(AttributeError):
+            lineup.secs_text((2, 9), True)
+
+    def test_fastest_line_needs_two_scores_that_win_every_seed(self):
+        slow, fast, lost = Score(3, 180000, 900), Score(3, 120000, 100), Score(2, 1000, 10 ** 9)
+        self.assertEqual(lineup.fastest_line(7, [slow, fast, lost], 3),
+                         "stage 7 fastest win: 40.0 s a battle; the team with the most damage wins in 60.0 s")
+        self.assertIsNone(lineup.fastest_line(7, [slow, lost], 3))
+        self.assertIsNone(lineup.fastest_line(7, [], 3))
+        self.assertIsNone(lineup.fastest_line(7, [slow, fast], 4))
+        self.assertEqual(lineup.fastest_line(7, [fast, fast], 3),  # the fastest is the one with the most damage
+                         "stage 7 fastest win: 40.0 s a battle; the team with the most damage wins in 40.0 s")
 
 
 class Artifacts(unittest.TestCase):
@@ -67,16 +136,25 @@ class Artifacts(unittest.TestCase):
     def test_best_artifact_per_order_wins_then_damage_ties_lower_id(self):
         a, b, c = (8001, 25), (8005, 25), (8012, 20)
         o = (5, 7)
-        rows = [(b, 1, o, 1, 1, 50), (b, 1, o, 2, 1, 50),     # 2 wins, 100
-                (a, 1, o, 1, 1, 10), (a, 1, o, 2, 0, 900),    # 1 win, 910: fewer wins lose
-                (c, 1, o, 1, 1, 60), (c, 1, o, 2, 1, 40),     # 2 wins, 100: tie with b, b has the lower id
-                (a, 2, o, 1, None, 0)]                        # another stage; a host error is a loss
+        rows = [(b, 1, o, 1, 1, 50, 30), (b, 1, o, 2, 1, 50, 30),     # 2 wins, 100
+                (a, 1, o, 1, 1, 10, 30), (a, 1, o, 2, 0, 900, 30),    # 1 win, 910: fewer wins lose
+                (c, 1, o, 1, 1, 60, 20), (c, 1, o, 2, 1, 40, 40),     # 2 wins, 100: tie with b, b has the lower id
+                (a, 2, o, 1, None, 0, 0)]                             # another stage; a host error is a loss
         got = best_artifacts(rows)
-        self.assertEqual(got[(1, o)], [(b, (2, 100), 0), (c, (2, 100), 0), (a, (1, 910), 0)])
-        self.assertEqual(got[(2, o)], [(a, (0, 0), 1)])
+        self.assertEqual(got[(1, o)], [(b, Score(2, 60, 100), 0), (c, Score(2, 60, 100), 0), (a, Score(1, 30, 910), 0)])
+        self.assertEqual(got[(2, o)], [(a, Score(), 1)])
         # all tied (e.g. NoLeaderSkill: the artifact is skipped): the template's stays first, not the lowest id
-        tied = [(x, 1, o, 1, 1, 70) for x in (a, b, c)]
+        tied = [(x, 1, o, 1, 1, 70, 45) for x in (a, b, c)]
         self.assertEqual([r[0] for r in best_artifacts(tied, prefer=8012)[(1, o)]], [c, a, b])
+
+    def test_equal_wins_the_faster_artifact_is_first_and_the_template_wins_only_an_exact_tie(self):  # OPT-65
+        a, b, c = (8001, 25), (8005, 25), (8012, 20)
+        o = (5, 7)
+        rows = [(a, 1, o, 1, 1, 900, 60000), (b, 1, o, 1, 1, 100, 40000), (c, 1, o, 1, 1, 100, 40000)]
+        self.assertEqual([r[0] for r in best_artifacts(rows, prefer=8001)[(1, o)]], [b, c, a])  # a is slower
+        self.assertEqual([r[0] for r in best_artifacts(rows, prefer=8012)[(1, o)]], [c, b, a])  # c ties b exactly
+        with self.assertRaises(ValueError):
+            best_artifacts([r[:6] for r in rows])  # rows without the time
 
 
 if __name__ == "__main__":

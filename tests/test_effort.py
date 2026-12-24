@@ -4,6 +4,7 @@ import contextlib
 import io
 import unittest
 
+from gamelab.sim.search_key import Score
 from tools import lineup
 from tools import stage_pngs as sp
 
@@ -66,7 +67,7 @@ class Effort(unittest.TestCase):
 
 
 class TeamsToPlace(unittest.TestCase):
-    R = [(("a",), (3, 9)), (("b",), (2, 8)), (("c",), (1, 7)), (("d",), (0, 1))]
+    R = [(("a",), Score(3, 90000, 9)), (("b",), Score(2, 500, 8)), (("c",), Score(1, 500, 7)), (("d",), Score(0, 0, 1))]
 
     def test_always_takes_the_best_place(self):
         self.assertEqual(lineup.teams_to_place(self.R, 3, "always", 3), [("a",), ("b",), ("c",)])
@@ -74,24 +75,36 @@ class TeamsToPlace(unittest.TestCase):
     def test_needed_skips_a_stage_won_every_seed(self):
         self.assertEqual(lineup.teams_to_place(self.R, 3, "needed", 3), [])
 
+    def test_needed_skips_whatever_the_time_of_the_best(self):  # OPT-65: the time decides no placement
+        for ms in (0, 3000, 270000):
+            r = [(("a",), Score(3, ms, 9)), (("b",), Score(2, 1, 8))]
+            self.assertEqual(lineup.teams_to_place(r, 3, "needed", 3), [], ms)
+            self.assertEqual(lineup.teams_to_place(r, 3, "always", 3), [("a",), ("b",)], ms)
+
+    def test_a_tuple_score_raises(self):  # a caller still on (wins, damage) is not read as a Score
+        with self.assertRaises(AttributeError):
+            lineup.teams_to_place([(("a",), (3, 9))], 3, "needed", 3)
+        with self.assertRaises(AttributeError):
+            lineup.pets_to_search([(1, ("a",), ("a",), (3, 9), 1, (1,), 3)], "needed", 3)
+
     def test_needed_places_when_best_wins_two_of_three(self):
-        r = [(("a",), (2, 9)), (("b",), (1, 8)), (("c",), (0, 7))]
+        r = [(("a",), Score(2, 9, 9)), (("b",), Score(1, 8, 8)), (("c",), Score(0, 0, 7))]
         self.assertEqual(lineup.teams_to_place(r, 3, "needed", 3), lineup.teams_to_place(r, 3, "always", 3))
 
     def test_needed_with_one_seed(self):
-        self.assertEqual(lineup.teams_to_place([(("a",), (1, 9))], 3, "needed", 1), [])
-        self.assertEqual(lineup.teams_to_place([(("a",), (0, 9))], 3, "needed", 1), [("a",)])
+        self.assertEqual(lineup.teams_to_place([(("a",), Score(1, 5, 9))], 3, "needed", 1), [])
+        self.assertEqual(lineup.teams_to_place([(("a",), Score(0, 0, 9))], 3, "needed", 1), [("a",)])
 
     def test_place_zero_places_nothing(self):
-        r = [(("a",), (0, 9))]
+        r = [(("a",), Score(0, 0, 9))]
         self.assertEqual(lineup.teams_to_place(r, 0, "always", 3), [])
         self.assertEqual(lineup.teams_to_place(r, 0, "needed", 3), [])
 
     def test_phase2_host_error_counts_as_a_loss(self):
-        # _play results (stage, team, order, res, damage); res None = host error, so 2 wins of 3 seeds
-        res = [(1, ("a",), None, 1, 5), (1, ("a",), None, 1, 5), (1, ("a",), None, None, 0)]
+        # _battle results (stage, team, seed, res, damage, ms); res None = host error, so 2 wins of 3 seeds
+        res = [(1, ("a",), None, 1, 5, 40), (1, ("a",), None, 1, 5, 40), (1, ("a",), None, None, 0, 0)]
         ranked = lineup._rank(res)
-        self.assertEqual(ranked[0][1][0], 2)
+        self.assertEqual(ranked[0][1], Score(2, 80, 10))
         self.assertEqual(lineup.teams_to_place(ranked, 3, "needed", 3), [("a",)])
 
 

@@ -121,7 +121,8 @@ def lineup_pick(battles, teams, top=LINEUP_TOP):
     order (tools.lineup._rank sorts stably over phase 2 played in phase-1 order).
     Differences from tools.lineup (the emulation reads the cache): its first seed is the captured battle's seed, then
     battle_seeds(n-1), and its battles are backstage, here battle_seeds(n) and the case's ults; a host error is a
-    loss with no damage there, never picked here (none occurred in the benchmark)."""
+    loss with no damage there, never picked here (none occurred in the benchmark). Since OPT-65 `tools.lineup --score
+    win` ranks by wins, then the lower battle time of the won seeds, then damage; this emulation has no time."""
     ok = [t for t in teams if battles.get(t) is not None]
     first = sorted(ok, key=lambda t: (battles[t][0][0], battles[t][0][1]), reverse=True)[:top]
     return max(first, key=lambda t: score(battles[t])[:2])  # max keeps the first of equals

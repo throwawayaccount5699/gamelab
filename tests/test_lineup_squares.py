@@ -3,6 +3,7 @@ import itertools
 import unittest
 from unittest import mock
 
+from gamelab.sim.search_key import Score
 from tools import lineup
 from tools.lineup import (check_slots, front_to_back, local_moves, local_search, local_search_steps, row_of, screen_placements,
                           template_team)
@@ -134,6 +135,30 @@ class LocalSearch(unittest.TestCase):
         best, scores = local_search((1, 2, 3, 4, 5), self.FREE, lambda p: (p[0], 0), budget=12)
         self.assertEqual(len(scores), 12)
         self.assertEqual(scores[best], max(scores.values()))
+
+    def test_moves_to_a_faster_placement_at_equal_wins_and_not_on_a_tie(self):  # OPT-65
+        start = (1, 2, 3, 4, 5)
+
+        def faster_in_front(p):  # every placement wins 3 of 3; a lower first square is faster and deals less damage
+            return Score(3, 30000 + 1000 * p[0], 10 * p[0])
+        best, scores = local_search((5, 2, 3, 4, 13), self.FREE, faster_in_front)
+        self.assertEqual((best[0], scores[best]), (1, Score(3, 31000, 10)))  # the fastest, with the least damage
+        calls = []
+
+        def tie(p):
+            calls.append(p)
+            return Score(3, 40000, 7)
+        best, scores = local_search(start, self.FREE, tie, known=Score(3, 40000, 7))
+        self.assertEqual(best, start)  # equal wins, time and damage: no move
+        self.assertEqual(len(calls), len(local_moves(start, self.FREE)))
+
+        def more_damage_is_slower(p):  # the old key would climb to the highest first square
+            return Score(3, 1000 * p[0], 10 * p[0])
+        self.assertEqual(local_search(start, self.FREE, more_damage_is_slower)[0], start)
+
+    def test_a_known_tuple_score_does_not_compare_with_a_score(self):
+        with self.assertRaises(TypeError):
+            local_search((1, 2, 3, 4, 5), self.FREE, lambda p: Score(1, 5, 5), known=(1, 5))
 
 
 class RealGrid(unittest.TestCase):
@@ -280,7 +305,7 @@ class Rounds(unittest.TestCase):
             again = {}
             for i, p in want.items():
                 try:
-                    again[i] = runs[i].send(_rank([(0, "t", 0, None, 0)])[0][1])
+                    again[i] = runs[i].send(_rank([(0, "t", 0, None, 0, 0)])[0][1])
                 except StopIteration as fin:
                     done[i] = fin.value
             want = again
@@ -315,7 +340,7 @@ class OpenSquares(unittest.TestCase):
         free = lineup.front_to_back(CELLS, [q for q in range(1, 14) if q not in self.PET_START])
         ex = TwinSeeding.Ex()
         to_place = [(1, 2, 3, t, [7]) for t in teams]
-        known = {(1, t): (1, 1) for t in teams}
+        known = {(1, t): Score(1, 0, 1) for t in teams}
         placed = lineup.search_squares(ex, to_place, {1: free}, self.TPL, known, [7], 3, 10, cells, free_of=free_of)
         return ex, placed, free
 
@@ -358,10 +383,10 @@ class OpenSquares(unittest.TestCase):
         free = lineup.front_to_back(CELLS, [q for q in range(1, 14) if q not in self.PET_START])
         all13 = lineup.front_to_back(CELLS, range(1, 14))
         to_place = [(1, 2, 3, self.A, [7])]
-        args = (TwinSeeding.Ex(), to_place, {1: free}, tpl, {(1, self.A): (1, 1)}, [7], 3, 10)
+        args = (TwinSeeding.Ex(), to_place, {1: free}, tpl, {(1, self.A): Score(1, 0, 1)}, [7], 3, 10)
         with self.assertRaises(ValueError):
             lineup.search_squares(*args)
-        args = (TwinSeeding.Ex(), to_place, {1: free}, tpl, {(1, self.A): (1, 1)}, [7], 3, 10)
+        args = (TwinSeeding.Ex(), to_place, {1: free}, tpl, {(1, self.A): Score(1, 0, 1)}, [7], 3, 10)
         lineup.search_squares(*args, free_of={(1, self.A): all13})
 
     def test_open_squares_picks_petless_teams(self):
@@ -406,8 +431,8 @@ class OpenSquares(unittest.TestCase):
         free = lineup.front_to_back(CELLS, [q for q in range(1, 14) if q not in self.PET_START])
         ex = TwinSeeding.Ex()
         with mock.patch.object(lineup, "search_rounds", spy):
-            lineup.search_squares(ex, to_place, {1: free}, self.TPL, {(1, t): (1, 1) for t in (t0, t1, t2)}, [7], 3, 10,
-                                  None, free_of=free_of)
+            lineup.search_squares(ex, to_place, {1: free}, self.TPL, {(1, t): Score(1, 0, 1) for t in (t0, t1, t2)},
+                                  [7], 3, 10, None, free_of=free_of)
         n = {t: [x for x in ex.tasks if x[3] == t] for t in (t0, t1, t2)}
         self.assertEqual([len(n[t]) for t in (t0, t1, t2)], [1287, 792, 462])
         self.assertTrue(all(7 not in x[4] for x in n[t1]))
@@ -431,17 +456,17 @@ class TwinSeeding(unittest.TestCase):
             tasks = list(tasks)
             if fn is lineup._play_slots:
                 self.tasks += tasks
-                return [(t[0], tuple(t[3]), t[4], t[5], 1, 1) for t in tasks]
+                return [(t[0], tuple(t[3]), t[4], t[5], 1, 1, 0) for t in tasks]
             self.search += tasks  # _play_search: a tie everywhere, so no move improves
-            return [(t[0], tuple(t[3]), t[4], t[5], 1, 1) for t in tasks]
+            return [(t[0], tuple(t[3]), t[4], t[5], 1, 1, 0) for t in tasks]
 
     def run_search(self, team):
         tpl = {"subs": {84: [{"slotID": 6, "unitKey": {"subordinate": {"tid": 5016}}}]}, "hero_slots": [8, 10, 4, 5, 12],
                "pet_start": None}
         free = lineup.front_to_back(CELLS, range(1, 14))
         ex = self.Ex()
-        placed = lineup.search_squares(ex, [(1, 2, 3, team, [7])], {1: free}, tpl, {(1, tuple(team)): (1, 1)}, [7], 3,
-                                       10, {1: CELLS})
+        placed = lineup.search_squares(ex, [(1, 2, 3, team, [7])], {1: free}, tpl, {(1, tuple(team)): Score(1, 0, 1)},
+                                       [7], 3, 10, {1: CELLS})
         self.search = ex.search
         return ex.tasks, placed
 
@@ -454,6 +479,63 @@ class TwinSeeding(unittest.TestCase):
     def test_no_twin_no_seeding(self):
         tasks, _ = self.run_search((87, 92, 85, 86, 88))
         self.assertEqual(len(tasks), 1287)
+
+
+class TimedSquares(unittest.TestCase):
+    """OPT-65: `search_squares` ranks the screen and the searches by a Score (wins, less time, damage)."""
+    TPL = {"subs": {}, "hero_slots": [8, 10, 4, 5, 12], "pet_start": None}
+    TEAM = (87, 92, 85, 86, 88)
+
+    class Ex:
+        """Every battle wins. The time is 1 s per square number of the first hero plus 1 s per seed, and the damage
+        grows with that square: the fastest placement has the least damage."""
+        def __init__(self):
+            self.screen, self.search = [], []
+
+        def map(self, fn, tasks, chunksize=1):
+            tasks = list(tasks)
+            (self.screen if fn is lineup._play_slots else self.search).extend(tasks)
+            return [(t[0], tuple(t[3]), t[4], t[5], 1, 100 * t[4][0], 1000 * t[4][0] + 1000 * t[5]) for t in tasks]
+
+    def place(self, known, top=2, budget=200, seeds=(1, 2)):
+        free = lineup.front_to_back(CELLS, range(1, 14))
+        ex = self.Ex()
+        return ex, lineup.search_squares(ex, [(1, 2, 3, self.TEAM, list(seeds))], {1: free}, self.TPL,
+                                         {(1, self.TEAM): known}, list(seeds), top, budget)
+
+    def test_the_fastest_placement_wins_although_it_has_the_least_damage(self):
+        known = Score(2, 2 * 8000 + 3000, 2 * 800)  # the template's squares (first hero on 8), both seeds
+        ex, placed = self.place(known)
+        (stage, team, order, score, _, slots, _), = placed
+        self.assertEqual(slots[0], 1)  # the first hero on square 1: the least time, the least damage
+        self.assertEqual(score, Score(2, 2 * 1000 + 3000, 2 * 100))
+        self.assertGreater(score, known)
+        self.assertEqual({t[5] for t in ex.screen}, {1})  # the screen plays the first seed only
+
+    def test_the_screen_starts_from_its_fastest_placements(self):
+        seen = []
+
+        def spy(ex, starts, progress, site=None):
+            seen.extend(starts)
+            return [(st[4], {st[4]: st[8] if st[8] is not None else Score()}) for st in starts]
+        with mock.patch.object(lineup, "search_rounds", spy):
+            self.place(Score(2, 19000, 1600), top=2)
+        self.assertEqual([st[4] for st in seen][0], (8, 10, 4, 5, 12))  # the template's squares first
+        self.assertEqual({st[4][0] for st in seen[1:]}, {1})            # then the screen's two fastest
+        self.assertEqual(len(seen), 3)
+
+    def test_a_known_score_as_a_plain_tuple_raises(self):
+        with self.assertRaises(TypeError):
+            self.place((2, 1600))
+
+    def test_a_screen_row_without_the_time_raises(self):
+        class Old(self.Ex):
+            def map(self, fn, tasks, chunksize=1):
+                return [r[:6] for r in super().map(fn, tasks, chunksize)]
+        free = lineup.front_to_back(CELLS, range(1, 14))
+        with self.assertRaises(ValueError):
+            lineup.search_squares(Old(), [(1, 2, 3, self.TEAM, [1])], {1: free}, self.TPL,
+                                  {(1, self.TEAM): Score()}, [1], 2, 10)
 
 
 class ClearNpcSquares(unittest.TestCase):

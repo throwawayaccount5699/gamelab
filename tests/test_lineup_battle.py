@@ -10,8 +10,9 @@ import os
 import unittest
 from unittest import mock
 
-from gamelab.sim import host
+from gamelab.sim import host, search_key
 from tests import test_lineup_main as tm
+from tests.test_lineup_history import Base
 from tests.test_lineup_squares import CELLS
 from tools import lineup
 
@@ -271,6 +272,87 @@ class Score(unittest.TestCase):
         rc, _, err, doc = run_score("--pool", "4,5")
         self.assertEqual(rc, 0, err)
         self.assertEqual([r["team"] for r in doc["stages"]["10"]["ranking"]], [[4, 5]])
+
+
+class TimedBattle(Base):
+    """OPT-65 step 1.3: `_battle` is `_play` plus the battle's time; `_play` keeps its five values."""
+    OUT = {"result": 1, "damage": 107, "battleSecs": 41, "rounds": [{"battleMs": 40000}, {"battleMs": 1100}]}
+
+    def engine(self, out):
+        self.host.run = lambda lua, msg, ults=None: dict(out)
+
+    def test_ms_is_the_sum_of_battle_ms_over_the_rounds(self):
+        self.engine(self.OUT)
+        self.assertEqual(lineup._battle(self.task()), (1, (1, 2, 3, 4, 5), 7, 1, 107, 41100))
+        self.assertEqual(lineup._play(self.task()), (1, (1, 2, 3, 4, 5), 7, 1, 107))  # as before: five values
+        self.engine({**self.OUT, "result": 2})
+        self.assertEqual(lineup._battle(self.task())[3:], (2, 107, 41100))  # a loss reports its time; the Score drops it
+        self.assertEqual(search_key.total([lineup._battle(self.task())[3:]]), search_key.Score(0, 0, 107))
+
+    def test_output_without_rounds_or_without_battle_ms_is_0_ms(self):
+        for out in ({"result": 1, "damage": 5}, {"result": 1, "damage": 5, "rounds": []},
+                    {"result": 1, "damage": 5, "rounds": [{}, {"battleMs": None}]}):
+            self.engine(out)
+            self.assertEqual(lineup._battle(self.task())[3:], (1, 5, 0), out)
+
+    def test_host_error_is_no_result_no_damage_no_time(self):
+        self.engine(self.OUT)
+        lineup._battle(self.task())
+        self.assertEqual(lineup._W["out"]["rounds"], self.OUT["rounds"])  # the engine's output of the last battle
+        self.host.fail = True
+        self.host.run = type(self.host).run.__get__(self.host)
+        self.assertEqual(lineup._battle(self.task()), (1, (1, 2, 3, 4, 5), 7, None, 0, 0))
+        self.assertIsNone(lineup._W["out"])  # not the output of the battle before
+        self.assertEqual(lineup._play(self.task()), (1, (1, 2, 3, 4, 5), 7, None, 0))
+
+    def test_a_field_the_config_lacks_is_a_host_error_with_no_time(self):
+        self.engine(self.OUT)
+        with mock.patch.object(lineup, "field_npcs", side_effect=RuntimeError("no such field")):
+            self.assertEqual(lineup._battle(self.task(group=77)), (1, (1, 2, 3, 4, 5), 7, None, 0, 0))
+        self.assertIsNone(lineup._W["out"])
+
+    def test_out_is_none_while_the_battle_runs(self):
+        seen = []
+        lineup._W["out"] = {"stale": True}
+
+        def run(lua, msg, ults=None):
+            seen.append(lineup._W["out"])
+            return dict(self.OUT)
+        self.host.run = run
+        lineup._battle(self.task())
+        self.assertEqual(seen, [None])
+        self.assertEqual(lineup._W["out"], self.OUT)
+
+    def test_a_refused_placement_raises_and_leaves_no_output(self):
+        self.engine(self.OUT)
+        lineup._battle(self.task())
+        with self.assertRaises(ValueError):
+            lineup._battle(self.task(slots=(1, 1, 2, 3, 4)))  # a stacked square
+        self.assertIsNone(lineup._W["out"])
+
+    def test_damage_score_is_a_win_with_no_time_whatever_the_engine_says(self):
+        lineup._W["score"] = "damage"
+        for result in (1, 2, 0):
+            self.engine({**self.OUT, "result": result})
+            self.assertEqual(lineup._battle(self.task())[3:], (1, 107, 0), result)
+            self.assertEqual(lineup._W["out"]["result"], result)  # the engine's own output is kept as it was
+        self.host.fail = True
+        self.host.run = type(self.host).run.__get__(self.host)
+        self.assertEqual(lineup._battle(self.task())[3:], (None, 0, 0))  # a host error stays a host error
+        lineup._W["score"] = "win"
+        self.host.fail = False
+        self.engine(self.OUT)
+        self.assertEqual(lineup._battle(self.task())[3:], (1, 107, 41100))
+
+    def test_the_site_wrappers_carry_the_time(self):
+        self.engine(self.OUT)
+        slots = (8, 10, 4, 5, 12)
+        want = (1, (1, 2, 3, 4, 5), slots, 7, 1, 107, 41100)
+        self.assertEqual(lineup._play_slots((1, 1, 2, (1, 2, 3, 4, 5), slots, 7)), want)
+        self.assertEqual(lineup._play_search((1, 1, 2, (1, 2, 3, 4, 5), slots, 7, "pet-search")), want)
+        self.assertEqual(lineup._play_artifact(((31, 2), 1, 1, 2, (1, 2, 3, 4, 5), 7, slots)),
+                         ((31, 2), 1, (1, 2, 3, 4, 5), 7, 1, 107, 41100))
+        self.assertEqual(lineup._evaluate(1, 1, 2, (7, 8))((1, 2, 3, 4, 5)), search_key.Score(2, 82200, 214))
 
 
 class ResultKey(unittest.TestCase):

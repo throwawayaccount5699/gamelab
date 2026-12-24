@@ -18,12 +18,14 @@ Rules (ours):
   slots, artifact and level with a verdict kept, fewer, lost or more; else from `replays` when every battle key of the
   matched team has a row on the current engine and pack; else None. Saved wins are never shown as "now".
 - Best: highest rate (now wins when known, else saved wins, over the team's seeds), then a candidate with a "now" figure,
-  then more saved damage, then the file name.
+  then a candidate saved with its battle time (`ms`, OPT-65) before one saved without, then the lower
+  time of a won battle (`search_key.secs`: `ms` over the saved wins it was summed over, never the "now" wins), then more
+  saved damage, then the file name. Within one file the order is `search_key.row_key`'s (`winners`).
 - Match verdicts other than `matched` (and a file with no finished run, and a missing store) give a reason text and no
   replay.
 The server process must not load lupa or the host (WEB-1 design), and `tools.recheck`, `tools.stage_pngs` and
 `tools.lineup` import them. So the pure parts this module needs are copies, each marked with its original, and
-tests/test_web_data.py compares every copy with its original (`saved_entries`, `winners`, `runs_by_file`,
+tests/test_web_data.py compares every copy with its original (`saved_entries`, `winners`, `_take`, `runs_by_file`,
 `template_artifact`, `team_rows`, `pack_hash`). If an original changes, that test fails: change the copy too.
 Thread use: every public method takes one lock; open `db` with `check_same_thread=False` when serving threads.
 """
@@ -36,6 +38,7 @@ from pathlib import Path
 
 from gamelab import accounts as accounts_registry
 from gamelab.accounts import result_is_of
+from gamelab.sim import search_key
 from gamelab.web import levels
 
 _COLS = "battle_key, input_hash, pack_hash, result, damage, battle_secs, error, data_blob, team_blob, ults"
@@ -56,22 +59,29 @@ def _same_team(a, b):  # tools/stage_pngs.py
     return sorted(a) == sorted(b)
 
 
+def _take(w, row, **more):
+    """Copy of tools.stage_pngs._take: `w` gets the score of a saved row, with `ms` only when the row has it."""
+    w.pop("ms", None)
+    w.update(more, wins=row["wins"], damage=row["damage"], **({"ms": row["ms"]} if "ms" in row else {}))
+
+
 def winners(stage_doc, min_wins=1):
     """Copy of tools.stage_pngs.winners: the stage document's winning teams, best first."""
     out = []
     for r in stage_doc["ranking"]:
         w = {"team": r["team"], "order": r["team"], "slots": None, "artifact": None, "level": None, "wins": r["wins"],
              "seeds": r["seeds"], "damage": r["damage"]}
+        _take(w, r)
         p = next((p for p in stage_doc.get("placed", []) if _same_team(p["team"], r["team"])), None)
         if p:
-            w.update(order=p["order"], slots=p.get("slots"), wins=p["wins"], damage=p["damage"])
+            _take(w, p, order=p["order"], slots=p.get("slots"))
             a = next((a for a in stage_doc.get("artifacts", []) if a["order"] == p["order"]), None)
             for c in (a["ranking"] if a else []):
-                if (c["wins"], c["damage"]) > (w["wins"], w["damage"]):
-                    w.update(artifact=c["artifact"], level=c["level"], wins=c["wins"], damage=c["damage"])
+                if search_key.row_key(c) > search_key.row_key(w):
+                    _take(w, c, artifact=c["artifact"], level=c["level"])
         if w["wins"] >= min_wins:
             out.append(w)
-    out.sort(key=lambda w: (-w["wins"], -w["damage"]))
+    out.sort(key=search_key.row_key, reverse=True)
     for i, w in enumerate(out, 1):
         w["rank"] = i
     return out
@@ -495,7 +505,7 @@ class Site:
                 entries.append(info)
                 for w in wins:
                     cands.append({"file": e["file"], "entry": e, "winner": w, "saved_wins": w["wins"],
-                                  "seeds": w["seeds"], "damage": w["damage"]})
+                                  "seeds": w["seeds"], "damage": w["damage"], "ms": w.get("ms")})
             self._base_cache[stage] = (entries, cands)
         return self._base_cache[stage]
 
@@ -507,7 +517,8 @@ class Site:
             cands = [dict(c, now=self._now(c["entry"], c["winner"])) for c in base]
             for c in cands:
                 c["rate"] = (c["now"]["wins"] if c["now"] else c["saved_wins"]) / (c["seeds"] or 1)
-            cands.sort(key=lambda c: (-c["rate"], c["now"] is None, -c["damage"], c["file"]))
+            cands.sort(key=lambda c: (-c["rate"], c["now"] is None, c["ms"] is None,
+                                      search_key.secs(c["winner"]) or 0, -c["damage"], c["file"]))
             self._cands[stage] = (entries, cands)
         return self._cands[stage]
 

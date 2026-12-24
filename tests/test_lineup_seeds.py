@@ -298,6 +298,8 @@ class Prepare(unittest.TestCase):
 
 
 # ---- step 5: score and merge ----
+from gamelab.sim import search_key
+from gamelab.sim.search_key import Score
 from tests.test_lineup_history import Base
 from tools import run_cost
 
@@ -314,9 +316,11 @@ INFO_KEYS = {"formations", "cases", "candidates", "duplicates", "played", "won",
 
 class SquareHost:
     """A win iff the first hero stands on a square >= 10 (and, with `only`, the seed is `only`); damage grows with that
-    square."""
-    def __init__(self, only=None):
+    square. With `ms` (first hero's square -> the battle's milliseconds) the output has one round with that time
+    (OPT-65); without it no round, so every battle takes 0 ms."""
+    def __init__(self, only=None, ms=None):
         self.only = only
+        self.ms = ms
 
     def lua_shape(self, d):
         return {"seed": d.seed}
@@ -326,7 +330,10 @@ class SquareHost:
         sq = units[0]["slotID"]
         seed = msg["data"]["seed"]
         win = sq >= 10 and (self.only is None or seed == self.only)
-        return {"result": 1 if win else 2, "damage": 10 * sq + seed, "battleSecs": 1}
+        out = {"result": 1 if win else 2, "damage": 10 * sq + seed, "battleSecs": 1}
+        if self.ms:
+            out["rounds"] = [{"battleMs": self.ms(sq)}]
+        return out
 
     def new_runtime(self):
         return mock.Mock()
@@ -396,7 +403,7 @@ class Scoring(Base):
             self.assertEqual(sorted(o), sorted(t))
 
     def test_no_candidates_no_pool_call(self):
-        placed, ranked = [(1, A, A, (1, 5), 2, LOSE, 6)], {1: [(A, (1, 5))]}
+        placed, ranked = [(1, A, A, Score(1, 0, 5), 2, LOSE, 6)], {1: [(A, Score(1, 0, 5))]}
         for cs in ({}, {1: []}):
             scored, info = self.score(cs, seed_max=2)
             self.assertEqual(scored, {})
@@ -416,14 +423,16 @@ class Scoring(Base):
 
     def test_stages_to_play_always_and_needed(self):
         cs = {1: [cand(A, WIN)], 2: [cand(B, WIN)], 3: []}
-        ranked = {1: [(A, (3, 9))], 2: [(B, (2, 9)), (C, (0, 1))], 3: []}
+        ranked = {1: [(A, Score(3, 270000, 9))], 2: [(B, Score(2, 1, 9)), (C, Score(0, 0, 1))], 3: []}
         self.assertEqual(ls.stages_to_play(cs, ranked, "always", 3), [1, 2])
-        self.assertEqual(ls.stages_to_play(cs, ranked, "needed", 3), [2])
+        self.assertEqual(ls.stages_to_play(cs, ranked, "needed", 3), [2])  # stage 1 is won, whatever its time
         self.assertEqual(ls.stages_to_play(cs, {}, "needed", 3), [1, 2])
+        with self.assertRaises(AttributeError):  # a ranking still of (wins, damage) tuples is not read as a Score
+            ls.stages_to_play(cs, {1: [(A, (3, 9))]}, "needed", 3)
 
     def test_needed_skips_a_won_stage(self):
         cs = {1: [cand(A, WIN)], 2: [cand(B, WIN)]}
-        ranked = {1: [(A, (3, 9))], 2: [(B, (2, 9))]}
+        ranked = {1: [(A, Score(3, 0, 9))], 2: [(B, Score(2, 0, 9))]}
         stages = ls.stages_to_play(cs, ranked, "needed", 3)
         scored, info = self.score(cs, stages=stages, rows=ROWS2, place_when="needed")
         self.assertEqual(set(scored), {2})
@@ -436,7 +445,8 @@ class Scoring(Base):
         (fn, tasks), = self.ex.calls
         self.assertIs(fn, lineup._play_slots)
         self.assertEqual(tasks, [(1, 1, 2, c.order, c.slots, seed, "record") for c in cs for seed in SEEDS])
-        self.assertEqual([e[2] for e in scored[1]], [(3, sum(120 + s for s in SEEDS)), (0, sum(80 + s for s in SEEDS))])
+        self.assertEqual([e[2] for e in scored[1]],
+                         [Score(3, 0, sum(120 + s for s in SEEDS)), Score(0, 0, sum(80 + s for s in SEEDS))])
         self.assertEqual([e[1:2] + e[3:] for e in scored[1]], [(WIN, 1, 3), (LOSE, 1, 3)])
 
     def test_needed_search_skipped_when_a_candidate_wins_every_seed(self):
@@ -468,7 +478,7 @@ class Scoring(Base):
         self.score({1: tie}, seed_max=2, search=stub)
         self.assertEqual([st[3] for st in seen[1][0]], [A, B])
         self.assertEqual(seen[1][1], "record-search")
-        own = (3, sum(120 + s for s in SEEDS))
+        own = Score(3, 0, sum(120 + s for s in SEEDS))
         self.assertEqual(seen[1][0][0], (1, 1, 2, A, WIN, FREE[1], SEEDS, 10, own))
         self.assertEqual(len(seen), 2)  # one call per score, none for seed_max 0
 
@@ -482,25 +492,25 @@ class Scoring(Base):
         scored, info = self.score({1: [cand(A, LOSE)]}, seed_max=1, budget=None)
         c, slots, sc, n, b = scored[1][0]
         self.assertNotEqual(slots, LOSE)
-        self.assertEqual(sc[0], 3)
+        self.assertEqual(sc.wins, 3)
         self.assertEqual((info[1]["search_better"], info[1]["won"], info[1]["won_all"]), (1, 1, 1))
         self.assertGreater(n, 1)
         self.assertEqual(b, n * 3)
         self.assertEqual(info[1]["battles"], b)
 
     def test_equal_search_result_not_taken(self):
-        own = (3, sum(120 + s for s in SEEDS))
+        own = Score(3, 0, sum(120 + s for s in SEEDS))
 
         def equal(ex, starts, prog, site=None):
             return [((1, 2, 3, 4, 5), {st[4]: st[8], (1, 2, 3, 4, 5): st[8]}) for st in starts]
 
         def better(ex, starts, prog, site=None):
-            high = (own[0], own[1] + 1)
+            high = Score(own.wins, own.ms, own.damage + 1)
             return [((1, 2, 3, 4, 5), {st[4]: st[8], (1, 2, 3, 4, 5): high}) for st in starts]
         scored, info = self.score({1: [cand(A, WIN)]}, seed_max=1, search=equal)
         self.assertEqual((scored[1][0][1], scored[1][0][3], info[1]["search_better"]), (WIN, 2, 0))
         scored, info = self.score({1: [cand(A, WIN)]}, seed_max=1, search=better)
-        self.assertEqual((scored[1][0][1], scored[1][0][2], info[1]["search_better"]), ((1, 2, 3, 4, 5), (3, own[1] + 1), 1))
+        self.assertEqual((scored[1][0][1], scored[1][0][2], info[1]["search_better"]), ((1, 2, 3, 4, 5), Score(3, 0, own.damage + 1), 1))
         scored, info = self.score({1: [cand(A, BEST)]}, seed_max=1, budget=100)  # nothing improves: really played
         self.assertEqual((scored[1][0][1], info[1]["search_better"]), (BEST, 0))
 
@@ -515,8 +525,8 @@ class Scoring(Base):
         self.assertEqual(scored[1][0][1], slots)
 
     def test_replaced_kept_on_a_tie_kept_when_lower(self):
-        tie = (3, sum(120 + s for s in SEEDS))
-        for existing, expect in (((0, 10), "replaced"), (tie, "kept"), ((3, 10 ** 6), "kept")):
+        tie = Score(3, 0, sum(120 + s for s in SEEDS))
+        for existing, expect in ((Score(0, 0, 10), "replaced"), (tie, "kept"), (Score(3, 0, 10 ** 6), "kept")):
             with self.subTest(existing=existing):
                 row = (1, A, A, existing, 4, LOSE, 12)
                 p2, r2, info = self.both({1: [cand(A, WIN, order=(5, 4, 3, 2, 1))]}, placed=[row],
@@ -539,7 +549,7 @@ class Scoring(Base):
         self.host.run = SquareHost(only=4).run
         p2, r2, info = self.both({1: [cand(A, WIN)]})
         self.assertEqual([p[:2] for p in p2], [(1, A)])
-        self.assertEqual(p2[0][3][0], 1)
+        self.assertEqual(p2[0][3].wins, 1)
         self.assertEqual((info[1]["new"], info[1]["lost"], info[1]["won"], info[1]["won_all"]), (1, 0, 1, 0))
         self.assertEqual(info[1]["orders"], [A])
         self.assertEqual([t for t, _ in r2[1]], [A])
@@ -553,17 +563,17 @@ class Scoring(Base):
         self.assertEqual(list(self.prog.cost()["sites"]), ["record"])
 
     def test_ranked_appended_team_plays_no_record_team_battle(self):
-        p2, r2, info = self.both({1: [cand(A, WIN)]}, ranked={1: [(A, (0, 0))]})
+        p2, r2, info = self.both({1: [cand(A, WIN)]}, ranked={1: [(A, Score())]})
         self.assertEqual([p[:2] for p in p2], [(1, A)])
-        self.assertEqual(r2, {1: [(A, (0, 0))]})
+        self.assertEqual(r2, {1: [(A, Score())]})
         self.assertEqual(self.fns(), [lineup._play_slots])
         self.assertEqual((info[1]["new"], info[1]["ranking_rows"], info[1]["battles"]), (1, 0, 3))
 
     def test_unranked_appended_team_joins_the_ranking_sorted_existing_first_on_ties(self):
         tpl = lineup._W["team"]
-        tie = (0, sum(80 + s for s in SEEDS))  # what B scores on the template's squares: a loss
-        old = [(C, (3, 1)), ((1, 2, 3, 4, 8), tie), ((1, 2, 3, 4, 9), (0, 0))]
-        old_row = (1, C, C, (3, 1), 2, LOSE, 6)
+        tie = Score(0, 0, sum(80 + s for s in SEEDS))  # what B scores on the template's squares: a loss
+        old = [(C, Score(3, 0, 1)), ((1, 2, 3, 4, 8), tie), ((1, 2, 3, 4, 9), Score())]
+        old_row = (1, C, C, Score(3, 0, 1), 2, LOSE, 6)
         p2, r2, info = self.both({1: [cand(B, WIN)]}, placed=[old_row], ranked={1: old})
         self.assertEqual([p[:2] for p in p2], [(1, C), (1, B)])  # appended after the old rows
         (fn, tasks) = self.ex.calls[-1]
@@ -620,9 +630,74 @@ class Scoring(Base):
             raise RuntimeError("x")
         self.host.run = boom
         scored, info = self.score({1: [cand(A, WIN)]})
-        self.assertEqual(scored[1][0][2], (0, 0))
+        self.assertEqual(scored[1][0][2], Score())
         _, r2, info2 = self.merge(scored, info)
         self.assertEqual((r2, info2[1]["won"], info2[1]["lost"]), ({1: []}, 0, 1))
+
+    # --- OPT-65: the time in the candidates' scores ---
+
+    def test_score_sums_the_time_of_the_won_seeds_only(self):
+        self.host.run = SquareHost(only=4, ms=lambda sq: 700 * sq).run
+        scored, _ = self.score({1: [cand(A, WIN), cand(B, LOSE)]})
+        self.assertEqual([e[2] for e in scored[1]], [Score(1, 8400, sum(120 + s for s in SEEDS)),
+                                                     Score(0, 0, sum(80 + s for s in SEEDS))])
+
+    def test_the_faster_candidate_starts_the_search_and_is_the_teams_row(self):
+        seen = []
+
+        def stub(ex, starts, prog, site=None):
+            seen.append(starts)
+            return [(st[4], {st[4]: st[8]}) for st in starts]
+        slow, fast = (13, 10, 4, 5, 8), (11, 10, 4, 5, 8)
+        self.host.run = SquareHost(ms=lambda sq: 1000 * sq).run  # square 11 is faster than 13, with less damage
+        cs = [cand(A, slow), cand(B, fast), cand(A, fast, order=(2, 1, 3, 4, 5))]
+        scored, info = self.score({1: cs}, seed_max=1, search=stub)
+        self.assertEqual([st[3] for st in seen[0]], [B])  # equal wins: the faster first, although it has less damage
+        p2, _, _ = self.merge(scored, info)
+        self.assertEqual([(p[1], p[2], p[5]) for p in p2], [(A, (2, 1, 3, 4, 5), fast), (B, B, fast)])
+        self.assertEqual(p2[0][3], Score(3, 3 * 11000, sum(110 + s for s in SEEDS)))
+
+    def test_merge_replaces_a_placed_row_only_by_a_greater_score(self):
+        self.host.run = SquareHost(ms=lambda sq: 40000).run
+        own = Score(3, 120000, sum(120 + s for s in SEEDS))  # what the candidate scores: 3 wins of 40 s
+        cases = ((Score(3, 150000, 10 ** 9), "replaced"),   # equal wins, the row is slower: its damage does not keep it
+                 (Score(3, 120000, own.damage - 1), "replaced"),  # equal wins and time: more damage
+                 (own, "kept"),                              # an exact tie does not move
+                 (Score(3, 90000, 1), "kept"),               # the row is faster
+                 (Score(2, 1, 10 ** 9), "replaced"))         # fewer wins lose to any time
+        for existing, expect in cases:
+            with self.subTest(existing=existing):
+                row = (1, A, A, existing, 4, LOSE, 12)
+                p2, _, info = self.both({1: [cand(A, WIN, order=(5, 4, 3, 2, 1))]}, placed=[row],
+                                        ranked={1: [(A, existing)]})
+                self.assertEqual({k: info[1][k] for k in ("replaced", "kept")},
+                                 {"replaced": 0, "kept": 0, expect: 1})
+                self.assertEqual(p2[0][3], own if expect == "replaced" else existing)
+
+    def test_scores_of_tools_lineup_and_of_this_module_are_one_class(self):
+        # `python -m tools.lineup` holds tools/lineup.py twice (`__main__` and `tools.lineup`): a score class defined
+        # there would exist twice and refuse to compare. Both take it from gamelab.sim.search_key.
+        import importlib.util
+        self.assertIs(ls.search_key, search_key)
+        self.assertIs(lineup.Score, Score)
+        spec = importlib.util.spec_from_file_location("lineup_as_main", lineup.__file__)
+        twin = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(twin)
+        self.assertIsNot(twin._rank, lineup._rank)
+        rows = [(1, A, 3, 1, 50, 40000)]
+        (_, main_score), = twin._rank(rows)
+        (_, tool_score), = lineup._rank(rows)
+        self.host.run = SquareHost(ms=lambda sq: 30000).run
+        scored, info = self.score({1: [cand(A, WIN)]}, seeds=(3,))
+        own = scored[1][0][2]
+        self.assertIs(type(main_score), type(own))
+        self.assertEqual(main_score, tool_score)
+        self.assertGreater(own, main_score)  # the faster one, made in this module, against one made in the `__main__` copy
+        p2, _, info2 = self.merge(scored, info, placed=[(1, A, A, main_score, 1, LOSE, 1)],
+                                  ranked={1: [(A, main_score)]}, seeds=(3,))
+        self.assertEqual((p2[0][3], info2[1]["replaced"]), (own, 1))
+        with self.assertRaises(TypeError):  # a placed row still holding a (wins, damage) tuple does not compare
+            self.merge(scored, info, placed=[(1, A, A, (1, 50), 1, LOSE, 1)], ranked={1: [(A, main_score)]}, seeds=(3,))
 
     def test_sites_in_the_spool_and_the_cost_equals_the_info(self):
         self.open()

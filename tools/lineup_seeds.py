@@ -22,6 +22,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import quote
 
+from gamelab.sim import search_key
 from tools import history, lineup, records
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -168,13 +169,13 @@ def prepare(lua, rows, tpl, free, cells, owned, pool, seed_max, path=None):
 
 def stages_to_play(cands, ranked, place_when, n_seeds):
     """The stages of `cands` {stage: [Candidate]} that have candidates, in `cands` order; with `needed`, only those whose
-    best ranked team (`ranked` {stage: [(team, (wins, damage))]}, best first) wins fewer than `n_seeds` seeds."""
+    best ranked team (`ranked` {stage: [(team, Score)]}, best first) wins fewer than `n_seeds` seeds."""
     out = []
     for stage, cs in cands.items():
         if not cs:
             continue
         top = (ranked.get(stage) or [None])[0]
-        if place_when == "needed" and top is not None and top[1][0] >= n_seeds:
+        if place_when == "needed" and top is not None and top[1].wins >= n_seeds:
             continue
         out.append(stage)
     return out
@@ -192,8 +193,8 @@ def score(ex, play_slots, search_rounds, prog, cands, cases, stages, rows, free,
     """(scored, info): the candidates of `stages` played on their own squares and searched.
 
     One `ex.map(play_slots, ...)` over every candidate and seed of `stages` (tasks `(stage, group, rule, order, slots,
-    seed, "record")`, Progress phase `record`) scores each candidate (wins with result 1, damage sum; a host error is
-    a loss). Then the `seed_max` best candidates of each stage (ties to the earlier) start one local search over all
+    seed, "record")`, Progress phase `record`) scores each candidate (a `gamelab.sim.search_key.Score`, OPT-65: wins
+    with result 1, the time of the won seeds, damage sum; a host error is a loss). Then the `seed_max` best candidates of each stage (ties to the earlier) start one local search over all
     the stage's squares `free[stage]` (the pet squares move too), all starts in one `search_rounds(ex, starts, prog,
     "record-search")` (phase `record-search`, `budget` placements each); a search result is taken only when its
     score is greater. With `place_when` `needed`, a stage where a candidate wins every seed starts no search.
@@ -221,11 +222,11 @@ def score(ex, play_slots, search_rounds, prog, cands, cases, stages, rows, free,
         for _ in cands[s]:
             part = results[k:k + n]
             k += n
-            scores[s].append((sum(r[4] == 1 for r in part), sum(r[5] for r in part)))
+            scores[s].append(search_key.total((r[4], r[5], r[6]) for r in part))
     extra = {s: [0] * len(cands[s]) for s in play}
     starts, owner = [], []
     for s in play:
-        if seed_max <= 0 or (place_when == "needed" and any(sc[0] >= n for sc in scores[s])):
+        if seed_max <= 0 or (place_when == "needed" and any(sc.wins >= n for sc in scores[s])):
             continue
         best = sorted(range(len(cands[s])), key=lambda i: scores[s][i], reverse=True)[:seed_max]  # ties: the earlier
         for i in best:
@@ -246,8 +247,8 @@ def score(ex, play_slots, search_rounds, prog, cands, cases, stages, rows, free,
                      for i, c in enumerate(cands[s])]
         inf = info[s]
         inf["played"] = True
-        inf["won"] = sum(1 for sc in scores[s] if sc[0] >= 1)
-        inf["won_all"] = sum(1 for sc in scores[s] if n and sc[0] >= n)
+        inf["won"] = sum(1 for sc in scores[s] if sc.wins >= 1)
+        inf["won_all"] = sum(1 for sc in scores[s] if n and sc.wins >= n)
         inf["searched"] = sum(1 for o in owner if o[0] == s)
         inf["search_better"] = better[s]
         inf["battles"] = sum(e[4] for e in scored[s])
@@ -256,12 +257,12 @@ def score(ex, play_slots, search_rounds, prog, cands, cases, stages, rows, free,
 
 def won_stages(scored, n_seeds):
     """The stages of `scored` where some candidate wins every one of `n_seeds` seeds (set)."""
-    return {s for s, es in scored.items() if n_seeds > 0 and any(e[2][0] >= n_seeds for e in es)}
+    return {s for s, es in scored.items() if n_seeds > 0 and any(e[2].wins >= n_seeds for e in es)}
 
 
 def merge(ex, play_slots, prog, scored, placed, ranked, rows, tpl, seeds, info, later=0, free=None):
     """(placed2, ranked2, info2): the `scored` candidates merged into the placed rows `placed` [(stage, team, order,
-    score, placements, slots, battles)] and the ranking `ranked` {stage: [(team, (wins, damage))]}.
+    score, placements, slots, battles)] and the ranking `ranked` {stage: [(team, Score)]}.
 
     Per team the best candidate (the first of equals). A regular row is replaced (order, score, slots) only by a
     greater score; the team's candidates' placements and battles are added either way. A team without a row is
@@ -293,7 +294,7 @@ def merge(ex, play_slots, prog, scored, placed, ranked, rows, tpl, seeds, info, 
             count, bat = sum(e[3] for e in es), sum(e[4] for e in es)
             j = index.get((stage, team))
             if j is None:
-                if sc[0] < 1:
+                if sc.wins < 1:
                     inf["lost"] += 1
                     continue
                 index[(stage, team)] = len(placed2)
@@ -336,7 +337,7 @@ def merge(ex, play_slots, prog, scored, placed, ranked, rows, tpl, seeds, info, 
             for t in ts:
                 part = results[k:k + n]
                 k += n  # keyed by the team, whichever order the battle played
-                new.append(lineup._rank((r[0], t, r[3], r[4], r[5]) for r in part)[0])
+                new.append(lineup._rank((r[0], t, r[3], r[4], r[5], r[6]) for r in part)[0])
             ranked2[s] = sorted(ranked2.get(s, []) + new, key=lambda x: x[1], reverse=True)
             info2[s]["ranking_rows"] = len(new)
             if n_own.get(s):

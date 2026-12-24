@@ -90,6 +90,49 @@ class Stages(WebData):
         self.simple("a.json", wins=2, dmg=300)
         self.assertEqual(self.site().stage(1)["best"]["file"], "a.json")
 
+    def timed(self, name, wins=2, dmg=100, ms=None, team=HEROES):
+        """A result file with one winner; with `ms` it is one of a run that ranked by time (OPT-65)."""
+        rank, placed = self.win(team=team, wins=wins, dmg=dmg)
+        if ms is not None:
+            rank["ms"], placed["ms"] = ms, ms
+        self.result(name, [rank], [placed])
+
+    def test_equal_rate_the_timed_file_is_first_then_the_faster(self):  # OPT-65 step 1.4
+        self.timed("a.json", dmg=900)             # saved without the time, the most damage, the first name
+        self.timed("b.json", dmg=500, ms=200000)
+        self.timed("c.json", dmg=100, ms=90000)   # the fastest, the least damage, the last timed name
+        self.timed("d.json", dmg=300, ms=90000)   # as fast as c: more damage first
+        self.timed("e.json", dmg=300, ms=90000)   # equal in everything: the file name
+        d = self.site().stage(1)
+        self.assertEqual([c["file"] for c in d["candidates"]], ["d.json", "e.json", "c.json", "b.json", "a.json"])
+        self.assertEqual([c["ms"] for c in d["candidates"]], [90000, 90000, 90000, 200000, None])
+        self.assertEqual((d["best"]["file"], d["best"]["winner"]["ms"]), ("d.json", 90000))
+        self.assertNotIn("ms", d["candidates"][-1]["winner"])
+
+    def test_a_timed_candidate_with_fewer_wins_stays_behind_an_untimed_one_with_more(self):
+        self.timed("a.json", wins=1, dmg=999, ms=1000)
+        self.timed("b.json", wins=2, dmg=1)
+        d = self.site().stage(1)
+        self.assertEqual([c["file"] for c in d["candidates"]], ["b.json", "a.json"])
+        self.assertEqual(d["status"], "every seed")
+
+    def test_time_is_compared_a_won_battle_between_files_of_different_seed_counts(self):
+        self.timed("a.json", wins=2, ms=100000)  # 2 of 2 seeds: 50 s a win
+        rank, placed = self.win(wins=4, seeds=[11, 12, 13, 14])
+        rank["ms"] = placed["ms"] = 160000        # 4 of 4 seeds: 40 s a win
+        self.result("b.json", [rank], [placed], seeds=[11, 12, 13, 14])
+        self.assertEqual([c["file"] for c in self.site().stage(1)["candidates"]], ["b.json", "a.json"])
+
+    def test_within_one_timed_file_the_faster_team_is_rank_1(self):
+        ra, pa = self.win(team=HEROES, wins=2, dmg=900)
+        rb, pb = self.win(team=(1, 2, 3, 4, 6), wins=2, dmg=100)
+        ra["ms"] = pa["ms"] = 200000
+        rb["ms"] = pb["ms"] = 90000
+        self.result("a.json", [ra, rb], [pa, pb])
+        d = self.site().stage(1)
+        self.assertEqual([(c["winner"]["rank"], c["winner"]["order"]) for c in d["candidates"]],
+                         [(1, [1, 2, 3, 4, 6]), (2, list(HEROES))])
+
     def test_some_seeds_status(self):
         self.simple("a.json", wins=1)
         self.assertEqual(self.site().stage(1)["status"], "some seeds")
@@ -202,6 +245,47 @@ class Now(WebData):
         self.assertEqual(d["best"]["winner"]["order"], [1, 2, 3, 4, 6])  # 1 saved win beats 0 now
         first = [c for c in d["candidates"] if c["winner"]["order"] == list(HEROES)][0]
         self.assertEqual(first["now"], {"wins": 0, "source": "recheck"})
+        self.assertEqual([c["ms"] for c in d["candidates"]], [None, None])  # saved without the time
+
+    def test_a_now_figure_still_comes_before_the_time(self):  # OPT-65 step 1.4: the order of the two rules
+        for name, ms in (("a.json", None), ("b.json", 90000)):
+            rank, placed = self.win(wins=2)
+            if ms is not None:
+                rank["ms"] = placed["ms"] = ms
+            self.result(name, [rank], [placed])
+        self.log_run(["--json", f"{self.lineup}/a.json"], self.tasks())
+        s = self.site()
+        self.assertEqual([c["file"] for c in s.stage(1)["candidates"]], ["b.json", "a.json"])  # timed first
+        self.report("r1.json", 1, "a.json", self.team(s.stage(1)["candidates"][1]["winner"]), "kept", 2)
+        d = self.site().stage(1)
+        self.assertEqual([(c["file"], c["now"] is not None) for c in d["candidates"]],
+                         [("a.json", True), ("b.json", False)])
+
+    def now_wins(self, saved, now):
+        """The site after a re-check: `saved` is {file: (saved wins, ms or None)}, `now` is {file: wins now}."""
+        for name, (wins, ms) in saved.items():
+            rank, placed = self.win(wins=wins)
+            if ms is not None:
+                rank["ms"] = placed["ms"] = ms
+            self.result(name, [rank], [placed])
+            self.log_run(["--json", f"{self.lineup}/{name}"], self.tasks())
+        for c in self.site().stage(1)["candidates"]:
+            self.report(f"r-{c['file']}", 1, c["file"], self.team(c["winner"]), "kept", now[c["file"]])
+        return self.site().stage(1)
+
+    def test_a_now_figure_does_not_change_the_time_of_a_win(self):  # OPT-65: `ms` covers the saved wins only
+        d = self.now_wins({"a.json": (1, 60000), "b.json": (2, 80000)}, {"a.json": 2, "b.json": 2})
+        self.assertEqual([(c["file"], c["rate"], c["now"]["wins"]) for c in d["candidates"]],
+                         [("b.json", 1.0, 2), ("a.json", 1.0, 2)])  # 40 s a win before 60 s a win
+        self.assertEqual(d["best"]["file"], "b.json")
+
+    def test_now_wins_equal_to_the_saved_wins_keep_the_order_by_time(self):
+        d = self.now_wins({"a.json": (2, 90000), "b.json": (2, 80000)}, {"a.json": 2, "b.json": 2})
+        self.assertEqual([c["file"] for c in d["candidates"]], ["b.json", "a.json"])
+
+    def test_a_file_without_the_time_stays_behind_a_timed_one_with_now_figures(self):
+        d = self.now_wins({"a.json": (2, None), "b.json": (1, 89000)}, {"a.json": 2, "b.json": 2})
+        self.assertEqual([(c["file"], c["ms"]) for c in d["candidates"]], [("b.json", 89000), ("a.json", None)])
 
     def test_report_of_another_engine_or_pack_is_ignored(self):
         self.simple("a.json")
@@ -457,12 +541,22 @@ class Copies(WebData):
         ra, pa = self.win(team=(1, 2, 3, 4, 7), wins=1, slots=(8, 10, 4, 5, 12))
         art = {"order": pa["order"], "ranking": [{"artifact": 30, "level": 4, "wins": 2, "damage": 999}]}
         self.result("c.json", stage={"1": {"ranking": [ra], "placed": [pa], "artifacts": [art]}, "x": {"ranking": []}})
+        # OPT-65: a timed file (a faster team with less damage, a placed row, a faster and a slower artifact)
+        rt, pt = self.win(team=(1, 2, 3, 4, 8), wins=2, dmg=50)
+        ru, pu = self.win(team=(1, 2, 3, 4, 9), wins=2, dmg=900)
+        rt["ms"], pt["ms"], ru["ms"], pu["ms"] = 120000, 100000, 300000, 250000
+        arts = [{"order": pt["order"], "ranking": [{"artifact": 30, "level": 4, "wins": 2, "damage": 1, "ms": 90000},
+                                                   {"artifact": 31, "level": 4, "wins": 2, "damage": 9999, "ms": 99000}]}]
+        self.result("t.json", [ru, rt], [pu, pt], arts)
         self.assertEqual(data.saved_entries(self.lineup), recheck.saved_entries(self.lineup))
         entries, _, _ = recheck.saved_entries(self.lineup)
-        self.assertGreaterEqual(len(entries), 3)
+        self.assertGreaterEqual(len(entries), 4)
         for e in entries:
             for mw in (0, 1, 2):
                 self.assertEqual(data.winners(e["doc"], mw), winners(e["doc"], mw))
+        (timed,) = [e for e in entries if e["file"] == "t.json"]
+        self.assertEqual([(w["rank"], w["team"], w["artifact"], w["damage"], w["ms"]) for w in data.winners(timed["doc"])],
+                         [(1, [1, 2, 3, 4, 8], 30, 1, 90000), (2, [1, 2, 3, 4, 9], None, 900, 250000)])
         with self.assertRaises(KeyError):
             data.winners({}, 1)
 
@@ -573,7 +667,7 @@ class Source(unittest.TestCase):
         from gamelab.web import data
         from tools import recheck, stage_pngs
         pairs = [("saved_entries", recheck), ("runs_by_file", recheck), ("template_artifact", recheck),
-                 ("team_rows", recheck), ("winners", stage_pngs)]
+                 ("team_rows", recheck), ("winners", stage_pngs), ("_take", stage_pngs)]  # _take: OPT-65, used by winners
         for name, mod in pairs:
             ours = inspect.getsource(getattr(data, name))
             theirs = inspect.getsource(getattr(mod, name))

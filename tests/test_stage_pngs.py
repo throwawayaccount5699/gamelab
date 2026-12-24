@@ -156,6 +156,124 @@ class Winners(unittest.TestCase):
         self.assertEqual(sp.winners(doc, 4), [])
 
 
+def trow(team, wins, damage, ms=None, seeds=3, **more):
+    """A saved row; with `ms` it is one of a run that ranked by time (OPT-65)."""
+    return {"team": list(team), "wins": wins, "seeds": seeds, "damage": damage, **({} if ms is None else {"ms": ms}),
+            **more}
+
+
+class TimedWinners(unittest.TestCase):
+    """OPT-65 step 1.4: a file saved with `ms` ranks by wins, then less time, then damage; one without ranks as before."""
+
+    def test_the_faster_of_two_teams_that_win_every_seed_is_first_with_less_damage(self):
+        doc = {"ranking": [trow([1, 2], 3, 900, 240000), trow([3, 4], 3, 100, 90000), trow([5, 6], 2, 999, 1000)]}
+        w = sp.winners(doc)
+        self.assertEqual([(x["rank"], x["team"], x["wins"], x["damage"], x["ms"]) for x in w],
+                         [(1, [3, 4], 3, 100, 90000), (2, [1, 2], 3, 900, 240000), (3, [5, 6], 2, 999, 1000)])
+        self.assertEqual([sp.png_name(x) for x in w], ["1-3of3-3-4.png", "2-3of3-1-2.png", "3-2of3-5-6.png"])
+
+    def test_more_wins_stay_ahead_of_any_time(self):
+        doc = {"ranking": [trow([1, 2], 2, 1, 2000), trow([3, 4], 3, 1, 270000)]}
+        self.assertEqual([x["team"] for x in sp.winners(doc)], [[3, 4], [1, 2]])
+
+    def test_a_placed_row_replaces_its_ranking_row_and_brings_its_ms(self):
+        doc = {"ranking": [trow([1, 2], 3, 30, 200000), trow([3, 4], 3, 50, 150000)],
+               "placed": [trow([2, 1], 3, 10, 120000, order=[2, 1], slots=[9, 13])]}
+        w = sp.winners(doc)
+        self.assertEqual([(x["order"], x["slots"], x["wins"], x["damage"], x["ms"]) for x in w],
+                         [([2, 1], [9, 13], 3, 10, 120000), ([3, 4], None, 3, 50, 150000)])
+
+    def test_a_placed_row_without_ms_leaves_none_from_the_ranking_row(self):
+        doc = {"ranking": [trow([1, 2], 3, 30, 200000)], "placed": [trow([1, 2], 3, 40, order=[2, 1])]}
+        (w,) = sp.winners(doc)
+        self.assertEqual((w["damage"], "ms" in w), (40, False))
+
+    def test_an_artifact_row_replaces_only_when_its_key_is_greater(self):
+        def doc(*arts):
+            return {"ranking": [trow([1, 2], 3, 30, 200000)],
+                    "placed": [trow([1, 2], 3, 40, 150000, order=[2, 1])],
+                    "artifacts": [{"order": [2, 1], "ranking": [
+                        {"artifact": a, "level": 5, "wins": wins, "seeds": 3, "damage": dmg, "ms": ms}
+                        for a, wins, dmg, ms in arts]}]}
+
+        def drawn(*arts):
+            (w,) = sp.winners(doc(*arts))
+            return w["artifact"], w["level"], w["wins"], w["damage"], w["ms"]
+        template = (None, None, 3, 40, 150000)
+        self.assertEqual(drawn((8001, 3, 5, 100000)), (8001, 5, 3, 5, 100000))    # faster, with less damage
+        self.assertEqual(drawn((8001, 3, 999, 150001)), template)                 # slower, with more damage
+        self.assertEqual(drawn((8001, 3, 40, 150000)), template)                  # an exact tie: the template's
+        self.assertEqual(drawn((8001, 3, 41, 150000)), (8001, 5, 3, 41, 150000))  # the same time: more damage
+        self.assertEqual(drawn((8001, 2, 999, 1000)), template)                   # fewer wins, whatever the time
+        self.assertEqual(drawn((8001, 3, 5, 140000), (8002, 3, 1, 100000), (8003, 3, 9, 120000)),
+                         (8002, 5, 3, 1, 100000))                                 # the fastest of several
+
+    def test_an_empty_ranking_gives_no_winner(self):
+        for doc in ({"ranking": []}, {"ranking": [], "placed": [trow([1, 2], 3, 40, 1000, order=[2, 1])]}):
+            for mw in (0, 1):
+                self.assertEqual(sp.winners(doc, mw), [])
+
+    def test_min_wins_still_filters(self):
+        doc = {"ranking": [trow([1, 2], 3, 30, 200000), trow([3, 4], 2, 90, 1000), trow([5, 6], 0, 99, 0)]}
+        self.assertEqual([[x["team"] for x in sp.winners(doc, mw)] for mw in (0, 1, 3, 4)],
+                         [[[1, 2], [3, 4], [5, 6]], [[1, 2], [3, 4]], [[1, 2]], []])
+
+    def test_a_document_without_ms_has_no_ms_and_its_order_is_by_wins_then_damage(self):
+        w = sp.winners(DOC)
+        self.assertTrue(all("ms" not in x for x in w))
+        self.assertEqual(set(w[0]), {"rank", "team", "order", "slots", "artifact", "level", "wins", "seeds", "damage"})
+        self.assertEqual([(x["wins"], x["damage"]) for x in w], [(3, 100), (3, 40), (2, 10)])
+
+
+class DrawTable(unittest.TestCase):
+    """The table `_draw` prints, with every PNG already on disk under the file's key (nothing is played or drawn)."""
+
+    def table(self, doc, key="k1"):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        work = Path(tmp.name)
+        path = work / "result.json"
+        path.write_text(json.dumps({"stages": {"7": doc}}), encoding="utf-8")
+        out_dir = work / "share" / "7"
+        out_dir.mkdir(parents=True)
+        names = [sp.png_name(w) for w in sp.winners(doc)]
+        for n in names:
+            (out_dir / n).write_bytes(b"png")
+        sp.sync_folder(out_dir, key, set(names))
+        args = mock.Mock(min_wins=1, seeds=3, rerun=False)
+        ctx = {"caps": [], "account": None, "data": None, "tpl_hash": "t", "digest": "d", "name": None}
+        info = {"stage": 7, "key": key, "path": path, "played": None, "line": None}
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {"GAMELAB_WORK_DIR": str(work)}), \
+                mock.patch.object(sp, "english_names", return_value=({}, {})), \
+                mock.patch("tools.share_image.render", side_effect=AssertionError("nothing is drawn")), \
+                contextlib.redirect_stdout(out):
+            sp._draw(args, ctx, info, [])
+        self.assertEqual(sorted(f.name for f in out_dir.glob("*.png")), sorted(names))
+        return out.getvalue().splitlines()
+
+    def test_secs_column_is_the_mean_of_a_won_battle(self):
+        lines = self.table({"ranking": [trow([1, 2], 3, 6e9, 240000), trow([3, 4], 3, 3e9, 91500),
+                                        trow([5, 6], 2, 9e9, 61000)]})
+        self.assertEqual(lines[0], "stage 7: 3 winning teams (wins >= 1 of 3 seeds)")
+        self.assertEqual(lines[1].split(), ["rank", "order", "artifact", "wins", "secs", "damage", "png"])
+        cells = [ln.split() for ln in lines[2:]]
+        self.assertEqual([(c[0], c[1] + c[2], c[4], c[5], c[6]) for c in cells],
+                         [("1", "[3,4]", "3/3", "30.5", "1.0B"), ("2", "[1,2]", "3/3", "80.0", "2.0B"),
+                          ("3", "[5,6]", "2/3", "30.5", "3.0B")])
+        self.assertTrue(all(c[-1] == "[kept]" and c[-2].endswith(f"{c[0]}-{c[4].replace('/', 'of')}-"
+                                                                 f"{c[1][1]}-{c[2][0]}.png") for c in cells))
+
+    def test_secs_is_blank_for_a_file_saved_without_the_time(self):
+        lines = self.table({"ranking": [trow([1, 2], 3, 6e9), trow([3, 4], 3, 3e9)]})
+        head = lines[1]
+        at = head.index("secs")
+        for ln in lines[2:]:
+            self.assertEqual(ln[at - 2:at + 4].strip(), "")
+            self.assertEqual(len(ln.split()), 8)  # rank, two order cells, artifact, wins, damage, png, note
+        self.assertEqual([ln.split()[1] + ln.split()[2] for ln in lines[2:]], ["[1,2]", "[3,4]"])  # by damage, as before
+
+
 def fake_infos(tmp, saved):
     out = []
     for i, sv in enumerate(saved):

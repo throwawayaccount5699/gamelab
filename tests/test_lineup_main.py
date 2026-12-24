@@ -10,6 +10,7 @@ import hashlib
 import io
 import json
 import os
+import pickle
 import re
 import tempfile
 import unittest
@@ -47,6 +48,20 @@ OPT29_PINS = {
     ("needed", "out"): "86e62aa8c6f9a4f5",
 }
 OPT29_NONE_OUT = {"always": "826672c3202e4dfb", "needed": "3f8fb9dc637449fc"}
+
+# OPT-65: every pin above is of a run before the time key. This fake world's battles take 0 ms, so a run ranked by
+# time orders as (wins, damage) did, and the pins must still hold once what the key added is taken out again
+# (`untimed`, `untimed_out`). The pins below are (document, output) of the same fake world computed before the
+# time key: the damage runs, and `--place-search all` / `swap`.
+BEFORE_KEY = {
+    ("damage", "squares"): ("68776365c49279e9", "a71998233cfc3cd4"),
+    ("damage", "none"): ("68776365c49279e9", "1d8ef7be3993d1b1"),
+    ("damage", "all"): ("4737570ef3f371cb", "cde9451fc579f840"),
+    ("damage", "swap"): ("ebe202b6ec76fe43", "6d49e751bfdb3b00"),
+    ("win", "all"): ("d8532cbbe100a103", "265bafee8654bc93"),
+    ("win", "swap"): ("2e258d268f00edec", "7e3dd03dd699cf05"),
+}
+PLAN_OUT = {"needed": "51e754cf0c0fc352", "always": "390c000b07224e4f", "damage": "46968bd00ba179af"}
 
 SUBS = {}
 
@@ -96,10 +111,26 @@ def fake_run(lua, msg, ults=None):
     return {"result": 1 if won else 2, "damage": dmg, "battleSecs": 1}
 
 
-def fake_init(work, data_bytes, team, roster_bytes, ults="backstage", log=None):
+def timed(ms_of, run_=None):
+    """`fake_run` (or `run_`) whose output also has one round of `ms_of(heroes, damage)` milliseconds (OPT-65);
+    `heroes` is [(square, hero id)]. Result and damage are the wrapped battle's."""
+    def play(lua, msg, ults=None):
+        out = (run_ or fake_run)(lua, msg, ults)
+        units = msg["input"]["rounds"][0]["self"]["slotUnits"]
+        heroes = [(u["slotID"], u["unitKey"]["player"]["hid"]) for u in units if "player" in u["unitKey"]]
+        return {**out, "rounds": [{"battleMs": ms_of(heroes, out["damage"])}]}
+    return play
+
+
+def win_run(lua, msg, ults=None):
+    """`fake_run` where every battle is won."""
+    return {**fake_run(lua, msg, ults), "result": 1}
+
+
+def fake_init(work, data_bytes, team, roster_bytes, ults="backstage", log=None, score="win"):
     lineup._W.clear()
     lineup._W.update(lua=FakeLua(), host=host, data=BtData.FromString(data_bytes), hero=Hero, team=team,
-                     roster=roster_bytes, look=None, ults=ults, site="team", log=None)
+                     roster=roster_bytes, look=None, ults=ults, site="team", log=None, score=score)
     if log:
         lineup._open_log(log)
 
@@ -190,6 +221,35 @@ def norm_doc(doc):
     return doc
 
 
+def scored_rows(doc):
+    """Every scored row of a --json document: the ranking, the placed rows, their pet search's start and each
+    artifact ranking."""
+    for st in doc["stages"].values():
+        yield from st["ranking"]
+        for p in st["placed"]:
+            yield p
+            if p["pet_search"]:
+                yield p["pet_search"]["start"]
+        for a in st["artifacts"]:
+            yield from a["ranking"]
+
+
+def untimed(doc):
+    """`norm_doc` of a run ranked by time without what OPT-65 added: `inputs.key` and the `ms` of every scored row
+    (both must be there)."""
+    doc = norm_doc(doc)
+    assert doc["inputs"].pop("key") == "time"
+    for row in scored_rows(doc):
+        del row["ms"]
+    return doc
+
+
+def untimed_out(text):
+    """`norm_out` without what OPT-65 added: the seconds after a score and the `fastest win` line."""
+    lines = [x for x in norm_out(text).splitlines() if " fastest win: " not in x]
+    return re.sub(r", \d+\.\d s", "", "\n".join(lines))
+
+
 def digest(s):
     return hashlib.sha256(s.encode("utf-8")).hexdigest()[:16]
 
@@ -222,8 +282,8 @@ class MainUnseeded(unittest.TestCase):
                 a, b = run(["--place-when", when]), run(["--place-when", when])
                 self.assertEqual(norm_doc(a[2]), norm_doc(b[2]))
                 self.assertEqual(norm_out(a[1]), norm_out(b[1]))
-                self.assertEqual(digest(json.dumps(norm_doc(a[2]), sort_keys=True)), PINS[(when, "json")])
-                self.assertEqual(digest(norm_out(a[1])), PINS[(when, "out")])
+                self.assertEqual(digest(json.dumps(untimed(a[2]), sort_keys=True)), PINS[(when, "json")])
+                self.assertEqual(digest(untimed_out(a[1])), PINS[(when, "out")])
 
     def test_writes_only_in_temp_folder(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -259,8 +319,8 @@ class MainUnchangedWorlds(unittest.TestCase):
                             self.assertEqual(len(p["pets"]), 2)
                             self.assertEqual(len(set(p["slots"])), 7)
                     want_json, want_out = UNCHANGED_PINS[(world, when)]
-                    self.assertEqual(digest(json.dumps(norm_doc(doc), sort_keys=True)), want_json)
-                    self.assertEqual(digest(norm_out(text)), want_out)
+                    self.assertEqual(digest(json.dumps(untimed(doc), sort_keys=True)), want_json)
+                    self.assertEqual(digest(untimed_out(text)), want_out)
 
 
 class MainFewestGuard(unittest.TestCase):
@@ -272,11 +332,11 @@ class MainFewestGuard(unittest.TestCase):
             with self.subTest(when=when):
                 rc, text, doc = run(["--place-when", when], patches=patches)
                 self.assertEqual(rc, 0)
-                self.assertEqual(digest(json.dumps(norm_doc(doc), sort_keys=True)), OPT29_PINS[(when, "json")])
-                self.assertEqual(digest(norm_out(text)), OPT29_PINS[(when, "out")])
+                self.assertEqual(digest(json.dumps(untimed(doc), sort_keys=True)), OPT29_PINS[(when, "json")])
+                self.assertEqual(digest(untimed_out(text)), OPT29_PINS[(when, "out")])
                 rc, text, doc = run(["--place-when", when, "--seed-from", "none"], patches=patches)
-                self.assertEqual(digest(json.dumps(norm_doc(doc), sort_keys=True)), OPT29_PINS[(when, "json")])
-                self.assertEqual(digest(norm_out(text)), OPT29_NONE_OUT[when])
+                self.assertEqual(digest(json.dumps(untimed(doc), sort_keys=True)), OPT29_PINS[(when, "json")])
+                self.assertEqual(digest(untimed_out(text)), OPT29_NONE_OUT[when])
 
 
 # ---- OPT-26 step 6: --seed-from records ----
@@ -313,8 +373,8 @@ class MainRecords(unittest.TestCase):
                 rc, out, doc = run(["--place-when", when, "--seed-from", "none"], setup=store(("a", WIN)),
                                    patches=[(lineup_seeds, "load_formations", boom)])
                 self.assertEqual(rc, 0)
-                self.assertEqual(digest(json.dumps(norm_doc(doc), sort_keys=True)), PINS[(when, "json")])
-                self.assertEqual(digest(norm_out(out)), NONE_OUT[when])
+                self.assertEqual(digest(json.dumps(untimed(doc), sort_keys=True)), PINS[(when, "json")])
+                self.assertEqual(digest(untimed_out(out)), NONE_OUT[when])
                 self.assertNotIn("record candidates", out)
                 self.assertNotIn("records fetched", out)
         boom.assert_not_called()
@@ -548,6 +608,152 @@ class MainOpenSquares(unittest.TestCase):
         a, b = self.go()[0], self.go()[0]
         self.assertEqual(norm_doc(a[2]), norm_doc(b[2]))
         self.assertEqual(norm_out(a[1]), norm_out(b[1]))
+
+
+# ---- OPT-65 step 1.3: the time key through tools.lineup.main ----
+FASTEST = re.compile(r"^stage 1 fastest win: (\d+\.\d) s a battle; the team with the most damage wins in (\d+\.\d) s$")
+
+
+class PicklePool(FakePool):
+    """`FakePool` whose tasks and results cross a pickle, as they do between the processes of the real pool."""
+    def map(self, fn, tasks, chunksize=1):
+        return [pickle.loads(pickle.dumps(fn(pickle.loads(pickle.dumps(t))))) for t in tasks]
+
+
+class MainKey(unittest.TestCase):
+    SLOW_DAMAGE = staticmethod(lambda heroes, damage: 30000 + 125 * damage)  # the more damage, the slower
+
+    def test_win_run_names_the_key_and_every_scored_row_has_ms(self):
+        each = 41100
+
+        def with_6(lua, msg, ults=None):  # a team wins every seed with hero 6 and none without
+            out = fake_run(lua, msg, ults)
+            ids = [u["unitKey"]["player"]["hid"] for u in msg["input"]["rounds"][0]["self"]["slotUnits"]
+                   if "player" in u["unitKey"]]
+            return {**out, "result": 1 if 6 in ids else 2}
+        rc, text, doc = run(["--place-when", "always"],
+                            patches=[(host, "run", timed(lambda heroes, damage: each, with_6))])
+        self.assertEqual(rc, 0)
+        self.assertEqual(doc["inputs"]["key"], "time")
+        st = doc["stages"]["1"]
+        self.assertTrue(st["placed"] and st["artifacts"] and any(p["pet_search"] for p in st["placed"]))
+        rows = list(scored_rows(doc))
+        self.assertEqual({row["ms"] for row in rows}, {each * row["wins"] for row in rows})
+        for row in rows:  # only the won seeds count: a row that won nothing has `ms` 0, though its battles took time
+            self.assertEqual(row["ms"], each * row["wins"], row)
+        self.assertEqual({row["wins"] for row in rows}, {0, 3})
+        placed = [x for x in text.splitlines() if x.startswith("  placed (")]
+        self.assertTrue(placed)
+        for x in placed:
+            self.assertRegex(x, r": 3 of 3 wins, damage [\d,.]+B, 41\.1 s \(pool order 3, [\d,.]+B, 41\.1 s\): \[")
+        self.assertRegex(text, r"(?m)^  0 of 3 wins, damage [\d,.]+B: \[1, 2, 3, 4, 5\]$")
+        self.assertRegex(text, r"(?m)^    pet squares: .*, score 3 of 3 wins, [\d,.]+B, 41\.1 s; final 3 of 3 wins,"
+                               r" [\d,.]+B, 41\.1 s from ")
+        self.assertRegex(text, r"(?m)^  artifact for .* \(template's: 3 of 3 wins, [\d,.]+B, 41\.1 s\): best .* 3 of 3"
+                               r" wins, [\d,.]+B, 41\.1 s$")
+        self.assertNotIn(", 0.0 s", text)  # a score without a win prints no seconds
+
+    def test_equal_wins_rank_by_time_and_the_fastest_line_says_what_changed(self):
+        rc, text, doc = run(["--place-when", "needed"], patches=[(host, "run", timed(self.SLOW_DAMAGE, win_run))])
+        self.assertEqual(rc, 0)
+        st = doc["stages"]["1"]
+        ranking = st["ranking"]
+        self.assertEqual({r["wins"] for r in ranking}, {3})
+        self.assertEqual([r["ms"] for r in ranking], sorted(r["ms"] for r in ranking))  # the faster first,
+        self.assertEqual(ranking[0]["damage"], min(r["damage"] for r in ranking))       # though it has the least damage
+        self.assertLess(ranking[0]["damage"], ranking[-1]["damage"])
+        # `needed`: the best team wins every seed, whatever its time, so nothing is placed
+        self.assertTrue(st["place_skipped"])
+        self.assertEqual(st["placed"], [])
+        lines = [FASTEST.match(x) for x in text.splitlines() if "fastest win" in x]
+        self.assertEqual(len(lines), 1)
+        fast, most = (float(g) for g in lines[0].groups())
+        self.assertLess(fast, most)
+        self.assertEqual((fast, most), (round(ranking[0]["ms"] / 3000, 1), round(ranking[-1]["ms"] / 3000, 1)))
+        self.assertIn(f", {ranking[0]['ms'] / 3000:.1f} s: {ranking[0]['team']}", text)
+
+    def test_no_fastest_line_with_fewer_than_two_teams_that_win_every_seed(self):
+        _, text, doc = run(["--place-when", "always"], patches=[(host, "run", timed(self.SLOW_DAMAGE))])
+        rows = doc["stages"]["1"]["ranking"] + doc["stages"]["1"]["placed"]
+        self.assertLess(len({tuple(r["team"]) for r in rows if r["wins"] == 3}), 2)
+        self.assertNotIn("fastest win", text)
+
+    def test_placed_row_is_never_slower_than_its_ranking_row_at_equal_wins(self):
+        for mode in ("squares", "all", "swap"):
+            with self.subTest(mode=mode):
+                rc, text, doc = run(["--place-when", "always", "--place-search", mode],
+                                    patches=[(host, "run", timed(self.SLOW_DAMAGE, win_run)),
+                                             (lineup, "ProcessPoolExecutor", PicklePool)])
+                self.assertEqual(rc, 0)
+                st = doc["stages"]["1"]
+                ranked = {tuple(r["team"]): r for r in st["ranking"]}
+                self.assertEqual(len(st["placed"]), 2)
+                for p in st["placed"]:
+                    before = ranked[tuple(p["team"])]
+                    self.assertEqual((p["wins"], before["wins"]), (3, 3))
+                    self.assertLessEqual(p["ms"], before["ms"])
+                self.assertTrue(any(p["ms"] < ranked[tuple(p["team"])]["ms"] for p in st["placed"]))
+                self.assertEqual(len([x for x in text.splitlines() if FASTEST.match(x)]), 1)
+
+    def test_all_and_swap_are_the_runs_before_the_key_when_no_battle_takes_time(self):
+        for mode in ("all", "swap"):
+            with self.subTest(mode=mode):
+                rc, text, doc = run(["--place-when", "always", "--place-search", mode],
+                                    patches=[(lineup, "ProcessPoolExecutor", PicklePool)])
+                self.assertEqual(rc, 0)
+                want_json, want_out = BEFORE_KEY[("win", mode)]
+                self.assertEqual(digest(json.dumps(untimed(doc), sort_keys=True)), want_json)
+                self.assertEqual(digest(untimed_out(text)), want_out)
+                self.assertTrue(doc["stages"]["1"]["placed"])
+
+    def test_damage_run_is_the_run_before_the_key_whatever_the_battles_take(self):
+        worlds = (fake_run, timed(self.SLOW_DAMAGE), timed(lambda heroes, damage: 90000 - 125 * (damage % 97)))
+        for mode in ("squares", "none", "all", "swap"):
+            argv = ["--score", "damage", "--place-when", "always"]
+            argv += ["--seed-from", "none"] if mode == "none" else [] if mode == "squares" else ["--place-search", mode]
+            for i, world in enumerate(worlds):
+                with self.subTest(mode=mode, world=i):
+                    rc, text, doc = run(argv, patches=[(host, "run", world), (lineup, "ProcessPoolExecutor", PicklePool)])
+                    self.assertEqual(rc, 0)
+                    self.assertNotIn("key", doc["inputs"])
+                    self.assertEqual(doc["inputs"]["score"], "damage")
+                    self.assertEqual([row for row in scored_rows(doc) if "ms" in row], [])
+                    self.assertNotIn('"ms"', json.dumps(doc["stages"]))
+                    want_json, want_out = BEFORE_KEY[("damage", mode)]
+                    self.assertEqual(digest(json.dumps(norm_doc(doc), sort_keys=True)), want_json)
+                    self.assertEqual(digest(norm_out(text)), want_out)
+                    self.assertNotIn("fastest win", text)
+
+    def test_plan_prints_what_it_printed(self):
+        played = mock.Mock(side_effect=AssertionError("a battle was played"))
+        for name, argv in (("needed", ["--place-when", "needed"]), ("always", ["--place-when", "always"]),
+                           ("damage", ["--score", "damage"])):
+            with self.subTest(name):
+                rc, text, doc = run([*argv, "--plan"], patches=[(host, "run", played)])
+                self.assertEqual((rc, doc), (0, None))
+                self.assertEqual(digest(norm_out(text)), PLAN_OUT[name])
+        played.assert_not_called()
+
+    def test_a_team_flip_gets_five_values_a_battle_and_its_document_has_no_key(self):
+        # `--team --flip` ranks nothing by time: tools.what_if plays through `_play_hero` and writes its own rows
+        from tools import what_if
+        got = []
+
+        def flip(ex, play_hero, stage, group, rule, team, slots, seeds, roster, rules, ctx, down=False):
+            res = list(ex.map(play_hero, [(None, None, (stage, group, rule, team, seed, None, slots)) for seed in seeds]))
+            got.extend(res)
+            return (sum(r[3] == 1 for r in res), sum(r[4] for r in res)), [], len(res)
+        patches = [(what_if, "load_rules", lambda lua, t: {}), (what_if, "flip", flip), (what_if, "print_flip", mock.Mock()),
+                   (what_if, "account_context", lambda u: mock.Mock(floor=0, knight_ep=0, balances={})),
+                   (host, "run", timed(lambda heroes, damage: 40000, win_run)),
+                   (lineup, "ProcessPoolExecutor", PicklePool)]
+        rc, _, doc = run(["--flip", "--team", "1,2,3,4,5"], patches=patches)
+        self.assertEqual(rc, 0)
+        self.assertTrue(got)
+        self.assertEqual({len(r) for r in got}, {5})  # `_play`'s (stage, team, seed, result, damage)
+        self.assertEqual(set(doc), {"inputs", "flip"})
+        self.assertNotIn("key", doc["inputs"])
+        self.assertEqual(doc["flip"]["1"]["base"], {"wins": len(got), "damage": sum(r[4] for r in got)})
 
 
 if __name__ == "__main__":

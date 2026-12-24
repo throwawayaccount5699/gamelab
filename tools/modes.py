@@ -152,6 +152,7 @@ from gamelab.learn import examples as learn_examples  # noqa: E402
 from gamelab.learn.order import MoveOrder  # noqa: E402
 from gamelab.paths import work_dir  # noqa: E402
 from gamelab.server import codec  # noqa: E402
+from gamelab.sim import search_key  # noqa: E402
 from gamelab.web.build import read_mode_names  # noqa: E402
 from tools import accounts, fetch_records, lineup, replay_battles, team_split  # noqa: E402
 
@@ -678,10 +679,14 @@ def settle(args, acc):
 
 
 def refuse(e):
-    """Exit for a failed account read: an AccountError prints without a uid and exits 2, a ValueError as before."""
+    """Exit for a failed account read: an AccountError prints without a uid and exits 2, a ValueError as before. An
+    account with no stage template (`lineup.NoTemplate`) prints its line and exits 1, as `tools.lineup` does."""
     if isinstance(e, accounts.registry.AccountError):
         print(f"modes: {e}", file=sys.stderr)
         sys.exit(2)
+    if isinstance(e, lineup.NoTemplate):
+        print(f"modes: {e}", file=sys.stderr)
+        sys.exit(1)
     sys.exit(str(e))
 
 
@@ -938,6 +943,8 @@ def dream_realm(args, lineup_args, out=print):
                                                   or hunt_share_k(args.teams) is not None):
         try:
             roster = round_state(acc)[2]
+        except lineup.NoTemplate as e:
+            refuse(e)
         except ValueError as e:
             sys.exit(f"modes: no account template to build teams from: {e}")
         if args.teams is None or args.teams == "examples":
@@ -1064,8 +1071,9 @@ def pick_range(done, cap, last, from_floor, to_floor, tower, floors):
 
 
 def best_team(stage):
-    """(team, wins, damage) of the best entry (wins, then damage) of a saved stage's ranking and placed lists."""
-    t = max(stage["ranking"] + stage["placed"], key=lambda x: (x["wins"], x["damage"]))
+    """(team, wins, damage) of the best entry of a saved stage's ranking and placed lists, by `search_key.row_key`:
+    wins, then less time when the file holds it (OPT-65), then damage. A file without `ms`: wins, then damage."""
+    t = max(stage["ranking"] + stage["placed"], key=search_key.row_key)
     return t["team"], t["wins"], t["damage"]
 
 
@@ -2560,6 +2568,8 @@ def dream_climb(args, cfg, acc, pool, key, boss_id, std, lim, units, levels, dir
         sys.exit(f"modes: {e}")
     try:
         state = round_state(acc)
+    except lineup.NoTemplate as e:
+        refuse(e)
     except ValueError as e:
         sys.exit(f"modes: no account template to build teams from: {e}")
     roster, owned = state[2], state[3]
@@ -3403,6 +3413,8 @@ def dream_hunt(args, out=print):
             sys.exit(f"modes: {e}")
     try:
         state = round_state(acc)
+    except lineup.NoTemplate as e:
+        refuse(e)
     except ValueError as e:
         sys.exit(f"modes: no account template to build teams from: {e}")
     roster, owned = state[2], state[3]
