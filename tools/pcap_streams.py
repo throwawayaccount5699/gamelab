@@ -27,7 +27,12 @@ LINK_PKTAP = (149, 258)  # Apple PKTAP: macOS tcpdump on rvi0 writes 149 (MEASUR
 
 def packets(data):
     """(link type, packet bytes) for each packet of a classic pcap or pcapng file. macOS tcpdump on rvi0 writes a
-    classic header followed by pcapng blocks (MEASURED, 1 capture), so both are read in one pass."""
+    classic header followed by pcapng blocks (MEASURED, 1 capture), so both are read in one pass.
+
+    Classic pcap: a record whose captured length runs past the end of the file is not a packet, and reading stops
+    there. A capture pulled while tcpdump still writes it (`tools.emu capture peek`) can end inside a record; the
+    finished captures all end on a whole one (MEASURED, 39 of 39 classic captures), so they read as
+    before."""
     if data[:4] == b"\x0a\x0d\x0d\x0a":
         yield from _pcapng(data, 0)
         return
@@ -45,6 +50,8 @@ def packets(data):
     pos = 24
     while pos + 16 <= len(data):
         incl = struct.unpack(e + "I", data[pos + 8:pos + 12])[0]
+        if pos + 16 + incl > len(data):  # cut record: the file was read while it was being written
+            return
         yield link, data[pos + 16:pos + 16 + incl]
         pos += 16 + incl
 
@@ -169,6 +176,18 @@ def streams(data, port=None):
     return out
 
 
+def write_streams(data, out, port=None):
+    """Split the capture bytes `data` and write each connection's `NNN_<client>-<server>_<up|dn>.bin` files into the
+    folder `out` (created when missing, never inside the repository). Returns the `streams()` dict."""
+    out = ensure_outside_repo(out)
+    out.mkdir(parents=True, exist_ok=True)
+    found = streams(data, port)
+    for (n, client, server), rec in found.items():
+        for side in ("up", "dn"):
+            (out / f"{n:03d}_{client}-{server}_{side}.bin").write_bytes(rec[side])
+    return found
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("capture")
@@ -178,10 +197,8 @@ def main(argv=None):
     cap = Path(args.capture)
     out = ensure_outside_repo(args.out) if args.out else work_dir(f"captures/streams/{cap.stem}")
     out.mkdir(parents=True, exist_ok=True)
-    found = streams(cap.read_bytes(), args.port)
+    found = write_streams(cap.read_bytes(), out, args.port)
     for (n, client, server), rec in found.items():
-        for side in ("up", "dn"):
-            (out / f"{n:03d}_{client}-{server}_{side}.bin").write_bytes(rec[side])
         gap = f", stopped at {rec['gaps']} gap(s)" if rec["gaps"] else ""
         print(f"{n:03d} {client} -> {server}: up {len(rec['up'])} bytes, dn {len(rec['dn'])} bytes{gap}")
     print(f"{len(found)} connections written to {out}")

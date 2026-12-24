@@ -222,7 +222,7 @@ Tokens are the scarce resource: spend them on decisions, not on repetition.
 - **Check with data, not with pictures.** In the game, confirm a step from the capture, the login or logcat. An agent
   looks at a screenshot only when a script has stopped on a screen it does not know.
 - **AdbAutoPlayer first, in the game.** Call its command when it has one (`tools.autoplay --list`), with settings that
-  spend nothing; write a route (`tools.macro`, coming with a later ENV-4 part) only for what it lacks.
+  spend nothing; write a route (`tools.macro`) only for what it lacks.
 - **A script stops when it is unsure.** On an unexpected screen, reply or count it exits and says where. It never taps
   or sends blindly, and the rules of section 1 hold for scripts too.
   Every tap has a check before it and after it. A script never buys, hires or spends, and plays free attempts only.

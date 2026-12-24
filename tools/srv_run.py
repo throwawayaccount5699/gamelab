@@ -38,11 +38,13 @@ exited before the cleanup makes the run exit 1. A listener already on the port e
 emulator command.
 """
 import argparse
+import contextlib
 import os
 import re
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -149,18 +151,46 @@ def launch_server(args, output_path):
         return subprocess.Popen([sys.executable, "-u", *args], stdout=f, stderr=subprocess.STDOUT)
 
 
+@contextlib.contextmanager
+def signals_held():
+    """A signal with a Python handler that comes in the block reaches that handler right after the block. `py` starts
+    its child in one: a handler that raises while `subprocess.Popen` has started the child and not returned it yet
+    would leave the child running with nobody who knows its pid (seen once in the tests, ENV-4 part 3).
+
+    shortcut: the handlers are put back one after the other. A signal that lands in that loop, just after its own
+    handler is back, runs it there; a handler that sets every signal to SIG_IGN before it raises (`tools.macro.signals_stop`)
+    then has the signals still to come put back to itself (MEASURED, 1 run: SIGTERM ignored, SIGINT and
+    SIGHUP handled again). A second, different signal could then interrupt the cleanup of `py` before its `killpg`, and
+    the navigation child could stay alive (READ IN CODE). It takes two different signals, the first within the loop."""
+    held = []
+    try:
+        with contextlib.ExitStack() as handlers:
+            if threading.current_thread() is threading.main_thread():   # the one thread handlers are set and run in
+                for sig in signal.valid_signals():
+                    handler = signal.getsignal(sig)
+                    if callable(handler):   # an ignored or default signal stays as it is, for the child too
+                        handlers.callback(signal.signal, sig, handler)
+                        signal.signal(sig, lambda signum, _frame: held.append(signum))
+            yield
+    finally:
+        for signum in held:
+            signal.raise_signal(signum)
+
+
 def py(*args, timeout=None):
     """Run one of our modules with this interpreter; returns its exit code, or None if it ran out of time.
     Each run gets its own process group, and a run that times out, or whose wait is interrupted (a signal turned into
     SystemExit by `exit_on_signal`), is killed with all its children: `tools.autoplay` starts AdbAutoPlayer, which
     would otherwise keep tapping into the next step or after the cleanup."""
-    proc = subprocess.Popen([sys.executable, "-m", *args], start_new_session=True)
+    proc = None
     try:
+        with signals_held():
+            proc = subprocess.Popen([sys.executable, "-m", *args], start_new_session=True)
         return proc.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
         return None
     finally:
-        if proc.returncode is None:
+        if proc is not None and proc.returncode is None:
             os.killpg(proc.pid, signal.SIGKILL)
             proc.wait()
 

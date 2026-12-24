@@ -65,7 +65,7 @@ HEROES, HERO_SQ, SUB_SQ, ARTIFACT = ("heroes differ", "hero squares differ", "ex
 NO_ROUND, NO_TEAM = "no round in the battle", "no team in the file"
 
 Battle = namedtuple("Battle", "ms order uid data out record")
-Panel = namedtuple("Panel", "ms order left stamp uid")
+Panel = namedtuple("Panel", "ms order left stamp uid name", defaults=(0,))
 
 
 def _body(m, module, body):
@@ -80,8 +80,9 @@ def read_events(folders, pool, key, mode, messages=lineup._messages, battles_of=
     """(battles, panels, skipped) of one pass over each `*_dn.bin` of `folders`: the own battles of `mode` as `Battle`
     (reply time `svrMs`, read order, uid of the first own player, BtData, BtOutput, and `bossRace.autoBattle.record`
     when the reply is that one, else None), the `bossRace.openPanel` replies as `Panel` (reply time, read order,
-    `battleCD.leftTimes`, `battleCD.lastRefreshTs`, and the uid of its stream: the one uid of the stream's login
-    replies and own battles of `mode`, None when it holds none or more than one), and the count of battles of the
+    `battleCD.leftTimes`, `battleCD.lastRefreshTs`, the uid of its stream: the one uid of the stream's login
+    replies and own battles of `mode`, None when it holds none or more than one; and last `battleCD.name`, the
+    counter's `ParamCD` number, 0 when the reply has none), and the count of battles of the
     mode with no own player. A stream that does not read as a gate stream gives nothing."""
     battles, panels, skipped, n = [], [], 0, 0
     for d in folders:
@@ -95,7 +96,8 @@ def read_events(folders, pool, key, mode, messages=lineup._messages, battles_of=
                     uids.add(accounts.reply_uid(m))
                     auto, panel = _body(m, "bossRace", "autoBattle"), _body(m, "bossRace", "openPanel")
                     if panel is not None:
-                        got_p.append((m.svrMs, k, panel.battleCD.leftTimes, panel.battleCD.lastRefreshTs))
+                        got_p.append((m.svrMs, k, panel.battleCD.leftTimes, panel.battleCD.lastRefreshTs,
+                                      getattr(panel.battleCD, "name", 0)))
                     for path, data, out in battles_of(m):
                         if "btrecord" in path or data.mode != mode:
                             continue
@@ -110,7 +112,7 @@ def read_events(folders, pool, key, mode, messages=lineup._messages, battles_of=
             uids = {u for u in uids | {b.uid for b in got_b} if u}
             who = uids.pop() if len(uids) == 1 else None
             battles += got_b
-            panels += [Panel(*p, who) for p in got_p]
+            panels += [Panel(*p[:4], who, p[4]) for p in got_p]
             skipped += got_s
             n = k
     return battles, panels, skipped

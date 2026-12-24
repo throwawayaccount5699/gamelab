@@ -7,6 +7,7 @@
     python -m tools.emu tap X Y | swipe X1 Y1 X2 Y2 [MS] | key NAME   # adb input (screen pixels, keycodes)
     python -m tools.emu stop
     python -m tools.emu capture start|stop <name>  # passive tcpdump in the VM -> WORK/captures/android-<name>.pcap
+    python -m tools.emu capture peek <name>      # the running capture so far -> WORK/captures/partial/streams/<name>/
     python -m tools.emu logcat <name>            # the game's log so far -> WORK/emu-logs/<name>.txt
     python -m tools.emu screenshot <name>        # -> WORK/emu-logs/<name>.png
     python -m tools.emu pull-pack                # the hot-update igame.pkg + .bin -> WORK/android/hotupdate-<patch>/
@@ -27,6 +28,12 @@ Rules (AGENTS.md, section 1, and the maintainer's capture decision in docs/desig
   and test runs. The tool never sends, crafts or replays messages to the official servers.
 - The app is never modified. Everything the tool writes goes to the work folder.
 
+`capture peek` (ENV-4 part 3) reads a capture while it runs, so a route can check the login, the panel replies and
+the battles before it taps: `tcpdump -U` writes each packet as it arrives (READ IN CODE, `cmd_capture`), and a
+capture pulled mid-run decodes (MEASURED, 2 of 2 pulled captures: both end on a whole record and give
+the login of the right account). It leaves the capture running and writes only under `captures/partial/`, never
+`captures/streams/` or `captures/*.pcap`, which other tools read as "every capture".
+
 Settings: GAMELAB_ADB (default: the adb bundled with MuMuPlayer.app in ~/Applications, then /Applications, else
 `adb` on PATH), GAMELAB_ADB_SERIAL (default 127.0.0.1:16384, VM 0), GAMELAB_PACKAGE (default
 com.farlightgames.igame.gp).
@@ -43,6 +50,7 @@ from pathlib import Path
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from gamelab.paths import work_dir  # noqa: E402
+from tools import pcap_streams  # noqa: E402
 
 # MuMuPlayer's bundled adb, where the app may be (scripts/setup_machine.sh links ~/Applications to the tools drive).
 MUMU_ADBS = tuple(str(apps / "MuMuPlayer.app/Contents/MacOS/MuMuEmulator.app/Contents/MacOS/tools/adb")
@@ -56,6 +64,11 @@ DNS_PORTS = (53, 853)
 CAPTURE_FILTER = "tcp and not port 5555 and not port 17408 and not port 18432"  # adbd, MuMu services (MEASURED)
 DEVICE_PCAP = "/data/local/tmp/gamelab-capture.pcap"
 DEVICE_PID = "/data/local/tmp/gamelab-capture.pid"
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+
+
+class NoCapture(Exception):
+    """`peek`: no capture is running on the device, or its tcpdump is gone."""
 
 
 def adb_path():
@@ -271,6 +284,63 @@ def serial_refusal(settings=None, env=None):
             "set it to the serial of the emulator to use (python -m tools.accounts list)")
 
 
+def _capture_state():
+    """(pid of the live capture or None, the pid file's text). The pid goes into a shell string only when it is all
+    digits; it is live when `/proc/<pid>/cmdline` on the device names tcpdump."""
+    text = sh(f"cat {DEVICE_PID} 2>/dev/null").strip()
+    if not re.fullmatch(r"[0-9]+", text):
+        return None, text
+    return (text if "tcpdump" in sh(f"cat /proc/{text}/cmdline 2>/dev/null") else None), text
+
+
+def capture_pid():
+    """The pid of the tcpdump that `capture start` left running, or None (no pid file, a pid file that is not a
+    number, or a process that is gone or is another program)."""
+    return _capture_state()[0]
+
+
+def peek(name):
+    """Pull the running capture as it is now and split it, without stopping it. Returns (stream folder, packets,
+    connections). Raises NoCapture when no capture runs. The pcap and the streams are swapped in by rename, so a
+    reader never sees a half-written peek, and a second peek leaves no stream file of the first."""
+    safe_name(name)
+    connect()
+    pid, text = _capture_state()
+    if pid is None:
+        if re.fullmatch(r"[0-9]+", text):
+            raise NoCapture(f"the capture's tcpdump (pid {text}) is gone: `capture stop {name}` collects what it wrote")
+        raise NoCapture("no capture running")
+    base = work_dir("captures") / "partial"
+    base.mkdir(parents=True, exist_ok=True)
+    part, dest = base / f".{name}.pcap.part", base / f"{name}.pcap"
+    adb("pull", DEVICE_PCAP, str(part))
+    os.replace(part, dest)
+    data = dest.read_bytes()
+    new, folder, old = (base / "streams" / n for n in (f".{name}.new", name, f".{name}.old"))
+    for leftover in (new, old):  # of a peek that was interrupted
+        shutil.rmtree(leftover, ignore_errors=True)
+    new.mkdir(parents=True)
+    if len(data) < 24:  # tcpdump has not written the file header yet
+        packets, found = 0, {}
+    else:
+        found = pcap_streams.write_streams(data, new)
+        packets = sum(1 for _ in pcap_streams.packets(data))
+    if folder.exists():
+        os.rename(folder, old)
+    os.rename(new, folder)
+    shutil.rmtree(old, ignore_errors=True)
+    return folder, packets, len(found)
+
+
+def screencap():
+    """The PNG bytes of the device's screen (`adb exec-out screencap -p`)."""
+    r = subprocess.run([adb_path(), "-s", SERIAL, "exec-out", "screencap", "-p"], capture_output=True)
+    if not r.stdout.startswith(PNG_SIGNATURE):
+        why = r.stderr.decode("utf-8", "replace").strip() or f"{len(r.stdout)} bytes that are not a PNG"
+        sys.exit(f"adb exec-out screencap -p failed: {why}")
+    return r.stdout
+
+
 def cmd_status(_):
     connect()
     uid = game_uid()
@@ -282,7 +352,8 @@ def cmd_status(_):
     print(f"game {PACKAGE} {name} ({code}), uid {uid}, running: {pid or 'no'}")
     print(f"isolation (offline mode): {'ON' if isolated(uid) else 'off'}; "
           f"rejected so far: {reject_count(sh(f'iptables -L {CHAIN} -n -v -x 2>/dev/null'))}")
-    print(f"capture running: {'yes' if sh(f'cat {DEVICE_PID} 2>/dev/null').strip() else 'no'}")
+    live, pid_text = _capture_state()
+    print(f"capture running: {'yes' if live else 'no (stale pid file)' if pid_text else 'no'}")
     if pid:
         conns = outside_connections(sh("cat /proc/net/tcp /proc/net/tcp6"), uid)
         print(f"game TCP connections outside loopback and the Mac: {len(conns)}")
@@ -374,6 +445,14 @@ def cmd_stop(_):
 
 
 def cmd_capture(args):
+    if args.action == "peek":
+        try:
+            folder, packets, connections = peek(args.name)
+        except NoCapture as e:
+            print(e, file=sys.stderr)
+            return 1
+        print(f"peek {args.name}: {packets} packets, {connections} connections -> {folder}")
+        return 0
     safe_name(args.name)
     connect()
     if args.action == "start":
@@ -412,7 +491,7 @@ def cmd_screenshot(args):
     connect()
     dest = work_dir("emu-logs") / f"{safe_name(args.name)}.png"
     dest.parent.mkdir(parents=True, exist_ok=True)
-    data = subprocess.run([adb_path(), "-s", SERIAL, "exec-out", "screencap", "-p"], capture_output=True).stdout
+    data = screencap()
     dest.write_bytes(data)
     print(f"-> {dest} ({len(data)} bytes)")
     return 0
@@ -450,7 +529,7 @@ def main(argv=None):
         p.set_defaults(fn=cmd_input, cmd=name)
     sub.add_parser("stop").set_defaults(fn=cmd_stop)
     p = sub.add_parser("capture")
-    p.add_argument("action", choices=("start", "stop"))
+    p.add_argument("action", choices=("start", "stop", "peek"))
     p.add_argument("name", nargs="?", default="session")
     p.set_defaults(fn=cmd_capture)
     for name, fn in (("logcat", cmd_logcat), ("screenshot", cmd_screenshot)):

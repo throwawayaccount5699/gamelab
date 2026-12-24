@@ -607,5 +607,87 @@ class Signals(unittest.TestCase):
             srv_run.subprocess.Popen = real
         self.assertIsNotNone(started[0].returncode)  # killed and reaped, not left tapping
 
+    def interrupted_start(self, popen):
+        """`py` with `popen` for Popen and a SIGTERM handler that raises SystemExit; the handler is there after it."""
+        import signal
+        from unittest import mock
+
+        def interrupt(signum, frame):
+            raise SystemExit("stopped")
+        old = signal.signal(signal.SIGTERM, interrupt)
+        try:
+            with mock.patch.object(srv_run.subprocess, "Popen", popen), self.assertRaises(SystemExit) as caught:
+                srv_run.py("timeit", "-n", "1", "-r", "1", "import time; time.sleep(30)", timeout=60)
+            self.assertIs(signal.getsignal(signal.SIGTERM), interrupt)
+        finally:
+            signal.signal(signal.SIGTERM, old)
+        self.assertEqual(caught.exception.code, "stopped")
+
+    def test_a_signal_between_the_childs_start_and_its_wait_kills_the_child(self):
+        """The signal comes when the child runs and Popen has not returned it yet: `py` has nothing to kill by."""
+        import signal
+        import subprocess
+        started = []
+        real = subprocess.Popen
+
+        def popen(*a, **k):
+            child = real(*a, **k)
+            started.append(child)
+            self.addCleanup(child.wait)
+            self.addCleanup(child.kill)
+            signal.raise_signal(signal.SIGTERM)
+            return child
+        self.interrupted_start(popen)
+        self.assertIsNotNone(started[0].returncode)  # killed and reaped, not left tapping
+
+    def test_a_signal_during_a_start_that_fails_is_not_lost(self):
+        import signal
+
+        def popen(*a, **k):
+            signal.raise_signal(signal.SIGTERM)
+            raise OSError("no child")
+        self.interrupted_start(popen)
+
+    def test_every_signal_held_is_delivered_after_the_block(self):
+        import signal
+        got = []
+        both = (signal.SIGTERM, signal.SIGINT)
+        old = [signal.signal(sig, lambda signum, _frame: got.append(signum)) for sig in both]
+        try:
+            with srv_run.signals_held():
+                for sig in both:
+                    signal.raise_signal(sig)
+                self.assertEqual(got, [])
+            self.assertEqual(got, list(both))
+        finally:
+            for sig, handler in zip(both, old):
+                signal.signal(sig, handler)
+
+    def test_a_child_started_from_another_thread(self):
+        """Handlers can be set in the main thread only: elsewhere `py` starts its child without holding signals."""
+        import signal
+        import threading
+        got = []
+
+        def work():
+            try:
+                got.append(srv_run.py("timeit", "-n", "1", "-r", "1", "pass", timeout=30))
+            except Exception as exc:
+                got.append(exc)
+        old = signal.signal(signal.SIGTERM, lambda signum, _frame: None)   # a handler there is to hold
+        try:
+            thread = threading.Thread(target=work)
+            thread.start()
+            thread.join(60)
+        finally:
+            signal.signal(signal.SIGTERM, old)
+        self.assertEqual(got, [0])
+
+    def test_a_start_that_fails_raises_its_own_error(self):
+        from unittest import mock
+        with mock.patch.object(srv_run.subprocess, "Popen", side_effect=OSError("no child")), \
+                self.assertRaisesRegex(OSError, "no child"):
+            srv_run.py("timeit")
+
 if __name__ == "__main__":
     unittest.main()

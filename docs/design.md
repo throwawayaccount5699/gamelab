@@ -298,6 +298,14 @@ that are open (`list`) or tests the counter rule on every state (`check`). `tool
 the counters, the row states, the tables of roles and entrances. The rule is in [sim/rules.md](sim/rules.md), "Period and
 interval counters". Neither sends a request.
 
+Game routes (ENV-4 part 3, [emulator.md](emulator.md#routes)): a route is a file of screens and steps,
+`tools/macros/<name>.toml`. `gamelab/macro.py` loads it and holds every stop rule (pure Python, no device);
+`tools/macro.py` is the command (`crop` cuts a template, `check` counts the screens recognised on the labelled
+screenshots, `run` walks the route); `tools/macro_runner.py` is its child that matches templates under AdbAutoPlayer's
+interpreter; `tools/macro_stream.py` reads the login, panel replies and battles from a capture and asks the client's own
+counter rule (`seen`, `check`, `shown`); `tools.emu capture peek` pulls a capture while it runs. Templates, labelled
+screenshots and run logs stay in the work folder.
+
 The server loads its schemas from `WORK/protos` at run time, so no game-derived schema is committed. Each handler
 reads and writes messages by field number, using the catalog.
 
@@ -336,6 +344,8 @@ is built and counts as missing until its file exists.
 | Fetch queue | `python -m tools.fetch_queue plan QUEUE` |
 | Site restart | `scripts/site_restart.py` |
 | Mode play by AdbAutoPlayer | `python -m tools.capture_run` |
+| Capture peek | `python -m tools.emu capture peek NAME` |
+| Game route | `python -m tools.macro run ROUTE --acct NAME` |
 | Stages not yet passed, again | `python -m tools.rerun plan --acct NAME` |
 
 ## Analysis contract
@@ -348,6 +358,7 @@ Rules that the shared parsers rely on, each with how it was confirmed. Protocol 
 | Descriptor boundaries | An embedded FileDescriptorProto starts with field 1 (name ending in `.proto`) and is extended field by field while it parses | Synthetic tests (`tests/test_find_descriptors.py`) and the official parser (`tests/test_descriptor.py`). On the game (iOS 1.8.21): 214 of 214 in `Pb/igame.pbe` recovered byte-exact, and all build in one official descriptor pool (LD-3) |
 | Framed descriptor sets | A file that splits exactly into (u32le length, FileDescriptorSet) records is read by that framing, not scanned; a scan lets a descriptor run on into the next record's length bytes | Synthetic test with a length byte that parses as field 9 (`tests/test_find_descriptors.py`). On the game: `Pb/igame.pbe`, 214 records, ends exactly; the scan overshot on 10 and lost 1 |
 | Extension-only files | A FileDescriptorProto that defines only extensions (custom options) is a schema file too | Synthetic test; on the game `gogo.proto` and `optx/optx.proto` |
+| Cut last record of a capture | In a classic pcap, a record whose captured length runs past the end of the file is not a packet, and reading stops there: a capture pulled while tcpdump still writes it can end inside a record (`tools.pcap_streams.packets`) | Synthetic test (`tests/test_pcap_partial.py`). On the game: 39 of 39 finished captures and 2 of 2 partial ones end on a whole record |
 
 ## Open blockers
 

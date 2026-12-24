@@ -12,7 +12,7 @@ There are two modes. A tool or session always says which one it is in.
 | | **Offline mode** | **Own-session mode** |
 |---|---|---|
 | What the client talks to | only the offline server on the Mac (`10.0.2.2` / `adb reverse`), with every other address dropped for the game's UID | the official servers, as in normal play by the maintainer |
-| What we do | anything: redirect, isolate, `adb shell input` taps, logcat, in-VM `tcpdump`, as many runs as needed | in-VM `tcpdump` and logcat, and adb input to the client (`tools.emu launch --online`, `tap`, `swipe`, `key`) to automate warm starts and test runs (maintainer decision 2026-12-01, SRV-8); AdbAutoPlayer commands, Arena included, inside a capture (`tools.capture_run`, maintainer decision 2026-12-02, SRV-15); adb taps that open a stage's records screen inside a capture (maintainer decision 2026-12-04, OPT-23) |
+| What we do | anything: redirect, isolate, `adb shell input` taps, logcat, in-VM `tcpdump`, as many runs as needed | in-VM `tcpdump` and logcat, and adb input to the client (`tools.emu launch --online`, `tap`, `swipe`, `key`) to automate warm starts and test runs (maintainer decision 2026-12-01, SRV-8); AdbAutoPlayer commands, Arena included, inside a capture (`tools.capture_run`, maintainer decision 2026-12-02, SRV-15); adb taps that open a stage's records screen inside a capture (maintainer decision 2026-12-04, OPT-23); game routes on free attempts inside a capture (`tools.macro run`, maintainer decision 2026-12-22, ENV-4 part 3; see [Routes](#routes)) |
 | Never | let a single packet reach the official servers (check the isolation rule before the first launch) | change what the client itself sends. Requests sent by our own tools to the official servers are allowed since 2026-12-06, built with the client's own code path (AGENTS.md, section 1; OPT-30) |
 
 - Own-session captures rest on the maintainer's decision of 2026-12-01 (design.md, "Order of work", step 3): the
@@ -47,6 +47,82 @@ The commands are listed at the top of `tools/emu.py` (`python -m tools.emu`). `s
 this emulator, so isolation is checked on a launch instead: rejected-packet counters and `/proc/net/tcp` (both shown by
 `status`). Captures use `-i wlan0` (link type 1), not `-i any`: that writes Linux SLL/SLL2 link types (113/276), which
 `tools.pcap_streams.ip_payload` does not read.
+
+## Routes
+
+A route walks the client through a mode's screens with one command (ENV-4 part 3), in own-session mode. The only route
+so far is `dream-hunt-replay`: one Dream Hunt attempt with the teams the client already shows; it places no hero. Built
+and checked offline; it has not run on a device yet.
+
+Order, with `GAMELAB_ADB_SERIAL` naming the account's emulator, which the maintainer has opened:
+
+1. **Capture:** `python -m tools.emu capture start NAME`, before the client, so that the capture holds the login.
+2. **Launch:** `python -m tools.emu launch --online`.
+3. **Run:** `python -m tools.macro run dream-hunt-replay --acct NAME`. `--dry` prints the route and the guards and runs no
+   adb command. The default, `--attempts 0`, walks to the Battle button and stops before it when a free attempt is left;
+   with none left the run stops at Begin Hunt with 22 and has pressed the mode's card only. `--attempts N` (1 to 10)
+   plays. `--want FILE` compares each formation sent with the file. `--config-dir DIR` names the AdbAutoPlayer settings
+   folder of the account's device when the default folder names another one.
+4. **Stop:** `python -m tools.emu capture stop NAME`, then `python -m tools.played` on the split capture.
+
+Guards, all in the command:
+
+- Before any input: the account's own device, the live lock, a running client with isolation off, a running capture whose
+  login is the account's. A route never starts an emulator or the client.
+- Before every tap, a screenshot taken after the capture was read and the free-attempt rule was asked, that shows the
+  screen the step waits for and is at most 3 s old when the tap goes out; after it, a screen or a capture reply that was
+  not there before the tap. A screen that changed while the rule was asked stops the run. It never sends a second
+  tap for one step, never presses BACK and never restarts.
+- The way to Battle Modes before the first step is AdbAutoPlayer's own navigation (`tools.autoplay nav`). Before it
+  starts, one screenshot must show neither of the two buttons it presses in a dialog (screen `nav_confirm`), else the
+  run stops with 21 and nothing was sent. While it runs it is AdbAutoPlayer's own loop: it presses BACK, exit buttons
+  and the confirm button of a dialog, whatever the dialog asks (READ IN CODE,
+  `third_party/adb_auto_player/games/afk_journey/navigation.py` 62-199). It never restarts the client: where that loop
+  would, after 20 rounds with no overview or when the game is not running (`navigation.py` 69-78),
+  `tools/autoplay_nav.py` refuses (`Nav.restart_game` raises `RestartRefused`, 63-64), the navigation ends with exit 3
+  (87-89) and the route stops with 20 (READ IN CODE). Not covered: a dialog that opens while the navigation runs.
+  ASSUMED: no dialog that spends opens by itself. So close a dialog and let a battle end before a run.
+- On each field and before Battle, a team with a large power must show, in the same screenshot as the ring of
+  that field's tab; after Next the next field's ring must show. That proves a team, not the wanted one. ASSUMED: the
+  power shown belongs to the tab whose ring shows, within one look of the ring changing. ASSUMED: the ring's template
+  matches in another week.
+- Before Begin Hunt, and again before Battle, a panel reply newer than the last battle whose count, by the client's own
+  rule, is at least 1. Begin Hunt needs it because the client offers to buy an attempt there when its count is 0, and
+  the count it reads is the one the panel reply set (docs/sim/rules.md, "Dream Hunt attempts").
+- In the route's own looks, a purchase or bundle screen stops the run wherever it shows; while the navigation runs
+  nothing of ours looks. No purchase prompt was ever recorded, so only the quick purchase template is backed by a
+  recorded screen.
+- Every dialog that shows AdbAutoPlayer's confirm button (its template `dream_realm/buy`, on the whole screen) stops the
+  run with 21, `forbidden: confirm_dialog`, in every look of the route. The route cannot read what a dialog asks: one
+  offers to buy an attempt, and the Battle button can ask three questions (the last field's team is not full, another
+  team is not full, no artifact) whose OK starts the battle. With "do not remind me" set for one of those three the
+  client starts the battle without asking. The client has more than one dialog view. ASSUMED: the offer to buy
+  shows the same button; it was never recorded.
+- After such a stop the stop line names the screen and the screenshot. The route pressed nothing in the dialog, and the
+  next run stops before its navigation while the dialog still shows.
+- Time: without `--seconds` the budget is 300 s plus 300 s for each attempt asked (at least one): 600 s for 0 or 1, 3300 s
+  for 10. A `--seconds` that is given is kept, and `--dry` and the log say when it is below that. ASSUMED: ten real
+  attempts fit; in a test with a made-up client they do, with a result screen that takes 115 looks, one a second.
+- SIGINT, SIGTERM and SIGHUP (a closed terminal) stop the run with 130 and stop the navigation child too. A stop after
+  the Battle tap says `the attempt may have been used` (no battle reply seen yet) or `the attempt was used`. Known
+  limit: two different signals within the instant in which the navigation child has just been started could leave that
+  child running (`tools/srv_run.py` `signals_held`).
+
+| Exit | Meaning |
+|---|---|
+| 0 | done, or stopped before the spending tap as asked |
+| 2 | usage, a bad route, a serial or settings problem; no adb command was run |
+| 13 | another account's login or battle is in the capture |
+| 14 | the live lock is held |
+| 20 | an expected screen or team was not seen, the screen changed before the tap, a `then` screen already shows before the tap, or the navigation failed |
+| 21 | a purchase or bundle screen, or a confirm dialog (the route cannot read what it asks, and one of them offers to buy an attempt), in a look of the route; or a confirm dialog in the one look before the navigation |
+| 22 | a data stop: no capture, no login, no panel reply, no free attempt (it stops before Begin Hunt) |
+| 23 | a budget: the seconds (default 300 plus 300 for each attempt asked; a `--seconds` given is kept as it is), or the inputs the route can send for the attempts asked |
+| 24 | the device or the template matcher, or the look before the input is too old (the limit is 3 s) |
+| 25 | the formation sent differs from `--want` |
+| 130 | stopped by SIGINT, SIGTERM or SIGHUP; after the Battle tap the stop line says `the attempt may have been used` or `the attempt was used` |
+
+After any new template: `python -m tools.macro check dream-hunt-replay` (about 15 minutes for 227 screenshots, no device).
 
 ## Not in scope
 

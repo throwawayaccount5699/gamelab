@@ -1,0 +1,219 @@
+# Dream Hunt: attempts with the teams the client already shows (ENV-4 part 3); it places no hero.
+#
+# Battle Modes -> the Dream Hunt card -> Begin Hunt -> Next on fields 1 to 4 -> Battle on field 5 -> the result
+# screen -> back on the Dream Hunt screen. With no free attempt left it stops at Begin Hunt.
+#
+#     python -m tools.macro run dream-hunt-replay --acct NAME --dry   # print the route and the guards, no adb command
+#     python -m tools.macro run dream-hunt-replay --acct NAME         # stop before Battle; --attempts N plays
+#     python -m tools.macro check dream-hunt-replay                   # after any new template
+#
+# The guards, the limits and the exit codes: docs/emulator.md, "Routes". Templates live in the work folder. Per screen
+# below, `hits` is the lowest confidence on a shot labelled with the screen, `rest` the highest on any other shot.
+
+route = "dream-hunt-replay"
+mode = 94
+size = [1080, 1920]
+start = "nav:battle_modes_screen"
+forbidden = ["purchase", "confirm_dialog", "bundle"]
+halt = []                              # an empty field is refused by `need`, not by a halt
+again = "begin"
+
+# ------------------------------------------------------------------------------------------------------- screens
+
+# The Battle Modes list: AdbAutoPlayer's own three templates at its own threshold (READ IN CODE,
+# third_party/adb_auto_player/games/afk_journey/navigation.py:324-336). The cards move with the scroll, so the
+# region is the list's whole area. hits 0.969, rest 0.452.
+[screen.mode_list]
+any = ["battle_modes/afk_stage", "battle_modes/duras_trials", "battle_modes/arcane_labyrinth"]
+threshold = 0.75
+region = [0.03, 0.1, 0.93, 0.86]
+
+# The Dream Hunt card's name in that list (our crop). It moves with the scroll. hits 0.995, rest 0.399.
+[screen.mode_card]
+any = ["gamelab/dream_hunt_card"]
+region = [0.0, 0.1, 1.0, 0.86]
+
+# The Dream Hunt main screen: the words of the Begin Hunt button without the attempt count under them (our
+# crop). The match's centre is the tap. hits 1.000, rest 0.130.
+[screen.hunt_main]
+any = ["gamelab/begin_hunt"]
+region = [0.42, 0.9, 0.75, 0.945]
+
+# The formation screen, by its right-hand button: Next on fields 1 to 4, Battle on field 5 (AdbAutoPlayer's
+# templates). Under a dimming panel both stay below the threshold. next: hits 0.976, rest 0.670; battle: hits
+# 0.984, rest 0.670. The two never show on one shot.
+[screen.prepare_next]
+any = ["next"]
+region = [0.68, 0.9, 0.9, 0.97]
+
+[screen.prepare_battle]
+any = ["battle/battle"]
+region = [0.68, 0.9, 0.9, 0.97]
+
+# The letter the client writes after a large power (our crop), matched in the area of the team power at the top left
+# only (the enemy's power at the top right can have it too). It proves a team with a large power, not that it is the
+# wanted team. hits 0.975, rest 0.573.
+[screen.field_team]
+any = ["gamelab/field_team"]
+region = [0.06, 0.018, 0.26, 0.052]
+
+# The team power reads 0: the digit with the empty plate on both sides of it (our crop), so a
+# 0 inside a longer number does not hit. No step names it; it stays so that `check` keeps
+# proving it. hits 1.000, rest 0.665 (the same screen under a dimming panel).
+[screen.field_empty]
+any = ["gamelab/field_empty"]
+region = [0.06, 0.018, 0.26, 0.052]
+
+# Which field is on the screen: the tab of the shown field carries a thick green ring. One
+# template, the left arc of the ring without the picture inside the tab (our crop, 11x36), and
+# one region per tab that holds the left arc of that tab and nothing of its neighbours. MEASURED: every
+# formation shot has exactly one ringed tab, and the Battle button shows with the ring on tab 5 only.
+# hits (field_1 to field_5): 0.942, 1.000, 0.945, 0.996, 0.944; rest: 0.653, 0.528,
+# 0.596, 0.522, 0.496.
+[screen.field_1]
+any = ["gamelab/tab_ring"]
+threshold = 0.8
+region = [0.2231, 0.5333, 0.2537, 0.5896]
+
+[screen.field_2]
+any = ["gamelab/tab_ring"]
+threshold = 0.8
+region = [0.3093, 0.5333, 0.3398, 0.5896]
+
+[screen.field_3]
+any = ["gamelab/tab_ring"]
+threshold = 0.8
+region = [0.3963, 0.5333, 0.4269, 0.5896]
+
+[screen.field_4]
+any = ["gamelab/tab_ring"]
+threshold = 0.8
+region = [0.4833, 0.5333, 0.5139, 0.5896]
+
+[screen.field_5]
+any = ["gamelab/tab_ring"]
+threshold = 0.8
+region = [0.5694, 0.5333, 0.6000, 0.5896]
+
+# The result screen once its title stands still: the word ENDED at its final place (our crop).
+# The one shot taken while the title moves in scores 0.270. hits 0.987, rest 0.270.
+[screen.battle_ended]
+any = ["gamelab/battle_ended"]
+region = [0.53, 0.155, 0.95, 0.23]
+
+# A purchase prompt. None was ever recorded, so where one would show is not known: no region. Only
+# `popup/quick_purchase` has a recorded hit (a bundle pop-up with the Quick Purchase button).
+[screen.purchase]
+any = ["battle/spend", "battle/gold", "popup/quick_purchase"]
+
+# A dialog that asks to confirm something, by its green check button. The route cannot read what a dialog asks, so
+# every one is forbidden: one of them is the offer to buy an attempt (see `begin`). `dream_realm/buy` is AdbAutoPlayer's
+# crop of that button and no sign of a purchase (READ IN CODE, third_party/adb_auto_player/games/afk_journey/mixins/
+# dream_realm.py:113-136: it taps it to confirm a pop-up). No region: where a dialog shows is not known.
+# hits 0.995 on the 22 recorded dialogs, rest 0.663 on the other 205 shots (a launch
+# screen).
+[screen.confirm_dialog]
+any = ["dream_realm/buy"]
+
+# What AdbAutoPlayer's navigation presses in a dialog, whatever the dialog asks: its two templates (READ IN CODE,
+# third_party/adb_auto_player/games/afk_journey/navigation.py:136-165, 192-199), on the whole screen as its loop
+# searches them, 0.1 below the lowest threshold it uses for them (0.8). No step names it and no look of a run asks for
+# it: it is for the one look before the navigation, and `check` proves it meanwhile.
+# hits 0.995 on the 22, rest 0.615 on the 205.
+# Limit: `navigation/confirm_text` has no recorded hit.
+[screen.nav_confirm]
+any = ["navigation/confirm", "navigation/confirm_text"]
+threshold = 0.7
+
+# A bundle offer pop-up: its line "Tap to exit" (our crop). hits 0.999 on all five recorded
+# pop-ups, the one still opening included; rest 0.292.
+[screen.bundle]
+any = ["gamelab/tap_to_exit"]
+region = [0.39, 0.925, 0.61, 0.965]
+
+# --------------------------------------------------------------------------------------------------------- steps
+
+# AdbAutoPlayer's short slow swipe up the list, at most four times (navigation.py:41-46, 486-497).
+[[step]]
+id = "list"
+expect = ["mode_card"]
+scroll = [540, 1200, 540, 700, 1500]
+on = ["mode_list"]
+repeat = 4
+
+[[step]]
+id = "card"
+expect = ["mode_card"]
+tap = "match"
+then = ["hunt_main"]
+reply = "panel"
+
+# Guarded: the free-attempt gate is asked before this tap, with --attempts 0 too. The client's handler of the button
+# offers to buy an attempt when its count is 0 (READ IN CODE, the hot-update pack's hu_game_module8.lua:
+# OnClickEnterBattle, TryEnterPrepareView, TryBuyTicketsThenEnterPrepare), and the count it reads is the one the
+# newest panel reply set (SetOpenPanelData): the reply and the rule the gate reads.
+[[step]]
+id = "begin"
+expect = ["hunt_main"]
+tap = "match"
+guarded = true
+then = ["prepare_next"]
+settle = 3
+
+# Fields 1 to 4: Next, only with a team on the field and that field's own tab ringed. The button reads Next before
+# and after the tap; the ring on the next tab is what says the next field is shown, not the three seconds.
+[[step]]
+id = "f1"
+expect = ["prepare_next"]
+need = ["field_team", "field_1"]
+tap = "match"
+then = ["field_2"]
+settle = 3
+
+[[step]]
+id = "f2"
+expect = ["prepare_next"]
+need = ["field_team", "field_2"]
+tap = "match"
+then = ["field_3"]
+settle = 3
+
+[[step]]
+id = "f3"
+expect = ["prepare_next"]
+need = ["field_team", "field_3"]
+tap = "match"
+then = ["field_4"]
+settle = 3
+
+[[step]]
+id = "f4"
+expect = ["prepare_next"]
+need = ["field_team", "field_4"]
+tap = "match"
+then = ["field_5"]
+settle = 3
+
+# Field 5: Battle uses an attempt. Only the capture's battle reply says it was sent.
+[[step]]
+id = "battle"
+expect = ["prepare_battle"]
+need = ["field_team", "field_5"]
+tap = "match"
+spends = true
+reply = "battle"
+reply_timeout = 30
+
+[[step]]
+id = "ended"
+expect = ["battle_ended"]
+timeout = 300
+
+# One tap on "Tap to close", never a second: the close takes over 5 s.
+[[step]]
+id = "close"
+expect = ["battle_ended"]
+tap = [540, 1770]
+then = ["hunt_main"]
+then_timeout = 30
+reply = "panel"
