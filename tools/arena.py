@@ -55,6 +55,14 @@ between the two panels). Bad arguments exit 2 before any file or socket is touch
 `check` handles each capture folder on its own (default: every folder of `<main work>/captures/streams`) and prints
 only counts. A challenge is a `challenge` request with its reply (paired by `cliSeq`) and the entry of the newest
 earlier list whose uid is the request's `oppoUid`. A rebuild that cannot be done raises `Rebuild` with a named reason.
+
+`census` (OPT-48, `tools/arena_events.py`) reads every folder of the account and counts how the arena messages follow the
+rules the advice rests on: the score step, the ticket spent at the draw, the saved team sent. It plays no battle; exit 1
+when a recorded score change breaks the rule.
+
+`advise` (OPT-48, `tools/arena_advise.py`) plays the opponents of the newest list in the DIRs against the saved attack
+team of each one's map on held-out seeds and prints which is worth the most expected points; `advise --backtest` checks
+that against the recorded battles. JSON goes to `<main work>/arena/results/`.
 """
 import argparse
 import math
@@ -774,6 +782,13 @@ def main(argv=None):
     p.add_argument("--seeds", type=int, default=20, metavar="K", help="battle seeds per placement (default 20)")
     p.add_argument("--show", action="store_true", help="print opponent names (local use only)")
     accounts.add_argument(p)   # the account whose sessions and login play uses (default: the one the folders hold)
+    n = sub.add_parser("census", help="count how the captured arena messages follow the score and ticket rules (OPT-48)")
+    n.add_argument("dirs", nargs="*", metavar="DIR", help="folders to read (default: every folder of "
+                   "<main work>/captures/streams and <main work>/arena/sessions)")
+    accounts.add_argument(n)
+    from tools import arena_advise
+    arena_advise.add_arguments(sub.add_parser(
+        "advise", help="which opponent of the newest list is worth the most expected points (OPT-48)"))
     args = ap.parse_args(argv)
     if args.cmd == "fetch":
         what, _ = validate_fetch(ap, args)
@@ -797,6 +812,11 @@ def main(argv=None):
             root = capture_coverage.main_work() / "captures" / "streams"
             dirs = sorted(p for p in root.iterdir() if p.is_dir()) if root.is_dir() else []
         return 0 if check(dirs)[1] else 1
+    if args.cmd == "census":
+        from tools import arena_events
+        return arena_events.census(args)
+    if args.cmd == "advise":
+        return arena_advise.run(ap, args)
     return 2
 
 
