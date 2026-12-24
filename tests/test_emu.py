@@ -52,6 +52,15 @@ class Emu(unittest.TestCase):
         late = V4_ON.replace("-P OUTPUT ACCEPT\n", "-P OUTPUT ACCEPT\n-A OUTPUT -j ACCEPT\n")
         self.assertFalse(emu.is_isolated(late, V4_ON, 10038, CHAIN4, CHAIN6))
 
+    def test_pull_pack_says_to_decode_into_a_folder_of_its_own(self):
+        out = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(out), \
+                mock.patch.object(emu, "connect"), mock.patch.object(emu, "adb"), \
+                mock.patch.object(emu, "sh", return_value="igame_patch_123.kv other"), \
+                mock.patch.object(emu, "work_dir", lambda sub: Path(tmp) / sub):
+            self.assertEqual(emu.cmd_pull_pack(None), 0)
+        self.assertIn("/hotupdate-123 --out <WORK>/packscope/123/igame`", out.getvalue())
+
     def test_safe_name(self):
         self.assertEqual(emu.safe_name("session-1.a_b"), "session-1.a_b")
         for bad in ("../x", "/tmp/x", "a/b", ".hidden", "a..b", ""):

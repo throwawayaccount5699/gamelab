@@ -374,9 +374,9 @@ def battle_row(seed, played, out):
 
 def _play_stage(task):
     """Play one `stage_task` task in this process: a new runtime (`lineup._init`), the host wrapped for the time,
-    each formation in the task's order on every seed inside the site `transfer`, with the open history spool's
-    `record_id` set to the formation's id. Returns (stage, {id: [battle rows]}). A host error is a battle with
-    result None and does not stop the stage; the spool is closed whatever happens."""
+    each formation in the task's order on every seed inside the task's `site` (default `transfer`), with the open
+    history spool's `record_id` set to the formation's id. Returns (stage, {id: [battle rows]}). A host error is a
+    battle with result None and does not stop the stage; the spool is closed whatever happens."""
     out = {}
     try:
         lineup._init(_POOL["work"], task["data"], task["tpl"], _POOL["roster"], _POOL["ults"], _POOL["log"])
@@ -386,7 +386,7 @@ def _play_stage(task):
             if log is not None:
                 log.record_id = f["id"]
             battles = out[f["id"]] = []
-            with lineup._site("transfer"):
+            with lineup._site(task.get("site", "transfer")):
                 for seed in task["seeds"]:
                     timed.out = None  # a battle that fails before the host runs must not read the last one's time
                     played = lineup._play((task["stage"], task["group"], task["rule"], f["team"], seed, f["play"],

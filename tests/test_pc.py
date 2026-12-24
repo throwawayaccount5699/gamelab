@@ -26,7 +26,8 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 import pc  # noqa: E402
 import pc_remote  # noqa: E402
-from tools import raid  # noqa: E402
+from tests import test_clean_streams as frames  # noqa: E402
+from tools import clean_streams, raid  # noqa: E402
 
 CONFIG = {"ssh": "someone@pc.example", "distro": "Distro-1", "user": "worker", "wsl_root": "/srv/root"}
 
@@ -858,7 +859,8 @@ class InputsTest(Base):
                    "keys/personal.list", "keys/account-values.txt", "keys/other.txt", "keys/request.key.old",
                    "env7/notes.md", "env7/deep/list-with-seeds", "pc-sync/pc.json", "history/battles.db",
                    "history/battles.db-wal", "modes/battles.db", "modes/sign.key", "modes/nobody.password",
-                   "modes/personal.list", "modes/pc.json", "modes/KEYS/sign.key", "modes/.DS_Store")
+                   "modes/personal.list", "modes/pc.json", "modes/KEYS/sign.key", "modes/.DS_Store",
+                   "captures/streams/a/one.pcap", "modes/two.PCAPNG", "captures/one.pcap")
         for name in private:
             self.put(f"afk-work/{name}")
             self.put(f"afk-work-hotupdate/{name}")
@@ -868,10 +870,382 @@ class InputsTest(Base):
         self.put("afk-work/keys/request.key")
         self.put("afk-work/keys/one.uid")
         wide = ["afk-work/*", "afk-work-hotupdate/*", "afk-work/env7", "afk-work/history/battles.db",
-                "afk-work/keys/sign.key"]
+                "afk-work/keys/sign.key", "afk-work/captures/*.pcap"]
         for patterns in (*pc.SCOPES.values(), wide):
             files, _ = pc_remote.manifest(self.tmp, patterns)
             self.assertEqual({f.rsplit("/", 1)[1] for f in files}, {"request.key", "one.uid"}, files)
+        code, lines = self.inputs("--needs", "afk-work/captures/*.pcap", "--push")
+        self.assertEqual((code, lines[-1]), (0, self.step(2)))
+        self.assertFalse([name for name in self.far() if ".pcap" in name.lower()])
+
+    # Streams (ENV-9). The frames and tokens are those of tests/test_clean_streams.py.
+
+    UP, DN = "afk-work/captures/streams/cap/1_up.bin", "afk-work/captures/streams/cap/1_dn.bin"
+    HTTP = b"POST /x HTTP/1.1\r\nHost: a\r\n\r\n"
+
+    def login(self, token=frames.TOKEN, after=frames.OTHER_REQUEST):
+        return frames.stream(frames.frame(frames.sdk_login(token)), frames.frame(after))
+
+    def key_file(self, key=frames.KEY):
+        return self.put("afk-work/keys/request.key", key)
+
+    def entries(self, rehash=False):
+        return pc.mac_manifest(pc.SCOPES["gate"], rehash)[0]
+
+    def entry(self, data):
+        return [len(data), hashlib.sha256(data).hexdigest()]
+
+    def cleaning(self):
+        """Counts the calls of the cleaner."""
+        return mock.patch.object(clean_streams, "clean", wraps=clean_streams.clean)
+
+    def test_streams_have_the_entries_of_their_cleaned_bytes(self):
+        key = self.key_file().read_bytes()
+        plain = frames.stream(frames.frame(frames.OTHER_REQUEST))
+        reply = frames.stream(frames.frame(frames.message((11, 1, 2), frames.OTHER), frames.REPLY | 0x30))
+        streams = "afk-work/captures/streams/cap/"
+        full = {self.UP: self.login(), self.DN: reply, streams + "2_up.bin": plain,
+                streams + "3_up.bin": self.HTTP + frames.TOKEN, streams + "4_dn.bin": b"\x17\x03\x03\x00\x10" + bytes(16),
+                streams + "5_up.bin": b"", "afk-work/records/sessions/6_up.bin": self.login(frames.OTHER),
+                streams + "meta.json": b"{}"}
+        for rel, data in full.items():
+            self.put(rel, data)
+        want = {**full, self.UP: self.login(b""), "afk-work/records/sessions/6_up.bin": self.login(b""),
+                self.DN: clean_streams.clean(reply, "dn", key)[0],
+                streams + "3_up.bin": self.HTTP + b"\xff" * len(frames.TOKEN),
+                streams + "4_dn.bin": b"\x17\x03" + b"\xff" * 19, "afk-work/keys/request.key": key}
+        files = self.entries()
+        self.assertEqual(files, {rel: self.entry(data) for rel, data in want.items()})
+        for name in ("3_up.bin", "4_dn.bin"):  # blanked: with the file's own size
+            self.assertEqual(files[streams + name][0], len(full[streams + name]))
+        self.assertEqual(self.entries(), files)  # from the cache
+
+    def test_a_push_places_the_cleaned_bytes(self):
+        self.key_file()
+        http = self.UP.replace("1_up", "2_up")
+        source = self.put(self.UP, self.login())
+        self.put(http, self.HTTP + frames.TOKEN)
+        os.utime(source, (1_000_000_000, 1_000_000_000))
+        self.put(self.UP, self.login(), self.root)  # an older push sent the full file
+        code, lines = self.inputs("--scope", "gate")
+        self.assertEqual((code, lines), (6, ["inputs: 0 of 3 files in step, 3 to send (0.0 MB), 0 pc-only"]))
+        self.assertEqual(self.inputs("--scope", "gate", "--push"), (0, [self.step(3)]))
+        self.assertEqual(self.inputs("--scope", "gate"), (0, [self.step(3)]))
+        far = self.far()
+        self.assertEqual((far[self.UP], far[http]), (self.login(b""), self.HTTP + b"\xff" * len(frames.TOKEN)))
+        self.assertEqual((self.root / self.UP).stat().st_mtime, 1_000_000_000)
+        for body in frames.bodies(far[self.UP]):
+            self.assertNotIn(frames.TOKEN, frames.codec.open_body(body, frames.KEY)[2])
+        self.assertEqual(source.read_bytes(), self.login())  # this machine keeps its own
+
+    def test_a_token_value_does_not_change_the_gate_key(self):
+        self.key_file()
+        keys = []
+        for data in (self.login(), self.login(frames.OTHER), self.login(after=frames.message((1005, 3), b"\x08\x02", 4))):
+            self.put(self.UP, data)
+            keys.append(pc.gate_key("t", "b", self.entries(), pc.GATE_ARGUMENTS, pc.SCOPES["gate"]))
+        self.assertEqual(keys[0], keys[1])
+        self.assertNotEqual(keys[0], keys[2])
+
+    def test_no_request_key(self):
+        self.put("afk-work/modes/a")
+        self.assertEqual(self.inputs("--push"), (0, [self.step(1)]))  # no stream: no key is needed
+        clear = self.put(self.UP, frames.stream(frames.frame(frames.aoi_login(), frames.REQUEST)))
+        self.assertEqual(self.inputs("--push"), (0, [self.step(2)]))
+        for key in (None, b"\n"):
+            clear.write_bytes(self.login())
+            if key:
+                self.key_file(key)
+            code, lines = self.inputs("--push")
+            self.assertEqual((code, len(lines), self.calls_seen), (6, 1, []), lines)
+            self.assertIn("inputs: 1 streams cannot be cleaned", lines[0])
+            self.assertIn("(R15); keys/request.key is missing", lines[0])
+        self.key_file()
+        self.assertEqual(self.inputs("--push"), (0, [self.step(3)]))
+
+    def test_the_cache_of_cleaned_streams(self):
+        self.key_file()
+        self.put(self.UP, self.login())
+        self.put(self.DN, b"\x17\x03\x03" + bytes(9))
+        cache = self.work / "pc-sync" / "clean-cache.json"
+        want = self.entries()
+
+        def calls(n, rehash=False):
+            with self.cleaning() as clean:
+                self.assertEqual(self.entries(rehash), want)
+            self.assertEqual(clean.call_count, n)
+        calls(0)
+        calls(2, rehash=True)
+        text = cache.read_text(encoding="utf-8")
+        self.assertNotIn("_up.bin", text)
+        stamped = json.loads(text)
+        for bad in ("{", "[]", "{}", json.dumps({**stamped, "files": []}), json.dumps({**stamped, "stamp": "other"}), None):
+            cache.unlink() if bad is None else cache.write_text(bad, encoding="utf-8")
+            calls(2)
+            calls(0)
+        with mock.patch.object(clean_streams, "VERSION", clean_streams.VERSION + 1):
+            calls(2)
+        calls(2)
+        with mock.patch.object(clean_streams, "RULES", clean_streams.RULES[:-1]):
+            calls(2)
+        calls(2)
+        self.assertEqual([p.name for p in cache.parent.glob("clean-cache*")], [cache.name])  # no part file is left
+
+    def test_the_cache_with_another_request_key(self):
+        self.key_file()
+        self.put(self.UP, self.login())
+        self.entries()
+        self.key_file(b"fedcba9876543210")
+        with self.cleaning() as clean, self.assertRaises(pc.PcError):
+            self.entries()
+        self.assertEqual(clean.call_count, 1)
+
+    def test_an_entry_is_only_for_its_own_file(self):
+        """Another file is cleaned again, also in the place of the first one, and the same bytes on the other side."""
+        self.key_file()
+        self.put(self.UP, self.login())
+        self.entries()
+        other = self.login(after=frames.message((1005, 3), b"\x08\x02", 4))
+        self.put(self.UP, other)
+        with self.cleaning() as clean:
+            self.assertEqual(self.entries()[self.UP], self.entry(clean_streams.clean(other, "up", frames.KEY)[0]))
+        self.assertEqual(clean.call_count, 2)  # one of them is this test's
+        self.put(self.DN, other)  # an up stream is no down stream
+        with self.assertRaises(pc.PcError):
+            self.entries()
+
+    def test_a_stream_that_changes_between_its_sha256_and_its_cleaning(self):
+        self.key_file()
+        self.put(self.UP, self.login())
+        real = pc_remote.manifest
+
+        def manifest(*a):
+            made = real(*a)
+            self.put(self.UP, frames.stream(frames.frame(frames.OTHER_REQUEST)))
+            return made
+        with mock.patch.object(pc_remote, "manifest", manifest):
+            files = self.entries()
+        self.assertEqual(files[self.UP], self.entry(frames.stream(frames.frame(frames.OTHER_REQUEST))))
+        self.put(self.UP, self.login())
+        self.assertEqual(self.entries()[self.UP], self.entry(self.login(b"")))
+
+        def gone(*a):
+            made = real(*a)
+            (self.tmp / self.UP).unlink()
+            return made
+        (self.work / "pc-sync" / "clean-cache.json").unlink()
+        with mock.patch.object(pc_remote, "manifest", gone):
+            self.assertNotIn(self.UP, self.entries())
+
+    def test_a_link_of_another_name_to_a_stream(self):
+        self.key_file()
+        stream = self.put(self.UP, self.login())
+        self.put("afk-work/modes/real.json", b"{}")
+        (self.work / "modes" / "fine.json").symlink_to("real.json")
+        self.assertEqual(self.inputs("--push"), (0, [self.step(4)]))
+        link = self.work / "modes" / "x.json"
+        link.symlink_to(stream)
+        for args in (["inputs", "--push"], ["check"], ["sweep"], ["sweep", "--local"]):
+            self.calls_seen.clear()
+            code, lines = self.main(*args, transport=self.transport)
+            self.assertEqual((code, len(lines)), (6, 1), lines)
+            self.assertIn("1 streams cannot be cleaned", lines[0])
+            self.assertNotIn("x.json", lines[0])
+            self.assertLessEqual(set(self.calls_seen), {"info"})
+        link.unlink()
+        link.symlink_to(self.put("afk-work/elsewhere/2_dn.bin", b"\x17\x03\x03" + bytes(9)))  # in no scope: no sha256 of it
+        self.assertEqual(self.inputs("--push")[0], 6)
+        self.assertIn("afk-work/modes/x.json: a link to a stream", self.logs())
+        self.assertNotIn("afk-work/modes/x.json", self.far())
+        link.unlink()
+        (self.work / "modes" / "y").symlink_to(stream.parent)  # a folder: its files keep their names
+        self.assertEqual(self.inputs("--push"), (0, [self.step(5)]))
+        self.assertEqual(self.far()["afk-work/modes/y/1_up.bin"], self.login(b""))
+
+    def test_a_stream_under_another_name(self):
+        """The same bytes as a full stream, or a stream with a token of its own: exit 6, and nothing is sent."""
+        self.key_file()
+        stream = self.put(self.UP, self.login())
+        tls = self.put(self.DN, b"\x17\x03\x03" + bytes(9))
+        self.put("afk-work/modes/a.json", b"{}")
+        self.assertEqual(self.inputs("--push"), (0, [self.step(4)]))
+        cap = stream.parent
+        cases = {"copy of a stream": lambda p: p.write_bytes(stream.read_bytes()), "hard link": lambda p: os.link(stream, p),
+                 "copy of an unreadable one": lambda p: p.write_bytes(tls.read_bytes()),
+                 "token of its own": lambda p: p.write_bytes(self.login(frames.OTHER))}
+        for folder in (cap, self.work / "igame" / "x", self.work / "modes"):
+            folder.mkdir(parents=True, exist_ok=True)
+            for what, make in cases.items():
+                if "igame" in folder.parts and what == "token of its own":
+                    continue  # a pack is not opened
+                path = folder / "1_up.bin.bak"
+                make(path)
+                for _ in range(2):  # the second time from the cache
+                    code, lines = self.inputs("--push")
+                    self.assertEqual((code, len(lines), self.calls_seen), (6, 1, []), (what, folder.name, lines))
+                    self.assertIn("1 streams cannot be cleaned", lines[0])
+                path.unlink()
+        self.assertIn("/1_up.bin.bak: a stream that may not travel as it is", self.logs())
+        self.assertEqual(self.inputs("--push"), (0, [self.step(4)]))
+        self.assertFalse([rel for rel in self.far() if rel.endswith(".bak")])
+
+    def test_a_recorded_capture_or_a_cut_stream_under_another_name(self):
+        """Told by their bytes, whatever the name: exit 6, and nothing is sent."""
+        self.key_file()
+        self.put("afk-work/modes/a.json", b"{}")
+        self.assertEqual(self.inputs("--push"), (0, [self.step(2)]))
+        first = frames.stream(frames.frame(frames.sdk_login()))
+        cases = {"one.pcap.bak": b"\xd4\xc3\xb2\xa1" + bytes(20), "one.cap": b"\x0a\x0d\x0d\x0a" + bytes(24),
+                 "1_up.bin.part": first[:-1], "1_up.bin.half": first[:5 + 48]}
+        for name, data in cases.items():
+            path = self.put("afk-work/modes/" + name, data)
+            code, lines = self.inputs("--push")
+            self.assertEqual((code, len(lines), self.calls_seen), (6, 1, []), (name, lines))
+            self.assertIn("1 streams cannot be cleaned", lines[0])
+            path.unlink()
+        self.assertEqual(self.inputs("--push"), (0, [self.step(2)]))
+
+    def test_a_stream_name_in_capitals_is_cleaned(self):
+        self.key_file()
+        self.put(self.UP.replace("1_up.bin", "2_UP.BIN"), self.login())
+        self.assertEqual(self.inputs("--push"), (0, [self.step(2)]))
+        self.assertEqual(self.far()[self.UP.replace("1_up.bin", "2_UP.BIN")], self.login(b""))
+
+    def test_the_cache_of_the_other_files(self):
+        """Each is judged once; a game pack is not opened."""
+        self.key_file()
+        self.put(self.UP, self.login())
+        self.put("afk-work/igame/x.luae", b"pack")
+        first = self.put("afk-work/modes/a.json", b"{}")
+        with mock.patch.object(clean_streams, "disguised", return_value=False) as judge:
+            for n, change in ((2, None), (2, None), (3, b"[]"), (3, b"{}")):  # the key file is one of them
+                if change:
+                    first.write_bytes(change)
+                self.entries()
+                self.assertEqual(judge.call_count, n)
+            with mock.patch.object(clean_streams, "VERSION", clean_streams.VERSION + 1):
+                self.entries()
+            self.assertEqual(judge.call_count, 5)
+
+    def test_only_what_was_judged_is_packed(self):
+        """A file that becomes a full stream after the manifest was made does not leave this machine."""
+        self.key_file()
+        self.put("afk-work/modes/a", b"old")
+        self.put("afk-work/modes/b", b"other")
+        inputs = pc.Inputs(self.pc, pc.SCOPES["gate"])
+        self.put("afk-work/modes/a", self.login())
+        with tarfile.open(fileobj=io.BytesIO(inputs.pack(inputs.send)), mode="r:gz") as tar:
+            self.assertEqual(sorted(tar.getnames()), ["afk-work/keys/request.key", "afk-work/modes/b"])
+
+    def test_sweep_says_when_a_head_names_a_token_field(self):
+        real = clean_streams.check
+        with mock.patch.object(clean_streams, "check",
+                               lambda *a: real(*a)._replace(words={'token': 2, 'access_token': 1})):
+            code, lines = self.sweep("--local")
+        self.assertEqual((code, len(lines)), (1, 1))
+        self.assertTrue(lines[0].endswith("; HTTP heads that name a token field: access_token 1, token 2"), lines)
+
+    def sweep(self, *args):
+        self.calls_seen.clear()
+        return self.main("sweep", *args, transport=self.transport)
+
+    TRAVELS = "travels: 2 streams, 1 cleaned (1 fields), 1 blanked; left: 0 fields, 0 of 1 values in 3 files"
+
+    def test_sweep_before_and_after_the_push(self):
+        key = self.key_file()
+        streams = {self.UP: self.login(), self.DN: b"\x17\x03\x03" + bytes(9)}
+        for rel, data in streams.items():
+            self.put(rel, data)
+            self.put(rel, data, self.root)
+        self.put("afk-work/keys/request.key", key.read_bytes(), self.root)
+        for args in ((), ("--scope", "sim")):
+            code, lines = self.sweep(*args)
+            self.assertEqual((code, len(lines), lines[0]), (1, 2, self.TRAVELS))
+            self.assertRegex(lines[1], r"^pc: 2 full captures, 0 streams outside the inputs, 0 archives not read; log: logs/pc-")
+        self.assertIn(f"full: {self.UP}\n", self.logs())
+        self.assertEqual(self.calls_seen, ["sweep"])
+        self.assertEqual({rel: self.far()[rel] for rel in streams}, streams)  # it changes nothing
+        self.assertEqual(self.inputs("--scope", "gate", "--push")[0], 0)
+        clear = "pc: 0 full captures, 0 streams outside the inputs, 0 archives not read"
+        self.assertEqual(self.sweep(), (0, [self.TRAVELS, clear]))
+        self.put("trash/1/" + self.UP, self.login(), self.root)
+        self.put("runs/a/x.txt", self.login(), self.root)
+        self.put("runs/a/9_up.bin", b"unknown", self.root)
+        self.put("a.zip", b"packed", self.root)
+        code, lines = self.sweep()
+        self.assertEqual(code, 1)
+        self.assertIn("pc: 2 full captures, 1 streams outside the inputs, 1 archives not read; log: ", lines[1])
+
+    def test_sweep_local_asks_nothing(self):
+        self.key_file()
+        self.put(self.UP, self.login())
+        self.put(self.DN, b"\x17\x03\x03" + bytes(9))
+        self.assertEqual(self.sweep("--local"), (0, [self.TRAVELS]))
+        self.assertEqual(self.calls_seen, [])
+        self.put("afk-work/modes/leak.json", frames.TOKEN)
+        code, lines = self.sweep("--local")
+        self.assertEqual((code, lines), (1, [self.TRAVELS.replace("0 of 1 values in 3", "1 of 1 values in 4")]))
+
+    def test_sweep_without_an_answer(self):
+        self.fake_ssh("sys.exit(255)")
+        code, lines = self.main("sweep", transport=pc.Ssh)
+        self.assertEqual((code, len(lines)), (3, 2), lines)
+
+    def test_sweep_of_other_folders(self):
+        other = self.tmp / "other"
+        self.put("other/1_dn.bin", b"unknown")
+        for bad in ("relative", "/with space", "-dash", "--dash", "/a;b", ""):
+            with self.assertRaises(SystemExit) as e, contextlib.redirect_stderr(io.StringIO()):
+                self.sweep("--root", bad)
+            self.assertEqual((e.exception.code, self.calls_seen), (2, []), bad)
+        code, lines = self.sweep("--root", str(other), str(self.root))
+        self.assertEqual(code, 1)
+        self.assertIn("pc: 0 full captures, 1 streams outside the inputs, 0 archives not read; log: ", lines[1])
+        code, lines = self.sweep("--root", str(self.tmp / "gone"))
+        self.assertEqual(code, 1)
+        self.assertIn(" 0 archives not read, 1 folders or files that cannot be read; log: ", lines[1])
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads everything")
+    def test_sweep_of_an_unreadable_folder(self):
+        folder = self.root / "closed"
+        folder.mkdir()
+        folder.chmod(0)
+        self.addCleanup(folder.chmod, 0o700)
+        code, lines = self.sweep()
+        self.assertEqual(code, 1)
+        self.assertIn(", 1 folders or files that cannot be read; log: ", lines[1])
+
+    def test_sweep_is_scrubbed(self):
+        """What the helper says of the PC, on the lines and in the log."""
+        kinds = ("full", "outside", "archives", "unread")
+
+        class Leaking(self.transport):
+            def call(self, verb, *a, **k):
+                return {kind: [1, [f"{self.root}/x of pc.example"]] for kind in kinds}, b""
+        code, lines = self.main("sweep", transport=Leaking)
+        self.assertEqual((code, len(lines)), (1, 2))
+        self.assertIn("PCROOT/x of <pc>", self.logs())
+        for text in (*lines, self.logs()):
+            self.assertNotIn(str(self.root), text)
+            self.assertNotIn("pc.example", text)
+
+    def test_a_stream_changed_while_packing(self):
+        self.key_file()
+        self.inputs("--push")
+        real = pc.Inputs.pack
+        other = frames.stream(frames.frame(frames.login()), frames.frame(frames.OTHER_REQUEST))
+        for new, last in ((other, "inputs: 1 of 2 files in step, 1 to send (0.0 MB), 0 pc-only"),
+                          (self.login()[:-1], "inputs: 1 streams cannot be cleaned")):  # cut: it cannot be judged
+            self.put(self.UP, self.login())
+
+            def pack(inputs, part):
+                self.put(self.UP, new)
+                return real(inputs, part)
+            with mock.patch.object(pc.Inputs, "pack", pack):
+                code, lines = self.inputs("--push")
+            self.assertEqual((code, len(lines), lines[0]), (6, 2, "1 changed while packing"))
+            self.assertTrue(lines[1].startswith(last), lines)
+            self.assertNotIn(self.UP, self.far())
 
     def test_links(self):
         outside = tempfile.TemporaryDirectory()
@@ -1712,6 +2086,7 @@ class LockTest(RunBase):
         self.assertEqual(self.runs(), ["first"])
         self.assertEqual([a[0] for a in self.anchors], ["first"])
         self.assertFalse((self.clone / ".claude" / "worktrees" / "run-second").exists())
+        self.until(lambda: self.state("first") == "running")
         self.assertIn("runs: 1 live, 0 queued, 0 to fetch", self.pcpy("check")[1][0])
 
     def test_inputs_wait_for_a_start(self):
@@ -1783,6 +2158,7 @@ class LockTest(RunBase):
                 self.assertEqual((str(e.exception), e.exception.code), (self.AT_WORK, 5))
             self.assertEqual(self.pcpy("check")[0], 0)
             self.assertEqual(self.pcpy("runs")[0], 0)
+            self.assertEqual(self.pcpy("sweep")[0], 0)
 
     def test_a_holder_that_was_killed(self):
         code = "import sys, time\nfrom pathlib import Path\nsys.path.insert(0, sys.argv[1])\nimport pc_remote\n" \
@@ -2187,6 +2563,7 @@ class RunTest(RunBase):
         self.begin("first", "import time\nwhile not (work / 'go').exists(): time.sleep(0.05)\n" + write.format("first"))
         self.begin("second", write.format("second") + "sys.exit(3)", "--after", "first")
         self.begin("third", write.format("third"), "--after", "second")
+        self.until(lambda: self.state("first") == "running")
         self.assertIn("runs: 1 live, 2 queued, 0 to fetch", self.pcpy("check")[1][0])
         self.assertEqual(self.pcpy("wait", "third", "--every", "0.1", "--max", "0.3")[0], 10)
         (self.root / "afk-work" / "go").touch()
@@ -2418,6 +2795,7 @@ class FetchTest(ResultBase):
         self.assertEqual((code, len(lines), self.is_open()), (2, 1, True))
         self.assertIn("ended with exit 0", lines[0])
         self.search("smoke-2", "import time; time.sleep(60)", wait=False)
+        self.until(lambda: self.state("smoke-2") == "running")
         self.assertEqual(self.fetch("smoke-2", "--partial"), (5, ["fetch: smoke-2 is running"]))
 
     def test_a_check_that_failed_is_fetched(self):
@@ -4062,6 +4440,28 @@ class GateTest(RunBase):
         self.assertIn("cannot be collected", lines[0])
         self.assertEqual(left(), before)
 
+    def test_r15_a_stream_that_cannot_be_cleaned(self):
+        """Every command that compares the inputs: exit 6, a count and no name, and nothing goes to the PC."""
+        folder = self.work / "captures" / "streams" / "cap-of-somebody"
+        folder.mkdir(parents=True)
+        (self.work / "keys").mkdir(exist_ok=True)
+        (self.work / "keys" / "request.key").write_bytes(frames.KEY)
+        for name in ("a_up.bin", "b_up.bin"):
+            (folder / name).write_bytes(frames.stream(frames.frame(frames.sdk_login()))[:-1])
+        for n, args in enumerate((["inputs"], ["inputs", "--push", "--prune"], ["check"],
+                                  ["start", "smoke-1", "--tree", str(self.mac), "--", "tools.replay_all"],
+                                  ["gate", "--tree", str(self.mac)]), 1):
+            self.sent.clear()
+            code, lines = self.pcpy(*args)
+            self.assertEqual((code, len(lines)), (6, 1), lines)
+            self.assertTrue(lines[0].startswith(f"{args[0]}: 2 streams cannot be cleaned"), lines)
+            self.assertRegex(lines[0], r"\(R15\); log: logs/pc-[^/]* in the work folder$")
+            self.assertNotIn("somebody", lines[0])
+            self.assertLessEqual(set(self.sent), {"info", "runs"})
+            self.assertEqual(self.logs().count("/cap-of-somebody/a_up.bin: cut inside a frame"), n)
+        self.assertEqual((self.anchors, list(self.root.glob("runs/*"))), ([], []))
+        self.assertFalse((self.root / "afk-work" / "captures").exists())
+
     def test_the_inputs_are_compared_again_under_the_lock(self):
         """Another session changes them after R10 was checked, while the code is sent."""
         for side in (self.root, self.tmp):
@@ -4152,7 +4552,7 @@ class GateTest(RunBase):
         self.do("gate-1", hold + THREE + "lines()")
         with mock.patch.object(pc, "until_over", side_effect=pc.PcError("the PC gave no answer (exit 255)")):
             self.assertEqual(self.pcpy("gate", "--tree", str(self.mac), "--beside")[0], 3)  # the wait is cut
-        self.assertEqual(self.state("gate-1"), "running")
+        self.until(lambda: self.state("gate-1") == "running")
         raid = ["tools.raid", "search", *DATE]
         for options in ([], ["--after", "gate-1"]):  # behind the gate it would begin next to the first search
             code, lines = self.start("second", *SEARCH, *options, command=raid)

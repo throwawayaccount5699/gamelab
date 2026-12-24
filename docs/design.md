@@ -336,7 +336,7 @@ is built and counts as missing until its file exists.
 | Find a command | `scripts/cmds.py WORD` |
 | Quiet run | `scripts/q.py` |
 | Issue row and claim | `scripts/issue_row.py` |
-| Publish a finished item as one commit with its pull request; merge (`land PR`) and comment there (`comment PR FILE`) | `scripts/publish.py item BRANCH --message FILE --body-file FILE` |
+| Publish a batch of finished items (or one) as one commit with its pull request; merge (`land PR`) and comment there (`comment PR FILE`) | `scripts/publish.py item BRANCH --message FILE --body-file FILE` |
 | Open, edit or comment a pull request of a private repository | `scripts/pr_open.py` |
 | CI wait and merge by fast-forward push in a private repository | `scripts/land.py PR --merge` |
 | Report block | `scripts/pr_gate.py --report` |
@@ -356,8 +356,11 @@ is built and counts as missing until its file exists.
 | Counter rule check | `python -m tools.today check --acct NAME` |
 | Re-score a saved lineup | `python -m tools.modes dream-hunt --teams FILE --budget 0` |
 | Record ladder (after a new login) | `python -m tools.ladder run --acct NAME` |
+| The stages ahead with the fewest lineup changes, from our own stored battles: `plan` plays nothing, `run` plays the plan (after a new login), `report` prints it, `extend` carries the lineups into stages without a winner of today's inputs, `played FOLDER` counts what a capture holds of it | `python -m tools.push plan\|run\|report\|extend\|played --acct NAME` |
 | Stellar Ascent, the day's search (then `python -m tools.raid report FOLDER --date D`) | `python -m tools.raid search CAPTURES --acct NAME --date D` |
 | Controlled comparison of one team on given squares in Stellar Ascent | `python -m tools.raid play CAPTURES --acct NAME --date D --floors A-B --team IDS --slots SQUARES --slots SQUARES` |
+| The game's calendar, from the tables of a decoded pack: `check` tests its rules on every login, `list` prints what is ahead, `forecast` writes that to a ledger and `score` judges the ledger by later logins, `diff OLD NEW` prints what a newer pack adds. For a new pack see [emulator.md](emulator.md#a-new-script-pack) | `python -m tools.almanac check\|list\|forecast\|score --acct NAME` |
+| A new script pack, decoded: does it play stored battles as the pack in use does. In this order: this scan (what the engine opens), `python -m tools.packdiff key --pack hotupdate --register` (the pack in use goes into the table first, and while it is there this changes nothing), `python -m tools.packdiff key --pack FOLDER --register` (verifies the files, notes the key; refused while the table lacks the pack in use), all before FOLDER becomes the pack in use, `python -m tools.packdiff report --a hotupdate --b FOLDER`, `python -m tools.packfine fine --a hotupdate --b FOLDER` (what differs, finer), and when the keys are equal `python -m tools.packdiff audit --a hotupdate --b FOLDER --sample 20`. A test pack belongs in `WORK/packscope/`, not in `WORK/packs/`, which the gate compares with the PC | `python -m tools.packtrace scan --pack FOLDER --battles 20` |
 | Fetch queue | `python -m tools.fetch_queue plan QUEUE` |
 | Site restart | `scripts/site_restart.py` |
 | Mode play by AdbAutoPlayer | `python -m tools.capture_run` |
@@ -371,6 +374,7 @@ is built and counts as missing until its file exists.
 | Arena back-test | `python -m tools.arena advise --backtest --acct NAME` |
 | PC status | `scripts/pc.py check` |
 | PC inputs | `scripts/pc.py inputs --push` |
+| Is a login token left in what the PC gets or has (after every push of captures) | `scripts/pc.py sweep` |
 | PC parity | `scripts/pc.py parity` |
 | PC run (then `scripts/pc.py wait NAME`, `scripts/pc.py fetch NAME`) | `scripts/pc.py start NAME` |
 | PC gate | `scripts/pc.py gate` |

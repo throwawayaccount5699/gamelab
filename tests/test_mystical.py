@@ -1,6 +1,7 @@
 import gzip
 import json
 import os
+import re
 import tempfile
 import unittest
 import zlib
@@ -14,7 +15,7 @@ import lz4.block
 from gamelab.langdb import xxh64
 from gamelab.paths import work_dir
 from tests.test_pkg import KEY, container, encrypt
-from tools import mystical
+from tools import clean_streams, mystical
 
 TEXT = b"local x = 1\nreturn x\n"
 
@@ -240,6 +241,16 @@ def chunked_reply(body):
     return out + b"0\r\n\r\n"
 
 
+def captured_ms(head):
+    """The `?t=` of a captured startup-file request; None when tools.clean_streams has filled its query."""
+    line = head.split(b"\r\n")[0]
+    if re.search(rb"\?" + clean_streams.FILL + rb"+ HTTP/", line):
+        return None
+    found = re.search(rb"\?t=(\d+) ", line)
+    assert found, "a captured head without ?t="
+    return int(found[1])
+
+
 class Fetch(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -381,10 +392,21 @@ class Fetch(unittest.TestCase):
             code = mystical.run_fetch(None, Path(__file__), dry_run=True)
         self.assertEqual(code, 2)
 
+    def test_captured_ms(self):
+        """Only a filled query gives None; a head without `?t=` for another reason fails the test that reads it."""
+        self.assertEqual(captured_ms(b"GET /m.codee?v=1?t=23 HTTP/1.1\r\n\r\n"), 23)
+        cleaned = clean_streams.clean(b"GET /m.codee?v=1?t=23 HTTP/1.1\r\nHost: x\r\n\r\n", "up", None)[0]
+        self.assertIsNone(captured_ms(cleaned))
+        for head in (b"GET /m.codee HTTP/1.1\r\n\r\n", b"GET /m.codee?v=1 HTTP/1.1\r\n\r\n",
+                     b"GET /m.codee?v=1?t= HTTP/1.1\r\n\r\n", b"GET /m.codee? HTTP/1.1\r\nX: ?\xff\r\n\r\n",
+                     b"GET /m.codee?v=1\xff HTTP/1.1\r\n\r\n"):
+            with self.assertRaises(AssertionError):
+                captured_ms(head)
+
     def test_real_heads(self):
-        """The tool's head equals each captured head, with that capture's own t, v and (masked) host."""
+        """The tool's head equals each captured head, with that capture's own t, v and (masked) host. The cleaned copies
+        of the captures have no query, so there this skips and scripts/gate.py runs it on the originals."""
         import glob
-        import re
         streams = work_dir("captures") / "streams"
         cfg_file = mystical.default_config()
         if not streams.is_dir() or not cfg_file.is_file():
@@ -397,10 +419,12 @@ class Fetch(unittest.TestCase):
                 heads.append(data.split(b"\r\n\r\n")[0] + b"\r\n\r\n")
         if not heads:
             self.skipTest("no captured startup-file requests")
+        times = [captured_ms(head) for head in heads]
+        if None in times:
+            self.skipTest("the query of a captured head is filled: a cleaned copy of the captures (tools.clean_streams)")
         mask = lambda h: re.sub(rb"\r\nHost: [^\r]*", b"\r\nHost: X", h)
         same = 0
-        for head in heads:
-            t = int(re.search(rb"\?t=(\d+) ", head).group(1))
+        for head, t in zip(heads, times):
             srv = Loopback(http_reply(b""))
             self.addCleanup(srv.close)
             cfg = dict(real, cdn_list=[f"http://127.0.0.1:{srv.port}/"])

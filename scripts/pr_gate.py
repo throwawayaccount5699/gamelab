@@ -245,7 +245,7 @@ def main(argv=None):
     ap.add_argument("--sim", action="store_true", help="also replay the recorded battles")
     ap.add_argument("--base", action="store_true", help="with --sim: also replay on origin/main")
     ap.add_argument("--report", action="store_true", help="also print the branch, changed-files and tests-added lines")
-    ap.add_argument("--no-tests", action="store_true", help="skip pytest (only with --sim, for a quick recount)")
+    ap.add_argument("--no-tests", action="store_true", help="skip pytest: a step's check, or a quick recount with --sim")
     ap.add_argument("--on-pc", action="store_true", help="only scripts/pc.py passes this: the personal check is started "
                     "all the same, but where it ends with exit 3 (no private list) no pattern was compared, the generic "
                     "ones included, and it is left for the Mac")

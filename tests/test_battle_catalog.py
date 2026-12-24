@@ -203,7 +203,9 @@ class Measured(unittest.TestCase):
         from tools import capture_coverage as cc, replay_battles
         from gamelab.sim import host
         opened = []
-        listed = Path(tempfile.mkdtemp()) / "listed_dn.bin"
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        listed = Path(folder.name) / "listed_dn.bin"
         listed.write_bytes(b"")
         with tempfile.TemporaryDirectory() as root, \
                 mock.patch.object(host, "available", return_value=True), \

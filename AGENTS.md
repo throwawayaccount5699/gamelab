@@ -131,8 +131,17 @@ the notes, the coordination issue and the docs say, so the setup and the handoff
   for a hung `uv` process with `ps -o pid,etime,%cpu -p <pid>` and stop it.
 - **Commit identity:** `sh scripts/install_hooks.sh`, once per clone, installs the hooks and sets the GitHub noreply
   identity. Commit and rebase with `TZ=UTC` in the environment. The hooks and CI refuse any other identity or time zone.
-- **Merge with `scripts/publish.py land PR` in the public repository, with `scripts/land.py PR --merge` in a private one,
-  never the button** or `gh pr merge`: GitHub's own merge commit carries the account's profile name.
+- **Merge your own finished work with `scripts/publish.py land PR`, without asking each time** (maintainer decision
+  2026-12-25), once it is reviewed, gated and read and its checks are green. Merge any other pull request only when the
+  maintainer has allowed it. In a private repository the command is `scripts/land.py PR --merge`, when the maintainer has
+  allowed it. Never the button or `gh pr merge`: GitHub's own merge commit carries the account's profile name.
+- **Publish in batches** (same decision): collect finished items on one branch and publish it as one pull request with one
+  commit, at the end of the session's block of work. Publish earlier only when another session or the PC needs it on
+  `main`, or for something urgent, such as a fix for something broken on `main`. Each item keeps its own review of its own
+  diff, and review fixes go into the batch before it is published; the gate and the review then run once on the batch's
+  final tree. The title starts with the item IDs; the text has one short paragraph per item with its claim.
+- **Something private was published:** follow [docs/data-policy.md](docs/data-policy.md#if-something-private-was-published)
+  at once. A later commit does not recall it.
 - Adding a Python package: `uv add <name>==<version>` (`uv add --dev` for test-only ones), which pins it in
   `pyproject.toml` and updates `uv.lock`. Commit both with the code that needs it, and only when the standard
   library cannot do the job.
@@ -143,8 +152,8 @@ the notes, the coordination issue and the docs say, so the setup and the handoff
 **One folder per session.** Each Claude account or person works in its own checkout beside `afk-game/` and
 `afk-work/` (the checkout's folder name is free). A second checkout goes beside it; two agents in one
 checkout switch branches and stage files under each other. Your folder is yours: work one item at a time, start each on its own branch there
-(`git switch -c <item-branch> origin/main`, then `uv sync`), and leave it with nothing uncommitted or unpushed at
-handoff. Do not create sibling folders for items. Subagents work in the same folder when they read, search or test,
+(`git switch -c <item-branch> origin/main`, then `uv sync`) or on the batch's branch, and leave it with
+nothing uncommitted or unpushed at handoff. Do not create sibling folders for items. Subagents work in the same folder when they read, search or test,
 or edit the session's current branch. Work that needs another branch at the same time (a parallel subagent, a
 rebase for the merge desk) goes in a temporary worktree **inside your folder**, at `.claude/worktrees/<name>`
 (git-ignored; Claude Code's subagent worktree isolation puts them there too):
@@ -189,7 +198,7 @@ written, checks each result against the plan, and owns the pull request and the 
 |---|---|---|---|
 | `architect` | Fable, high | the item, the facts so far with their sources, where to read; never your own plan | the design and the plan: the outcome as a count, the route and what not to do, lookups for a scout, ordered steps each with files, cases and a check, when to come back |
 | `scout` | Opus, low | one lookup | a location and a short quote |
-| `worker` | Opus, medium | one plan step with its files and its check, not a goal: the plan is what keeps it in scope | the change, each case with its result, the gate summary |
+| `worker` | Opus, medium | one plan step with its files and its check, not a goal: the plan is what keeps it in scope | the change, each case with its result, the lines of `pr_gate.py --no-tests --report` |
 | `reviewer` | Opus, medium | the branch, the plan's outcome as the claim, its cases, the numbers | findings |
 
 - **Plan first.** Ask the `architect` once per item, before any step goes out. Put the plan's outcome in the pull
@@ -231,14 +240,15 @@ Tokens are the scarce resource: spend them on decisions, not on repetition.
 
 **Heavy work goes to the PC** (maintainer decision 2026-12-24). Test a tree with `scripts/gate.py`: the gate runs on the
 PC, then this machine runs the tests the PC skipped and the two checks that need its files; a tree that passed is not run
-there again. Nobody edits the checkout while it runs (it ends with FAIL): other work goes in a worktree. Tests and review
-start together, in one message. Before any job over 10 minutes, say in one line whether it can be split, run beside other
+there again. The orchestrator runs it, once on the finished tree: a worker runs only the tests of its step, a reviewer only
+single tests (maintainer decision 2026-12-25). Nobody edits the checkout while it runs (it ends with FAIL): other work
+goes in a worktree. Tests and review start together, in one message. Before any job over 10 minutes, say in one line whether it can be split, run beside other
 work, moved to the PC, or skipped because the same tree and inputs passed. Without a PC config `scripts/pr_gate.py` is the gate.
 
 **Handoff** (before you stop, when the user says "write the handoff", or when usage is about to run out):
 
 1. Commit and push the work, unfinished or not. Unfinished work is pushed to the private repository, on a branch named
-   after the item (`proto-2-framing`). Only finished work goes public, one commit per item, and `scripts/publish.py` is the
+   after the item (`proto-2-framing`). Only finished work goes public, one commit per batch, and `scripts/publish.py` is the
    only way there: `item` for a branch, `land` for a merge, `comment` for a comment.
 2. Record results where they belong: `scripts/notes.py add findings FILE` for measurements, `add journal FILE` for fixes,
    `add lead:LD-n FILE` for a lead's result, then `scripts/notes.py push -m TEXT`. New tools go in `docs/design.md`, with
@@ -284,9 +294,10 @@ Work that is not pushed or posted is lost to the next session.
 - **Re-read right before you claim.** The other session adds items too, so read the issue body and the open pull
   requests again just before posting `claiming:`, not from earlier in your session. A new ID is the next number free
   in both the table and open pull request titles. Leave the other session's announced "next action" items to it.
-- Post `claiming: <ID>`, put the ID in the pull request, and add `Depends on: #N` for each pull request yours
-  builds on. When the pull request is open, post `done: <ID> -> public PR <N>`, without
-  `#`, so nothing links across the two repositories.
+- Post `claiming: <ID>`, put the ID in the pull request's title, and add `Depends on: #N` for each pull request yours
+  builds on. After the merge, `land` posts `done: <ID> -> public PR <N>` for one item, the title's first ID or the one of
+  `--id`, and marks its row only with `--finish`. For each other item of the batch run `scripts/issue_row.py done ID N`, which
+  posts the line and marks the row (`--comment-only`: the line alone). The line has no `#`, so nothing links across the two repositories.
 - For work you found but won't do, post `finding: <one line>` with where it is, why it matters, and whether it
   needs game files.
 
@@ -429,7 +440,8 @@ The maintainer's workstation is described in `NOTES/AGENTS.md`, section 9; the s
   root as `.venv/bin/python -m tools.<name>` (section 3).
 - Each module opens with a docstring that says **why**, with its evidence. Mark deliberate simplifications with
   `shortcut:`, and anything not confirmed against the game with `ASSUMED` or `PLACEHOLDER`.
-- Do not reformat lines you did not otherwise change. Keep each pull request to one topic.
+- Do not reformat lines you did not otherwise change. A pull request holds one topic, or a
+  session's batch of finished items (section 3).
 - Say in the pull request that it was AI-assisted, which model, what you ran, and on which build and data.
 - Results that other agents need go **in the notes or the coordination issue**, and a confirmed rule under `docs/`;
   without notes, in the pull request. Anything written elsewhere does not exist for the other agents.

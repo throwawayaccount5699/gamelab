@@ -505,7 +505,7 @@ def cmd_pull_pack(_):
     dest.mkdir(parents=True, exist_ok=True)
     for name in ("igame.pkg", "igame.pkg.bin"):
         adb("pull", f"/data/data/{PACKAGE}/files/data/{name}", str(dest / name))
-    print(f"-> {dest}; decode with `python -m tools.decode_pkg {dest} --out <WORK>/igame-hotupdate-{patch}`")
+    print(f"-> {dest}; decode with `python -m tools.decode_pkg {dest} --out <WORK>/packscope/{patch}/igame`")
     return 0
 
 

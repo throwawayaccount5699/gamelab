@@ -26,7 +26,7 @@ Reviewer findings: <!-- how many the separate reviewer reported before this PR o
 
 ### Checklist
 
-- [ ] Based on current `main`; one topic.
+- [ ] Based on current `main`; one topic, or a session's batch of finished items with one paragraph each.
 - [ ] I searched open PRs for the same item and the files this touches. Related: #
 - [ ] `python -I scripts/check_no_game_data.py` passes; no game data, captures or extracted schemas in code, fixtures, logs or this description.
 - [ ] No time of day, rank, position or exact ranked score of an account (`docs/data-policy.md`, "Personal information", K9 and K13).

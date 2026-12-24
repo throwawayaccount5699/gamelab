@@ -8,6 +8,7 @@ by this file; docs/second-machine.md holds the machine's setup and rules.
     .venv/bin/python scripts/pc.py check [--link]  # is it there, what is free, which runs; --link times 4 MB each way
     .venv/bin/python scripts/pc.py code [--tree PATH]  # bring the PC the commit of a clean tree (default: this one)
     .venv/bin/python scripts/pc.py inputs [--push [--limit MB]] [--prune]   # the files a run reads, on both sides
+    .venv/bin/python scripts/pc.py sweep [--scope gate|sim] [--local] [--root PATH ...]  # is a login token on the PC?
     .venv/bin/python scripts/pc.py start NAME [--decided TEXT --decided-on DATE] [--after RUN] -- MODULE [ARG...]
         # name files of the work folders as they are here: the run gets the same files of the PC
     .venv/bin/python scripts/pc.py look NAME | wait NAME [--every S] [--max S] | stop NAME | resume NAME
@@ -47,6 +48,14 @@ it starts: its pass writes nothing and leaves an older record alone, its failure
 --recorded it is refused before it begins. This machine's part, the skipped tests and MAC_LINES, is
 never in a record: what it reads cannot be listed.
 
+Streams (ENV-9). A capture stream (*_up.bin, *_dn.bin) holds login tokens, so it never leaves this machine as it is: what
+travels is what tools.clean_streams makes of it. mac_manifest() has the size and sha256 of those bytes and Inputs.pack()
+sends them, so every comparison and gate_key() are about the files as the PC has them. WORK/pc-sync/clean-cache.json
+keeps the result for each sha256 of a full file. While one stream of the scope cannot be cleaned, nothing that compares
+the inputs goes on (R15), nor while a file or link of another name holds a stream that may not travel as it is. `sweep`
+searches what travels for the tokens, then the whole run root of the PC, and each --root there, for full captures; an
+archive it cannot look into counts too. It only reads.
+
 Config, WORK/pc-sync/pc.json (GAMELAB_PC_CONFIG names another file): `ssh` (the destination), `distro`, `user`,
 `wsl_root` (the run root inside WSL, absolute), and optionally `wsl_python` and `uv`. Other keys are ignored.
 
@@ -56,12 +65,12 @@ VALUE, go on it. A missing helper is installed once through `bash -s` and the ca
 
 Exit codes: 0 done; 1 a run did not end with exit 0, or a count is not full (a file held, broken, not verified or not
 allowed to leave the PC, the tree is not at the run's code, a battle or a field differs, a line of the gate fails or a
-test is missing); 2 bad use, or no usable config; 3 the PC did not answer, or the helper failed; 4 refused by a rule
-or by `gate --recorded`;
+test is missing, or `sweep` found something or could not read it); 2 bad use, or no usable config; 3 the PC did not
+answer, or the helper failed; 4 refused by a rule or by `gate --recorded`;
 5 busy (a run is queued, live or not fetched, or another start, push, prune or drop is at work there); 6 out of step
-(a tree with changes, a run tree that cannot be used, inputs that differ, no record that the machines agree). `look`
-and `wait`: 10 running or queued, 11 ended with another code than 0, 12 no exit code (died or stopped); `gate` and the
-fetch of a gate also say 12.
+(a tree with changes, a run tree that cannot be used, inputs that differ, a stream that cannot be cleaned, no record
+that the machines agree). `look` and `wait`: 10 running or queued, 11 ended with another code than 0, 12 no exit code
+(died or stopped); `gate` and the fetch of a gate also say 12.
 Every printed line goes through scrub(): not the ssh destination or a part of it, nor the PC's root or home path. The
 detail of a failure goes to WORK/logs/pc-*.log, scrubbed too.
 """
@@ -93,7 +102,8 @@ sys.path[:0] = [str(ROOT), str(ROOT / "scripts")]
 import pc_remote  # noqa: E402
 import q  # noqa: E402
 from gamelab import accounts, paths  # noqa: E402
-from tools import history  # noqa: E402
+from gamelab.server import codec  # noqa: E402
+from tools import clean_streams, history  # noqa: E402
 
 CONFIG_ENV = "GAMELAB_PC_CONFIG"
 REQUIRED = ("ssh", "distro", "user", "wsl_root")
@@ -465,11 +475,81 @@ def minutes(size, key):
         return ""
 
 
-def mac_manifest(patterns, rehash=False):
-    """(files, left) of pc_remote.manifest() for this machine's files of `patterns`."""
-    cache = paths.work_dir("pc-sync")
+def stream_key():
+    return codec.request_key() or None  # an empty file is no key
+
+
+def full_streams(known):
+    """{sha256: size} of the full files in `known`, the `files` of the cache, that travel as other bytes."""
+    return {sha: size for way in known.values() for sha, (size, _, cleaned) in way.items() if sha != cleaned}
+
+
+def clean_entries(base, files, cache, rehash, scrub):
+    """Change the entry of each stream in `files`, a manifest of `base`, to that of its cleaned bytes. `cache` keeps
+    {direction: {sha256 of the full file: [its size, cleaned size, cleaned sha256]}}, and {sha256: whether it holds a
+    game stream} of the files that are no streams by their names, under a stamp of all else that decides these. Game
+    packs are only compared by sha256 with the full streams: they are not opened."""
+    key, dirty, unsure = stream_key(), False, []
+    stamp = hashlib.sha256(json.dumps([clean_streams.VERSION, clean_streams.RULES,
+                                       key and hashlib.sha256(key).hexdigest()]).encode()).hexdigest()
+    known, others = {way: {} for way in clean_streams.KINDS}, {}
+    try:
+        old = json.loads(cache.read_text(encoding="utf-8"))
+        if old["stamp"] == stamp and not rehash:
+            known, others = {way: dict(old["files"][way]) for way in known}, dict(old["others"])
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    for rel in [rel for rel in files if clean_streams.side(rel)]:
+        way = clean_streams.side(rel)
+        entry = known[way].get(files[rel][1])
+        if entry is None:
+            try:
+                data = (base / rel).read_bytes()
+            except FileNotFoundError:  # it went away since the manifest was made
+                del files[rel]
+                continue
+            try:
+                new = clean_streams.clean(data, way, key)[0]
+            except clean_streams.Unsure as e:
+                unsure.append(f"{rel}: {e}\n")
+                continue
+            entry = [len(data), len(new), hashlib.sha256(new).hexdigest()]
+            known[way][hashlib.sha256(data).hexdigest()] = entry  # of what was read: it may have changed since
+            dirty = True
+        files[rel] = entry[1:]
+    full = full_streams(known)
+    for rel in [rel for rel in files if not clean_streams.side(rel)]:
+        path, sha = base / rel, files[rel][1]
+        if sha not in full and sha not in others and not clean_streams._is_pack(rel):
+            try:
+                data = path.read_bytes()
+            except FileNotFoundError:
+                del files[rel]
+                continue
+            sha = hashlib.sha256(data).hexdigest()
+            files[rel] = [len(data), sha]
+            others[sha] = clean_streams.disguised(data, key)
+            dirty = True
+        if sha in full or others.get(sha):
+            unsure.append(f"{rel}: a stream that may not travel as it is, under a name that is no stream's\n")
+        elif path.is_symlink() and clean_streams.side(os.path.realpath(path)):
+            unsure.append(f"{rel}: a link to a stream under a name that is no stream's\n")
+    if dirty:
+        pc_remote.write_json(cache, {"stamp": stamp, "files": known, "others": others})
+    if unsure:
+        raise PcError(f"{len(unsure)} streams cannot be cleaned of login tokens, so no inputs are compared or sent (R15)"
+                      f"{'' if key else '; keys/request.key is missing in the work folder'}; "
+                      f"log: {write_log(scrub, ''.join(unsure))}", 6)
+
+
+def mac_manifest(patterns, rehash=False, scrub=str):
+    """(files, left) of pc_remote.manifest() for this machine's files of `patterns`, the streams as they travel. The
+    names of streams that cannot be cleaned go to a log here, through `scrub`: scripts/gate.py keeps none."""
+    cache, base = paths.work_dir("pc-sync"), mac_base()
     cache.mkdir(parents=True, exist_ok=True)
-    return pc_remote.manifest(mac_base(), patterns, cache / "manifest-cache.json", rehash)
+    files, left = pc_remote.manifest(base, patterns, cache / "manifest-cache.json", rehash)
+    clean_entries(base, files, cache / "clean-cache.json", rehash, scrub)
+    return files, left
 
 
 class Inputs:
@@ -477,7 +557,7 @@ class Inputs:
 
     def __init__(self, pc, patterns, rehash=False):
         self.base = mac_base()
-        self.files, self.left = mac_manifest(patterns, rehash)
+        self.files, self.left = mac_manifest(patterns, rehash, pc.scrub)
         answer = pc.call("compare", packed_manifest(self.files), timeout=COMPARE_TIMEOUT,
                          patterns=patterns, rehash=rehash)[0]
         send = {*answer["missing"], *answer["differs"]}
@@ -505,14 +585,22 @@ class Inputs:
             yield part
 
     def pack(self, part):
-        """A tar.gz of `part` as the files are now; the PC refuses one that is no longer as the manifest has it."""
-        out = io.BytesIO()
+        """A tar.gz of `part` as the files are now, the streams cleaned, without those that are no longer as the manifest
+        has them: only what mac_manifest() has judged leaves this machine."""
+        out, key = io.BytesIO(), stream_key()
         with tarfile.open(fileobj=out, mode="w:gz", compresslevel=6) as tar:
             for rel in part:
                 try:
                     with open(self.base / rel, "rb") as f:
                         data, mtime = f.read(), os.fstat(f.fileno()).st_mtime
                 except FileNotFoundError:
+                    continue
+                if way := clean_streams.side(rel):
+                    try:
+                        data = clean_streams.clean(data, way, key)[0]
+                    except clean_streams.Unsure:  # it changed since the manifest was made
+                        continue
+                if [len(data), hashlib.sha256(data).hexdigest()] != self.files[rel]:
                     continue
                 member = tarfile.TarInfo(rel)
                 member.size, member.mtime = len(data), mtime
@@ -559,6 +647,31 @@ def do_inputs(pc, args, say):
         log = write_log(pc.scrub, "".join(f"{rel}\n" for rel in inputs.pc_only))
         say(f"pc-only: {q.clean(first)}{more}; log: {log}")
     return 6 if inputs.send or changed or outside else 0
+
+
+def do_sweep(pc, args, say):
+    patterns = SCOPES[args.scope]
+    files, _ = mac_manifest(patterns, scrub=pc.scrub)
+    c = clean_streams.check(pc_remote.scope_files(mac_base(), patterns)[0], stream_key())
+    say(f"travels: {c.streams} streams, {c.cleaned} cleaned ({c.fields} fields), {c.blanked} blanked; left: "
+        f"{c.fields_left} fields, {c.values_left} of {c.values} values in {c.files} files"
+        + (f"; {len(c.unsure) + c.disguised} not judged" if c.unsure or c.disguised else "")
+        + (f"; HTTP heads that name a token field: {', '.join(f'{w} {n}' for w, n in sorted(c.words.items()))}"
+           if c.words else ""))
+    bad = bool(c.fields_left or c.values_left or c.unsure or c.disguised or c.words)
+    if args.local:
+        return int(bad)
+    cache = paths.work_dir("pc-sync") / "clean-cache.json"
+    known = json.loads(cache.read_text(encoding="utf-8"))["files"] if cache.is_file() else {}  # none: no file at all
+    told = {"full": full_streams(known), "streams": {rel: e for rel, e in files.items() if clean_streams.side(rel)}}
+    found = pc.call("sweep", packed_manifest(told), timeout=COMPARE_TIMEOUT, roots=args.root)[0]
+    full, outside, archives, unread = (found[kind][0] for kind in ("full", "outside", "archives", "unread"))
+    line = f"pc: {full} full captures, {outside} streams outside the inputs, {archives} archives not read"
+    if unread:
+        line += f", {unread} folders or files that cannot be read"
+    names = "".join(f"{kind}: {name}\n" for kind, (_, some) in found.items() for name in some)
+    say(line + (f"; log: {write_log(pc.scrub, names)}" if names else ""))
+    return int(bad or bool(names))
 
 
 def option(arguments, name):
@@ -1781,6 +1894,12 @@ def scope_pattern(text):
     return text
 
 
+def far_folder(text):
+    if not text.startswith("/") or not VALUE.fullmatch(text):
+        raise argparse.ArgumentTypeError("an absolute path on the PC of A-Z, a-z, 0-9 and _.@/~-")
+    return text
+
+
 def whole_number(text):
     if not text.isdecimal() or int(text) == 0:
         raise argparse.ArgumentTypeError("a whole number above 0")
@@ -1810,6 +1929,12 @@ def main(argv, transport=Ssh, out=None):
     inputs.add_argument("--prune", action="store_true", help="move what only the PC has to its trash folder")
     inputs.add_argument("--rehash", action="store_true", help="read every file again on both sides")
     inputs.set_defaults(do=do_inputs)
+    sweep = verbs.add_parser("sweep", help="look for login tokens in what travels, and for full captures on the PC")
+    sweep.add_argument("--scope", choices=SCOPES, default="gate")
+    sweep.add_argument("--local", action="store_true", help="only what travels, without asking the PC")
+    sweep.add_argument("--root", metavar="PATH", type=far_folder, nargs="+", action="extend", default=[],
+                       help="one more folder of the PC beside the run root")
+    sweep.set_defaults(do=do_sweep)
     start = verbs.add_parser("start", help="check the rules, then start a named run: start NAME ... -- MODULE [ARG...]")
     start.add_argument("name")
     start.add_argument("--tree", default=ROOT, help="the tree on this machine that the results are for")

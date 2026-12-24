@@ -210,6 +210,17 @@ class PlayStage(EngineBase):
         self.assertEqual([(x["source"], x["site"], x["record_id"]) for x in lines if x["k"] == "battle"],
                          [("transfer", "transfer", "a")] * 2 + [("transfer", "transfer", "b")] * 2)
 
+    def test_the_site_is_the_tasks_own_and_transfer_without_one(self):
+        hist = self.root / "history"
+        ladder._POOL["log"] = {"dir": str(hist), "run_id": "ab12", "source": "transfer"}
+        ladder._play_stage(self.task("a", seeds=(7,)))
+        ladder._play_stage({**self.task("b", seeds=(7,)), "site": "push"})
+        lines = [json.loads(x) for f in sorted((hist / "spool").glob("*.jsonl"))
+                 for x in f.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(sorted((x["record_id"], x["source"], x["site"]) for x in lines if x["k"] == "battle"),
+                         [("a", "transfer", "transfer"), ("b", "transfer", "push")])
+        self.assertEqual(lineup._W["site"], "team")  # left again
+
     def test_no_log_no_record_id_and_nothing_written(self):
         _, got = ladder._play_stage(self.task("a"))
         self.assertEqual(len(got["a"]), 2)

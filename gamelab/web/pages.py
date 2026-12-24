@@ -238,7 +238,9 @@ def line_page(app, line, query):
     labels = sorted({(r[6], r[1]) for r in rows}, key=lambda c: (c[0] is None, c[0] or 0, c[1]))
     chapters = "; ".join(chapter_label(c, zones, season)[0] for c, season in labels)
     note = f'<p class="muted">{e(ZONE_NOTE)}</p>' if zones is not None and "data-zone=" in chapters else ""
+    from gamelab.web import push as push_plan  # OPT-68; it imports this module; "" without `app.push_root` or a valid plan file
     body = (f'<p>Season {int(rows[0][1])}; {e(line_label(*rows[0][3:6]))}; {chapters}.</p>{note}'
+            f'{push_plan.line_html(app, line)}'
             f'<p><a href="/line/{int(line)}">all ({len(rows)})</a> {nav}</p>'
             f'<p class="muted">showing {len(shown)} stages, page {page} of {pages}</p>'
             f'<div class="grid">{cells}</div><p>{pager}</p>')
@@ -754,6 +756,7 @@ def stage_page(app, stage, query=None):
     card_notes.append(other_note)
     teams = saved_teams(app, stage, data, best)
     from gamelab.web import ladder as copied_teams; copied = copied_teams.panel_html(app, stage, lineup, nm)  # OPT-66; it imports this module; "" without `app.ladder_root` or a valid stage file
+    from gamelab.web import push as push_plan; plan_html = push_plan.stage_html(app, stage, lineup, nm)  # OPT-68; the same, by `app.push_root` and the plan file
     sr = (all_seasons or {}).get(str(int(season)))
     if all_seasons is None:
         about_season = (f'<p class="muted">Season {int(season)}. This cache has no season names: run `.venv/bin/python -m '
@@ -772,6 +775,7 @@ def stage_page(app, stage, query=None):
             '<div class="details">'
             + (panel("team", "Best team" if best is data["best"] else "Saved team", team_html) if best else "")
             + (panel("teams", "Saved teams", teams, cands, cands <= 6) if teams else "")
+            + plan_html
             + copied
             + panel("enemies", "Enemies", foes_html, len(units) if lineup is not None else None)
             + panel("results", "Saved results", saved, len(data["entries"]), len(data["entries"]) <= 6)

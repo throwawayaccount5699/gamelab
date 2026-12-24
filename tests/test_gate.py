@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 import gate  # noqa: E402
 import pc  # noqa: E402
+from tests import test_clean_streams as frames  # noqa: E402
 
 PR_GATE = """import json, os, sys
 OPTION = "--after-pc", "--on-pc"
@@ -380,6 +381,27 @@ class GateTest(unittest.TestCase):
         self.assertEqual((code, len(lines), lines[1]), (2, 2, "on this machine: scripts/pr_gate.py"), lines)
         self.assertIn("no PC config", lines[0])
         self.assertEqual(self.here, [])
+
+    def test_a_stream_that_cannot_be_cleaned(self):
+        self.record()
+        stream = self.work / "captures" / "streams" / "cap-of-somebody" / "a_up.bin"
+        stream.parent.mkdir(parents=True)
+        whole = frames.stream(frames.frame(frames.aoi_login(), frames.REQUEST))
+        stream.write_bytes(whole[:-1])
+        code, lines = self.run_gate()
+        self.assertEqual((code, len(lines), self.calls()), (6, 1, (0, 0)), lines)
+        self.assertIn("gate: 1 streams cannot be cleaned", lines[0])
+        self.assertIn("(R15)", lines[0])
+        self.assertNotIn("somebody", lines[0])
+        [log] = (self.work / "logs").glob("pc-*.log")
+        self.assertIn("/cap-of-somebody/a_up.bin: ", log.read_text(encoding="utf-8"))
+        stream.write_bytes(whole)
+        self.assertEqual(self.run_gate(), (0, [PASS]))
+        self.assertEqual(self.calls(), (1, 1))
+        # another login token is no other input
+        stream.write_bytes(frames.stream(frames.frame(frames.aoi_login(frames.TOKEN), frames.REQUEST)))
+        self.assertEqual(self.run_gate()[0], 0)
+        self.assertEqual(self.calls(), (1, 2))
 
     def test_no_work_folder_makes_none(self):
         missing = self.tmp / "gone" / "afk-work"

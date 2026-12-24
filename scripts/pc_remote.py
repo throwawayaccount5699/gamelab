@@ -26,6 +26,9 @@ Results. Everything a run wrote falls into the first class of CLASSES that names
 one archive, `chunk` serves it in pieces, `shipped` ends the run: its tree and the archive go, and a file `fetched`
 in its folder says so (with the word `dropped` when nobody wanted the results: `drop` moves them to the trash).
 
+Login tokens. `sweep` looks for capture streams that a token may be in: the Mac tells the sha256 of its full files. It
+only reads, and follows no link.
+
 One writer at a time. The verbs marked `alone` hold the lock of `staging/pc.lock` from their first check to their last
 write, so that what one of them found (no run, inputs in step) still holds when it writes.
 
@@ -68,7 +71,8 @@ NEVER_FOLDERS = ("env7", "pc-sync", "pc-runs")  # directly under a work folder
 NEW = ".pc-new-"  # a file on its way into its place
 # compared in lower case
 NEVER_NAMES = ("*.key", "*.password", "*.email", "accounts.json", "account-values*", "account-seeds*", "personal.list*",
-               "personal.candidates*", "pc.json", "*.db", "*.db-*", ".ds_store", NEW + "*")
+               "personal.candidates*", "pc.json", "*.db", "*.db-*", ".ds_store", NEW + "*",
+               "*.pcap", "*.pcapng")  # the captures as recorded, with their login tokens
 IMPORTS = "import lupa, lz4, cryptography, google.protobuf"
 
 # Runs in a tree with the tree's own python. The pack is only comparable once the hot-update pack is chosen the way
@@ -121,6 +125,10 @@ CLASSES = (
 RUN_FILE = r"run/(attempt-\d+\.log|junit\.xml)"  # the members of an archive that are not files of the work folders
 CHUNK = 4 * 1000 * 1000
 OUTSIDE = 200  # names of files that a run read outside its scope
+SWEPT = 200  # names of each kind that sweep() tells
+ARCHIVES = (".tar", ".tgz", ".gz", ".zip", ".7z", ".rar", ".xz", ".txz", ".bz2", ".tbz2", ".zst", ".tzst", ".lz4", ".wim",
+            ".vhd", ".vhdx")  # sweep() does not look into them
+CAPTURES = re.compile(r"\.pcap|\.cap$")  # in a name in lower case: as recorded, with every login token
 LOCK_WAIT = 30  # seconds that a writer waits for the one before it
 GRACE = 10  # seconds between SIGINT, SIGTERM and SIGKILL
 
@@ -1224,10 +1232,53 @@ def resume(root, args, upload):
     return {"attempt": n + 1}, b""
 
 
+def sweep(root, args, upload):
+    """Where captures are that the Mac would not send as they are, below the root and `roots` (absolute paths). The
+    upload has `full`, {sha256: size} of the Mac's files that travel as other bytes, and `streams`, the entries of the
+    streams in its manifest. Counts, and the first SWEPT names of each: `full`, files with such a sha256 under any
+    name, and those that CAPTURES finds by name; `outside`, other files with the name of a stream (in any case) that are not an
+    input in step, without empty ones, which hold no token; `archives`, by their suffix, without `before.json.gz` of a run, which attempt() writes: names, sizes and
+    times; `unread`, folders and files that cannot be read."""
+    told = json.loads(gzip.decompress(upload))
+    full, streams, sizes = told["full"], told["streams"], set(told["full"].values())
+    found = {kind: [] for kind in ("full", "outside", "archives", "unread")}
+    root = root.resolve()
+
+    def name(path):
+        return os.path.relpath(path, root) if Path(path).is_relative_to(root) else str(path)
+    tops = {root, *(Path(r).resolve() for r in args["roots"])}
+    for top in sorted(t for t in tops if not tops & set(t.parents)):  # one inside another is walked with it
+        for folder, _, files in os.walk(top, onerror=lambda e: found["unread"].append(name(e.filename))):
+            for file in files:
+                path = os.path.join(folder, file)
+                rel, lower = name(path), file.lower()
+                stream = lower.endswith(("_up.bin", "_dn.bin"))
+                try:
+                    s = os.lstat(path)
+                    if not stat.S_ISREG(s.st_mode):
+                        continue
+                    sha = None
+                    if stream or s.st_size in sizes:
+                        with open(path, "rb") as f:
+                            sha = hashlib.file_digest(f, "sha256").hexdigest()
+                except FileNotFoundError:  # it went away since its folder was read
+                    continue
+                except OSError:
+                    found["unread"].append(rel)
+                    continue
+                if sha in full or CAPTURES.search(lower):
+                    found["full"].append(rel)
+                elif stream and s.st_size and streams.get(rel) != [s.st_size, sha]:
+                    found["outside"].append(rel)
+                elif lower.endswith(ARCHIVES) and not fnmatch.fnmatchcase(rel, "runs/*/before.json.gz"):
+                    found["archives"].append(rel)
+    return {kind: [len(names), sorted(names)[:SWEPT]] for kind, names in found.items()}, b""
+
+
 VERBS = {"info": info, "init": init, "echo": echo, "blob": blob, "have": have, "receive": receive, "tree": tree,
          "untree": untree, "compare": compare, "apply": apply, "prune": prune, "runs": runs, "prepare": prepare,
          "look": look, "stop": stop, "resume": resume, "pack": pack, "chunk": chunk, "shipped": shipped, "drop": drop,
-         "spooled": spooled, "suspect": suspect}
+         "spooled": spooled, "suspect": suspect, "sweep": sweep}
 
 
 def answer(root, stdin):

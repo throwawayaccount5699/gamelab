@@ -3122,6 +3122,42 @@ time zone, push id, device info (`msg.DeviceInfo`), client version, address, hos
 platform-specific block. READ IN CODE (schema). The reply `Dn_Login` carries the whole account (`cs_common.Dn_User`)
 and `startCliSeq`, the first request number to use; its full field list is in `WORK/protos/cs_conn_conn.proto`.
 
+### `11/12` `conn.Dn_Login` (S→C): the event schedules
+
+The login lists the events of the account in two fields of `Dn_Login.user` (`cs_common.Dn_User`), and `Dn_Login` itself
+holds the time the server opened. Both lists are keyed by config tables of the script pack, `Schedule` (what an event is
+and how long it lasts) and `ScheduleOpen` (when it opens). `tools.almanac check` compares the tables with every login.
+
+| # | Field | Type | Meaning | Evidence |
+|---|---|---|---|---|
+| 32 | `user.schedules` | repeated `msg.ScheduleEntry` | the events open at the login | READ IN CODE (schema); the meaning MEASURED (3,116 of 3,116 entries over all logins were open at theirs) |
+| 1 | `ScheduleEntry.id` | uint32 | the row of `Schedule` | MEASURED (141 of 141 entries have the row) |
+| 2 | `ScheduleEntry.openTs` | int64 | when it opened, epoch seconds: the opening rule below | MEASURED (124 of 141 follow from the tables; 15 opened by a condition of the user, which has no stated time; 2 are named by no row of `ScheduleOpen`) |
+| 3 | `ScheduleEntry.closeTs` | int64 | `openTs` + `Schedule.EndDays` days; 0, no end, when the row is `IsEndless` | MEASURED (141 of 141) |
+| 4 to 6 | `ScheduleEntry.spanID`, `modifiedActiveTs`, `modifiedDebriefTs` | uint32, int64, int64 | meaning not known; the last two were 0 in every entry | READ IN CODE (schema); the zeros MEASURED |
+| 87 | `user.scheduleOpenIDs` | repeated uint32 | rows of `ScheduleOpen` that have opened, closed since or not, so it does not say what is open now, nor when a row opened. A row does not always stay listed: 3 rows of the type by revival are listed and later are not. For old rows it is no record of what the account had: it also lists rows that are not `IsEnable`, and rows whose `ExpireTs` was past before the account existed | MEASURED |
+| 9 | `svrOpenTs` of `Dn_Login` | int64 | when the server opened | READ IN CODE (schema; the client counts from it, hu_game_common3.lua 39096-39108) |
+
+**When an event opens**, by `ScheduleOpen.ScheduleType` (READ IN CODE, the client's own forecast, hu_game_common3.lua
+39014-39180, except where a count is given). A row that is not `IsEnable` opens nothing: no entry had only such a row
+(MEASURED, 0 of 141).
+
+| Type | Opens | Evidence |
+|---|---|---|
+| 1, by date | at `StartDate`; with `IntervalDays` > 0 again every so many days | MEASURED (101 entries at `StartDate`, 15 at a repeat) |
+| 2, by user | when the row's `Condition` is met; neither the tables nor the login state the time | MEASURED (15 entries) |
+| 3, by server | `StartDays` days after `svrOpenTs`, not rounded | ASSUMED: the client counts so; no entry of this type was seen |
+| 4, by war zone | `StartDays` days after `user.base.enterSeasonTs` rounded down to 00:00 UTC | MEASURED (8 of 8 entries) |
+| 5, by revival | `StartDays` days after `user.revival.openTs` | ASSUMED: no entry of this type was seen |
+
+An event opens with `StartDate` as its `openTs` also for an account that reaches it later (MEASURED: 2 of 2 entries by date
+that are older than their account). ASSUMED: a dated row opens once its `Condition` is met before `ExpireTs`, else never,
+and `ExpireTs` 0 is no limit. A late opening itself is not confirmed, and the rule is not settled for a row whose
+`ExpireTs` was past before the account's first login: whether `scheduleOpenIDs` lists it says neither that it opened for
+the account nor that it did not. ASSUMED: a dated row stays unlisted for an account that did not log in while it was open.
+So a row that is missing after its `ExpireTs` does not show a wrong date; one that is missing at a login inside its span,
+with the condition `true`, does (`tools.almanac score`).
+
 ### `1019/3` `btrecord.recommendBtRecord` and `1019/1` `btrecord.queryBtRecord` (the stage records)
 
 The list request is `1019/3` (`Up_RecBtRecord {btGroupID, checkOwnedLineup}`) and the single-record request is

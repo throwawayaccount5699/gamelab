@@ -45,6 +45,9 @@ This sets up the native Windows root, the fallback. For WSL see "Set up WSL" in 
    - `afk-work-hotupdate/lineup` (saved results, so the PC does not search what is saved);
    - `WORK/records/sessions` and `WORK/modes/state`;
    - `WORK/keys` (read at run time; never committed or posted).
+   **No stream file (`*_up.bin`, `*_dn.bin`) goes as captured**, from whatever folder: `captures/streams`,
+   `records/sessions`, `modes/state` and `arena/sessions` all hold some. Take the cleaned copies, as "Files: single
+   archives with checksums" says.
    Build `afk-work-hotupdate` with real folders (no links into the Mac's tree). On the Mac it is not inside the
    `afk-work` share (it sits beside it), and its `igame`, `keys`, `android` and the two names JSONs are macOS
    symlinks that do not resolve on Windows: on the PC make `igame` (a copy of the verified hot-update igame), `keys`
@@ -72,16 +75,69 @@ are in the work folder; never commit them.
 
 ### What of an account goes to the PC
 
-- **Sent:** the recorded streams of `captures/streams`, both directions, `request.key`, the key that decrypts the client's
-  requests, and the `*.uid` files. A search needs them: it takes the battle request from the client's stream (`*_up.bin`)
-  and decodes the two directions with the key (READ IN CODE `tools/lineup.py` `scan_captures`). A capture's account is
-  read from the first request of each `*_up.bin` (READ IN CODE `tools/accounts.py`).
-- **Never sent:** a password or e-mail, the account registry (`accounts.json`), the signing key and the asset key. No
-  manifest holds them (`test_private_files_are_in_no_manifest`), and R12 refuses a commit with a key file.
-- **Treat the PC as you treat the Mac.** The streams go as they were captured. One that begins with a login holds the
-  login request, which carries the platform's login token, and anybody who can read the PC's files can read it.
+- **Sent:** the recorded streams of `captures/streams`, both directions, without their login tokens (below),
+  `request.key`, the key that decrypts the client's requests, and the `*.uid` files. A search needs them: it takes the
+  battle request from the client's stream (`*_up.bin`) and decodes the two directions with the key (READ IN CODE
+  `tools/lineup.py` `scan_captures`). A capture's account is read from the first request of each `*_up.bin` (READ IN CODE
+  `tools/accounts.py`).
+- **Never sent:** a password or e-mail, the account registry (`accounts.json`), the signing key, the asset key and a
+  capture as recorded (`*.pcap`, `*.pcapng`). No manifest holds them (`test_private_files_are_in_no_manifest`), and R12
+  refuses a commit with a key file.
+- **Treat the PC as you treat the Mac.** The streams there still hold the account and platform user ids, the device
+  description and address of the login request, and the first head of each plain HTTP side.
 - No module with a row opens a connection to the game, and R2 refuses every other module. That is a rule of `pc.py`; it
   does not make a file unreadable.
+
+**Streams travel without login tokens** (ENV-9). Whoever has the platform's token and user id can log in, and nothing that
+reads streams on the PC needs a token. So a stream file (`*_up.bin`, `*_dn.bin`, in any case) leaves the Mac only as
+`tools/clean_streams.py` makes it; the Mac's own files stay as captured. Test names here are of
+`tests/test_clean_streams.py`.
+
+- **A game stream** keeps every frame, with the value of these fields emptied (`RULES`; READ IN CODE, the game's schemas):
+
+  | Direction | Field numbers | Field |
+  |---|---|---|
+  | up | 11, 1, 3 | `conn.Up_SDKLogin.pToken` (the platform's token) |
+  | up | 11, 12, 4 | `conn.Up_Login.iToken` (the session's token) |
+  | up | 11, 10, 6 | `conn.Up_Reconnect.iToken` |
+  | up | 10, 4 | `aoi.Up_Login.iToken` |
+  | up | 1153, 2 | `risk.Up_Union.reportYiDunToken` (a risk check, no login) |
+  | down | 11, 1, 2 | `conn.Dn_SDKLogin.iToken` |
+  | down | 11, 10, 2, 2, 11, 1, 2 | the same, in a reply cached in a reconnect (`conn.Dn_CachedMsg.bin`, a whole `cs.Dn`) |
+
+  Every other field, the order of the frames and the signature bytes stay. The readers of streams see the same.
+  (`test_every_token_field_has_a_rule`, `test_three_up_messages_and_a_later_request`,
+  `test_sdk_reply_cleaned_and_login_reply_untouched`, `test_token_in_a_cached_reply`,
+  `test_bytes_fields_that_hold_an_envelope`, `test_every_frame_stays`; `test_readers_see_the_same` in
+  `tests/clean_streams_readers.py`, which `tests/test_clean_streams_readers_<n>.py` run in parts)
+- **Any other stream** travels as filler (0xFF) of the same length. The client also gives the platform's token to the
+  chat SDK and puts it into web links (READ IN CODE, game scripts), and those bodies cannot be read, so no search can
+  say what they hold. Only what a reader uses is kept: of an HTTP side the head up to the first blank line (`\n\n`
+  or `\r\n\r\n`, whichever comes first; without one the first line, without a line end the method), with the query of a
+  request's target, everything after `?`, filled; of a TLS side 2 bytes; of anything else nothing.
+  A test that needs the query skips on a filled one, so that `scripts/gate.py` runs it on the Mac's originals
+  (`test_real_heads` in `tests/test_mystical.py`).
+  (`test_http_body_filled_and_head_kept`, `test_query_of_the_target_filled`, `test_first_blank_line_of_either_kind`,
+  `test_second_request_filled`, `test_head_without_a_blank_line`,
+  `test_tls_and_other_protocols`, `test_every_pair_keeps_its_kind`)
+- **A stream that cannot be judged**, such as one cut inside a frame, does not travel, and nothing else does until it is
+  dealt with (R15). The same holds for a stream under another name: a copy or a hard link with the bytes of a stream that
+  travels changed, a file that begins with a frame of a game stream (also when the file ends inside that frame or the
+  end of the frame is damaged: what is left of it can be decrypted), a recorded capture (pcap, pcapng, by its first
+  bytes), or a link to a stream. In a game pack only the first is looked for.
+  (`test_a_stream_under_another_name`, `test_a_link_of_another_name_to_a_stream`,
+  `test_a_recorded_capture_or_a_cut_stream_under_another_name` in `tests/test_pc.py`;
+  `test_disguised`, `test_disguised_when_the_first_frame_is_cut`,
+  `test_disguised_when_the_end_of_the_first_frame_is_damaged`, `test_recorded_captures`, `test_not_disguised`,
+  `test_cut_inside_a_frame`, `test_later_frame_that_does_not_open`,
+  `test_kinds_that_the_direction_does_not_have`)
+- **The limit.** `python -m tools.clean_streams check` and `pc.py sweep` search what travels for the values that were
+  emptied. A token whose login was never captured is not among those values: in a game frame only its field finds it, in
+  an HTTP head only a field name: both commands print the heads that have one and exit 1. Look at each. A reconnect
+  cached inside a cached reconnect is not followed. A copy of an HTTP or TLS stream under another name is told only by
+  the sha256 of a stream that this Mac has cleaned; a packed copy, and a game stream without its first bytes, not at all.
+  (`test_check_leaves_nothing`, `test_value_in_another_message`, `test_value_in_another_file_in_every_form`,
+  `test_kept_head_is_searched_and_a_body_does_not_travel`)
 
 ### Turn SSH on (once, on the PC, as administrator)
 
@@ -164,6 +220,7 @@ All are `.venv/bin/python scripts/pc.py VERB`. A long one (`parity`, `gate`, `wa
 | `check [--link]` | Reachable, processors, free memory and disk, inputs in step, runs. `--link` times 4 MB each way and says whether Tailscale's path is direct or relayed |
 | `code [--tree PATH]` | Send the commit of a clean tree as a git bundle. `start`, `parity` and `gate` do it themselves |
 | `inputs [--push [--limit MB]] [--prune]` | Compare the files a run reads, by sha256. `--push` sends what is missing or differs (over the limit, 200 MB by default, nothing is sent: exit 4). Files only the PC has are named: the first five on the line, all of them in the log. Look, then `--prune`: it moves them to `PCROOT/trash/<n>/`. `--scope gate`, `--needs PATTERN`, `--rehash` |
+| `sweep [--scope sim\|gate] [--local] [--root PATH ...]` | Is a login token left? Reads only; run it after every push of captures. Line 1: what travels, searched for the emptied values and for HTTP heads that name a token field. Line 2: the PC's run root, and each `--root`, searched for full captures (any name, the trash too; every file with `.pcap` in its name or ending in `.cap`, in any case, is one) and for streams that are not an input in step (empty ones do not count); it also counts the archives, which it does not look into, and what it cannot read. Names go to the log. `--local` prints line 1 only and does not ask the PC. Exit 1 when any of these is found, an archive too; 6 before it looks at the PC, with `--local` too, while a stream cannot be cleaned (R15). It deletes nothing. (`test_sweep_before_and_after_the_push`, `test_sweep_of_other_folders`, `test_sweep_local_asks_nothing`, `test_sweep_is_scrubbed`, `test_sweep_of_an_unreadable_folder`, `test_sweep_without_an_answer`, `test_sweep_says_when_a_head_names_a_token_field`; `SweepTest` in `tests/test_pc_remote.py`) |
 | `start NAME [options] -- MODULE [ARG...]` | Check the rules, make a run tree at the commit with its own `.venv`, start the run detached |
 | `look NAME`, `wait NAME [--every S] [--max S]` | State, processes, new files, the last five log lines; now, or when the run is over |
 | `stop NAME`, `resume NAME` | End a run with everything it started; one more attempt of a run that did not end well |
@@ -179,12 +236,12 @@ Exit codes:
 | Code | Meaning |
 |---|---|
 | 0 | done |
-| 1 | a run did not end with exit 0, or a count is not full: a file held, broken, not verified or not allowed to leave the PC; the tree is not at the run's code; the run was resumed during its fetch; a battle or a field differs; a gate line fails or a test is missing |
+| 1 | a run did not end with exit 0, or a count is not full: a file held, broken, not verified or not allowed to leave the PC; the tree is not at the run's code; the run was resumed during its fetch; a battle or a field differs; a gate line fails or a test is missing; `sweep` found something or could not look into it |
 | 2 | bad use, no usable config, or no such run |
 | 3 | the PC did not answer, or the helper failed |
 | 4 | refused by a rule, or by `gate --recorded` |
 | 5 | busy: a run is queued, live or not fetched, or another start, push, prune or drop is at work on the PC |
-| 6 | out of step: a tree with changes, a run tree that cannot be used, inputs that differ (`check` and `inputs` too), no record that the machines agree |
+| 6 | out of step: a tree with changes, a run tree that cannot be used, inputs that differ (`check` and `inputs` too), a stream that cannot be cleaned, no record that the machines agree |
 | 10, 11, 12 | `look`, `wait`: running or queued; ended with another code than 0; no exit code (died or stopped). An unfinished gate also says 10 or 12 |
 
 In every printed line, and in the detail of a failure (`WORK/logs/pc-*.log`), the SSH destination and each part of it
@@ -273,9 +330,10 @@ machine's speed, and which pack it plays with `GAMELAB_WORK_DIR` unset and on th
 | R9 | a run tree that cannot be used: `uv sync --locked` or the import fails, a digest is not the Mac's, no hot-update pack, or the run's environment plays another pack | 6 | `test_r9_the_run_tree_is_not_usable`, `test_no_hot_update_pack`, `test_a_tree_that_plays_another_pack` |
 | R10 | a scope with files to send or files only the PC has, for a start and a gate (the line names `inputs --push`, `--prune` or both), or an argument that names an existing file of the work folders outside the scope (`--needs PATTERN` adds it). Compared again when the run is made; and a link of the scope that leads outside the work folders, to what never travels or in a loop (both: see Inputs) | 6 | `test_r10_inputs_out_of_step`, `test_r10_a_file_that_only_the_pc_has`, `test_a_file_that_only_the_pc_has` (gate), `test_what_is_named_must_be_in_step`, `test_the_inputs_are_compared_again_under_the_lock`, `test_r10_links_that_a_run_here_reads_through`, `test_r10_links_to_what_never_travels`, `test_a_gate_with_a_link_out_of_the_work_folders`; real run |
 | R11 | no `SPOOL_ONLY` marker, less than 20 GB of disk or 12 GB of memory free | 6 | `test_r11_marker_disk_and_memory` |
-| R12 | a key file in the commit. No manifest holds a key other than `request.key` and `*.uid` | 4 | `test_r12_no_key_file_in_the_commit`, `test_private_files_are_in_no_manifest` |
+| R12 | a key file in the commit. No manifest holds a key other than `request.key` and `*.uid`, or a capture as recorded (`*.pcap`, `*.pcapng`) | 4 | `test_r12_no_key_file_in_the_commit`, `test_private_files_are_in_no_manifest` |
 | R13 | a search, a canary too, with no parity record for its state of the code; a batch with no canary record of its module for it (not with `--unchecked`) | 6 | `test_r13_a_search_needs_its_records`, `test_r13_records` |
 | R14 | at `fetch`: the tree is no longer at the run's code. Nothing is adopted, all is in the inbox; fetch again with `--tree` | 1 | `test_r14_the_tree_has_other_code` |
+| R15 | every command that compares the inputs (`inputs`, `check`, `start`, `gate`, `sweep`, `scripts/gate.py`), while a stream of the scope cannot be cleaned of login tokens, or a file or link of another name holds one. Nothing is sent; the line has the count, the log the names and reasons. The cure: look up the name in the log. A stream cut inside a frame is what a live session leaves that still runs or was cut off: wait until the session is over, or move that one file out of the folders of the scope. A stream under another name: move it out too. Nothing is deleted. When `keys/request.key` is missing, the line says so | 6 | `test_r15_a_stream_that_cannot_be_cleaned`, `test_a_link_of_another_name_to_a_stream`, `test_a_stream_under_another_name`, `test_no_request_key`, `test_a_stream_that_cannot_be_cleaned` (`tests/test_gate.py`) |
 
 `pc.py` cannot know whether the maintainer said the words of `--decided`. It keeps the claim, and `runs` prints it.
 
@@ -333,6 +391,16 @@ A record holds for one state of the code: the three digests (code, engine, pack)
 - **The rule for the scope `sim`** (`SIM_INPUTS`): what a module with a row reads, and nothing that only the Mac's
   reports write. The reports of `tools.frontier` stay on the Mac: they are in the scope `gate` (`GATE_INPUTS`), whose
   tests read them, and hold no start.
+- **Streams are compared as they travel.** The PC's copy of a stream differs from the Mac's file, so the Mac's list has the
+  size and sha256 of the cleaned bytes, and `--push` sends those with the file's own time. `in step` therefore means that
+  the PC has the cleaned file; a full one there counts as `to send` and is replaced. A stream that differs only in a
+  token's value is the same input and leaves a gate's record valid. The results are kept in
+  `WORK/pc-sync/clean-cache.json` by the full file's sha256; other rules or another request key empty it, and `--rehash`
+  does not use it. It also keeps which files of other names hold a game stream (`test_the_cache_of_the_other_files`). A
+  push sends only bytes that the list has (`test_only_what_was_judged_is_packed`).
+  (`test_streams_have_the_entries_of_their_cleaned_bytes`, `test_a_push_places_the_cleaned_bytes`,
+  `test_a_token_value_does_not_change_the_gate_key`, `test_the_cache_of_cleaned_streams`,
+  `test_the_cache_with_another_request_key`, `test_a_stream_changed_while_packing`)
 - `battles.db` is in no scope: a search writes spool files and does not read the store.
 - What a run not yet fetched has written is left out of the comparison: it is a result on its way back, not an old input.
   So the earlier runs of a chain do not block the next. (`test_what_an_unfetched_run_wrote_is_in_no_list`,
@@ -534,8 +602,11 @@ the root.
 | `keys.tar` | `keys/request.key` and `keys/*.uid`, for both folders and the pack |
 | `history/battles.db` | the history store, through the backup API; only `tools.history_replay` on the PC needs it |
 
-An account's e-mail, password, signing key, asset key and emulator list are left out: no simulation reads them. What the
-streams in `work.tar` hold is said in "What of an account goes to the PC". Send the archives with `SHA256SUMS`, check
+An account's e-mail, password, signing key, asset key and emulator list are left out: no simulation reads them.
+**`tar` takes the streams as captured, login tokens included**, so give it `--exclude '*_up.bin' --exclude '*_dn.bin'`. For
+the WSL root `pc.py inputs --push` then brings them cleaned. For the native root write cleaned copies with
+`python -m tools.clean_streams mirror DIR` and archive only the `*_up.bin` and `*_dn.bin` files of DIR: the rest of it is
+links to the Mac's real folders, the keys too. Send the archives with `SHA256SUMS`, check
 every hash on the PC, extract only when all are right, create `afk-work/history/SPOOL_ONLY` and delete the copy of `keys.tar`. For the WSL root, `pc.py inputs` then says what
 is still missing or differs.
 

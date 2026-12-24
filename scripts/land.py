@@ -2,7 +2,7 @@
 
 Why: each pull request cost a 5-minute poll by hand, a merge and two posts on the coordination issue. This does the wait
 and prints one line; the merge and the posts happen only with `--merge`, which is for when the maintainer has allowed
-merging.
+merging (AGENTS.md, section 3).
 
     .venv/bin/python scripts/land.py PR [--merge [--finish]] [--id ID] [--timeout 1800] [--interval 30]
 
@@ -308,7 +308,7 @@ def land(pr, merge=False, pr_id=None, timeout=1800, interval=30, gh=gh, sleep=ti
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("pr")
-    ap.add_argument("--merge", action="store_true", help="merge on green (only when the maintainer has allowed it)")
+    ap.add_argument("--merge", action="store_true", help="merge on green (only when the maintainer has allowed it: AGENTS.md, section 3)")
     ap.add_argument("--finish", action="store_true", help="with --merge: also mark the issue row done")
     ap.add_argument("--id")
     ap.add_argument("--timeout", type=int, default=1800)

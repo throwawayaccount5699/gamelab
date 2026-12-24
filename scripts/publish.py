@@ -7,13 +7,13 @@ command line.
 
     .venv/bin/python scripts/publish.py item BRANCH --message FILE --body-file FILE [--draft]
     .venv/bin/python scripts/publish.py item BRANCH --message FILE --fix
-    .venv/bin/python scripts/publish.py land N [--id ID] [--finish]      # only when the maintainer has allowed merging
+    .venv/bin/python scripts/publish.py land N [--id ID] [--finish]      # your own finished work; any other only if allowed
     .venv/bin/python scripts/publish.py comment N FILE
 
 Run it in a checkout whose `origin` is the public repository, which the login in WORK/keys/publish.login owns.
 
-`item` publishes finished work as ONE commit: the files of BRANCH on `origin/main`, with the message in FILE, whose first
-line is the pull request's title too. Unfinished commits and their messages stay private. The commit carries that
+`item` publishes finished work, one item or a batch of them (AGENTS.md, section 3), as ONE commit: the files of
+BRANCH on `origin/main`, with the message in FILE, whose first line is the pull request's title too. Unfinished commits and their messages stay private. The commit carries that
 login and its noreply address, and the UTC time of BRANCH's last commit, so the same item gives the same commit
 and a run that stopped after the push can be repeated. Before the push it wants WORK/publish/BRANCH.read, the report of
 whoever read the change, with these two lines:
@@ -27,7 +27,10 @@ notes, and `check_no_game_data.py` passing on every file of the commit. A branch
 replaced: `--fix` adds one commit on top of it, as `origin/BRANCH` was last seen here. When main has moved on, the
 published branch cannot be rebased: publish it under a new name.
 
-`land` is `scripts/land.py N --merge`. Its last step posts on the coordination issue, so it first asks for that issue: without a notes checkout nothing is pushed. It wants the report on the head's tree too, and
+`land` is `scripts/land.py N --merge`. Use it for your own finished work once its checks are green, and for any other pull
+request only when the maintainer has allowed it. It posts the `done:` line of one item: `--id`, else the ID the title
+starts with; the others of a batch get theirs with `scripts/issue_row.py done ID N`. Its last step posts on the coordination
+issue, so it first asks for that issue: without a notes checkout nothing is pushed. It wants the report on the head's tree too, and
 every commit it merges must carry the identity that `item` gives: one that was added elsewhere, on the web page for
 example, was read by no one. `comment` is `scripts/pr_open.py comment`.
 

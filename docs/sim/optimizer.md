@@ -60,7 +60,7 @@ turns a timeout into a loss unless the mode's category has `RealFail` off or the
 
 | Mode (internal name, battle mode) | Real rule | Source | Our search today | Gap |
 |---|---|---|---|---|
-| Campaign stages: AFK, Season and Phantimal Apex (Stage, 17) | Win or lose; a timeout loses. Ranked by the number of stages cleared. **No clear time is recorded or ranked.** A stage record's list entry carries wins of total, power and a date and no time; the full record holds the battle's seconds (9,017 of 9,017 stored stage records, MEASURED). Unlimited tries | Judge 85155-85303; rule keys `StagePhaseRankBoard`, `StageSeasonRankBoard`; `BtRecordEntry` (msg schema) has no time field. READ IN CODE and CONFIG | `tools.lineup --score win`: (wins, lower battle time of the won seeds, damage) over the seeds (`_rank`). Every team of the pool is ranked, so it does not stop at the first win. Under `needed` (quick and standard effort) no placement is searched once a team wins every seed | Decided 2026-12-19: the fastest win is the best formation (below). Built by OPT-65 part 1: the lower battle time is the second key, damage the third. A team that wins every seed is never placed or improved |
+| Campaign stages: AFK, Season and Phantimal Apex (Stage, 17) | Win or lose; a timeout loses. Ranked by the number of stages cleared. **No clear time is recorded or ranked.** A stage record's list entry carries wins of total, power and a date and no time; the full record holds the battle's seconds (9,017 of 9,017 stored stage records, MEASURED). Unlimited tries | Judge 85155-85303; rule keys `StagePhaseRankBoard`, `StageSeasonRankBoard`; `BtRecordEntry` (msg schema) has no time field. READ IN CODE and CONFIG | `tools.lineup --score win`: (wins, lower battle time of the won seeds, damage) over the seeds (`_rank`). Every team of the pool is ranked, so it does not stop at the first win. Under `needed` (quick and standard effort) no placement is searched once a team wins every seed. `tools.push` (OPT-68, [Push plan](#push-plan-opt-68)) carries the winners of the stages below to the stages ahead without a search | Decided 2026-12-19: the fastest win is the best formation (below). Built by OPT-65 part 1: the lower battle time is the second key, damage the third. A team that wins every seed is never placed or improved |
 | Arena (LocalArena, 11 and 12) | Win or lose; a timeout loses for the attacker; no time is recorded. A ticket draws three opponents and is spent at the draw; the player attacks one, resets the three (5 a ticket, more with a privilege) or gives up. A result moves both scores by an Elo step (K 20, scale 400, zero-sum). The score sets the tier, and the tier the daily, weekly and season rewards; the battle reward is the same for a win and a loss. One team a side; the attack team is saved per map and the defender picks the map (6 maps); levels are standardised. Above the hall threshold the ranking uses hall points, and the config has a score limit for promotion matches below that threshold; that a match opens at the limit is ASSUMED | Rule key `LocalArena`; judge; choose view hu_game_module2.lua 76807-76873, 76966-76996; `Param` `LocalArena_*`; `LocalArenaReward`, `LocalArenaDefendMap`, `LocalArenaRankPoint`, `LocalArenaTopPoint`. READ IN CODE and CONFIG. Elo step, ticket at the draw, no buff in the battle data: MEASURED (`tools.arena census`). A reset has no cost in the client: READ IN CODE. A buff week, hall and promotion rules: ASSUMED | No search. `tools.arena advise` (OPT-48) compares the three listed opponents against the saved attack team of each one's map: chance of a win on held-out seeds, points for a win and a loss, expected points | The aim is the expected points of one ticket. Not modelled: resets, tier thresholds, weekly rewards, hall and promotion rules, a buff week. No team is chosen: a team for another map, or a new one, needs the hero briefs first |
 | Supreme Arena (WzArena, 38) | Best of three rounds with three teams; rank swap; no time | Rule key `WzArena`. READ IN CONFIG | None | Three teams, one objective: rounds won |
 | Supreme League (Championship, 89 and 90) | Swiss stage: wins, then surviving heroes in won matches, **then the shortest total battle time in won matches**. Knockout: at a timeout the side with more survivors, then HP share | Rule keys `ChampionshipQualificationR2`, `ChampionshipKnockout`; the engine records survivors and seconds (module1 52316-52338). READ IN CODE and CONFIG | None | The one PvP mode where time counts, as the third key |
@@ -571,6 +571,8 @@ candidate ranking (OPT-22). Code: `tools/history.py`; the hook is in `tools/line
   met on two stages are one battle with two sightings. The first row of a key stays. Same key and same
   `(result, damage, battle_secs)` is a duplicate; any other outcome goes to `conflicts`. `engine_digest` covers
   `host.py`, `rng.py` and the lupa and protobuf versions.
+  `pack_hash` is the manifest's hash, so a pack that changed view code only is another pack here; `tools.packdiff`
+  says whether two packs give a battle the same files (SIM-20, [rules.md](rules.md) "Pack battle key"). That pack key is not part of `battle_key`.
 - **Tables:** `runs`, `battles`, `sightings` (one per time a run met a battle: site, stage, line), `blobs` (the
   hero, data and team blobs a battle is rebuilt from), `conflicts`, `past_results` (backfill, team candidates only,
   not battles).
@@ -867,6 +869,83 @@ difference.
 - `played` hashes the whole hero record, which also holds the skin and the pin (`skinID`, `isPinned`; READ IN CODE the
   `Hero` message of the work folder's `msg_msg.proto`), so changing one replays every stage that fields the hero, 30
   battles a stage (ASSUMED: not tested for these two fields singly).
+
+## Push plan (OPT-68)
+
+The question: which of our own lineups win the stages ahead, and how few of them are enough? A search plays every team of a
+stage and forgets them at the next one, while a lineup that won the stage below often wins the next stages too. The push
+plan carries whole lineups, with their squares and artifact, from the stored battles of the stages below to the stages
+ahead, and reports the fewest that cover them. Code: `tools/push.py` (the command), `gamelab/push.py` (the cover and the
+file), `gamelab/web/push.py` (the panel of the line page and the stage page).
+
+The store only proposes. Every lineup of the plan is played with today's account through the record ladder's path
+([above](#record-ladder-opt-66)), so a stale stored row costs battles and cannot put a lineup in the plan. That path gives a
+stored search battle again: result, damage and seconds equal in 400 of 400 (MEASURED, `push check`).
+
+| Command | What it does | Exit codes |
+|---|---|---|
+| `python -m tools.push plan --acct NAME [scope]` | The plan from the stored battles. Plays and writes nothing | 0; 1 no store, login or line in progress; 2 usage |
+| `python -m tools.push run --acct NAME [scope] [--held-out N] [--max-battles N]` | Plays the plan on every search seed and on `N` held-out seeds (default 1), and writes the plan file. The same command again plays only what is missing | 0; 1 as `plan`, a login older than the plan file's (nothing is played, the file stays), or stopped at the battle limit (default 1,000, the battles of a failed stage included; what was played is kept, and a limit below one stage's battles names the least that works); 2 usage; 3 a host error or a failed stage; 130 interrupted, what was played is kept |
+| `python -m tools.push extend --acct NAME [scope] [--follow K] [--plan]` | Carries the lineups below into the stages without a winner of today's inputs, then does what `run` does. `--plan` prints the counts and plays nothing | As `run`; 0 also when there is no such stage; 1 also when there is no lineup to carry |
+| `python -m tools.push report --acct NAME [--show]` | The plan file, without loading the game; `--show` names the lineups and their squares | 0; 1 no valid plan file, a site cache that cannot be read (also without `--show`: it holds the newest login), or none with `--show`; 2 usage |
+| `python -m tools.push played --acct NAME FOLDER` | How many stages of the plan a capture of the account's own play holds with the plan's lineup, and how many of them were won on the first try | 0, also when none was; 1 no valid plan file, pack, key or streams; 2 usage; 13 the capture holds another account |
+| `python -m tools.push backtest --engine DIGEST [--follow K]` | The cover of every line the store holds for one engine, from the newest finished search of each stage; with `--follow`, how many stages would still have been searched | 0; 1 no such run; 2 usage |
+| `python -m tools.push check --acct NAME [--sample N]` | Plays stored battles again and compares them. Run it after a change of `tools/lineup.py` or `tools/ladder.py` | 0 all equal; 1 one differs or none could be compared; 2 usage; 3 a host error |
+
+**Scope** is the ladder's: `--ahead N`, `--all`, `--lines L[,L]` or `--stage ID` (not for `extend`, which follows a line).
+
+**The rule of the cover.** A segment is a run of stages played with one lineup. Fewest segments first, then fewest stages
+without a lineup, then least battle time, then the lineup's id. `--change-cost SECONDS` minimises battle time plus that cost
+a change instead; 0 gives the fastest lineup of each stage. A lineup that loses one search seed of a stage has lost it: the
+cover is made again and only what is new in it is played. A held-out loss ends no segment; the report names its stage. A
+stage without a winner is `open` when a finished search holds it, else `unknown`. A lineup may cross an `unknown` stage when
+it won on both sides, and is then played there too. Nothing crosses a stage of several fields. "Covered by L lineups" in the
+last line of `run` and `report` counts only stages won on every search seed, and only their lineups.
+
+**The stored rows of a stage.** The rows of today's inputs count from all searches together, on each search's first seed: a
+battle is decided by its inputs. Two such rows that disagree all the same are counted in the output, and a loss among them
+counts. That a search is finished does not say that it played every team. So until a finished search of today's inputs has a
+winner on the stage, the newest finished earlier search adds its winners as candidates, but not a lineup that has a row of
+today there. The whole rule, one row a case, is the table in the docstring of `tools/push.py`.
+
+Fewest changes is the aim because the client keeps a formation by the stage's attribute rule, not by the stage (READ IN CODE
+`IdleUtils.LookupFormationId`, `BattleFormationModel.GetBattleFormation`), and a stage line has one rule over all its stages
+(MEASURED on the config, 10 of 10 lines). That the prepare screen then shows the lineup of the stage before is ASSUMED.
+
+**What `extend` targets.** The stages in scope, of one field, without a winner of today's inputs, in the store or on every
+search seed in the plan file: never searched, or searched without a winner, also by a finished search of today, which may have
+been a small one. Such a stage stays a target until every lineup `extend` would carry there has lost there with today's inputs;
+a full search without a winner has played those of its own pool, so only others are left to carry. `plan` and `run` count the same targets in
+their hint to `extend`; `plan` does not read the plan file, so it still counts stages that only the file has won. A stored host error is no result. Per line it
+carries the lineup the cover ends with below the first target and the `K` fastest winners (default 5) of the last stage in
+scope below it that has a winner of today's inputs, in the store or in the plan file. So it goes on from the file's lineups
+once play has passed the last searched stage. Each plays one seed on every target, also past a stage it lost; what wins is
+then played on every seed. A stage where every carried lineup lost is named, with the command of its full search. No search
+is started. "This team lost the stage below" is no reason to skip it on the next stage.
+
+**The file** is `WORK/push/<acct>/plan.json`; its shape is the docstring of `gamelab/push.py`. `run` keeps nothing of it when the
+uid, the account state, the pack, the engine, the code or `--ults` changed, nor of a line whose daily buff or search seeds
+did. Else it keeps each stage whose `played` digest is the same: the battle data, the squares and the whole hero records of the
+lineups played there. A new login that changes none of this plays nothing. A run with a smaller scope keeps the rest of the
+file while its inputs are today's.
+
+**After play**, run `played` before the next `run`: a new plan drops the stages passed since. The lineup counts as the plan's
+when the units, their squares and the artifact are the same, whatever their order.
+
+**Hero brief.** No hero is put on a square we chose: a carried lineup stands where the search played it, and one that today's
+account cannot field exactly so is not played.
+
+**Limits.**
+
+- The seeds are not the game's seed. The lower bound the report gives comes from the held-out seeds and is pooled over a
+  segment's stages.
+- The plan finds no new team. An `open` stage needs a search, and starting one is a decision.
+- `extend` picks its candidates on the stages in scope below its targets, so not on stages already passed: when the account
+  stands on a stage without a winner of today's inputs, in the store or in the file, there is nothing to carry. On the hardest
+  stages a lineup can still win, a carried lineup loses often, and the stage is then searched as before.
+- `played` counts a start without an accepted end as a lost try (ASSUMED, as `tools.winprob`), also when the end came on
+  another connection.
+- A hire that ends after the run is seen by the next `run`, not by the file.
 
 ## Run size and cost (OPT-28)
 

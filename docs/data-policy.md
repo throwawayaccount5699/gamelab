@@ -98,7 +98,7 @@ roadmaps, and any doc with a date in its name (`NOTES_PATHS` in `scripts/check_p
 | The plan | `NOTES/docs/plans/<ITEM>.md`; the public pull request carries the outcome as its claim | `scripts/notes.py add plan:<ITEM> FILE` |
 | Review findings | `NOTES/docs/reviews/<ITEM>-<n>.md`; the public pull request says how many were reported and fixed | `scripts/notes.py add review:<ITEM> FILE` |
 | Claim, status, handoff | the coordination issue, in the private repository | `scripts/issue_row.py` |
-| Finished work with its pull request text | the public repository, one commit per item, checked and read first | `scripts/publish.py item BRANCH` |
+| Finished work with its pull request text | the public repository, one commit per batch of finished items, checked and read first | `scripts/publish.py item BRANCH` |
 | Unfinished work | a branch of the private repository | `git push` |
 
 `scripts/notes.py push -m TEXT` commits and pushes what `add` wrote. Without a notes checkout the plan goes in a draft pull

@@ -130,6 +130,32 @@ Guards, all in the command:
 
 After any new template: `python -m tools.macro check dream-hunt-replay` (about 15 minutes for 227 screenshots, no device).
 
+## A new script pack
+
+At a patch the client downloads a new script pack, and with it the events ahead. This routine reads it for the calendar
+(`tools.almanac`, SIM-20) and leaves the pack that the simulator plays as it is. Run it from the root of the checkout
+with `GAMELAB_WORK_DIR` unset; in a temporary worktree write the work folder as an absolute path. `<patch>` is the number
+in the folder name that step 1 prints.
+
+1. `.venv/bin/python -m tools.emu pull-pack` copies the pack from the emulator, which the maintainer has opened, to
+   `WORK/android/hotupdate-<patch>/`. It reads two files over adb and taps nothing. A `<patch>` that is decoded already is
+   no new pack: stop here.
+2. `.venv/bin/python -m tools.decode_pkg ../afk-work/android/hotupdate-<patch> --out ../afk-work/packscope/<patch>/igame`
+   decodes it into a folder of its own. Never decode over `WORK/igame-hotupdate-*` or a folder of `WORK/packs/`: recorded
+   battles are replayed on those.
+3. `ln -sfn ../../keys ../afk-work/packscope/<patch>/keys`: with `--pack`, the request key is read from the pack's folder.
+   Keep the `n`: without it a second run follows the link and writes into the real keys folder.
+4. `.venv/bin/python -m tools.almanac diff ../afk-work-hotupdate ../afk-work/packscope/<patch>` prints what the new pack
+   adds or moves, and how many days it looks ahead, counted from the time of step 2.
+5. `.venv/bin/python -m tools.almanac forecast --acct NAME --pack ../afk-work/packscope/<patch>`, once per account, writes
+   what is ahead to the ledger, while it is ahead. `list` takes the same `--pack`. Later
+   `.venv/bin/python -m tools.almanac score --acct NAME --pack ../afk-work/packscope/<patch>` judges those forecasts: it
+   must read the same pack as the forecast.
+
+Whether stored battles carry over to the new pack is said by the commands of the row "A new script pack, decoded" in
+[design.md](design.md#repeated-work-and-its-command-env-4); their FOLDER is `../afk-work/packscope/<patch>`. A pack moves to
+`WORK/packs/` only when the simulator is to play it, which is the maintainer's decision.
+
 ## Not in scope
 
 - The EXE build stays shelved.

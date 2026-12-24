@@ -884,6 +884,7 @@ def cmd_serve(args):
         del env["GAMELAB_WORK_DIR"]  # ours, not the user's: the child sets it up the same way itself
     app.refresher = refresh.Refresher(_art_root().parent, run=functools.partial(refresh.default_run, env=env), site_dir=args.dir)  # a newer login in the saved sessions refreshes the roster by itself
     app.ladder_root = work / "ladder"  # OPT-66: the stage files of `tools.ladder` in the main work folder; the stage page's "Copied teams" panel reads them
+    app.push_root = work / "push"  # OPT-68: the plan files of `tools.push`, for the "Push plan" panel of the line and stage pages
     app.jobs = jobs.JobRunner(site.history_dir, folder_of, timeout=args.job_timeout, on_done=make_record(app, args.dir),
                               cwd=str(Path(__file__).resolve().parent.parent)).start()
     try:

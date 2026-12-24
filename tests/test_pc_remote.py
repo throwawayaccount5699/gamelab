@@ -1,5 +1,7 @@
 """scripts/pc_remote.py: the PC's half, imported and run on a temporary root (ENV-8)."""
 import ast
+import gzip
+import hashlib
 import json
 import os
 import subprocess
@@ -145,6 +147,109 @@ class ManifestTest(unittest.TestCase):
         self.assertTrue(pc_remote.in_scope("afk-work/packs/v1/igame/a/b", ["afk-work/packs/*/igame"]))
         self.assertFalse(pc_remote.in_scope("afk-work/packs/v1/x/igame/a", ["afk-work/packs/*/igame"]))
         self.assertFalse(pc_remote.in_scope("afk-work/packs", ["afk-work/packs/*/igame"]))
+
+
+class SweepTest(unittest.TestCase):
+    """sweep() on made-up files: b"full" is a file that the Mac would not send as it is."""
+
+    INPUT = "afk-work/captures/streams/a/1_up.bin"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name).resolve()
+        self.root = self.tmp / "root"
+        self.root.mkdir()
+
+    def put(self, rel, data=b"full", base=None):
+        path = (base or self.root) / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        return path
+
+    def sweep(self, *roots):
+        def entry(data):
+            return [len(data), hashlib.sha256(data).hexdigest()]
+        told = {"full": {entry(b"full")[1]: 4}, "streams": {self.INPUT: entry(b"clean")}}
+        found, download = pc_remote.sweep(self.root, {"roots": [str(r) for r in roots]},
+                                          gzip.compress(json.dumps(told).encode("ascii")))
+        self.assertEqual(download, b"")
+        self.assertEqual([n for n, _ in found.values()], [len(names) for _, names in found.values()])
+        return {kind: names for kind, (_, names) in found.items() if names}
+
+    def test_full_files_wherever_they_are(self):
+        places = ["afk-work/captures/streams/a/2_dn.bin", "runs/smoke-1/notes.txt",
+                  "trash/1/afk-work/captures/streams/a/1_up.bin"]
+        for rel in places:
+            self.put(rel)
+        self.put("runs/smoke-1/same-size.txt", b"none")
+        self.assertEqual(self.sweep(), {"full": places})
+
+    def test_an_input_before_and_after_the_push(self):
+        self.put(self.INPUT)
+        self.assertEqual(self.sweep(), {"full": [self.INPUT]})
+        self.put(self.INPUT, b"clean")
+        self.assertEqual(self.sweep(), {})
+        self.put(self.INPUT, b"other")
+        self.assertEqual(self.sweep(), {"outside": [self.INPUT]})
+
+    def test_streams_outside_the_inputs(self):
+        self.put("runs/smoke-1/9_dn.bin", b"unknown content")
+        self.put("trash/2/" + self.INPUT, b"clean")
+        self.assertEqual(self.sweep(), {"outside": ["runs/smoke-1/9_dn.bin", "trash/2/" + self.INPUT]})
+
+    def test_recorded_captures_by_name(self):
+        names = ["a.pcap", "a.pcap.gz", "d.cap", "one.pcap.bak", "one.pcapng.1", "runs/x/b.pcapng", "trash/1/C.PCAP",
+                 "trash/1/E.Cap", "trash/1/F.PcapNG.old"]
+        for rel in (*names, "pcap", "x.cap.txt", "cap", "x.capture", "recap"):
+            self.put(rel, b"recorded")
+        self.assertEqual(self.sweep(), {"full": names})
+
+    def test_a_stream_name_in_capitals(self):
+        self.put("x/2_UP.BIN", b"unknown")
+        self.assertEqual(self.sweep(), {"outside": ["x/2_UP.BIN"]})
+
+    def test_an_empty_stream_is_not_counted(self):
+        self.put("runs/gate-1/tmp/x/listed_dn.bin", b"")
+        self.assertEqual(self.sweep(), {})
+        self.put("runs/gate-1/tmp/x/listed_dn.bin", b"1")
+        self.assertEqual(self.sweep(), {"outside": ["runs/gate-1/tmp/x/listed_dn.bin"]})
+
+    def test_links_are_not_followed(self):
+        outside = self.put("elsewhere/1_up.bin", base=self.tmp)
+        (self.root / "1_up.bin").symlink_to(outside)
+        (self.root / "folder").symlink_to(outside.parent)
+        (self.root / "loop").symlink_to(self.root)
+        self.assertEqual(self.sweep(), {})
+
+    def test_archives(self):
+        names = ["a.tar", "b.tgz", "c.tar.gz", "d.zip", "e.7z", "f.VHDX", "i.tar.xz", "j.tar.zst", "k.TAR.BZ2", "l.lz4",
+                 "m.rar", "n.vhd", "o.wim", "runs/x/other.json.gz"]
+        for rel in (*names, "runs/x/before.json.gz", "g.txt"):
+            self.put(rel, b"packed")
+        self.put("h.zip")
+        self.assertEqual(self.sweep(), {"archives": names, "full": ["h.zip"]})
+
+    def test_other_roots(self):
+        far = self.put("far/deep/x", base=self.tmp)
+        self.put("y")
+        self.assertEqual(self.sweep(self.tmp / "far", self.tmp / "far" / "deep", self.root), {"full": [str(far), "y"]})
+        self.assertEqual(self.sweep(self.tmp / "gone"), {"full": ["y"], "unread": [str(self.tmp / "gone")]})
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads everything")
+    def test_what_cannot_be_read(self):
+        folder, file = self.put("closed/1_up.bin").parent, self.put("2_up.bin")
+        for path in (folder, file):
+            path.chmod(0)
+            self.addCleanup(path.chmod, 0o700)
+        self.assertEqual(self.sweep(), {"unread": ["2_up.bin", "closed"]})
+
+    def test_at_most_200_names(self):
+        for n in range(pc_remote.SWEPT + 5):
+            self.put(f"x/{n:03}")
+        found, _ = pc_remote.sweep(self.root, {"roots": []}, gzip.compress(json.dumps(
+            {"full": {hashlib.sha256(b"full").hexdigest(): 4}, "streams": {}}).encode("ascii")))
+        self.assertEqual((found["full"][0], len(found["full"][1])), (205, 200))
 
 
 class ClassTest(unittest.TestCase):
