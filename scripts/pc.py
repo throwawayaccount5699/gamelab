@@ -37,6 +37,16 @@ The gate. `gate` starts scripts/pr_gate.py --sim --base as a run gate-<n>, waits
 is cut, `wait` and `fetch` do the rest. Its last line counts the tests against the ones collected here. MAC_LINES is
 what a gate on the PC cannot show; the tests skipped there are in the run's skipped.txt.
 
+The record of a gate. The fetch that closes a gate with exit 0 writes WORK/pc-runs/records/gate-<key>.json, so that the
+same tree need not run there again; a gate that ends with a verdict and another code removes the record of its key,
+while one that died or was stopped leaves it. The key (gate_key()) holds what decides the result: the tree and the base's tree,
+not their commits, every input file of the scope by size and sha256, the gate's arguments and the scope. A tree with
+changes has no key, because `gate` refuses it. A gate that may read files which this machine's manifest does not describe
+(no_record()), one with --beside or --after, or while a run that is not fetched has written files on the PC, says so when
+it starts: its pass writes nothing and leaves an older record alone, its failure removes the record like any other. With
+--recorded it is refused before it begins. This machine's part, the skipped tests and MAC_LINES, is
+never in a record: what it reads cannot be listed.
+
 Config, WORK/pc-sync/pc.json (GAMELAB_PC_CONFIG names another file): `ssh` (the destination), `distro`, `user`,
 `wsl_root` (the run root inside WSL, absolute), and optionally `wsl_python` and `uv`. Other keys are ignored.
 
@@ -46,7 +56,8 @@ VALUE, go on it. A missing helper is installed once through `bash -s` and the ca
 
 Exit codes: 0 done; 1 a run did not end with exit 0, or a count is not full (a file held, broken, not verified or not
 allowed to leave the PC, the tree is not at the run's code, a battle or a field differs, a line of the gate fails or a
-test is missing); 2 bad use, or no usable config; 3 the PC did not answer, or the helper failed; 4 refused by a rule;
+test is missing); 2 bad use, or no usable config; 3 the PC did not answer, or the helper failed; 4 refused by a rule
+or by `gate --recorded`;
 5 busy (a run is queued, live or not fetched, or another start, push, prune or drop is at work there); 6 out of step
 (a tree with changes, a run tree that cannot be used, inputs that differ, no record that the machines agree). `look`
 and `wait`: 10 running or queued, 11 ended with another code than 0, 12 no exit code (died or stopped); `gate` and the
@@ -154,6 +165,7 @@ MODULES = {
                    "machine": ("inputs/captures",)}}
 ON_PC = "--on-pc"  # the option of scripts/pr_gate.py that leaves the personal check's private list for the Mac
 # What of a pull request's checks only this machine can show: the PC has neither the keys nor the private list.
+GATE_ARGUMENTS = ["--sim", "--base", ON_PC]  # of scripts/pr_gate.py on the PC; a part of gate_key()
 MAC_LINES = ("the data check with every key", "the personal check with the private list", "the report lines")
 RULED = ("--plan", "--min-wins", "--buff-date", "--acct", "--out-dir", "--battle", "--fit",
          "--date", "--floors", "--stage")  # options that a rule reads
@@ -453,14 +465,19 @@ def minutes(size, key):
         return ""
 
 
+def mac_manifest(patterns, rehash=False):
+    """(files, left) of pc_remote.manifest() for this machine's files of `patterns`."""
+    cache = paths.work_dir("pc-sync")
+    cache.mkdir(parents=True, exist_ok=True)
+    return pc_remote.manifest(mac_base(), patterns, cache / "manifest-cache.json", rehash)
+
+
 class Inputs:
     """The files of a scope on both sides, compared by size and sha256."""
 
     def __init__(self, pc, patterns, rehash=False):
         self.base = mac_base()
-        cache = paths.work_dir("pc-sync")
-        cache.mkdir(parents=True, exist_ok=True)
-        self.files, self.left = pc_remote.manifest(self.base, patterns, cache / "manifest-cache.json", rehash)
+        self.files, self.left = mac_manifest(patterns, rehash)
         answer = pc.call("compare", packed_manifest(self.files), timeout=COMPARE_TIMEOUT,
                          patterns=patterns, rehash=rehash)[0]
         send = {*answer["missing"], *answer["differs"]}
@@ -868,9 +885,58 @@ def agreed(args, kind, module, digests):
 
 def write_record(stem, digests, **facts):
     """R13's evidence: `stem` (parity, or a module) was shown for this state of the code."""
+    pc_remote.write_json(records_folder() / f"{stem}-{state_key(digests)}.json", {"digests": digests, **facts})
+
+
+def records_folder():
     folder = paths.ensure_outside_repo(paths.work_dir("pc-runs") / "records")
     folder.mkdir(parents=True, exist_ok=True)
-    pc_remote.write_json(folder / f"{stem}-{state_key(digests)}.json", {"digests": digests, **facts})
+    return folder
+
+
+def gate_key(tree, base, files, arguments, patterns):
+    """A name for everything that decides what a gate on the PC says. `tree` and `base` are tree ids, `files` is the
+    manifest of `patterns` (mac_manifest())."""
+    inputs = hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()
+    return hashlib.sha256(json.dumps({"version": 1, "tree": tree, "base": base, "inputs": inputs,
+                                      "arguments": list(arguments), "patterns": list(patterns)},
+                                     sort_keys=True).encode()).hexdigest()[:16]
+
+
+def no_record(pc, args, inputs):
+    """Why the gate may read other files than `inputs` lists, or None. The comparison leaves out what a run that is not
+    fetched wrote, and tells only how many of those files this machine has too; `look` counts every file of such a run,
+    those outside the scope included, so a gate may go without a record that it could have had. Not seen: a file that
+    only the PC has, written by such a run and again by a later one that was fetched and held."""
+    for given, option in ((args.beside, "--beside"), (args.after, "--after")):
+        if given:
+            return f"with {option} a search may write files that the gate reads"
+    wrote = sum(pc.call("look", name=r["name"])[0]["new_files"] for r in pc.call("runs")[0]["runs"] if not r["fetched"])
+    wrote = max(wrote, len(inputs.files) - inputs.total)
+    return f"{wrote} files of runs not fetched (fetch or drop them first)" if wrote else None
+
+
+def refuse_unrecorded(reason):
+    if reason:
+        raise PcError(f"no record could be kept: {reason}; nothing was started (--recorded)", 4)
+
+
+def note_gate(run, code, facts, scrub):
+    """A gate ended with `code`: write the record of its key, or remove it when the code is not 0. `facts` are
+    verdict()'s. A pass writes nothing when no_record() had a reason (the ticket's `unrecorded`); a failure counts all the
+    same. A ticket that an older pc.py made may have no key."""
+    ticket = run.ticket
+    if "key" not in ticket:
+        return
+    file = records_folder() / f"gate-{ticket['key']}.json"
+    if code:
+        file.unlink(missing_ok=True)
+    elif not ticket.get("unrecorded"):
+        pc_remote.write_json(file, {
+            "key": ticket["key"], "run": run.name, "day": f"{datetime.datetime.now(datetime.timezone.utc):%Y-%m-%d}",
+            "tree": ticket["trees"][0], "commit": ticket["commit"], "base": ticket["trees"][1],
+            "collected": ticket["collected"], "passed": facts["passed"], "skipped": facts["skipped"],
+            "lines": [scrub(line) for line in facts["lines"]]})
 
 
 def overlap_file(canary, base):
@@ -1256,7 +1322,7 @@ def do_fetch(pc, args, say):
     if canary == "overlap" and not moved and verified == total:
         passed, crossed = same_unit(twins, run.base / mac_file, MODULES[run.ticket["module"]]["machine"])
     if kind == "gate":
-        lines, said = verdict(run, seen, args.tree)
+        lines, said, facts = verdict(run, seen, args.tree)
         last = lines.pop()
         if new:
             lines.append(f"new files: {new}, not fetched: "
@@ -1309,6 +1375,8 @@ def do_fetch(pc, args, say):
         if not resumed:
             if gone.get("moved"):
                 lines[-1] += f"; {gone['moved']} files moved to trash/{gone['n']} on the PC"
+            if kind == "gate" and seen["state"] == "ended":
+                note_gate(run, code, facts, pc.scrub)
             run.note(lines=lines, code=code)
             (run.folder / "fetched").write_text("fetched\n", encoding="utf-8")
             run.archive.unlink()
@@ -1605,10 +1673,17 @@ def do_gate(pc, args, say):
     quiet(facts, active, args.busy_ok)
     inputs = in_step(pc, scope, f" --scope {args.scope}")
     able(facts)
+    if args.recorded:
+        refuse_unrecorded(no_record(pc, args, inputs))  # before the code is sent
     digests, tests = mac_digests(top), collected(top)
     if send_code(pc, top, args.base) != commit:
         raise PcError("the tree's HEAD changed during the checks (R8)", 6)
-    ticket = {"name": name, "kind": "gate", "module": "scripts/pr_gate.py", "arguments": ["--sim", "--base", ON_PC],
+    trees = [git(top, "rev-parse", "--verify", f"{c}^{{tree}}") for c in (commit, base)]
+    reason = no_record(pc, args, inputs)
+    if args.recorded:
+        refuse_unrecorded(reason)
+    ticket = {"name": name, "kind": "gate", "module": "scripts/pr_gate.py", "arguments": [*GATE_ARGUMENTS],
+              "key": gate_key(*trees, inputs.files, GATE_ARGUMENTS, scope), "trees": trees, "unrecorded": reason,
               "commit": commit, "base": base, "collected": tests, "beside": [] if args.beside else None,
               "digests": {"mac": digests}, "inputs": inputs.total, "patterns": scope, "workers": None,
               "decided": None, "decided_on": None, "adopt": [], "audit": False, "unchecked": False, "canary": None,
@@ -1619,6 +1694,8 @@ def do_gate(pc, args, say):
         if file.is_file():
             pc_remote.write_json(file, {**pc_remote.ticket_of(file.parent), "beside": [name]})
     begin(pc, name, 1, say)
+    if reason:
+        say(f"no record will be kept: {reason}")
     seen = until_over(pc, name, GATE_EVERY)
     if seen["state"] != "ended":  # it may be resumed
         say(f"{state_line(name, seen)}; no verdict")
@@ -1636,9 +1713,10 @@ def test_id(case):
 
 
 def verdict(run, seen, tree):
-    """What a fetched gate says: (its lines, the last one counts the lines and the tests, and the exit code)."""
+    """What a fetched gate says: (its lines, the last one counts the lines and the tests, the exit code, and the facts
+    for the record of a gate that passed)."""
     if seen["state"] != "ended":
-        return [f"{state_line(run.name, seen)}; no verdict"], LOOK_CODE[seen["state"]]
+        return [f"{state_line(run.name, seen)}; no verdict"], LOOK_CODE[seen["state"]], {}
     file = run.folder / "log.txt"
     log = file.read_text(encoding="utf-8", errors="replace") if file.is_file() else ""
     summary = [line for line in log.splitlines() if re.match(r"[^:]+: (PASS|FAIL|SKIPPED)\b", line)]
@@ -1648,7 +1726,7 @@ def verdict(run, seen, tree):
     try:
         cases = list(ElementTree.parse(run.folder / "junit.xml").getroot().iter("testcase"))
     except (OSError, ElementTree.ParseError):
-        return [*lines, count + "not counted: junit.xml is missing or cannot be read"], 1
+        return [*lines, count + "not counted: junit.xml is missing or cannot be read"], 1, {}
     failed = sum(c.find("failure") is not None or c.find("error") is not None for c in cases)
     skipped = [test_id(c) for c in cases if (s := c.find("skipped")) is not None and s.get("type") != "pytest.xfail"]
     passed, known = len(cases) - failed - len(skipped), run.ticket["collected"]
@@ -1665,7 +1743,8 @@ def verdict(run, seen, tree):
     count += f"{passed} passed, {len(skipped)} skipped{f', {failed} failed' if failed else ''} of {known} collected"
     if len(cases) != known:
         count += "; the tests were not collected the same on both"
-    return [*lines, count], code if passed + len(skipped) == known else 1
+    facts = {"passed": passed, "skipped": skipped, "lines": summary}
+    return [*lines, count], code if passed + len(skipped) == known else 1, facts
 
 
 def do_drop(pc, args, say):
@@ -1776,6 +1855,7 @@ def main(argv, transport=Ssh, out=None):
     gate.add_argument("--after", metavar="RUN", help="begin when RUN, the last of the chain, is over")
     gate.add_argument("--beside", action="store_true", help="begin although a search is live")
     gate.add_argument("--busy-ok", action="store_true", help="start although something else loads the PC")
+    gate.add_argument("--recorded", action="store_true", help="refuse to begin when a pass could not be recorded")
     gate.add_argument("--scope", choices=SCOPES, default="gate", help="the inputs that must be in step")
     gate.set_defaults(do=do_gate)
     drop = verbs.add_parser("drop", help="be done with a run without its results")

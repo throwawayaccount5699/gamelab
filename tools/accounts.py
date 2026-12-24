@@ -28,7 +28,9 @@ accounts are in the folders read and none was chosen. Same split as `gamelab/nam
   `SAME_FOR_ALL`: a list of the fields that matter would miss one, so the list names what does not matter. A decimal
   counts with its whole part, a text with the numbers the check would read in it. `--also` keeps its values in
   WORK/keys/account-given.txt, and every later run writes them again; to drop one, edit that file. The three files carry
-  the time the reading began, so a capture that came in meanwhile is newer than they are. A run that read too little
+  the file system's time when the reading began, so a capture that came in meanwhile is newer than they are. The wall
+  clock will not do: on Linux a new folder's time can lag it, and a capture made after the stamp was then older than the
+  files (MEASURED on Linux; macOS does not show it). A run that read too little
   must not replace good files: without the request key, with no reply or no login at all, or when one of the two files of numbers
   would keep less than 9 of 10 of its count, it writes nothing. `--shrink` lifts the last rule, for captures that were
   deleted on purpose. It prints how many frames it could not read and how many stream folders of the work folder it did
@@ -1074,16 +1076,39 @@ def count_numbers(path):
         return 0
 
 
+STAMP_UNDER = 1000  # ns: the check compares times as floats, which near today's date are about 240 ns apart
+STAMP_WAIT = 1.0  # seconds: a session folder dated in the future is not waited for
+
+
+def reading_began():
+    """The time (ns) for the files of a reading that begins now, by the clock that dates the session folders: a probe
+    file's, less STAMP_UNDER, so that a folder made in the same tick is newer. It waits until that is later than the
+    newest folder there is, which is about to be read."""
+    probe = paths.work_dir("keys") / f"reading-began.{os.getpid()}.part"
+    newest = int((_checker().newest_session() or 0) * 1e9)
+    end = time.monotonic() + STAMP_WAIT
+    while True:
+        probe.unlink(missing_ok=True)
+        try:
+            probe.touch(mode=0o600, exist_ok=False)
+            stamp = probe.stat().st_mtime_ns - STAMP_UNDER
+        finally:
+            probe.unlink(missing_ok=True)
+        if stamp >= newest + STAMP_UNDER or time.monotonic() >= end:  # the margin again: `newest` was a float
+            return stamp
+        time.sleep(0.001)
+
+
 def write_private(path, lines, when=None):
-    """Replace `path` by `lines`, readable by this user only from the first byte; `when` is its time. The part file has
-    this process's name: two sessions can start, and refresh the files, at the same moment."""
+    """Replace `path` by `lines`, readable by this user only from the first byte; `when` is its time in ns. The part
+    file has this process's name: two sessions can start, and refresh the files, at the same moment."""
     part = path.with_name(f"{path.name}.{os.getpid()}.part")
     part.unlink(missing_ok=True)
     with os.fdopen(os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8",
                    newline="\n") as f:
         f.write("".join(f"{line}\n" for line in lines))
     if when is not None:
-        os.utime(part, (when, when))
+        os.utime(part, ns=(when, when))
     os.replace(part, path)
 
 
@@ -1092,7 +1117,7 @@ def cmd_seeds(args):
     if not table:
         print("no registered account: nothing to read (tools.accounts add)", file=sys.stderr)
         return 2
-    began = time.time()
+    began = reading_began()
     given_path = paths.work_dir("keys") / GIVEN_FILE
     given_files = [Path(args.also)] if args.also is not None else []
     given_files += [given_path] if given_path.exists() else []

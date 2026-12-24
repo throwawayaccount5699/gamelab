@@ -5,11 +5,21 @@ recorded battles on the branch and again on origin/main (AGENTS.md section 6, "b
 pages of output to find the counts. This runs them all and prints only the result lines.
 
     .venv/bin/python scripts/pr_gate.py                # compileall (venv and Python 3.11), data and personal check, pytest
+    .venv/bin/python scripts/pr_gate.py --jobs N       # at most N pytest processes at a time
     .venv/bin/python scripts/pr_gate.py --sim          # + tools.replay_all on the branch
     .venv/bin/python scripts/pr_gate.py --sim --base   # + the same on origin/main, for the before count
     .venv/bin/python scripts/pr_gate.py --report       # + three lines: branch, changed files, tests added (ENV-4)
+    .venv/bin/python scripts/pr_gate.py --after-pc FILE  # only what a gate on the PC leaves for this machine (ENV-11)
 
-A failing pytest line names the failing tests (`failed: path::name`, at most 8), so a failure needs no second run.
+Each result line is printed to stdout when its step ends. Lines that start with `now: ` go to stderr while it runs: which
+step started, and how far the tests are.
+
+The tests run in parts, several pytest processes at a time (scripts/pytest_parts.py, ENV-11), and every collected test
+must report. A failing pytest line names the failing tests (`failed: path::name`, at most 8) and says how many did not
+report, so a failure needs no second run.
+
+--after-pc runs the data check, the personal check and the tests whose ids are in FILE, one a line: the ones the PC
+skipped. A test that is skipped here too ran nowhere, so it fails the line.
 
 The second compileall runs under Python 3.11, the oldest version CI tests (.github/workflows/ci.yml), when uv
 finds one installed. The venv is 3.12, which accepts f-strings that 3.11 rejects (a backslash or a reused quote
@@ -21,8 +31,9 @@ nothing is downloaded (`uv python install 3.11` installs one; scripts/setup_mach
 The `personal check` line (scripts/check_personal.py, ENV-7) covers the tracked files and says whether this machine's
 local list was used or the generic patterns only. In a tree without the script it says SKIPPED and does not pass.
 --on-pc is passed by scripts/pc.py and by nobody else (ENV-8): the run-only PC holds account ids and by design no private
-list, so the check stops there with exit 3. With --on-pc that line says `SKIPPED, left for the Mac` and does not fail the
-gate. The check runs all the same, and a finding (exit 1) or an error (exit 2) fails with the option as without it.
+list. The check is started there all the same, and it ends with exit 3 before any pattern was compared, the generic ones
+included. With --on-pc that line says `SKIPPED, left for the Mac` and does not fail the gate. A finding (exit 1) or an
+error (exit 2) fails with the option as without it.
 
 The `coverage` line (tools.capture_coverage, PROTO-8) runs after pytest, with or without --no-tests, and fails the gate
 when a capture frame has an unknown field; it says SKIPPED, and passes, when the captures or the request key are missing.
@@ -44,23 +55,33 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+from scripts import pytest_parts  # noqa: E402
+from scripts.pytest_parts import now  # noqa: E402
 from tools import capture_coverage  # noqa: E402
 
 PY = str(ROOT / ".venv" / "bin" / "python")
 OLDEST = "3.11"  # the oldest Python in CI's matrix and in pyproject.toml's requires-python
 SOURCES = ["gamelab", "tools", "tests", "scripts"]  # as CI
-PYTEST = [PY, "-m", "pytest", "-q", "-rfE"]  # -rfE: the short summary names failed tests and errors (a bad import, a broken fixture)
 NEW_TEST = r"^\+\s*(?:async\s+)?def test_"  # an added test function in a `git diff -U0`
 
 
-def pytest_detail(out):
-    """pytest's summary line, then the names of the failing tests (`-rf` prints them as `FAILED path::name - why`)."""
-    last = out.splitlines()[-1] if out else ""
-    names = [m.group(1) for m in re.finditer(r"^(?:FAILED|ERROR) (\S+)", out, re.M)]
-    if not names:
-        return last
-    more = f" +{len(names) - 8} more" if len(names) > 8 else ""
-    return f"{last}; failed: {', '.join(names[:8])}{more}"
+def run_tests(jobs):
+    """Every test, in parts."""
+    result = pytest_parts.run(jobs=jobs, python=PY, cwd=ROOT, say=now)
+    return result.ok, f"pytest: {'PASS' if result.ok else 'FAIL'} {pytest_parts.line(result)}"
+
+
+def run_left(ids, jobs):
+    """The tests the PC skipped. One that is skipped here too ran nowhere, which is a failure."""
+    if not ids:
+        return True, "pytest: PASS 0 tests left by the PC"
+    result = pytest_parts.run(ids=ids, jobs=jobs, python=PY, cwd=ROOT, say=now)
+    ok = result.ok and not result.skipped
+    detail = re.sub(r"^(\d+ passed), \d+ skipped, \d+ failed of (\d+) in ", r"\1 of \2 left by the PC in ",
+                    pytest_parts.line(result))
+    if result.skipped:
+        detail += f"; skipped here too: {pytest_parts.named(result.skipped, 8)}"
+    return ok, f"pytest: {'PASS' if ok else 'FAIL'} {detail}"
 
 
 def git(*args, cwd=ROOT):
@@ -118,6 +139,7 @@ def report_lines(git=git, read=count_lines, read_text=None):
 def step(name, cmd, cwd=ROOT, env=None, pick=None, skipped=None):
     """Run cmd; return (ok, one-line result). pick(stdout) chooses the line(s) to keep. `skipped`: {exit code: why it is no
     failure here}, which reads SKIPPED."""
+    now(f"{name} started")
     p = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True)
     out = (p.stdout + p.stderr).strip()
     if p.returncode < 0:  # ended by a signal (a pkill, a timeout): say so instead of quoting the last output line
@@ -173,7 +195,8 @@ def personal_detail(out):
 
 def personal_check(cwd=ROOT, on_pc=False):
     """The personal check of the tree at `cwd`; a tree older than the script (`--base`) reads SKIPPED, never PASS. `on_pc`:
-    exit 3, nothing to compare with, is left for the Mac."""
+    the check is started all the same; where it ends with exit 3 no pattern was compared, the generic ones included, and
+    that is left for the Mac."""
     if not (Path(cwd) / "scripts" / "check_personal.py").is_file():
         return False, "personal check: SKIPPED, no scripts/check_personal.py in this tree"
     return step("personal check", ["python3", "-I", "scripts/check_personal.py"], cwd=cwd, pick=personal_detail,
@@ -223,32 +246,56 @@ def main(argv=None):
     ap.add_argument("--base", action="store_true", help="with --sim: also replay on origin/main")
     ap.add_argument("--report", action="store_true", help="also print the branch, changed-files and tests-added lines")
     ap.add_argument("--no-tests", action="store_true", help="skip pytest (only with --sim, for a quick recount)")
-    ap.add_argument("--on-pc", action="store_true", help="only scripts/pc.py passes this: the personal check still runs, "
-                    "but where it has no private list to compare with (exit 3) it is left for the Mac")
+    ap.add_argument("--on-pc", action="store_true", help="only scripts/pc.py passes this: the personal check is started "
+                    "all the same, but where it ends with exit 3 (no private list) no pattern was compared, the generic "
+                    "ones included, and it is left for the Mac")
+    ap.add_argument("--jobs", type=pytest_parts.job_count, metavar="N", default=pytest_parts.default_jobs(),
+                    help="pytest processes at a time (default here: %(default)s)")
+    ap.add_argument("--after-pc", metavar="FILE", help="only the data check, the personal check and the tests whose ids are "
+                    "in FILE, one a line: what a gate on the PC leaves for this machine")
     a = ap.parse_args(argv)
+    left = None
+    if a.after_pc is not None:
+        if a.sim or a.base or a.no_tests or a.on_pc:
+            ap.error("--after-pc goes with --jobs and --report only")
+        try:
+            text = Path(a.after_pc).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as e:
+            ap.error(f"--after-pc: cannot read the file: {e}")
+        left = list(dict.fromkeys(x for x in text.splitlines() if x.strip()))
 
-    results = [
-        step("compileall", [PY, "-m", "compileall", "-q", *SOURCES]),
-        compile_oldest(),
-        step("data check", ["python3", "-I", "scripts/check_no_game_data.py"]),
-        personal_check(on_pc=a.on_pc),
-    ]
-    if not a.no_tests:
-        results.append(step("pytest", PYTEST, pick=pytest_detail))
-    results.append(coverage())
+    oks = []
+
+    def done(result):
+        ok, line = result
+        print(line)
+        sys.stdout.flush()  # the PC's log is a file: the line must be there when the step ends
+        oks.append(ok)
+
+    if left is None:
+        done(step("compileall", [PY, "-m", "compileall", "-q", *SOURCES]))
+        done(compile_oldest())
+    done(step("data check", ["python3", "-I", "scripts/check_no_game_data.py"]))
+    done(personal_check(on_pc=a.on_pc))
+    if left is not None:
+        done(run_left(left, a.jobs))
+    else:
+        if not a.no_tests:
+            done(run_tests(a.jobs))
+        done(coverage())
 
     if a.sim:
         work = capture_coverage.main_work()
         if not Path(work).is_dir():
-            results.append((False, "replay_battles: SKIPPED, no work folder beside the checkout"))
+            done((False, "replay_battles: SKIPPED, no work folder beside the checkout"))
         else:
             ok, line = replay(ROOT, work)
-            results.append((ok, line.replace("replay_battles", "replay_battles (branch)", 1)))
+            done((ok, line.replace("replay_battles", "replay_battles (branch)", 1)))
             fetch = a.base and subprocess.run(["git", "fetch", "-q", "origin"], cwd=ROOT, capture_output=True,
                                               text=True)
             if fetch and fetch.returncode:  # a stale origin/main would give a wrong "before" count
-                results.append((False, f"replay_battles (origin/main): SKIPPED, git fetch failed: "
-                                       f"{(fetch.stderr.strip().splitlines() or [f'exit {fetch.returncode}'])[0]}"))  # one line
+                done((False, f"replay_battles (origin/main): SKIPPED, git fetch failed: "
+                             f"{(fetch.stderr.strip().splitlines() or [f'exit {fetch.returncode}'])[0]}"))  # one line
             elif a.base:
                 with tempfile.TemporaryDirectory(prefix="pr_gate_base_") as tmp:
                     tar = Path(tmp) / "base.tar"
@@ -256,12 +303,11 @@ def main(argv=None):
                     with tarfile.open(tar) as t:
                         t.extractall(Path(tmp) / "src", filter="data")
                     ok_b, line_b = replay(Path(tmp) / "src", work)
-                    results.append((ok_b, line_b.replace("replay_battles", "replay_battles (origin/main)", 1)))
+                    done((ok_b, line_b.replace("replay_battles", "replay_battles (origin/main)", 1)))
 
-    print("\n".join(line for _, line in results))
     if a.report:
         print("\n".join(report_lines()))
-    sys.exit(0 if all(ok for ok, _ in results) else 1)
+    sys.exit(0 if all(oks) else 1)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,10 @@
-"""scripts/pr_gate.py: the failing-test names and the --report lines (ENV-4), with an injected git."""
+"""scripts/pr_gate.py: the --report lines (ENV-4) with an injected git, and the whole command on a made-up tree (ENV-11)."""
 import contextlib
 import io
+import os
+import re
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -73,14 +77,23 @@ class ReportTest(unittest.TestCase):
         self.assertTrue(pr_gate.report_lines(fake_git(numstat=numstat))[1].endswith("f7.py +2 more"))
 
 
+def result(passed=0, **facts):
+    """A finished run of the parts; every id that is not failed, skipped or missing passed."""
+    other = [i for key in ("failed", "skipped", "missing") for i in facts.get(key, [])]
+    return pr_gate.pytest_parts.Result(collected=[f"t.py::ok{i}" for i in range(passed)] + other, passed=passed,
+                                       **{"parts": 1, "jobs": 1, "seconds": 1.0, **facts})
+
+
 class MainTest(unittest.TestCase):
     def run_main(self, argv, extra=()):
         out = io.StringIO()
         ok = (True, "x: PASS")
+        self.tests = mock.Mock(return_value=result(passed=1))
         with contextlib.ExitStack() as st:
             step = st.enter_context(mock.patch.object(pr_gate, "step", return_value=ok))
             st.enter_context(mock.patch.object(pr_gate, "compile_oldest", return_value=ok))
             st.enter_context(mock.patch.object(pr_gate, "coverage", return_value=ok))
+            st.enter_context(mock.patch.object(pr_gate.pytest_parts, "run", self.tests))
             st.enter_context(mock.patch.object(pr_gate, "report_lines", return_value=["R1", "R2", "R3"]))
             for p in extra:
                 st.enter_context(p)
@@ -92,11 +105,40 @@ class MainTest(unittest.TestCase):
     def test_report_with_no_tests_ends_with_the_three_lines_and_skips_pytest(self):
         code, lines, step = self.run_main(["--report", "--no-tests"])
         self.assertEqual((code, lines[-3:]), (0, ["R1", "R2", "R3"]))
-        self.assertFalse(any(c.args[0] == "pytest" for c in step.call_args_list))
+        self.tests.assert_not_called()
 
     def test_without_report_flag_no_report_lines(self):
         _, lines, _ = self.run_main([])
         self.assertNotIn("R1", lines)
+        self.tests.assert_called_once()
+
+    def test_jobs_reaches_the_runner_and_is_unused_without_tests(self):
+        self.run_main(["--jobs", "3"])
+        self.assertEqual(self.tests.call_args.kwargs["jobs"], 3)
+        self.run_main([])
+        self.assertEqual(self.tests.call_args.kwargs["jobs"], pr_gate.pytest_parts.default_jobs())
+        code, _, _ = self.run_main(["--jobs", "3", "--no-tests"])
+        self.assertEqual(code, 0)
+        self.tests.assert_not_called()
+
+    def test_each_line_is_printed_when_its_step_ends(self):
+        out, seen = io.StringIO(), []
+
+        def ends(name):
+            def fake(*a, **k):
+                seen.append(out.getvalue().splitlines())
+                return True, f"{name}: PASS"
+            return fake
+        with mock.patch.object(pr_gate, "step", side_effect=lambda name, *a, **k: ends(name)()), \
+                mock.patch.object(pr_gate, "compile_oldest", ends("oldest")), \
+                mock.patch.object(pr_gate, "personal_check", ends("personal check")), \
+                mock.patch.object(pr_gate, "run_tests", ends("pytest")), \
+                mock.patch.object(pr_gate, "coverage", ends("coverage")), \
+                contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as e:
+            pr_gate.main([])
+        lines = [f"{n}: PASS" for n in ("compileall", "oldest", "data check", "personal check", "pytest", "coverage")]
+        self.assertEqual((e.exception.code, out.getvalue().splitlines()), (0, lines))
+        self.assertEqual(seen, [lines[:n] for n in range(6)])
 
     def test_report_with_sim_and_base_still_ends_with_the_three_lines(self):
         with tempfile.TemporaryDirectory() as work:
@@ -154,6 +196,7 @@ class PersonalCheckTest(unittest.TestCase):
                     mock.patch.object(pr_gate, "compile_oldest", return_value=(True, "c")), \
                     mock.patch.object(pr_gate, "coverage", return_value=(True, "coverage")), \
                     mock.patch.object(pr_gate, "personal_check", return_value=(True, "p")) as check, \
+                    mock.patch.object(pr_gate, "run_tests", return_value=(True, "t")), \
                     contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit):
                 pr_gate.main(argv)
             check.assert_called_once_with(on_pc=on_pc)
@@ -162,6 +205,7 @@ class PersonalCheckTest(unittest.TestCase):
         with mock.patch.object(pr_gate, "step", side_effect=lambda name, *a, **k: (True, f"{name}: PASS")), \
                 mock.patch.object(pr_gate, "compile_oldest", return_value=(True, "c")), \
                 mock.patch.object(pr_gate, "coverage", return_value=(True, "coverage")), \
+                mock.patch.object(pr_gate, "run_tests", return_value=(True, "t")), \
                 contextlib.redirect_stdout(io.StringIO()) as out, self.assertRaises(SystemExit) as e:
             pr_gate.main([])
         lines = out.getvalue().splitlines()
@@ -180,43 +224,173 @@ class SignalTest(unittest.TestCase):
         self.assertEqual((ok, line), (False, "x: FAIL boom"))
 
 
-class PytestDetailTest(unittest.TestCase):
-    def test_failing_tests_are_named(self):  # the two kinds of line pytest prints with -rfE
-        out = ("x\nFAILED tests/a.py::T::test_one - AssertionError: boom\n"
-               "ERROR tests/b.py::test_two - RuntimeError: broken fixture\n1 failed, 1 error, 3 passed in 1s")
-        self.assertEqual(pr_gate.pytest_detail(out),
-                         "1 failed, 1 error, 3 passed in 1s; failed: tests/a.py::T::test_one, tests/b.py::test_two")
+class PytestLineTest(unittest.TestCase):
+    def lines(self, facts):
+        """The line of a whole run and the one of --after-pc, for the same result."""
+        with mock.patch.object(pr_gate.pytest_parts, "run", return_value=facts):
+            return pr_gate.run_tests(1), pr_gate.run_left(["x"], 1)
 
-    def run_real_pytest(self, files):
-        """The gate's own pytest command, on files in a folder outside the repository."""
-        with tempfile.TemporaryDirectory() as d:
-            for name, text in files.items():
-                (Path(d) / name).write_text(text, encoding="utf-8")
-            return pr_gate.step("pytest", [sys.executable] + pr_gate.PYTEST[1:] + ["-p", "no:cacheprovider"],
-                                cwd=d, pick=pr_gate.pytest_detail)
+    def test_a_passing_run(self):
+        self.assertEqual(self.lines(result(passed=4)), (
+            (True, "pytest: PASS 4 passed, 0 skipped, 0 failed of 4 in 1 parts, 1 at a time, 1 s"),
+            (True, "pytest: PASS 4 passed of 4 left by the PC in 1 parts, 1 at a time, 1 s")))
 
-    def test_real_pytest_a_bad_import_is_named(self):
-        ok, line = self.run_real_pytest({"test_badimport.py": "import no_such_module_q\ndef test_a(): pass\n"})
-        self.assertFalse(ok)
-        self.assertIn("failed: test_badimport.py", line)
+    def test_at_most_8_names(self):
+        ids = [f"t.py::t{i}" for i in range(10)]
+        for ok, line in self.lines(result(failed=ids)):
+            self.assertFalse(ok)
+            self.assertTrue(line.startswith("pytest: FAIL 0 passed"), line)
+            self.assertTrue(line.endswith("; failed: " + ", ".join(ids[:8]) + " +2 more"), line)
+        whole, left = self.lines(result(skipped=ids))
+        self.assertTrue(whole[0])  # a skip is a failure only where it was the last place to run
+        self.assertFalse(left[0])
+        self.assertTrue(left[1].endswith("; skipped here too: " + ", ".join(ids[:8]) + " +2 more"), left[1])
 
-    def test_real_pytest_a_broken_fixture_is_named(self):
-        src = ("import pytest\n@pytest.fixture\ndef f():\n    raise RuntimeError('broken')\n"
-               "def test_a(f): pass\n")
-        ok, line = self.run_real_pytest({"test_fixture.py": src})
-        self.assertFalse(ok)
-        self.assertIn("failed: test_fixture.py::test_a", line)
+    def test_a_test_that_did_not_report_fails_the_line_and_is_counted(self):
+        for ok, line in self.lines(result(passed=1, missing=["t.py::a", "t.py::b"])):
+            self.assertFalse(ok)
+            self.assertTrue(line.startswith("pytest: FAIL 1 passed"), line)
+            self.assertIn("; 2 did not report: t.py::a", line)
 
-    def test_real_pytest_a_failing_test_is_named(self):
-        ok, line = self.run_real_pytest({"test_fail.py": "def test_x(): assert False\n"})
-        self.assertIn("failed: test_fail.py::test_x", line)
 
-    def test_passing_run_keeps_the_last_line(self):
-        self.assertEqual(pr_gate.pytest_detail("....\n4 passed in 1s"), "4 passed in 1s")
+TESTS = """
+import unittest
+import pytest
 
-    def test_more_than_8_failures_are_cut(self):
-        out = "\n".join(f"FAILED t.py::t{i} - x" for i in range(10)) + "\n10 failed in 1s"
-        self.assertTrue(pr_gate.pytest_detail(out).endswith("t.py::t7 +2 more"))
+@pytest.fixture
+def broken():
+    raise RuntimeError("broken")
+
+def test_good(): pass
+def test_other(): pass
+def test_bad(): assert False
+def test_fixture(broken): pass
+def test_skips(): pytest.skip("not here")
+"""
+
+
+class CommandTest(unittest.TestCase):
+    """The real command, in a process of its own, on a made-up tree with the real pytest."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tree = Path(tmp.name) / "tree"
+        scripts = Path(pr_gate.__file__).resolve().parent
+        self.write("gamelab/a.py", "")
+        self.write("tools/capture_coverage.py", "def skip_reasons():\n    return ['no captures']\n")
+        self.write("scripts/check_no_game_data.py", "print('data ok')\n")
+        self.write("scripts/check_personal.py", "print('personal ok')\n")
+        self.write("tests/test_a.py", "def test_good(): pass\n")
+        for name in ("pr_gate.py", "pytest_parts.py"):
+            shutil.copy(scripts / name, self.tree / "scripts" / name)
+        (self.tree / ".venv").symlink_to(sys.prefix)
+
+    def write(self, name, text):
+        file = self.tree / name
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(text, encoding="utf-8")
+        return file
+
+    def gate(self, *argv):
+        env = {k: v for k, v in os.environ.items() if k != "PYTEST_ADDOPTS"}  # it may name this run's own junit file
+        p = subprocess.run([sys.executable, str(self.tree / "scripts/pr_gate.py"), *argv], cwd=self.tree, env=env,
+                           capture_output=True, text=True, timeout=300)
+        return p.returncode, p.stdout.splitlines(), p.stderr.splitlines()
+
+    def after(self, text, *argv):
+        code, out, err = self.gate("--after-pc", str(self.write("ids.txt", text)), *argv)
+        self.assertEqual([x.partition(":")[0] for x in out[:3]], ["data check", "personal check", "pytest"], (out, err))
+        return code, out, err
+
+    def refused(self, *argv):
+        code, out, err = self.gate(*argv)
+        self.assertEqual((code, out), (2, []))
+        self.assertFalse([x for x in err if x.startswith("now: ")])  # nothing was started
+        self.assertTrue(err[-1].startswith("pr_gate.py: error: "), err)
+        return err[-1]
+
+    def test_stdout_holds_the_results_and_stderr_the_live_lines(self):
+        code, out, err = self.gate("--report", "--jobs", "2")
+        self.assertEqual(code, 0, (out, err))
+        self.assertEqual([x.partition(":")[0] for x in out], [
+            "compileall", "compileall 3.11", "data check", "personal check", "pytest", "coverage",
+            "branch", "changed", "tests added"])
+        self.assertRegex(out[4], r"^pytest: PASS 1 passed, 0 skipped, 0 failed of 1 in 1 parts, 1 at a time, \d+ s$")
+        self.assertTrue(all(x.startswith("now: ") for x in err), err)
+        for text in ("now: compileall started", "now: data check started", "now: personal check started"):
+            self.assertIn(text, err)
+        self.assertTrue(any(x.startswith("now: pytest started: 1 tests") for x in err), err)
+        self.assertFalse([x for x in err if re.match(r"[^:]+: (PASS|FAIL|SKIPPED)\b", x)])  # as scripts/pc.py's verdict
+
+    def test_failures_and_errors_are_named(self):
+        self.write("tests/test_b.py", TESTS)
+        code, out, err = self.gate()
+        self.assertEqual(code, 1)
+        self.assertRegex(out[4], r"^pytest: FAIL 3 passed, 1 skipped, 2 failed of 6 in 2 parts, .*; failed: "
+                                 r"tests/test_b\.py::test_bad, tests/test_b\.py::test_fixture$")
+        self.assertFalse([x for x in err if re.match(r"[^:]+: (PASS|FAIL|SKIPPED)\b", x)])
+
+    def test_a_bad_import_is_named(self):
+        self.write("tests/test_b.py", "import no_such_module_q\ndef test_a(): pass\n")
+        code, out, _ = self.gate()
+        self.assertEqual(code, 1)
+        self.assertRegex(out[4], r"^pytest: FAIL .*tests/test_b\.py")
+
+    def test_after_pc_runs_only_the_listed_tests_each_once(self):
+        self.write("tests/test_b.py", TESTS)
+        code, out, err = self.after("tests/test_b.py::test_good\n\n  \ntests/test_a.py::test_good\n"
+                                    "tests/test_b.py::test_good\n")
+        self.assertEqual((code, len(out)), (0, 3), (out, err))
+        self.assertRegex(out[2], r"^pytest: PASS 2 passed of 2 left by the PC in 2 parts, \d+ at a time, \d+ s$")
+        self.assertTrue(all(x.startswith("now: ") for x in err), err)
+
+    def test_after_pc_without_an_id_starts_no_pytest(self):
+        for text in ("", "\n  \n\n"):
+            with self.subTest(text=text):
+                code, out, err = self.after(text)
+                self.assertEqual((code, out[2]), (0, "pytest: PASS 0 tests left by the PC"))
+                self.assertEqual(err, ["now: data check started", "now: personal check started"])
+
+    def test_after_pc_with_an_id_that_does_not_exist(self):
+        code, out, _ = self.after("tests/test_a.py::test_gone\n")
+        self.assertEqual(code, 1)
+        self.assertRegex(out[2], r"^pytest: FAIL 0 passed of 1 left by the PC .*; 1 did not report: tests/test_a\.py::test_gone")
+
+    def test_after_pc_with_a_test_that_fails(self):
+        self.write("tests/test_b.py", TESTS)
+        code, out, _ = self.after("tests/test_b.py::test_good\ntests/test_b.py::test_bad\n")
+        self.assertEqual(code, 1)
+        self.assertRegex(out[2], r"^pytest: FAIL 1 passed of 2 left by the PC .*; failed: tests/test_b\.py::test_bad$")
+
+    def test_after_pc_with_a_test_that_skips_here_too(self):
+        self.write("tests/test_b.py", TESTS)
+        code, out, _ = self.after("tests/test_b.py::test_good\ntests/test_b.py::test_skips\n")
+        self.assertEqual(code, 1)
+        self.assertRegex(out[2], r"^pytest: FAIL 1 passed of 2 left by the PC .*; skipped here too: tests/test_b\.py::test_skips$")
+
+    def test_after_pc_with_report_ends_with_the_three_lines(self):
+        code, out, _ = self.after("tests/test_a.py::test_good\n", "--report")
+        self.assertEqual((code, [x.partition(":")[0] for x in out[3:]]), (0, ["branch", "changed", "tests added"]))
+
+    def test_after_pc_never_leaves_the_personal_check_for_the_mac(self):
+        self.write("scripts/check_personal.py", "print('no list')\nraise SystemExit(3)\n")
+        code, out, _ = self.after("")
+        self.assertEqual((code, out[1]), (1, "personal check: FAIL no list"))
+
+    def test_after_pc_goes_with_no_other_choice_of_checks(self):
+        file = str(self.write("ids.txt", ""))
+        for option in ("--sim", "--base", "--no-tests", "--on-pc"):
+            with self.subTest(option=option):
+                self.assertIn("--after-pc goes with --jobs and --report only", self.refused("--after-pc", file, option))
+
+    def test_after_pc_without_its_file(self):
+        self.assertIn("cannot read the file", self.refused("--after-pc", str(self.tree / "none.txt")))
+
+    def test_jobs_is_a_whole_number_from_1(self):
+        for jobs in ("0", "-3", "x"):
+            with self.subTest(jobs=jobs):
+                self.assertIn("--jobs", self.refused("--jobs", jobs))
 
 
 if __name__ == "__main__":

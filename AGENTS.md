@@ -92,7 +92,7 @@ each in `NOTES/docs/leads/`).
 | `gamelab/client/`, `tools/fetch_records.py` | the game's own Lua network layer in the hosted runtime; fetches stage records from the server (OPT-30) |
 | `gamelab/learn/`, `tools/learn.py`, `tools/examples.py` | OPT-53: the climb's learned move order and its back-test; lineup pictures read into example teams ([docs/sim/optimizer.md](docs/sim/optimizer.md#examples-from-pictures-opt-53)) |
 | `tools/` | `rea_seeds.py`, `inventory.py`, `scan_bundles.py`, `decode_pkg.py`, `find_descriptors.py`, `decode_frames.py`, `simulate.py`, `il2cpp_xref.py`, `catalog.py` |
-| `scripts/` | `check_no_game_data.py`, `install_hooks.sh`, `session_start.py`, `pr_gate.py` (every check + battle counts), `rea_mcp.sh` |
+| `scripts/` | `check_no_game_data.py`, `install_hooks.sh`, `session_start.py`, `gate.py` (the gate of a tree: the PC, then here), `pr_gate.py` (every check + battle counts, on one machine), `pytest_parts.py` (the tests in parts), `rea_mcp.sh` |
 | `tests/` | synthetic data only; `tests/fixtures/` holds hand-written inputs |
 | `docs/` | `protocol/`, `sim/`, `server/` plus the shared guides, indexed by `docs/README.md` |
 | `NOTES/` | the private notes checkout, outside this repository: findings, journal, leads, plans, reviews; written with `scripts/notes.py` |
@@ -229,6 +229,12 @@ Tokens are the scarce resource: spend them on decisions, not on repetition.
 - **Plans say so.** An architect's plan names which of its steps will come back, and the command that will do them.
   Briefs and reports quote a command's output instead of describing it.
 
+**Heavy work goes to the PC** (maintainer decision 2026-12-24). Test a tree with `scripts/gate.py`: the gate runs on the
+PC, then this machine runs the tests the PC skipped and the two checks that need its files; a tree that passed is not run
+there again. Nobody edits the checkout while it runs (it ends with FAIL): other work goes in a worktree. Tests and review
+start together, in one message. Before any job over 10 minutes, say in one line whether it can be split, run beside other
+work, moved to the PC, or skipped because the same tree and inputs passed. Without a PC config `scripts/pr_gate.py` is the gate.
+
 **Handoff** (before you stop, when the user says "write the handoff", or when usage is about to run out):
 
 1. Commit and push the work, unfinished or not. Unfinished work is pushed to the private repository, on a branch named
@@ -357,7 +363,8 @@ best approach, and bring a recommendation with evidence. The full rules, the mod
 
 ## 6. Test without the game first
 
-None of these need game files. CI runs all of them, and `scripts/pr_gate.py` runs them in one go
+None of these need game files. CI runs all of them, the tests in parts (`scripts/pytest_parts.py`), and
+`scripts/pr_gate.py`, the gate of one machine, runs them in one go
 (`--sim --base` adds the recorded battles on the branch and on `origin/main`):
 
 ```sh

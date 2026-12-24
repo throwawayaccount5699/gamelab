@@ -330,7 +330,9 @@ is built and counts as missing until its file exists.
 | Chore | Command |
 |---|---|
 | Session start | `scripts/session_start.py` |
-| Gate | `scripts/pr_gate.py` |
+| Gate of a tree (PC first, then here; once per tree) | `scripts/gate.py` |
+| Gate of this machine | `scripts/pr_gate.py` |
+| Tests in parts | `scripts/pytest_parts.py` |
 | Find a command | `scripts/cmds.py WORD` |
 | Quiet run | `scripts/q.py` |
 | Issue row and claim | `scripts/issue_row.py` |

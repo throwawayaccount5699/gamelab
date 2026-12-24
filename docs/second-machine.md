@@ -33,8 +33,10 @@ This sets up the native Windows root, the fallback. For WSL see "Set up WSL" in 
    `WORK/keys` holds account ids there and no local list). `python` on PATH may be
    the Microsoft Store stub: run everything through `.venv\Scripts\python` or `uv run`.
 2. Choose a short ASCII root without spaces, called PCROOT here (for example a top-level folder on a fast drive).
-   Lay out `PCROOT/gamelab/` (the clone), `PCROOT/afk-work/` (WORK) and `PCROOT/afk-work-hotupdate/` beside it.
-3. `git clone` into `PCROOT/gamelab/`, then `git switch --detach <commit of the snapshot>`, then `uv sync --locked`. Run everything through
+   Lay out `PCROOT/afk-simulator/` (the clone; only the PC's folder has that name, `CLONE` in `scripts/pc_remote.py`),
+   `PCROOT/afk-work/` (WORK) and `PCROOT/afk-work-hotupdate/` beside it.
+3. `git clone` into `PCROOT/afk-simulator/`, then `git switch --detach <commit of the snapshot>`, then
+   `uv sync --locked`. Run everything through
    `.venv\Scripts\python`.
 4. Copy from the Mac's snapshot by need (real copies, never symlinks, never the live files):
    - `WORK/history/battles.db` from the snapshot's backup copy;
@@ -148,7 +150,8 @@ not name `password`. Keep the PowerShell window open until the key has worked on
    A value may hold only letters, digits and `_.@/~-`, and no dash at its start, else exit 2: these values, a run's
    name and its attempt number are all that goes on a command line.
 7. `pc.py init` (the folders and the `SPOOL_ONLY` marker; changes nothing that exists), `pc.py code` (the first call
-   makes the clone), `pc.py inputs --push --limit MB` (the first push is far over the default limit), then
+   makes the clone, `PCROOT/afk-simulator/`; only the PC's folder has that name), `pc.py inputs --push --limit MB`
+   (the first push is far over the default limit), then
    `pc.py check` and `pc.py parity`.
 
 ### The verbs
@@ -169,7 +172,7 @@ All are `.venv/bin/python scripts/pc.py VERB`. A long one (`parity`, `gate`, `wa
 | `spool NAME [--plan]` | Bring its battles into the Mac's history store; again after a `resume`, for the new attempt's, and to replay what was not replayed before it. With nothing new on the PC it repeats its last lines. `--plan` only says how much it is |
 | `drop NAME` | Be done with a run without its results |
 | `parity [--tree PATH] [--after RUN]` | `tools.replay_all` on both machines, compared line by line; writes the record R13 asks for |
-| `gate [--tree PATH] [--base BRANCH] [--after RUN] [--beside] [--busy-ok] [--scope sim\|gate]` | `scripts/pr_gate.py --sim --base` on the PC, and its verdict. `--scope` names the inputs that must be in step (default `gate`) |
+| `gate [--tree PATH] [--base BRANCH] [--after RUN] [--beside] [--busy-ok] [--recorded] [--scope sim\|gate]` | `scripts/pr_gate.py --sim --base` on the PC, and its verdict. `--recorded` refuses a gate whose pass could not be recorded. `--scope` names the inputs that must be in step (default `gate`) |
 
 Exit codes:
 
@@ -179,7 +182,7 @@ Exit codes:
 | 1 | a run did not end with exit 0, or a count is not full: a file held, broken, not verified or not allowed to leave the PC; the tree is not at the run's code; the run was resumed during its fetch; a battle or a field differs; a gate line fails or a test is missing |
 | 2 | bad use, no usable config, or no such run |
 | 3 | the PC did not answer, or the helper failed |
-| 4 | refused by a rule |
+| 4 | refused by a rule, or by `gate --recorded` |
 | 5 | busy: a run is queued, live or not fetched, or another start, push, prune or drop is at work on the PC |
 | 6 | out of step: a tree with changes, a run tree that cannot be used, inputs that differ (`check` and `inputs` too), no record that the machines agree |
 | 10, 11, 12 | `look`, `wait`: running or queued; ended with another code than 0; no exit code (died or stopped). An unfinished gate also says 10 or 12 |
@@ -440,14 +443,41 @@ What a run wrote falls into the first class that names it (`CLASSES` in `scripts
 
 ### The gate on the PC
 
-`pc.py inputs --scope gate --push` (and `--prune`, see R10), then `pc.py gate --tree TREE`. It is a run `gate-<n>`; when the Mac's side is cut,
+`scripts/gate.py [--tree TREE]` is the command for a tree, after `pc.py inputs --scope gate --push` (and `--prune`, see R10).
+It runs `pc.py gate` unless this tree with these inputs has a record (below), then on the Mac `scripts/pr_gate.py --after-pc`: the tests the PC
+skipped, the data check and the personal check with the private list. Only `gate: PASS; tests M of M ran and passed, ...` as
+its last line says that both parts passed. `--again` asks the PC although there is a record. Nobody may edit the checkout
+while it runs: it ends with FAIL when the tree changed, so other work goes in a worktree. (`tests/test_gate.py`)
+
+While the PC works, `pc.py look gate-<n>` shows the gate's live lines among the last five of its log: `now: <step> started`,
+and at least every 30 s of the tests `now: pytest D of M done: ...` with the names of the first failed ones.
+
+The PC's part alone is `pc.py gate --tree TREE`. It is a run `gate-<n>`; when the Mac's side is cut,
 `wait` and `fetch` do the rest. It ends with
 `gate: L of N lines PASS on the PC; tests P passed, S skipped of M collected`. M is counted on the Mac. Exit 0 needs no
 FAIL line and P + S = M. L counts the lines that say PASS only: a SKIPPED line is among the lines and not among the passes.
 
+**The record of a gate.** The fetch that closes a gate with exit 0 writes `WORK/pc-runs/records/gate-<key>.json`, so that
+the same tree need not run there again. A gate that ends with a verdict and another exit code removes the record of its
+key; one that died or was stopped leaves it. The key holds what decides the result: the tree and the base's tree (not their
+commits, so a new message or a squash has the same key), every input file of the scope by size and sha256, the gate's
+arguments and the scope. A tree with changes that are not committed is refused, so it never has a record. A gate that may
+read files on the PC which the Mac's list does not describe gets no record: with `--beside` or `--after`, and while a run that
+is not fetched has written files there (all its new files count, also those outside the scope). It says
+`no record will be kept: ...` with the reason when it starts: its pass writes nothing and leaves an older record alone, and
+its failure removes the record of the key like any other. With `--recorded`, which `scripts/gate.py` passes, such a gate is
+refused before it begins (exit 4). What the Mac
+runs itself, the skipped tests and the checks that need its files, is never in a record, because what it reads cannot be
+listed. (`test_the_record_of_a_gate`, `test_a_gate_that_did_not_pass_has_no_record`,
+`test_a_gate_that_fails_removes_the_record`, `test_what_the_key_of_a_gate_holds`,
+`test_busy_ok_does_not_change_the_key`, `test_no_record_beside_a_search`, `test_no_record_behind_a_search`,
+`test_no_record_while_a_run_is_not_fetched`, `test_a_gate_that_is_not_recorded`,
+`test_recorded_refuses_before_the_run`)
+
 **The personal check on the PC.** `pc.py gate` starts `scripts/pr_gate.py` with `--on-pc`; nothing else passes that option.
-The check always runs. Exit 0 is PASS, and a finding (exit 1) or an error (exit 2) is FAIL, with the option as without it.
-Exit 3 means that the check has nothing to compare with: the PC holds account ids and by design no private list. With the
+The check is started all the same. Exit 0 is PASS, and a finding (exit 1) or an error (exit 2) is FAIL, with the
+option as without it. Exit 3 means that the check has nothing to compare with: the PC holds account ids and by design no
+private list. Where it ends with exit 3 no pattern was compared, the generic ones included. With the
 option that line reads `personal check: SKIPPED, left for the Mac` and does not fail the gate; without it, it is FAIL.
 Run the check on the Mac before the change goes out. A `--tree` whose `pr_gate.py` lacks the option is refused (exit 6)
 before the PC is asked. (`test_a_personal_check_that_is_left_for_the_mac_is_no_pass`,

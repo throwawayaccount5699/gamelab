@@ -9,6 +9,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -1475,6 +1476,97 @@ class ReplyNumbers(Work):
             self.seeds()
         for name in (accounts.SEEDS_FILE, accounts.VALUES_FILE, accounts.REPLY_FILE):
             self.assertLess((self.keys / name).stat().st_mtime, came[0].stat().st_mtime, name)
+
+    def test_a_wall_clock_ahead_of_the_file_systems_does_not_date_the_files(self):
+        self.register(one=U1)
+        real, clock, came = accounts.reply_numbers, time.time, []
+
+        def read(*args):
+            came.append(self.folder("late", self.dn(i=98766)))
+            return real(*args)
+        self.folder("one", self.dn(i=98765))
+        with mock.patch.object(accounts, "reply_numbers", read), \
+                mock.patch.object(accounts.time, "time", lambda: clock() + 1):
+            self.seeds()
+        for name in (accounts.SEEDS_FILE, accounts.VALUES_FILE, accounts.REPLY_FILE):
+            self.assertLess((self.keys / name).stat().st_mtime, came[0].stat().st_mtime, name)
+
+    def stamps(self):
+        """The times (ns) of the three files."""
+        return [(self.keys / n).stat().st_mtime_ns for n in (accounts.SEEDS_FILE, accounts.VALUES_FILE, accounts.REPLY_FILE)]
+
+    def stale(self):
+        """What the check says of the files `seeds` wrote."""
+        return accounts._checker().out_of_date(self.keys / accounts.VALUES_FILE, self.keys / accounts.REPLY_FILE)
+
+    def test_a_session_folder_dated_just_ahead_is_waited_for(self):
+        self.register(one=U1)
+        d = self.folder("one", self.dn(i=98765))
+        check = accounts._checker()  # loaded before the folder is dated: loading it can take the 5 ms
+        with mock.patch.object(accounts, "_checker", return_value=check):
+            ahead = time.time_ns() + 5_000_000
+            os.utime(d, ns=(ahead, ahead))
+            self.assertGreater(accounts.reading_began(), ahead)
+            ahead = time.time_ns() + 5_000_000
+            os.utime(d, ns=(ahead, ahead))
+            self.seeds()
+        self.assertFalse(self.stale())
+
+    def test_a_session_folder_dated_a_day_ahead_does_not_hold_the_command(self):
+        self.register(one=U1)
+        d = self.folder("one", self.dn(i=98765))
+        ahead = time.time_ns() + 86400 * 10 ** 9
+        os.utime(d, ns=(ahead, ahead))
+        began = time.monotonic()
+        accounts.reading_began()
+        took = time.monotonic() - began
+        self.assertGreaterEqual(took, accounts.STAMP_WAIT)
+        self.assertLess(took, accounts.STAMP_WAIT + 2)
+        self.seeds()
+        self.assertTrue(self.stale())  # as before: such a folder is newer than any file
+
+    def test_a_folder_made_in_the_same_tick_is_newer_for_the_check(self):
+        self.register(one=U1)
+        d = self.folder("one", self.dn(i=98765))
+        self.seeds()
+        self.assertFalse(self.stale())
+        for step in range(200):  # the floats the check compares are coarser than a nanosecond
+            tick = self.stamps()[0] + accounts.STAMP_UNDER + step * 37
+            for name in (accounts.VALUES_FILE, accounts.REPLY_FILE):
+                os.utime(self.keys / name, ns=(tick - accounts.STAMP_UNDER,) * 2)
+            os.utime(d, ns=(tick, tick))
+            self.assertTrue(self.stale(), step)
+
+    def test_the_time_without_a_session_folder_and_the_same_on_all_three(self):
+        self.assertIsNone(accounts._checker().newest_session())
+        before = time.time_ns()
+        self.assertLess(abs(accounts.reading_began() - before), 10 ** 9)
+        self.register(one=U1)
+        self.folder("one", self.dn(i=98765))
+        self.seeds()
+        self.assertEqual(len(set(self.stamps())), 1)
+        self.assertEqual(list(self.keys.glob("*.part")), [])
+
+    def test_without_the_keys_folder_nothing_is_made(self):
+        self.keys.rmdir()
+        code, _, err = run(["seeds"])
+        self.assertEqual(code, 2)
+        self.assertIn("no registered account", err)
+        self.assertFalse(self.keys.exists())
+
+    def test_two_runs_at_the_same_moment_have_their_own_probe(self):
+        made, touch = [], Path.touch
+
+        def seen(path, *args, **kw):
+            made.append(path)
+            return touch(path, *args, **kw)
+        with mock.patch.object(Path, "touch", seen):
+            for pid in (101, 102):
+                with mock.patch.object(accounts.os, "getpid", return_value=pid):
+                    accounts.reading_began()
+        self.assertEqual([p.parent for p in made], [self.keys] * 2)
+        self.assertEqual(len(set(made)), 2)
+        self.assertEqual(list(self.keys.iterdir()), [])
 
     def test_no_registered_account_writes_nothing(self):
         self.folder("one", self.dn(i=98765))

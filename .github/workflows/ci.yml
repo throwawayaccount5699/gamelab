@@ -53,4 +53,4 @@ jobs:
       - run: uv sync --locked
       - run: uv run --locked python -m compileall -q gamelab tools tests scripts
       # No game data on the runner: tests that need it skip when GAMELAB_WORK_DIR is unset.
-      - run: uv run --locked python -m pytest -q
+      - run: uv run --locked python scripts/pytest_parts.py

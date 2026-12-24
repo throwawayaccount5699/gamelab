@@ -3,6 +3,7 @@ fake `ssh` on PATH stands in for a connection. No test opens one, and every conf
 import argparse
 import base64
 import contextlib
+import datetime
 import gzip
 import hashlib
 import io
@@ -3666,6 +3667,256 @@ class GateTest(RunBase):
             code, lines = self.gate()
         self.assertEqual((code, len(lines)), (6, 1))
         self.assertIn("has no --on-pc", lines[0])
+
+    def records(self):
+        """The records of gates, by file name."""
+        return {p.name: json.loads(p.read_text(encoding="utf-8"))
+                for p in (self.work / "pc-runs" / "records").glob("gate-*.json")}
+
+    def tree_id(self, ref="HEAD"):
+        return self.git(self.mac, "rev-parse", ref + "^{tree}")
+
+    def key(self, scope="gate"):
+        """The key as scripts/gate.py asks for it, before any gate."""
+        return pc.gate_key(self.tree_id(), self.tree_id("origin/main"), pc.mac_manifest(pc.SCOPES[scope])[0],
+                           pc.GATE_ARGUMENTS, pc.SCOPES[scope])
+
+    def ticket_key(self, *options):
+        """The key that `gate` puts in its ticket; the gate itself does not begin."""
+        with mock.patch.object(pc, "prepare", side_effect=pc.PcError("not begun")) as prepare:
+            code, lines = self.pcpy("gate", "--tree", str(self.mac), *options)
+        self.assertEqual((code, lines), (3, ["gate: not begun"]))
+        return prepare.call_args.args[1]["key"]
+
+    def cut(self, script, n=1):
+        """gate-<n> is begun and the wait for it is cut."""
+        self.do(f"gate-{n}", script)
+        with mock.patch.object(pc, "until_over", side_effect=pc.PcError("the PC gave no answer (exit 255)")):
+            self.assertEqual(self.pcpy("gate", "--tree", str(self.mac))[0], 3)
+
+    def test_the_record_of_a_gate(self):
+        key = self.key()
+        day = datetime.datetime.now(datetime.timezone.utc).date().isoformat()
+        code, lines = self.gate(THREE + "lines(data=f'PASS {root}')")
+        self.assertEqual(code, 0, lines)
+        self.assertNotIn(str(self.root), "\n".join(lines))
+        record = self.records()[f"gate-{key}.json"]
+        self.assertEqual(len(self.records()), 1)
+        self.assertIn(record.pop("day"), (day, datetime.datetime.now(datetime.timezone.utc).date().isoformat()))
+        self.assertEqual(record, {
+            "key": key, "run": "gate-1", "tree": self.tree_id(), "commit": self.head(), "base": self.tree_id("origin/main"),
+            "collected": 3, "passed": 3, "skipped": [], "lines": lines[1:5]})
+
+    def test_the_record_holds_the_skipped_tests(self):
+        self.assertEqual(self.gate("tests(('tests.test_a.TestA', 'test_a', '<skipped/>'), ('tests.test_a.TestA', 'test_b', "
+                                   "''), ('tests.test_a.TestA', 'test_c', '<skipped/>'))\nlines()")[0], 0)
+        [record] = self.records().values()
+        self.assertEqual((record["passed"], record["skipped"]),
+                         (1, ["tests/test_a.py::TestA::test_a", "tests/test_a.py::TestA::test_c"]))
+        self.assertEqual((self.work / "pc-runs" / "gate-1" / "skipped.txt").read_text(encoding="utf-8").splitlines(),
+                         record["skipped"])
+
+    def test_a_gate_that_did_not_pass_has_no_record(self):
+        two = "tests(*(('tests.test_a.A', f'test_{n}', '') for n in 'ab'))\n"
+        died = "import signal\nos.kill(os.getppid(), signal.SIGKILL)\ntime.sleep(60)"
+        for n, (script, want) in enumerate(((THREE + "lines(data='FAIL 1 file')\nsys.exit(1)", 1), (two + "lines()", 1),
+                                            ("lines()", 1), (THREE + "lines()\n" + died, 12)), 1):
+            self.assertEqual(self.gate(script, n=n)[0], want)
+            self.assertEqual(self.pcpy("fetch", f"gate-{n}", "--tree", str(self.mac))[0], want)
+            self.assertEqual(self.records(), {}, script)
+
+    def test_a_gate_that_was_stopped_has_no_record(self):
+        self.cut(THREE + "lines()\ntime.sleep(60)")
+        self.assertEqual(self.pcpy("stop", "gate-1")[0], 0)
+        self.assertEqual(self.pcpy("fetch", "gate-1", "--tree", str(self.mac))[0], 12)
+        self.assertEqual(self.records(), {})
+
+    def test_a_gate_that_fails_removes_the_record(self):
+        self.assertEqual(self.gate()[0], 0)
+        other = self.work / "pc-runs" / "records" / "gate-0123456789abcdef.json"
+        other.write_text("{}", encoding="utf-8")
+        self.assertEqual(len(self.records()), 2)
+        code, lines = self.gate(THREE + "lines(data='FAIL 1 file')\nsys.exit(1)", n=2)
+        self.assertEqual((code, lines[-1][:5]), (1, "gate:"), lines)
+        self.assertEqual(list(self.records()), [other.name])  # that of another key stays
+
+    def test_a_gate_without_a_verdict_keeps_the_record(self):
+        self.assertEqual(self.gate()[0], 0)
+        before = self.records()
+        self.assertEqual(len(before), 1)
+        self.assertEqual(self.gate(THREE + "import signal\nos.kill(os.getppid(), signal.SIGKILL)\ntime.sleep(60)", n=2)[0], 12)
+        self.assertEqual(self.pcpy("fetch", "gate-2", "--tree", str(self.mac))[0], 12)
+        self.assertEqual(self.records(), before)
+        self.cut(THREE + "lines()\ntime.sleep(60)", n=3)
+        self.assertEqual(self.pcpy("stop", "gate-3")[0], 0)
+        self.assertEqual(self.pcpy("fetch", "gate-3", "--tree", str(self.mac))[0], 12)
+        self.assertEqual(self.records(), before)
+
+    def test_a_gate_resumed_during_its_fetch_has_no_record(self):
+        with mock.patch.object(pc, "close", return_value=None):
+            self.assertEqual(self.gate()[0], 1)
+        self.assertEqual(self.records(), {})
+
+    def test_a_ticket_without_a_key(self):
+        self.cut(THREE + "lines()")
+        self.wait("gate-1")
+        file = self.work / "pc-runs" / "gate-1" / "ticket.json"
+        file.write_text(json.dumps({k: v for k, v in self.ticket("gate-1", self.work).items() if k not in ("key", "trees")}),
+                        encoding="utf-8")
+        self.assertEqual(self.pcpy("fetch", "gate-1", "--tree", str(self.mac))[0], 0)
+        self.assertEqual(self.records(), {})
+
+    def test_the_record_after_a_cut_wait(self):
+        key = self.key()
+        self.cut(THREE + "lines()")
+        self.wait("gate-1")
+        self.assertEqual(self.records(), {})
+        first = self.pcpy("fetch", "gate-1", "--tree", str(self.mac))
+        self.assertEqual((first[0], list(self.records())), (0, [f"gate-{key}.json"]))
+        file = self.work / "pc-runs" / "records" / f"gate-{key}.json"
+        before = file.read_bytes(), file.stat().st_mtime_ns
+        self.assertEqual(self.pcpy("fetch", "gate-1", "--tree", str(self.mac)), first)
+        self.assertEqual((file.read_bytes(), file.stat().st_mtime_ns), before)
+
+    def test_what_the_key_of_a_gate_holds(self):
+        def both(name, text):
+            for side in (self.root, self.tmp):
+                file = side / "afk-work" / "modes" / name
+                file.parent.mkdir(exist_ok=True)
+                file.unlink() if text is None else file.write_text(text, encoding="utf-8")
+        both("a.json", "[1]")
+        first = self.ticket_key()
+        self.assertRegex(first, "^[0-9a-f]{16}$")
+        self.assertEqual(first, self.key())
+        old = self.head()
+        self.git(self.mac, "commit", "-q", "--amend", "-m", "another message")
+        self.assertNotEqual(self.head(), old)
+        self.assertEqual(self.ticket_key(), first)
+        keys = {first}
+        for name, text in (("a.json", "[2]"), ("b.json", "[1]"), ("a.json", None)):  # changed, added, removed
+            both(name, text)
+            keys.add(self.ticket_key())
+        self.assertEqual(len(keys), 4)
+        both("b.json", None)
+        both("a.json", "[1]")
+        self.assertEqual(self.ticket_key(), first)  # the content counts, not the file's time
+        sim = self.ticket_key("--scope", "sim")
+        self.assertEqual(sim, self.key("sim"))
+        keys.add(sim)
+        self.git(self.mac, "update-ref", "refs/remotes/origin/main", "HEAD")
+        keys.add(self.ticket_key())
+        self.commit(self.mac, {"docs/a.md": "another tree"})
+        keys.add(self.ticket_key())
+        self.assertEqual(len(keys), 7)
+
+    def test_busy_ok_does_not_change_the_key(self):
+        self.assertEqual(self.ticket_key("--busy-ok"), self.key())
+
+    def early(self):
+        """modes/early.json on both sides, as an input in step; live() and searched() write it again on the PC."""
+        for side in (self.root, self.tmp):
+            (side / "afk-work" / "modes").mkdir(exist_ok=True)
+            (side / "afk-work" / "modes" / "early.json").write_text('{"both": 1}', encoding="utf-8")
+
+    def searched(self, file):
+        """A search that wrote modes/`file`, ended, and is not fetched."""
+        self.do("first", f"(work / 'modes').mkdir(exist_ok=True)\n(work / 'modes' / {file!r}).write_text('[2, 3]')")
+        self.assertEqual(self.start("first", *SEARCH, command=["tools.raid", "search", *DATE])[0], 0)
+        self.wait("first")
+
+    def not_kept(self, lines, reason):
+        self.assertEqual([line for line in lines if "no record" in line], [f"no record will be kept: {reason}"], lines)
+        self.assertEqual(lines[1], f"no record will be kept: {reason}")
+        self.assertEqual(self.ticket("gate-1", self.work)["unrecorded"], reason)
+        self.assertEqual(self.records(), {})
+
+    def test_no_record_beside_a_search(self):
+        self.early()
+        self.live()
+        self.until(lambda: (self.root / "afk-work" / "modes" / "early.json").read_text(encoding="utf-8") == "{}")
+        code, lines = self.gate(THREE + "assert (work / 'modes' / 'early.json').read_text() == '{}'\nlines()", "--beside")
+        self.assertEqual(code, 0, lines)
+        self.not_kept(lines, "with --beside a search may write files that the gate reads")
+
+    def test_no_record_behind_a_search(self):
+        self.live()
+        self.do("gate-1", THREE + "lines()")
+        real = pc.until_over
+
+        def go_on(*a):
+            (self.root / "afk-work" / "go").touch()
+            return real(*a)
+        with mock.patch.object(pc, "until_over", go_on):
+            code, lines = self.pcpy("gate", "--tree", str(self.mac), "--after", "first")
+        self.assertEqual(code, 0, lines)
+        self.not_kept(lines, "with --after a search may write files that the gate reads")
+
+    def test_no_record_while_a_run_is_not_fetched(self):
+        self.early()
+        self.searched("early.json")  # a file that this machine has too
+        code, lines = self.gate()
+        self.assertEqual(code, 0, lines)
+        self.not_kept(lines, "1 files of runs not fetched (fetch or drop them first)")
+
+    def test_no_record_while_a_new_file_is_not_fetched(self):
+        self.searched("new.json")  # a file that only the PC has: the comparison does not name it
+        code, lines = self.gate()
+        self.assertEqual(code, 0, lines)
+        self.not_kept(lines, "1 files of runs not fetched (fetch or drop them first)")
+        self.assertEqual(self.pcpy("fetch", "first", "--tree", str(self.mac))[0], 0)
+        key = self.key()
+        code, lines = self.gate(n=2)  # nothing is owed now
+        self.assertEqual((code, list(self.records())), (0, [f"gate-{key}.json"]), lines)
+        self.assertNotIn("no record", "\n".join(lines))
+
+    def test_a_run_not_fetched_that_wrote_nothing(self):
+        self.cut(THREE + "lines()")
+        self.wait("gate-1")
+        code, lines = self.gate(n=2)
+        self.assertEqual((code, len(self.records())), (0, 1), lines)
+
+    def test_a_gate_that_is_not_recorded(self):
+        """Its pass leaves an older record alone; its failure removes it."""
+        self.assertEqual(self.gate()[0], 0)
+        before = self.records()
+        self.assertEqual(len(before), 1)
+        self.assertEqual(self.gate(THREE + "lines()", "--beside", n=2)[0], 0)
+        self.assertEqual(self.records(), before)
+        self.assertEqual(self.gate(THREE + "lines(data='FAIL 1 file')\nsys.exit(1)", "--beside", n=3)[0], 1)
+        self.assertEqual(self.records(), {})
+
+    def test_recorded_refuses_before_the_run(self):
+        self.searched("new.json")
+        reason = "1 files of runs not fetched (fetch or drop them first)"
+        for options, why in (((), reason), (("--beside",), "with --beside a search may write files that the gate reads")):
+            with mock.patch.object(pc, "send_code", side_effect=AssertionError("the code was sent")):
+                self.assertEqual(self.gate(THREE + "lines()", "--recorded", *options),
+                                 (4, [f"gate: no record could be kept: {why}; nothing was started (--recorded)"]))
+        with mock.patch.object(pc, "no_record", side_effect=[None, "a run came meanwhile"]):  # the second look
+            self.assertEqual(self.gate(THREE + "lines()", "--recorded")[0], 4)
+        self.assertFalse((self.root / "runs" / "gate-1").exists())
+        self.assertFalse((self.work / "pc-runs" / "gate-1").exists())
+        code, lines = self.gate()  # without the option it goes on
+        self.assertEqual(code, 0, lines)
+        self.not_kept(lines, reason)
+
+    def test_recorded_goes_on_when_a_record_can_be_kept(self):
+        self.assertEqual(self.gate(THREE + "lines()", "--recorded")[0], 0)
+        self.assertEqual(len(self.records()), 1)
+
+    def test_a_record_is_written_outside_the_repository(self):
+        records, inside = self.work / "pc-runs" / "records", self.tmp / "source" / "records"
+        inside.mkdir(parents=True)
+        (inside.parent / pc.paths.MARKER).touch()
+        shutil.rmtree(records)
+        records.symlink_to(inside)
+        code, lines = self.gate()
+        self.assertEqual(code, 2, lines)
+        self.assertIn("inside the source tree", lines[-1])
+        self.assertEqual(list(inside.iterdir()), [])
+        records.unlink()
+        self.assertEqual(self.pcpy("fetch", "gate-1", "--tree", str(self.mac))[0], 0)  # the next fetch writes it
+        self.assertEqual(len(self.records()), 1)
 
     def test_no_parity_record_is_needed(self):
         for file in (self.work / "pc-runs" / "records").iterdir():
