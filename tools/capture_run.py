@@ -22,6 +22,12 @@ the app (`tools.emu stop`, then `pidof` through adb: a client still running ends
 stopped; it prints `abandon: stop confirmed N.N s after tap (upper bound on tap-to-force-stop)`) with no screenshot between: the server gets the start and no end, which is all it gets after
 a defeat; it must directly follow `nav:season_afk_prepare` (the formation screen, LD-15). Every step's syntax and the config folder are checked before the capture starts (autoplay command names are not).
 `--config-dir DIR` is passed to every `tools.autoplay` call: a settings folder outside the repository.
+
+Spending (ENV-10): AdbAutoPlayer is started only through `tools.autoplay ... --online` here (command and `nav:` steps),
+which refuses with exit 2 when a setting can spend, with 21 when a dialog's confirm button shows on the screen before the
+step and with 24 when it cannot look; the run then ends at that step, with the capture stopped. Check the settings first
+with `python -m tools.autoplay --check-settings [--config-dir DIR]`. What neither check sees: the docstring of
+`tools/autoplay.py`, "Not covered".
 """
 import argparse
 import re

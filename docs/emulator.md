@@ -62,7 +62,13 @@ Order, with `GAMELAB_ADB_SERIAL` naming the account's emulator, which the mainta
    adb command. The default, `--attempts 0`, walks to the Battle button and stops before it when a free attempt is left;
    with none left the run stops at Begin Hunt with 22 and has pressed the mode's card only. `--attempts N` (1 to 10)
    plays. `--want FILE` compares each formation sent with the file. `--config-dir DIR` names the AdbAutoPlayer settings
-   folder of the account's device when the default folder names another one.
+   folder of the account's device when the default folder names another one. Its navigation is a `tools.autoplay --online`
+   run, which exits 2 when those settings can spend (`python -m tools.autoplay --check-settings`, ENV-10).
+   It also takes its own look at the screen and exits 21 while a dialog's confirm button shows, 24 when it cannot look; the
+   route then ends with 20. Neither check sees a command that spends without a setting, or a dialog that opens while the
+   command runs ("Not covered" in [tools/autoplay.py](../tools/autoplay.py)). The likeliest gap is a `tools.autoplay`
+   command with the client closed: a pass on the home screen proves nothing, because AdbAutoPlayer starts the game itself
+   and presses a dialog the login brings up. Start the game with `AFKJStartGame` first, then run the command.
 4. **Stop:** `python -m tools.emu capture stop NAME`, then `python -m tools.played` on the split capture.
 
 Guards, all in the command:

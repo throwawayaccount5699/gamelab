@@ -359,6 +359,7 @@ is built and counts as missing until its file exists.
 | Fetch queue | `python -m tools.fetch_queue plan QUEUE` |
 | Site restart | `scripts/site_restart.py` |
 | Mode play by AdbAutoPlayer | `python -m tools.capture_run` |
+| Can AdbAutoPlayer's settings spend? (settings only: every `--online` run also refuses while a dialog's confirm button shows; what neither catches, see "Not covered" in [tools/autoplay.py](../tools/autoplay.py)) | `python -m tools.autoplay --check-settings` |
 | Capture peek | `python -m tools.emu capture peek NAME` |
 | Game route | `python -m tools.macro run ROUTE --acct NAME` |
 | Stages not yet passed, again | `python -m tools.rerun plan --acct NAME` |
