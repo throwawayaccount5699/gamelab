@@ -129,6 +129,13 @@ def _stage_ids(res):
     return out
 
 
+def lord_boss(app, teams):
+    """The Primal Lord boss's name, from the unit id its result file saved (`boss_unit`, in every team of the file); None
+    for a file without it and for a unit the names table lacks. The cache has no table from this mode's boss id to a unit."""
+    unit = next((t.get("boss_unit") for t in teams if t.get("boss_unit")), None)
+    return _unit_name(app, unit) if unit else None
+
+
 def heading(app, doc, res, variant=None):
     """The title of a result in player words: `Legend Trial: <tower name>, floor 12`, `Dream Realm: <boss name>,
     Endless`, `Dream Hunt: <five boss names>`."""
@@ -142,6 +149,8 @@ def heading(app, doc, res, variant=None):
         for t in res["teams"]:
             got.append(boss_label(app, doc, t.get("stage")) or UNKNOWN)
         text = f"{label}: {'; '.join(dict.fromkeys(got))}" if got else f"{label}: {UNKNOWN}"
+    elif mode == "primal-lord":  # the ids are in Details
+        text = f"{label}: {lord_boss(app, res['teams']) or UNKNOWN}"
     elif mode in modes.TOWERS:
         found, miss = {}, False
         for sid in _stage_ids(res):
@@ -156,7 +165,7 @@ def heading(app, doc, res, variant=None):
         text = f"{label}: {'; '.join(parts)}"
     else:
         text = label
-    if variant is not None and mode in ("dream-hunt", "dream-realm") and len(res["variants"]) > 1:
+    if variant is not None and mode in ("dream-hunt", "dream-realm", "primal-lord") and len(res["variants"]) > 1:
         text += " (improved team)" if variant["which"] == "teams" else " (starting team)"
     return text
 
@@ -177,6 +186,8 @@ def _team_title(app, doc, res, team):
         return f"Field {f}: {boss or UNKNOWN}"
     if mode == "dream-realm":
         return boss_label(app, doc, team.get("stage")) or f"{mode_label(doc, mode)}: {UNKNOWN}"
+    if mode == "primal-lord":
+        return f"{mode_label(doc, mode)}: {lord_boss(app, [team]) or UNKNOWN}"
     if mode in modes.TOWERS:
         got = tower_floor(doc, mode, team.get("stage"))
         return f"{got[0]}, floor {got[1]}" if got else f"{mode_label(doc, mode)}: {UNKNOWN}"

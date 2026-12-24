@@ -67,7 +67,7 @@ turns a timeout into a loss unless the mode's category has `RealFail` off or the
 | Union Campaign (MagicTalentTower, 96) | Clear the waves of a stage; guild ranking by progress and highest wave; no time. One borrowed ally hero a day | Rule key `MagicTalentTower`; rank board 110. READ IN CONFIG | `--score win`: (wins, lower battle time of the won seeds, damage) | Time earns nothing. The borrowed hero is not fielded (`shortcut:` in "Union Campaign") |
 | Dream Hunt (BossRace, 94) | Per boss: kill, time (the full limit when not killed), damage share. Rank: bosses killed, then total time, then damage share on the unkilled. The week's best record counts | Rule key `BossRace` items 2 to 4; rank board 108. READ IN CONFIG: this settles the order "Dream Hunt (OPT-47)" marked ASSUMED | `rank` = (kills, lower total time, points), best of N attempts; the climb uses `reach` | The rank key matches. The split search has no placement seeds for the twins (below) |
 | Dream Realm (DreamBoss, 14 and 28) | Every battle counts as a victory (`RealFail` off). Rank: highest difficulty, then highest damage. A kill on a normal level opens the next level. **The top level of every boss is endless: the boss cannot die** (66 of 66 bosses, MEASURED in config). The record holds damage only, no kill time | Rule key `DreamBoss`; rank boards 4 and 22; module1 51573-51594. READ IN CODE and CONFIG | `--score damage`: damage only, every battle forced to a win. `--search climb` (OPT-53): the same score summed over seeds. Full brief below the table | On the endless level the key is right and no tie on a kill exists. Below it, a kill is a step up in difficulty, not a tie; the faster kill is our own tie-break and is not in the key |
-| Primal Lord (MegaBoss, 36) | Every account of a district (older bosses: of a server) attacks one boss whose HP pool the server keeps. The pool comes in with each battle's data and the engine starts the boss from it (4 of 4 recorded battles, MEASURED). Rank: **the highest damage of one battle** (READ IN CONFIG; the reply's best was the maximum of three battles, not their sum, MEASURED 3 of 3). `RealFail` is off, so a wipe or a timeout keeps the damage. Rage: the group's pattern script gives the boss stacks for the damage it has taken in this battle, and the stacks raise its ATK, armour and resistance and divide the damage it takes (READ IN CODE; not measured). 3 free tries a day, none carried over (READ IN CONFIG; MEASURED in 4 panel replies); the server picks the seed (MEASURED 4 of 4). The server also cuts the pool daily (table `MegaBossAutoWeak`, which the client never reads; how it is applied is ASSUMED). Tie-break: none readable (ASSUMED) | Rule keys `MegaBoss` (server bosses) and `WzMegaBoss` (district bosses), item 4; rank boards 18 and 41; counter `MegaBossDailyTicket`; the pattern script; module1 134598-134697. READ IN CODE and CONFIG. | None. The engine reproduces the recorded battles, 4 of 4 (MEASURED, SIM-17). `tools.lineup --battle GROUP:RULE --score damage` fits the one field and the damage score, but no tool writes the pool into the battle input | No adapter. Aim: the highest damage of one battle, summed over seeds as the Dream Realm climb does; no time key |
+| Primal Lord (MegaBoss, 36) | Every account of a district (older bosses: of a server) attacks one boss whose HP pool the server keeps. The pool comes in with each battle's data and the engine starts the boss from it (4 of 4 recorded battles, MEASURED). Rank: **the highest damage of one battle** (READ IN CONFIG; the reply's best is a maximum, not a sum, MEASURED). `RealFail` is off, so a wipe or a timeout keeps the damage. Rage: the group's pattern script gives the boss stacks for the damage it has taken in this battle, and the stacks raise its ATK, armour and resistance and divide the damage it takes (READ IN CODE; not measured). 3 free tries a day, none carried over (READ IN CONFIG; MEASURED in 4 panel replies); the server picks the seed (MEASURED 4 of 4). The server also cuts the pool daily (table `MegaBossAutoWeak`, which the client never reads; how it is applied is ASSUMED). Tie-break: none readable (ASSUMED) | Rule keys `MegaBoss` (server bosses) and `WzMegaBoss` (district bosses), item 4; rank boards 18 and 41; counter `MegaBossDailyTicket`; the pattern script; module1 134598-134697. READ IN CODE and CONFIG. | `tools.primal climb` (OPT-59): from a shared lineup or an own battle, one change at a time, keyed on the damage summed over the seeds (a mean), with the boss's pool in the battle input; then a pass over the pet's squares. `back-test` rebuilds the recorded battles from the login, 4 of 4 (MEASURED, 1 run). Details: ["Primal Lord (OPT-59)"](#primal-lord-opt-59) | The climb keys on the mean, the game ranks the best single battle: the report ranks finalists by the expected best of 3 tries on held-out seeds. Bought attempts and the tie-break are not modelled. The engine's parity with the server at high rage stacks is ASSUMED |
 | Titan Reaver (BossRush, 54) | Two bosses in a row, two teams; the damage on both is summed; three phases, ranked by damage per phase and in total | Rule key `BossRush`; module1 51802-51831. READ IN CODE and CONFIG | None | No adapter. Aim: the sum over both teams |
 | Legend Trial and its season towers (Tower, 20 and 21) | Win a floor; ranked by floor; one faction per tower; no time | Rule keys `Tower`, `EpTower`; rank board 26. READ IN CONFIG | `--score win` per floor: (wins, lower battle time of the won seeds, damage) | None in the key |
 | Dura's Trials (IdolTowerPro, 73 and 75) | Win a floor; mode 75 is the Defend pattern: a unit alive at the limit wins. No ranking | Rule keys `IdolTower1`, `IdolTower2`; judge 85170-85181. READ IN CODE and CONFIG | `--score win`: (wins, lower battle time of the won seeds, damage); mode 75 prints UNVERIFIED | Mode 75 has no reference battle |
@@ -1553,3 +1553,60 @@ Known limits:
 floor settles the standard level the server sends for the day, whether the server's battle data equals ours (rule,
 levels, buffs), and whether the host reproduces a battle under field effect 91. A second try on a lost floor in the same
 capture shows whether tries are limited. After it, `reference` prints the counts.
+
+## Primal Lord (OPT-59)
+
+`tools.primal` plays the open Primal Lord boss (battle mode 36) with the account's own heroes in the hosted engine, on the
+hot-update pack. `tools/primal_starts.py` holds the pure parts: stored entries, pet squares, the expected best of k tries.
+
+```sh
+.venv/bin/python -m tools.primal back-test <captures>
+.venv/bin/python -m tools.primal show <captures> --acct NAME
+.venv/bin/python -m tools.primal climb <captures> --acct NAME --start share:K --seeds 3                  # the start only
+.venv/bin/python -m tools.primal climb <captures> --acct NAME --start share:K --budget B --seeds 2 \
+    --bench-heroes ID,ID,... --order model                                                               # the search
+.venv/bin/python -m tools.primal climb <captures> --acct NAME --start FILE --validate 8 --attempts 3     # a finalist
+```
+
+- **Input.** The server keeps the boss's HP pool and writes it into each battle; so does the tool ([rules.md](rules.md),
+  "Boss HP input (mode 36)"). It plays the account's newest reading. `--pool-share X` or `--hp-left N` plays another.
+- **`show`** plays nothing. It prints the open boss and its window, the pool with its source, the free attempts left, the
+  account's recorded battles and each stored shared lineup as mapped on the roster.
+- **Starts** (`--start`). `own` is the account's newest own battle. `share:K` is the K-th stored shared lineup, best damage
+  first, on the squares its player used; a hero the account lacks is replaced by the strongest free hero (a heuristic,
+  ASSUMED good). `FILE` is a result file. The lists enter the store with `tools.records harvest`.
+- **The pet rule.** The team's camps decide its pet, so a replacement chosen by power alone can change it. When it does, the
+  tool takes the strongest replacement that brings the entry's pet back, or prints `pet not kept`. Two squares are
+  reserved for the pet and its unit, and no hero moves onto them. After the climb the pet pass tries the other free
+  squares. When it adopts one, a round of square moves and a second, last pass follow.
+- **Bench** (`--bench-heroes`). Give the heroes of the hero brief: the climb then fields no hero without one.
+- **Result.** `WORK/modes/<account>/primal-lord-<boss>-<start>.json`: the team with its pet and squares, damage and
+  battle seconds per seed, the mean, best seed and expected best, the start, every scored team, the pool played with its
+  source, and the held-out validation. `--start` reads it again, and the site's modes page draws it. A file name the site
+  would not serve (a dot before `.json`, for example) stops the command before any battle.
+
+Mode brief:
+
+| Field | What the files say | Source and tag |
+|---|---|---|
+| 1. Score and rank | The highest damage of one battle. Each battle also pays by its own damage. Tie-break: none readable (ASSUMED) | Rule keys `MegaBoss` and `WzMegaBoss`, item 4; rank boards 18 and 41 (READ IN CONFIG); the reply's best is a maximum, not a sum (MEASURED) |
+| 2. Time limit | 90 s. A timeout or a dead team keeps its damage (`RealFail` off) | The result judge and the mode's category (READ IN CODE and CONFIG) |
+| 3. Teams | One team of five heroes, one artifact, a camp pet (default rule 11). An expired hire is left out; that an active hire may be fielded is ASSUMED (the client's expiry test looks at the time only) | The group, field and rule rows (READ IN CONFIG); `modes.default_rule` (READ IN CODE) |
+| 4. Attempts | 3 free a day from 00:00 UTC, none carried over. Up to 10 more a day can be bought for a district boss; the tool counts free ones only | `ParamCD` rows 61 and 132 (READ IN CONFIG); the free counter in 4 panel replies (MEASURED) |
+| 5. Buffs and special rules | The boss gains stacks for the damage it took in this battle; they raise its ATK, armour and resistance. An own unit's damage to another own unit is cut to 1. No mode buff, no standard level. The server cuts the pool daily (how is ASSUMED) | The group's pattern script (READ IN CODE); 4 recorded inputs without buffs (MEASURED); table `MegaBossAutoWeak` (READ IN CONFIG) |
+| 6. Which heroes are allowed | Every owned hero: no race, job or hero limit, no field NPC | The field's row and `modes.team_limits` (READ IN CONFIG) |
+| 7. Top players | The stored shared lineups of the boss, best damage first: `show` lists them as mapped on the roster, and the `against:` line of a `climb` names the lowest of them beside the result | `primal_starts.share_entries` (READ IN CODE) |
+| 8. What our search optimises, and the gap | The mean damage over the seeds; finalists rank by the expected best of 3. Gap: bought attempts and the tie-break | `modes.dream_sum`, `primal_starts.expected_best` (READ IN CODE) |
+
+Limits:
+
+- **Engine parity at high rage stacks is ASSUMED.** Read the numbers of a strong team as a ranking of teams, not as the
+  damage the server will record.
+- `shortcut:` the climb keys on the mean. An upper statistic over 2 or 3 seeds would chase lucky seeds.
+- `shortcut:` the expected best draws with replacement from the played seeds, so it never exceeds the best seed.
+- `shortcut:` two squares are reserved even for a team with no pet or a pet without a unit.
+- `shortcut:` no round of square moves follows the second pet pass.
+- `shortcut:` the attempt count carries nothing over to the next day, which holds while the counter's maximum equals its
+  daily refill.
+- The pet pass gets only the budget the climb leaves. When that is none, no placement is tried.
+- Local moves only, so a team that needs two changes at once can be missed.

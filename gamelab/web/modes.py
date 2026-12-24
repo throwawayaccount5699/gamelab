@@ -16,6 +16,12 @@ The shapes (READ IN CODE tools/modes.py `dream_hunt` doc, tools/lineup.py `stage
 - Slots: the first `len(heroes)` entries are the heroes' squares in order; the rest are the extra units of heroes that have
   them (subordinates, in hero order) and the pets (each pet carries its own slot). ASSUMED for the order of subordinates;
   `python -m tools.web check` counts how many files agree (`modes:` line).
+- A Primal Lord file (`mode` is `primal-lord`, OPT-59): `boss`, `boss_unit` (the boss's unit id, which the names table can
+  name; absent in a file written before `tools.primal climb` saved it), `pool_share` (the share of its health the boss starts each
+  battle with, 0 to 1), `hp_left`, `hp_max`, `attempts` (the tries of a day), `teams` (one team: `heroes`, `squares` for the
+  heroes and their second units, `artifact`, `pets` as [[unit id, square], ...]), `damage` (per seed), `stats` ({`mean`, `best`,
+  `expected_best`}: READ IN CODE tools/primal_starts.py `stats`), `battles`, `start` (the same four keys) and `validation`
+  (null, or `best` and `start`, each with `damage` and `stats`).
 
 "Best" (WEB-12): Dream Hunt ranks every team any file scored (the searched team and the start
 team, whatever kind of run the file was) by (kills, then lower time) within one week's group, on the held-out numbers when
@@ -23,7 +29,9 @@ the team has them, else on its own; the same team in several files is one entry.
 group and standard level; a tower floor by (wins, damage). A team with a hero the account does not own, or whose hire has
 expired (`team_problems`), is never best; a lineup result played with an older login than another one for the same group
 is not best either. They are listed under "other results" with the reason. Every file is read defensively: a half-written
-or unreadable one is listed with its reason and never raises.
+or unreadable one is listed with its reason and never raises. Primal Lord (OPT-59) ranks by the typical best of the day's
+tries (`stats.expected_best`; the mean of `damage` when the file has none) within one boss at one pool share, under the same
+never-best rule.
 """
 import json
 import math
@@ -34,7 +42,7 @@ from pathlib import Path
 from gamelab.web import data
 
 MODES = (("dream-hunt", "Dream Hunt"), ("dream-realm", "Dream Realm"), ("dura", "Dura's Trials"),
-         ("legend-trial", "Legend Trial"), ("union-campaign", "Union Campaign"))
+         ("legend-trial", "Legend Trial"), ("union-campaign", "Union Campaign"), ("primal-lord", "Primal Lord"))
 LABEL = dict(MODES)
 TOWERS = ("dura", "legend-trial", "union-campaign")
 ACCOUNT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$")
@@ -131,6 +139,8 @@ def read(root, account, file):
 def _shape(res, doc):
     if not isinstance(doc, dict):
         res["error"] = "not a JSON object"
+    elif doc.get("mode") == "primal-lord":
+        _lord(res, doc)
     elif isinstance(doc.get("stages"), dict) and isinstance(doc.get("inputs"), dict):
         _lineup(res, doc)
     elif isinstance(doc.get("teams"), list) and isinstance(doc.get("boss"), int) and not isinstance(doc.get("boss"), bool):
@@ -281,6 +291,75 @@ def _climb(res, doc):
     res["role"] = "search" if (num(doc.get("battles")) or 0) > 0 else ("validation" if val else "start")
 
 
+def _lord_numbers(part, tries):
+    """{"score", "short", "n", "tries"} of one team of a Primal Lord file from `part` (`damage` per battle and `stats`), or
+    None when it holds no usable damage. The number is `stats.expected_best` (the typical best of `tries` tries) when the
+    file has one and `tries` is above 1, else the mean of `damage`; `n` is the number of battles."""
+    dmg = part.get("damage") if isinstance(part, dict) else None
+    vals = [d for d in dmg if num(d) is not None] if isinstance(dmg, list) else []
+    if not vals:
+        return None
+    mean = sum(vals) / len(vals)
+    stats = part.get("stats") if isinstance(part.get("stats"), dict) else {}
+    best = num(stats.get("expected_best"))
+    if best is None or not tries:
+        return dict(_damage_numbers(mean, len(vals)), tries=None)
+    return {"score": (best,), "n": len(vals), "kind": "lord", "tries": tries,
+            "short": f"{damage_text(best)} damage as the typical best of {tries} tries (average {damage_text(mean)}, "
+                     f"best test battle {damage_text(max(vals))})"}
+
+
+def _lord(res, doc):
+    """A Primal Lord file (`mode` `primal-lord`: `boss`, `pool_share`, `attempts`, `teams`, `damage` per seed, `stats`,
+    `start`, `validation` with `best` and `start`): the searched team and the start team, each with the typical best of the
+    day's tries (the held-out one when the file validated it). A pet's square follows the team's squares in `slots`, so two
+    placements of the pet are two teams. One boss at one pool share is one group: a boss with less health left is another battle."""
+    res["mode"] = "primal-lord"
+    boss = one_int(doc.get("boss"))
+    if boss is None:
+        res["error"] = "the boss id is not a usable number"
+        return
+    res["group"] = boss
+    share = num(doc.get("pool_share"))
+    share = round(share, 3) if share is not None and 0 <= share <= 1 else None
+    gtext = f"boss {boss} at {share * 100:g}% of its health" if share is not None else f"boss {boss}"
+    hp_left, hp_max = num(doc.get("hp_left")), num(doc.get("hp_max"))  # above 2**31: not through `one_int`
+    res["tech"].append(gtext + (f" ({hp_left} of {hp_max})" if hp_left is not None and hp_max is not None else ""))
+    unit = one_int(doc.get("boss_unit"))  # the pages name the boss from it; a file without the key has no name
+    unit = unit if unit and unit > 0 else None
+    if unit:
+        res["tech"].append(f"boss {boss} is unit {unit}")
+    tries = one_int(doc.get("attempts"))
+    tries = tries if tries and tries > 1 else None
+    val = doc.get("validation") if isinstance(doc.get("validation"), dict) else None
+    out = []
+    for which, src in (("teams", doc), ("start", doc.get("start"))):
+        if not isinstance(src, dict) or not isinstance(src.get("teams"), list):
+            continue
+        fields = []
+        for t in src["teams"]:
+            if not isinstance(t, dict) or ints(t.get("heroes")) is None:
+                continue
+            squares = ints(t.get("squares"))
+            pets = [(p[0], p[1]) for p in (t["pets"] if isinstance(t.get("pets"), list) else [])
+                    if isinstance(p, list) and len(p) == 2 and one_int(p[0]) is not None and one_int(p[1]) is not None]
+            fields.append({"title": f"Boss {boss}", "stage": boss, "boss_unit": unit, "heroes": ints(t["heroes"]),
+                           "slots": squares + [s for _, s in pets] if squares is not None else None, "pets": pets,
+                           "artifact": one_int(t.get("artifact")), "artifact_level": None, "template_artifact": False, "result": ""})
+        own = _lord_numbers(src, tries)
+        held = _lord_numbers(val.get("best" if which == "teams" else "start"), tries) if val else None
+        for t in fields:
+            t["result"] = (own or held or {"short": ""})["short"]
+        if fields:
+            out.append(_finish(which, fields, [], own, held, "primal-lord", ("primal-lord", boss, share), gtext))
+    res["variants"] = out
+    if not out:
+        res["error"] = "no team with a readable hero list"
+        return
+    res["teams"], res["notes"] = out[0]["teams"], []
+    res["role"] = "search" if (num(doc.get("battles")) or 0) > 0 else ("validation" if val else "start")
+
+
 def dream_key(boss, std):
     """One Dream Realm boss at one standard level is one group, whatever kind of file scored a team for it."""
     return ("dream-realm", boss, std)
@@ -323,7 +402,7 @@ def _lineup(res, doc):
     inputs = doc["inputs"]
     battle = inputs.get("battle") if isinstance(inputs.get("battle"), dict) else {}
     kind = battle.get("kind")
-    if kind not in LABEL or kind == "dream-hunt":
+    if kind not in LABEL or kind in ("dream-hunt", "primal-lord"):
         res["error"] = f"unknown mode {kind!r}" if isinstance(kind, str) else "no battle kind in `inputs.battle`"
         return
     res["mode"] = kind
@@ -462,9 +541,11 @@ def _basis_text(e):
     """What the entry's number was made from, in words a player reads."""
     n, kind = e["basis_n"], ("average" if e["mode"] == "dream-realm" else "best")
     tries = (e["held"] if e["basis"] == "held" else e["own"] or {}).get("tries") if e["mode"] != "dream-realm" else None
-    if tries and tries > 1:  # a Dream Hunt number is the typical best of `tries` tries, measured over `n` test battles
+    if tries and tries > 1:  # a Dream Hunt or Primal Lord number is the typical best of `tries` tries, measured over `n` test battles
         unit = ("fresh " if e["basis"] == "held" else "") + ("test battle" if n == 1 else "test battles")
         return f"typical best of {tries} tries, measured over {n} {unit}" + ("" if e["basis"] == "held" else ", not yet checked on fresh ones")
+    if e["mode"] == "primal-lord":  # a file with no typical best of several tries: its number is the mean of its battles
+        kind = "average"
     if e["basis"] == "held":
         return battles_text(n, True, kind)
     return battles_text(n, False, kind) + ", not yet checked on fresh ones"

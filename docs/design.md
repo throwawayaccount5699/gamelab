@@ -300,6 +300,11 @@ Learning helpers for the optimizer (OPT-53, [sim/optimizer.md](sim/optimizer.md#
 `gamelab/learn/` (pure Python: the learned move order, the stored damage tables, the example rows and the picture
 reader), `tools/learn.py` (the move-order back-test) and `tools/examples.py` (lineup pictures to example rows).
 
+Primal Lord (OPT-59, [sim/optimizer.md](sim/optimizer.md#primal-lord-opt-59)): `tools/primal.py` rebuilds the recorded
+battles of the mode (`back-test`), prints the open boss, its pool and the starts (`show`) and searches a team from a shared
+lineup (`climb`). `tools/primal_starts.py` is the pure part: the stored entries, the pet squares, the expected best of k
+tries. Neither sends a request.
+
 The daily list (OPT-67): `tools/today.py` reads every counter of the account's replies on disk, runs the client's own
 counter manager on them in the hosted runtime of `tools.info`, and prints the free daily and weekly counters of the modes
 that are open (`list`) or tests the counter rule on every state (`check`). `tools/today_rows.py` is the pure part: finding

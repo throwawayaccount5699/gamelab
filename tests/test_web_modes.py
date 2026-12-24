@@ -1767,3 +1767,322 @@ class Grouped(Words):
         self.assertIn("Test Treasure, floors 2 to 4", text)
         row = text[text.index("Test Treasure, floors 2 to 4"):][:300]
         self.assertIn("Made before your last level-up.", row)
+
+
+# ---- OPT-59: a Primal Lord result file (`mode` `primal-lord`), hand-made with invented ids
+LORD_BOSS = 4477
+LORD_UNIT = 7755  # the boss's unit, as `tools.primal climb` saves it in `boss_unit`
+
+
+def lord_part(damage, best=None):
+    """`damage` per battle with the `stats` a run saves; no `stats` when `best` (the typical best of the tries) is None."""
+    damage = list(damage)
+    return {"damage": damage, **({"stats": {"mean": sum(damage) / len(damage), "best": max(damage), "expected_best": best}}
+                                 if best is not None else {})}
+
+
+def lord_team(squares=(1, 7), pets=((56, 8),), heroes=(HERO_A, HERO_B)):
+    return {"heroes": list(heroes), "squares": list(squares), "artifact": 8001, "pets": [list(p) for p in pets]}
+
+
+def lord(damage=(3e11, 5e11, 4e11), best=4.6e11, share=0.4, held=None, start=None, battles=6, attempts=3, boss=LORD_BOSS,
+         **team):
+    """A Primal Lord file: one team (heroes 1 and 2 on squares 1 and 7, pet 56 on square 8). `held` is (damage, best) of the
+    held-out battles of the team, `start` a dict with `teams`, `damage` and `stats`."""
+    doc = {"mode": "primal-lord", "boss": boss, "group": 99, "attribute_rule": 3, "hp_left": 4 * 10 ** 12, "hp_max": 10 ** 13,
+           "pool_share": share, "seeds": [11, 22, 33], "attempts": attempts, "battles": battles, "teams": [lord_team(**team)],
+           "validation": None, **lord_part(damage, best)}
+    if start is not None:
+        doc["start"] = start
+    if held is not None:
+        doc["validation"] = {"seeds": list(range(len(held[0]))), "failed_seeds": [], "best": lord_part(*held), "verdict": "better"}
+    return doc
+
+
+class PrimalLord(ModesCase):
+    def entries(self, roster=None):
+        return {e["source"]: e for e in modes.load_account(self.root, "a1", roster, NOW)[1]}
+
+    def test_a_validated_file_ranks_by_its_held_out_typical_best_and_the_page_names_the_basis(self):
+        fresh = [6e11] * 7 + [8e11]
+        self.put("a1", "a.json", lord(best=9e11, held=([4e11] * 8, 4e11)))  # looks better on its own battles
+        self.put("a1", "b.json", lord(best=1e11, held=(fresh, 6.5e11), squares=(7, 1)))
+        got = self.entries()
+        best = got[("b.json", "teams")]
+        self.assertTrue(best["best"])
+        self.assertFalse(got[("a.json", "teams")]["best"])
+        self.assertEqual((best["basis"], best["basis_n"], best["score"]), ("held", 8, (6.5e11,)))
+        want = ("650 billion damage as the typical best of 3 tries (average 625 billion, best test battle 800 billion) "
+                "(typical best of 3 tries, measured over 8 fresh test battles)")
+        self.assertEqual(best["score_text"], want)
+        _, _, page = self.begin().get("/modes/a1/b")
+        self.assertIn(want, visible(page))
+        self.assertIn("the best saved result of its kind", page)
+        self.assertIn("Fresh seeds in this file: 650 billion damage as the typical best of 3 tries", page)
+
+    def test_without_validation_it_ranks_by_its_own_typical_best_and_a_file_with_only_damage_by_the_mean(self):
+        self.put("a1", "own.json", lord(best=4.6e11))
+        self.put("a1", "mean.json", lord(damage=(6e11, 8e11), best=None, squares=(7, 1)))
+        self.put("a1", "one-try.json", lord(damage=(1e11, 3e11), best=3e11, attempts=1, squares=(1, 8), pets=()))
+        got = self.entries()
+        own, mean, one = got[("own.json", "teams")], got[("mean.json", "teams")], got[("one-try.json", "teams")]
+        self.assertEqual((own["basis"], own["basis_n"], own["score"]), ("own", 3, (4.6e11,)))
+        self.assertEqual(own["score_text"], "460 billion damage as the typical best of 3 tries (average 400 billion, best test "
+                         "battle 500 billion) (typical best of 3 tries, measured over 3 test battles, not yet checked on fresh ones)")
+        self.assertEqual((mean["score"], mean["best"]), ((7e11,), True))
+        self.assertEqual(mean["score_text"], "700 billion damage (average of 2 test battles, not yet checked on fresh ones)")
+        self.assertEqual(one["score"], (2e11,))  # one try a day: the typical best of it is the average
+        self.assertIn("average of 2 test battles", one["score_text"])
+        held = lord(damage=(1e11,), best=None, held=([5e11, 7e11], None), squares=(8, 1), pets=())
+        self.put("a1", "held-mean.json", held)
+        e = self.entries()[("held-mean.json", "teams")]
+        self.assertEqual((e["basis"], e["score"], e["score_text"]),
+                         ("held", (6e11,), "600 billion damage (average of 2 fresh test battles)"))
+
+    def test_the_start_team_is_an_entry_and_the_same_team_in_two_files_is_one(self):
+        start = {"teams": [lord_team(squares=(7, 1))], **lord_part((1e11, 2e11, 3e11), 2.5e11)}
+        self.put("a1", "s.json", lord(start=start))
+        self.put("a1", "t.json", lord(damage=(4e11,), best=4e11, battles=0), mtime=1_000_000)  # the same team again
+        got = self.entries()
+        self.assertEqual(set(got), {("s.json", "teams"), ("s.json", "start")})
+        self.assertEqual({s[0] for s in got[("s.json", "teams")]["sources"]}, {"s.json", "t.json"})
+        self.assertEqual((got[("s.json", "teams")]["best"], got[("s.json", "start")]["best"]), (True, False))
+        self.assertEqual(got[("s.json", "start")]["score"], (2.5e11,))
+        self.assertEqual([modes.read(self.root, "a1", f)["role"] for f in ("s.json", "t.json")], ["search", "start"])
+        self.begin()
+        page = self.get("/modes/a1/s?team=start")[2]
+        self.assertIn("This is the start team of the file", page)
+        self.assertIn("Primal Lord: name not known yet (starting team)", visible(page))
+        self.assertIn("Primal Lord: name not known yet (improved team)", visible(self.get("/modes/a1/s")[2]))
+        self.assertIn("/modes/a1/s?team=start", self.get("/modes")[2])
+        self.assertIn("The same team is in 1 other saved result", self.get("/modes")[2])
+
+    def test_two_teams_that_differ_only_in_the_pets_square_are_two_entries(self):
+        start = {"teams": [lord_team(pets=((56, 9),))], **lord_part((9e11,), 9e11)}
+        self.put("a1", "p.json", lord(start=start))
+        got = self.entries()
+        self.assertEqual(len(got), 2)
+        self.assertEqual({e["sig"][2][2] for e in got.values()}, {(1, 7, 8), (1, 7, 9)})
+        self.assertTrue(got[("p.json", "start")]["best"])
+
+    def test_the_pet_is_drawn_on_its_square_and_never_as_an_extra_unit(self):
+        self.put("a1", "p.json", lord())
+        team = modes.read(self.root, "a1", "p.json")["teams"][0]
+        self.assertEqual((team["slots"], team["pets"]), ([1, 7, 8], [(56, 8)]))
+        _, _, body = self.begin().get("/modes/a1/p")
+        self.assertIn('data-kind="pet" data-tid="56"', body)
+        self.assertIn("(unit 56, pet): square 8", body)
+        self.assertEqual(body.count('data-kind="extra"'), 0)
+        self.assertNotIn("(unit 55, sub): square 8", body)  # the pet's square is not handed to hero 1's second unit
+        self.assertEqual(body.count('<svg class="field"'), 1)
+        self.put("a1", "q.json", lord(squares=(1, 7, 8), pets=((56, 9), (57, 10))))  # a second unit, then the pet and its unit
+        team = modes.read(self.root, "a1", "q.json")["teams"][0]
+        self.assertEqual((team["slots"], team["pets"]), ([1, 7, 8, 9, 10], [(56, 9), (57, 10)]))
+        body = self.get("/modes/a1/q")[2]
+        self.assertIn("(unit 55, sub): square 8", body)
+        self.assertEqual((body.count('data-kind="pet"'), body.count('data-kind="extra"')), (2, 0))
+
+    def test_one_boss_at_two_pool_shares_is_two_groups_each_with_its_own_best(self):
+        self.put("a1", "low-a.json", lord(best=9e11, share=0.4))
+        self.put("a1", "low-b.json", lord(best=5e11, share=0.4004, squares=(7, 1)))  # 0.4 to three decimals: the same group
+        self.put("a1", "full.json", lord(best=1e11, share=1.0, squares=(7, 1)))
+        self.put("a1", "none.json", lord(best=1e10, share=None, squares=(7, 1)))
+        self.put("a1", "other-boss.json", lord(best=1e9, boss=LORD_BOSS + 1))
+        got = {k[0]: e for k, e in self.entries().items()}
+        self.assertEqual({f: e["best"] for f, e in got.items()},
+                         {"low-a.json": True, "low-b.json": False, "full.json": True, "none.json": True, "other-boss.json": True})
+        self.assertEqual(got["low-b.json"]["reason"], "beaten by the team of low-a.json")
+        self.assertEqual([got[f]["group"] for f in ("low-a.json", "full.json", "none.json")],
+                         [f"boss {LORD_BOSS} at 40% of its health", f"boss {LORD_BOSS} at 100% of its health", f"boss {LORD_BOSS}"])
+        self.assertEqual(got["low-a.json"]["group_key"], ("primal-lord", ("primal-lord", LORD_BOSS, 0.4)))
+        self.assertEqual(got["low-b.json"]["group_key"], got["low-a.json"]["group_key"])
+        for bad in (True, "0.4", 2, -0.1, [0.4]):  # not a share: the group of files that name none
+            self.put("a1", "odd.json", lord(share=bad))
+            self.assertEqual(modes.read(self.root, "a1", "odd.json")["variants"][0]["gkey"], ("primal-lord", LORD_BOSS, None), bad)
+
+    def test_a_team_with_a_hero_the_roster_lacks_or_an_expired_hire_is_never_best(self):
+        self.put("a1", "good.json", lord(best=1e11, heroes=(HERO_A,), squares=(1,)))
+        self.put("a1", "lacks.json", lord(best=9e11, heroes=(HERO_A, 99)))
+        self.put("a1", "hired.json", lord(best=8e11))
+        roster_file(self.root, "a1", [HERO_A, HERO_B], {str(HERO_B): NOW - 30 * 86400 - 1})
+        got = {k[0]: e for k, e in self.entries(modes.read_roster(self.root, "a1")).items()}
+        self.assertEqual({f: e["best"] for f, e in got.items()}, {"good.json": True, "lacks.json": False, "hired.json": False})
+        self.assertEqual(got["lacks.json"]["reason"], "never best: hero 99 is not on the account's roster")
+        self.assertEqual(got["hired.json"]["reason"], f"never best: hero {HERO_B} is hired and the hire has expired")
+        roster_file(self.root, "a1", [HERO_A, HERO_B], {str(HERO_B): NOW - 86400})  # the hire still runs
+        got = {k[0]: e for k, e in self.entries(modes.read_roster(self.root, "a1")).items()}
+        self.assertEqual({f: e["best"] for f, e in got.items()}, {"good.json": False, "lacks.json": False, "hired.json": True})
+        self.begin().app.modes_now = NOW
+        self.assertIn("Can&#x27;t be played", self.get("/modes/a1/lacks")[2])
+
+    def test_a_file_with_no_readable_team_or_boss_is_listed_with_its_reason_and_never_raises(self):
+        base = {"mode": "primal-lord", "boss": LORD_BOSS}
+        cases = {"no-teams": (base, "no team with a readable hero list"),
+                 "teams-text": (dict(base, teams="x"), "no team with a readable hero list"),
+                 "teams-odd": (dict(base, teams=[5, {"heroes": "x"}, {"heroes": [1, "2"]}, None]), "no team with a readable hero list"),
+                 "start-only-odd": (dict(base, teams={}, start=[1]), "no team with a readable hero list"),
+                 "boss-bool": (dict(lord(), boss=True), "the boss id is not a usable number"),
+                 "boss-text": (dict(lord(), boss="7"), "the boss id is not a usable number"),
+                 "boss-none": ({"mode": "primal-lord", "teams": [lord_team()]}, "the boss id is not a usable number"),
+                 "boss-huge": (dict(lord(), boss=2 ** 40), "the boss id is not a usable number")}
+        for name, (doc, why) in cases.items():
+            self.put("a1", f"{name}.json", doc)
+            res = modes.read(self.root, "a1", f"{name}.json")
+            self.assertEqual((res["mode"], res["error"], res["variants"]), ("primal-lord", why, []), name)
+        ents = modes.load_account(self.root, "a1")[1]
+        self.assertEqual(ents, [])
+        s, _, body = self.begin().get("/modes")
+        self.assertEqual(s, 200)
+        self.assertIn(f"Files that could not be used ({len(cases)})", body)
+        for name in cases:
+            s, _, page = self.get(f"/modes/a1/{name}")
+            self.assertEqual(s, 200, name)
+            self.assertIn("cannot be shown", page)
+
+    def test_odd_values_in_a_readable_file_are_left_out_and_the_team_still_draws(self):
+        docs = {"damage-with-text": dict(lord(best=None), damage=[3e11, "x", 5e11, None, True]),
+                "damage-text": dict(lord(squares=(8, 1), pets=()), damage="x"),
+                "pets-odd": dict(lord(), teams=[dict(lord_team(), pets=[[56, "8"], ["a", 8], [56, 8], 5, [1, 2, 3], [True, 8], None])]),
+                "pets-dict": dict(lord(), teams=[dict(lord_team(), pets={"56": 8})]),
+                "no-share": {k: v for k, v in lord().items() if k != "pool_share"},
+                "past-bound": dict(lord(), damage=[1e31, 4e11], stats={"expected_best": 1e40}, hp_max=10 ** 40, attempts=2 ** 40),
+                "inf": None,
+                "stats-list": dict(lord(), stats=[1], validation="x", start=[lord_team()]),
+                "squares-odd": dict(lord(), teams=[dict(lord_team(), squares=[1, "7"])]),
+                "bare": {"mode": "primal-lord", "boss": LORD_BOSS, "teams": [{"heroes": [HERO_A]}]}}
+        raw = {"inf": json.dumps(lord()).replace("460000000000.0", "1e999").replace("0.4", "-1e999")}
+        for name, doc in docs.items():
+            self.put("a1", f"{name}.json", doc, raw=raw.get(name))
+        read = {name: modes.read(self.root, "a1", f"{name}.json") for name in docs}
+        self.assertEqual({n: r["error"] for n, r in read.items()}, dict.fromkeys(docs))
+        own = {n: r["variants"][0]["own"] for n, r in read.items()}
+        self.assertEqual((own["damage-with-text"]["score"], own["damage-with-text"]["n"]), ((4e11,), 2))
+        self.assertIsNone(own["damage-text"])
+        self.assertIsNone(own["bare"])
+        self.assertEqual((own["past-bound"]["score"], own["past-bound"]["n"], own["past-bound"]["tries"]), ((4e11,), 1, None))
+        self.assertNotIn(str(10 ** 40), " ".join(read["past-bound"]["tech"]))
+        self.assertIn(f"({4 * 10 ** 12} of {10 ** 13})", " ".join(read["no-share"]["tech"]))  # above 2**31 and still read
+        self.assertEqual((own["inf"]["score"], read["inf"]["variants"][0]["gkey"][2]), ((4e11,), None))
+        self.assertEqual(read["pets-odd"]["teams"][0]["pets"], [(56, 8)])
+        self.assertEqual((read["pets-dict"]["teams"][0]["pets"], read["pets-dict"]["teams"][0]["slots"]), ([], [1, 7]))
+        self.assertEqual(read["no-share"]["variants"][0]["gkey"], ("primal-lord", LORD_BOSS, None))
+        self.assertEqual([v["which"] for v in read["stats-list"]["variants"]], ["teams"])
+        self.assertIsNone(read["squares-odd"]["teams"][0]["slots"])
+        ents = {e["source"][0]: e for e in modes.load_account(self.root, "a1")[1]}
+        self.assertEqual(ents["damage-text.json"]["reason"], "no result saved for this team")
+        self.begin()
+        self.assertEqual(self.get("/modes")[0], 200)
+        for name in docs:
+            s, _, page = self.get(f"/modes/a1/{name}")
+            self.assertEqual((s, page.count('class="stagecard modes-team"')), (200, 1), name)
+        self.assertIn("Squares not saved", self.get("/modes/a1/squares-odd")[2])
+
+    def test_a_file_without_the_mode_key_is_read_as_before(self):
+        team = {"artifact": 8001, "heroes": [HERO_A, HERO_B], "squares": [1, 7, 8]}
+        climb = {"boss": 5, "std_level": 700, "battles": 5, "seeds": [1, 2], "damage": [2e9, 4e9], "teams": [team]}
+        self.put("a1", "climb.json", climb)
+        self.put("a1", "climb-other-mode.json", dict(climb, mode="something-else"))
+        self.put("a1", "hunt.json", hunt())
+        self.put("a1", "hunt-other-mode.json", hunt(mode=7))
+        self.put("a1", "lineup.json", lineup("primal-lord", 4101, 5e9))  # only the `mode` key makes a Primal Lord file
+        got = {f: modes.read(self.root, "a1", f) for f in modes.files(self.root, "a1")}
+        self.assertEqual({f: r["mode"] for f, r in got.items()},
+                         {"climb.json": "dream-realm", "climb-other-mode.json": "dream-realm", "hunt.json": "dream-hunt",
+                          "hunt-other-mode.json": "dream-hunt", "lineup.json": None})
+        self.assertEqual(got["lineup.json"]["error"], "unknown mode 'primal-lord'")
+        self.assertEqual(got["climb.json"]["variants"][0]["own"]["short"], "3 billion damage")
+        e = next(x for x in modes.load_account(self.root, "a1")[1] if x["mode"] == "dream-realm")
+        self.assertIn("3 billion damage (average of 2 test battles", e["score_text"])
+        self.put("a1", "lord.json", dict(climb, mode="primal-lord"))  # the key decides, whatever else the file holds
+        self.assertEqual(modes.read(self.root, "a1", "lord.json")["mode"], "primal-lord")
+
+    def test_the_index_lists_the_mode_the_page_holds_a_team_card_and_the_check_counts_it(self):
+        self.put("a1", "primal-lord-x.json", lord(held=([6e11] * 8, 6e11)))
+        self.put("a1", "hunt.json", hunt())
+        self.begin()
+        _, _, body = self.get("/modes")
+        self.assertIn('<h3 data-mode="primal-lord">Primal Lord</h3>', body)
+        self.assertLess(body.index('data-mode="primal-lord"'), body.index('data-result="primal-lord-x"'))
+        self.assertIn('href="/modes/a1/primal-lord-x"', body)
+        self.assertIn("600 billion damage as the typical best of 3 tries", visible(body))
+        s, _, page = self.get("/modes/a1/primal-lord-x")
+        self.assertEqual((s, page.count('class="stagecard modes-team"')), (200, 1))
+        self.assertIn("Test Spell", page)
+        self.assertEqual(check.modes_lines(self.app), (["modes: 2 of 2 result files render"], True))
+        self.put("a1", "primal-lord-bad.json", {"mode": "primal-lord", "boss": LORD_BOSS, "teams": []}, mtime=1_000_000)
+        out, ok = check.modes_lines(self.app)
+        self.assertEqual((out[0], ok), ("modes: 2 of 3 result files render", False))
+        self.assertIn("a1/primal-lord-bad.json: no team with a readable hero list", out[1])
+
+    def test_the_title_has_no_id_and_no_name_of_another_table_and_the_id_is_in_details(self):
+        names = dict(MODE_NAMES, realm={str(LORD_BOSS): {"name": "Wrong Boss", "level": 6, "endless": True, "unit": 3135}},
+                     hunt={str(LORD_BOSS): [LORD_BOSS] * 5})
+        with self.db:  # a Dream Realm boss, a Dream Hunt week and a unit that share the boss's number are not its name
+            self.db.execute("INSERT OR REPLACE INTO meta VALUES ('mode_names', ?)", (json.dumps(names),))
+            self.db.execute("INSERT OR REPLACE INTO names VALUES ('unit', ?, 'Wrong Unit', 'en', 'c')", (LORD_BOSS,))
+        start = {"teams": [lord_team(squares=(7, 1))], **lord_part((1e11, 2e11, 3e11), 2.5e11)}
+        self.put("acct1", "primal-lord-x.json", lord(start=start, held=([6e11] * 8, 6e11)))
+        self.begin()
+        for path in ("/modes", "/modes/acct1/primal-lord-x", "/modes/acct1/primal-lord-x?team=start"):
+            status, _, body = self.get(path)
+            text = visible(body)
+            self.assertEqual(status, 200, path)
+            self.assertIn("Primal Lord: name not known yet", text, path)
+            self.assertNotIn("Wrong", body, path)
+            self.assertNotIn(str(LORD_BOSS), text, path)
+            for pat in FORBIDDEN:
+                self.assertIsNone(re.search(pat, text, re.I), f"{path}: {pat!r}")
+        body = self.get("/modes/acct1/primal-lord-x")[2]
+        details = body[body.index('<details class="tech"'):]
+        self.assertIn(f"group or stage ids {LORD_BOSS}", details)
+        self.assertIn(f"boss {LORD_BOSS} at 40% of its health ({4 * 10 ** 12} of {10 ** 13})", details)
+        self.assertIn(f"<h4>Boss {LORD_BOSS}</h4>", details)
+
+    def test_a_file_that_names_the_bosss_unit_shows_its_name_and_keeps_the_ids_in_details(self):
+        with self.db:  # a unit that shares the boss's number is still not its name
+            self.db.execute("INSERT OR REPLACE INTO names VALUES ('unit', ?, 'Test Puppeteer', 'en', 'c')", (LORD_UNIT,))
+            self.db.execute("INSERT OR REPLACE INTO names VALUES ('unit', ?, 'Wrong Unit', 'en', 'c')", (LORD_BOSS,))
+        start = {"teams": [lord_team(squares=(7, 1))], **lord_part((1e11, 2e11, 3e11), 2.5e11)}
+        self.put("acct1", "named.json", dict(lord(start=start, held=([6e11] * 8, 6e11)), boss_unit=LORD_UNIT))
+        self.begin()
+        for path, title in (("/modes", "Primal Lord: Test Puppeteer"),
+                            ("/modes/acct1/named", "Primal Lord: Test Puppeteer (improved team)"),
+                            ("/modes/acct1/named?team=start", "Primal Lord: Test Puppeteer (starting team)")):
+            status, _, body = self.get(path)
+            text = visible(body)
+            self.assertEqual(status, 200, path)
+            self.assertIn(title, text, path)
+            self.assertNotIn("Primal Lord: name not known yet", text, path)
+            self.assertNotIn("Wrong", body, path)
+            for number in (LORD_UNIT, LORD_BOSS):  # words in the visible text, the ids only in Details
+                self.assertNotIn(str(number), text, path)
+            for pat in FORBIDDEN:
+                self.assertIsNone(re.search(pat, text, re.I), f"{path}: {pat!r}")
+        body = self.get("/modes/acct1/named")[2]
+        self.assertIn(f"boss {LORD_BOSS} is unit {LORD_UNIT}", body[body.index('<details class="tech"'):])
+        for page in (body, self.get("/modes/acct1/named?team=start")[2]):  # the pill over the team
+            self.assertIn('<div class="pill">Primal Lord: Test Puppeteer</div>', page)
+        res = modes.read(self.root, "acct1", "named.json")
+        self.assertEqual([t["boss_unit"] for v in res["variants"] for t in v["teams"]], [LORD_UNIT, LORD_UNIT])
+
+    def test_a_unit_the_names_table_lacks_and_a_file_without_the_key_say_name_not_known_yet(self):
+        with self.db:
+            self.db.execute("INSERT OR REPLACE INTO names VALUES ('unit', ?, 'Test Puppeteer', 'en', 'c')", (LORD_UNIT,))
+        docs = {"lacks": dict(lord(), boss_unit=LORD_UNIT + 1), "no-key": lord(),
+                **{f"odd-{i}": dict(lord(), boss_unit=bad)
+                   for i, bad in enumerate((True, str(LORD_UNIT), 0, -LORD_UNIT, 2 ** 40, [LORD_UNIT], None, 1.5))}}
+        self.begin()
+        for name, doc in docs.items():
+            self.put("acct1", f"{name}.json", doc)
+            status, _, body = self.get(f"/modes/acct1/{name}")
+            self.assertEqual(status, 200, name)
+            self.assertIn("Primal Lord: name not known yet", visible(body), name)
+            self.assertNotIn("Test Puppeteer", body, name)
+            self.assertNotIn(str(LORD_UNIT), visible(body), name)
+            (self.root / "acct1" / f"{name}.json").unlink()
+        self.put("acct1", "lacks.json", docs["lacks"])
+        body = self.get("/modes/acct1/lacks")[2]
+        self.assertIn(f"boss {LORD_BOSS} is unit {LORD_UNIT + 1}", body[body.index('<details class="tech"'):])
+        self.assertNotIn("is unit", modes.read(self.root, "acct1", "lacks.json")["tech"][0])
+        self.put("acct1", "no-key.json", docs["no-key"])
+        self.assertFalse(any("is unit" in t for t in modes.read(self.root, "acct1", "no-key.json")["tech"]))
