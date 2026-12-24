@@ -12,6 +12,8 @@ stage gets the engine's own input, so a buff hook or hero script between stages 
     .venv/bin/python -m tools.check_hits --probe lockhp      # forced-state probe of buff 4005037's hp lock
     .venv/bin/python -m tools.check_hits --probe greenmage   # forced-state probe of buff 3601's multiplier
     .venv/bin/python -m tools.check_hits --probe lancer      # forced-state probe of lancer's GetDmgCritical wrapper
+    .venv/bin/python -m tools.check_hits --groups <the 12 phase-1 groups of raid 9> --teams 1-3,4-6 --level 200 --quality 15 --ep-level 700 --seeds 2
+                                         # OPT-60: Stellar Ascent floors, whose field effect sets MakeHpLossMulti and MakeHpLossDivision
 
 Battles: each hero team against every n-th single-field PvE BattleGroup, n seeds from
 gamelab.sim.rng.battle_seeds (spread over uint32; 1..n would start the RNG near 0). Battles the host cannot finish
@@ -999,6 +1001,25 @@ def groups(lua, every):
     return out
 
 
+def parse_teams(spec, level=100, quality=4, ep_level=None):
+    """The --teams text as hero teams: one team per comma-separated tid range `lo-hi`, every hero a msg.Hero dict
+    with `level` and `quality`, and `epLevel` (the season level) only when `ep_level` is given (0 is kept). ValueError
+    naming the text for a range that is not two numbers or has its bounds swapped, and for a level or quality below 1."""
+    if level < 1 or quality < 1:
+        raise ValueError(f"level {level}, quality {quality}: both must be 1 or more")
+    extra = {} if ep_level is None else {"epLevel": ep_level}
+    teams = []
+    for r in spec.split(","):
+        try:
+            lo, hi = (int(x) for x in r.split("-"))
+        except ValueError:
+            raise ValueError(f"--teams: {r!r} is not a tid range lo-hi") from None
+        if hi < lo:
+            raise ValueError(f"--teams: {r!r} has its bounds swapped")
+        teams.append([{"tid": t, "level": level, "quality": quality, **extra} for t in range(lo, hi + 1)])
+    return teams
+
+
 def runtime():
     lua = host.new_runtime()
     host.load(lua)
@@ -1150,15 +1171,23 @@ def main(argv=None):
     ap.add_argument("--groups", help="comma-separated BattleGroup IDs instead of --every")
     ap.add_argument("--seeds", type=int, default=2, help="seeds per battle, from rng.battle_seeds (default 2)")
     ap.add_argument("--teams", default="1-5,6-10,11-15", help="hero tid ranges, one team each; level 100, quality 4")
+    ap.add_argument("--level", type=int, help="level of every hero (default 100)")
+    ap.add_argument("--quality", type=int, help="quality of every hero (default 4)")
+    ap.add_argument("--ep-level", type=int, help="epLevel (season level) of every hero (default: not set)")
     ap.add_argument("--probe", choices=sorted(PROBES), help="forced-state probe (see *_PROBE); sets the battles")
     a = ap.parse_args(argv)
+    given = {k: v for k, v in (("level", a.level), ("quality", a.quality), ("ep_level", a.ep_level)) if v is not None}
     if a.probe:
+        if given:
+            ap.error("--probe sets its own teams: it takes no --level, --quality or --ep-level")
         a.groups, a.teams, a.seeds = str(PROBES[a.probe][0]), PROBE_TEAMS, 1
+    try:
+        teams = parse_teams(a.teams, **given)
+    except ValueError as e:
+        ap.error(str(e))
     probe = Counter()
     lua = runtime()
     gids = [int(g) for g in a.groups.split(",")] if a.groups else groups(lua, a.every)
-    teams = [[{"tid": t, "level": 100, "quality": 4} for t in range(int(lo), int(hi) + 1)]
-             for lo, hi in (r.split("-") for r in a.teams.split(","))]
     count, first, failed, cats, nonzero, skips = Counter(), {}, Counter(), Counter(), Counter(), Counter()
     imu, gate, by_buff, by_unit, wrapped = Counter(), Counter(), Counter(), Counter(), Counter()
     by_inner, post_mut, lancer_mut, stage_mut = Counter(), Counter(), Counter(), Counter()

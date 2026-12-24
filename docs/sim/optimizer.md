@@ -71,7 +71,7 @@ turns a timeout into a loss unless the mode's category has `RealFail` off or the
 | Titan Reaver (BossRush, 54) | Two bosses in a row, two teams; the damage on both is summed; three phases, ranked by damage per phase and in total | Rule key `BossRush`; module1 51802-51831. READ IN CODE and CONFIG | None | No adapter. Aim: the sum over both teams |
 | Legend Trial and its season towers (Tower, 20 and 21) | Win a floor; ranked by floor; one faction per tower; no time | Rule keys `Tower`, `EpTower`; rank board 26. READ IN CONFIG | `--score win` per floor: (wins, lower battle time of the won seeds, damage) | None in the key |
 | Dura's Trials (IdolTowerPro, 73 and 75) | Win a floor; mode 75 is the Defend pattern: a unit alive at the limit wins. No ranking | Rule keys `IdolTower1`, `IdolTower2`; judge 85170-85181. READ IN CODE and CONFIG | `--score win`: (wins, lower battle time of the won seeds, damage); mode 75 prints UNVERIFIED | Mode 75 has no reference battle |
-| Stellar Ascent (TowerRaid, 81) | A season event tower: 3 phases of 7 days, 12 floors each, played solo or in a live team of 2 or 3 players. **A floor is won or lost and nothing else is recorded**; a timeout loses; one first-clear reward per floor and player. No ranking: none in the rule screen or the client (that the server keeps none is ASSUMED). 3 heroes each when solo or in a pair, 2 each in a trio, against 5 enemies (the trio rule was not found in the client: ASSUMED enforced by the server). **The server plays the battle** and pushes the result with the battle's data, so the seed is the server's. Heroes are clamped to a standard level whose baseline rises every day: a hero below the day's baseline is raised to it, one above the cap is cut to it (the English rule text says the opposite of the config, which the code reads). The open raid's floors carry a field effect (36 of 36 floors, none in the two raids before it, MEASURED): the player side's damage is cut for each level its two highest heroes are below the floor's enemy level, and raised for each quality step of its two best (READ IN CODE; what that does to a team is ASSUMED until a battle confirms it). No attempt counter in the client; unlimited tries is ASSUMED | Rule key `TowerRaid`; tables `TowerRaid`, `TowerRaidFloor`, `TowerRaidPhase`, `StdLv`; the team battle model, hu_game_module5.lua 174729-175521 and 176391-176438; the field effect's skill script. READ IN CODE and CONFIG. | None | No adapter and no reference battle, so every result would print UNVERIFIED. **The field effect is unverified in the host**: its two damage hooks had a zero value in every checked battle ([rules.md](rules.md), "Buff damage hooks"). Aim: the highest floor won in at least one seed, then wins over the seeds; the day is searched too (ASSUMED until the field effect is confirmed) |
+| Stellar Ascent (TowerRaid, 81) | A season event tower: 3 phases of 7 days, 12 floors each, played solo or in a live team of 2 or 3 players. **A floor is won or lost and nothing else is recorded**; a timeout loses; one first-clear reward per floor and player. No ranking: none in the rule screen or the client (that the server keeps none is ASSUMED). 3 heroes each when solo or in a pair, 2 each in a trio, against 5 enemies (the trio rule was not found in the client: ASSUMED enforced by the server). **The server plays the battle** and pushes the result with the battle's data, so the seed is the server's. Heroes are clamped to a standard level whose baseline rises every day: a hero below the day's baseline is raised to it, one above the cap is cut to it (the English rule text says the opposite of the config, which the code reads). The open raid's floors carry a field effect (36 of 36 floors, none in the two raids before it, MEASURED): the player side's damage is cut for each level its two highest heroes are below the floor's enemy level, and raised for each quality step of its two best (READ IN CODE; MEASURED in the host, `tools.raid check --raid 9`: 108 of 108 battles at the rule's two values; not confirmed against the server). No attempt counter in the client; unlimited tries is ASSUMED | Rule key `TowerRaid`; tables `TowerRaid`, `TowerRaidFloor`, `TowerRaidPhase`, `StdLv`; the team battle model, hu_game_module5.lua 174729-175521 and 176391-176438; the field effect's skill script. READ IN CODE and CONFIG. | `tools.raid search` (OPT-60): per floor a team of 3 and its squares, by wins of seeds, then the faster win. Full brief below the table | No reference battle: every result is UNVERIFIED. Solo only: a team of 2 or 3 players is not searched |
 | Treasure Rush (IdleArena, 95 and 97) | A 14-day event: 1 day to prepare, 12 battle days, 1 day of results. The player saves the teams; **the server plays every battle**, 20 a day per team, against random teams of the same tier. 2 to 5 teams by tier; no hero or artifact in two teams (READ IN CODE, the generic multi-team screen; that the server enforces it here is ASSUMED); both sides are set to one standard level. A battle records win or loss and the points after it, no time and no damage; ranked by points. A timeout loses for the attacking side. The client has no battle request: it shows replays of battles the server played | Rule key `IdleArena`; tables `IdleArena`, `IdleArenaRank`, `IdleArenaRankScore`, `StdLv`; rank board 109; the feature's 6 requests in the schema, none a battle. READ IN CODE, CONFIG and SCHEMA. **The points formula is the server's**: the client reads none of its columns (0 reads, MEASURED). | None. `tools.arena`, `tools.team_split` and `tools.multi_field` hold reusable parts; `tools.fetch_records` refuses the mode's share type | No adapter, no reference battle. Aim: the most wins over all the tier's teams together, then the wins of the weakest team (our own tie-break); ASSUMED until the points formula is fitted |
 | Winter Hunt, an event on Bounty Contract (GuildHuntRally, 98) | **Not a Dream Hunt variant**: a one-week event on the guild mode Bounty Contract. A member saves one team of five; a hunt is a guild rally, and when it ends the server fights each member's saved team against one boss and stores each member's damage (that the server runs the battle is ASSUMED from the client holding no battle request, view or record for it). Every battle ends as a victory (`RealFail` off); **a hunt fails on too little damage**. That it succeeds when the members' damage together reaches the level's clear HP is ASSUMED: the client never reads that column. No ranking. The event adds special creatures and quests that count hunts and medals, not damage | Rule keys `GuildHuntRally` and `GuildHuntRallyAct`; tables `GuildHuntRallyThiefLevel`, `GuildHuntRallyAct`; the feature's 8 requests, none a battle, hu_game_common3.lua 141253-141556. READ IN CODE and CONFIG. | None. **The host stops on the group's script log line**, which only `tools.mode_smoke` lists as pending; with it treated as handled 42 of 42 groups fight (MEASURED, SIM-15) | No adapter. **No battle can be replayed**: no reply carries battle data. Aim: the saved team's damage as a share of the level's clear HP (ASSUMED); above it more damage earns nothing |
 | **Kill-count modes**: Relentless Rumble (GymChallenge, 48), Heroic Gauntlet (EliteChallenge, 47 and 76) | A new enemy appears at each kill; ranked by enemies defeated within the 90 s. The engine records the kill count | Rule keys `GymChallenge`, `EliteChallenge`; rank boards 59, 60, 81; module1 51701-51724, 51925-51941. READ IN CODE and CONFIG | None | No adapter. Aim: kills; whether the best battle or a sum ranks is unread |
@@ -109,6 +109,28 @@ when the best team wins every seed. So a campaign search does not stop at the fi
 but a stage with a sure winner gets no placement search at all. `gamelab/sim/optimize.py` (the older
 `tools.optimize`) has time as its third key, after damage. `tools.nearby run` stops at the first rung with a winner
 and places nothing.
+
+#### Stellar Ascent mode brief (OPT-60)
+
+Config and Lua are of the hot-update pack (1 read each); the counts are of `tools.raid` (1 run each). The command is described in
+["Stellar Ascent (OPT-60)"](#stellar-ascent-opt-60).
+
+| Field | What the files say | Source and tag |
+|---|---|---|
+| 1. Score and rank | A floor is won or lost; the record holds the highest finished floor and the rewards received, no time, damage or score. One first-clear reward per floor and player; clearing a higher floor also clears and pays the skipped ones below it. Solo clears of floors 8 and 12 have quests. No ranking in the client; that the server keeps none is ASSUMED | `msg.TowerRaid` and the model's `SetData`, hu_game_module8.lua 146263-146301 (READ IN CODE); rule key `TowerRaid`, `LineQuest` (READ IN CONFIG) |
+| 2. Time limit | 90 s. A timeout is a loss (`RealFail` on) | `ed.DefaultBattleTimeLimit` (MEASURED, 1 run); `BattleModeCategory[51].RealFail` (READ IN CONFIG) |
+| 3. Teams | One battle on one field against 5 enemies. 3 heroes when solo, one artifact, the default rule 2, which fields no camp pet. The mode has squares of its own, not the stage board's: on raid 9 10, 11 and 10 in phases 1, 2 and 3. That the formation offers the client season's artifacts is ASSUMED | `tools.raid floors`: 108 of 108 floors in the pack have this shape (MEASURED); `lineup.group_cells` over raid 9's 36 floors (MEASURED); `PlayerSetFairy`, hu_game_module5.lua 175368-175424 (READ IN CODE) |
+| 4. Attempts | No counter found: no ticket or count in the mode's message, the counter tables or the rule screen. Unlimited tries is ASSUMED. The server plays the battle and picks the seed | the message schema, hu_game_module5.lua 176391-176438 (READ IN CODE); `Param`, `ParamCD` (READ IN CONFIG) |
+| 5. Buffs and special rules | **Standard level**, one per day of the raid: a clamp of each hero's season level to the day's lower and upper limit. **Field effect 91**, on raid 9 only. At battle start, `E` = mean season level and `Q` = mean quality of the two highest units of the player side; every player unit gets `MakeHpLossMulti` = `max(0, 0.1 x (Q - 13))` (more damage) and `MakeHpLossDivision` = `max(0, 0.02 x (EnemyLevel - (E + 240)))` (less damage; at 1 or more, none). A subordinate unit counts as a unit with its hero's level and quality | `CalculateStdHeroLevel`, hu_game_module1.lua 42792-42922, and the script `Tower_lvadddmgbuff` (READ IN CODE); `tools.raid floors`: effect on 36 of 36 floors of raid 9, 0 of 72 of raids 7 and 8 (MEASURED); `tools.raid check --raid 9`: 324 of 324 units at the clamp, 108 of 108 battles at the two values (MEASURED in the host) |
+| 6. Which heroes are allowed | Every owned hero: the fields have no race, job or hero limit. An expired hire is left out | 108 of 108 fields (MEASURED); `tools/raid.py` (READ IN CODE) |
+| 7. Top players | No shared lineup of the mode is at hand, so there is nothing to compare ours with | - |
+| 8. What our search optimises, and the gap | Per floor: more wins over the seeds, then less time over the won seeds, then more damage. The game records only the win, so time and damage are our own tie-breaks. Gap: no recorded battle of the mode, so every result is UNVERIFIED against the server; solo only | `tools/raid.py` `score` (READ IN CODE) |
+
+**Where the English rule text and the config disagree on the standard level.** The English rule screen describes the
+day's level as a cut for heroes above it (READ IN CONFIG). The config and the client's code raise a hero below the day's
+baseline to it, and cut only a hero above a separate, higher cap (READ IN CODE and CONFIG). The hosted engine does what
+the code says: 324 of 324 units, below, inside and above the two limits, stood at the clamp (MEASURED, 1 run). Which of
+the two the server applies is not confirmed until a battle of the mode is captured.
 
 ### Position and partners: the twins first
 
@@ -1419,3 +1441,115 @@ Limits:
 - An empty cell is told from a portrait by the luminance spread inside its corners, with a narrow margin: 0.1 to 6.9
   empty, 9.3 and more occupied, limit 8.
 - A picture whose hex pitch is under 24 px is not read.
+
+## Stellar Ascent (OPT-60)
+
+`python -m tools.raid` reads the season tower (TowerRaid, battle mode 81), counts what the hosted engine does with it,
+and searches a team of three with its squares for each floor of the open phase. The rules are in the
+[mode brief](#stellar-ascent-mode-brief-opt-60) and in two rows of [rules.md](rules.md) ("Stellar Ascent day, phase and
+standard level", "Tower level field effect 91").
+
+```sh
+.venv/bin/python -m tools.raid floors                                        # the config as counts; no account
+.venv/bin/python -m tools.raid check --raid R                                # the engine facts on every floor; no account
+.venv/bin/python -m tools.raid reference CAPTURES                            # own battles of the mode against the host
+.venv/bin/python -m tools.raid show CAPTURES --acct NAME [--date D]          # the day's level cut per floor; no battle
+.venv/bin/python -m tools.raid search CAPTURES --acct NAME --date D --plan   # the battle counts; no battle
+.venv/bin/python -m tools.raid search CAPTURES --acct NAME --date D [--floors A-B] [--screen M] [--link-screen J]
+.venv/bin/python -m tools.raid validate CAPTURES --acct NAME --date D --floors A-B --pool IDS [--link-screens J,J]
+.venv/bin/python -m tools.raid play CAPTURES --acct NAME --date D --floors A-B --team IDS --slots SQUARES [--slots ...]
+.venv/bin/python -m tools.raid report FOLDER --date D
+```
+
+Without `--date` the day is the last day of the phase open now: the baseline rises every day, so the last day has the
+smallest level cut. `play` plays one team on each `--slots` given (the heroes in `--team` order, then their subordinate
+units) on every seed, prints one line each and writes no file: the controlled comparison of one relation.
+
+**The search**, per floor:
+
+1. **Screen.** Every team of three of the pool on `--screen` (12) placements spread over all its placements, one seed.
+   A team with the twins has **link classes**: its placements grouped by which of its other units stand on the line
+   between the twins, each class split by the twins' ordered pair of squares. The screen also plays `--link-screen` (1)
+   placement of every such pair of every class. In phase 3 a twins team has two classes of 56 placements, and the screen
+   plays 8 of each (MEASURED, `search --plan`). A team counts by its best placement.
+2. **Place.** The `--top` (8) teams on every placement when there are at most `--place-max` (1,000), which holds for
+   three units (720 or 990); above that on a spread sample plus every link placement.
+3. **Confirm.** The `--final` (8) best entries, at most 2 per team, on every seed (`--seeds`, 5).
+4. **Artifact.** The best entry with each other owned artifact of the template's season, on every seed. Another
+   artifact replaces the template's only when it is strictly better.
+
+**The twins' cases.** The engine linked the units `lineup.twin_link` names in 192 of 192 battles on this mode's board
+(MEASURED, 1 run, one team, one seed). How many heroes can stand between depends on the board. Ordered pairs of squares
+with one, two and three squares between on raid 9: 12, 4 and 0 in phase 1; 18, 4 and 0 in phase 2; 8, 0 and 0 in phase 3
+(MEASURED, no battle). A solo team has two heroes besides the twins, so three between cannot be built in this mode, and
+two between cannot be built in phase 3. The cases of phase 3 are nobody between, each of the two others alone between,
+and the best team without the twins. `--plan` counts the classes per floor, and the command stops before any battle when
+a class would be missing from the screen or not whole in the place stage. Each searched floor prints, and its file
+keeps, every case with its battles and its best entry, and how many of a placed team's placements were played.
+
+**The key** is more wins, then less time summed over the won seeds, then more damage. The game records only the win; the
+other two are our tie-breaks (maintainer decision 2026-12-19). The pool is the owned twins, then the best owned heroes up
+to `--pool-size` (14); `--pool` names it exactly.
+
+**A floor under a total cut is not searched.** When the pool's least cut is 1 or more, one battle checks that the damage
+is 0, before any search; anything else stops the command. A subordinate unit counts in the cut as its hero does.
+
+**Results** go to one file per searched floor in the account's modes folder (`--out-dir` names another). A floor that
+has its file is skipped, so a stopped run continues, when the file was made with this run's inputs: account, login,
+template, pack, seeds, pool, the sizes, the funnel version and the artifacts. A file that differs or cannot be read
+stops the command before any battle and names what differs; `--redo` searches the floor again and replaces the file.
+`report` prints one line per floor of the phase and says why a floor has no file.
+
+**Sizes.** A pool of 14 heroes has 364 teams of three, 78 of them with the twins; the default screen of a phase 3 floor
+is then 5,616 battles (MEASURED, 1 run of `search --plan`). The place stage is bounded by `--top` and `--place-max`.
+`--plan` prints the battles per floor and in all for the given pool and options, and each floor's least cut; run it
+before a search. A search prints its rate.
+
+**Restarting a stopped search.** The times of the login and of the stage template (`login_ms`, `template_ms`) are among the
+compared inputs. A running search has read both and is not affected by a newer login or template of the account in the
+capture folders. A restart takes the newest, and then stops with exit 2 on the floors already saved. So restart with the
+same login through `--account-from` and with the same capture folders by name: `streams/*` would take in a newer folder, and
+a newer login there wins over the one of `--account-from` (READ IN CODE: `DECIDING` in `tools/raid.py`; `choose` and
+`read_account` in `tools/lineup.py`).
+
+**How good the funnel is** (`validate`: every placement of every team of a small pool, 1 run each, 1 seed, 0 host failures):
+
+- Six heroes without the twins, 20 teams of three, two floors, `--top 3`. On the floor where a win exists the funnel finds
+  a win at every screen size; its best team ranks 3 of 20 at screens 6, 12 and 24 and 2 of 20 at 48. On the floor where
+  none exists it ranks 1 of 20 at 6, 12 and 24 and 2 of 20 at 48. The rule set before the run (the smallest of 12, 24 and
+  48 that finds the win and ranks 1 or 2) gives `--screen 48`.
+- Four heroes with the twins, 4 teams, one floor, `--top 1`; no win exists, so the ranks are damage ranks of lost battles.
+  With 7 link placements per pair of twin squares, which is all of them in phase 3, the funnel's best team ranks 1 of 4 at
+  every screen size; with 1 or 2 it ranks first at none. Hence `--link-screen 7`. How well either value finds a win with the
+  twins is not measured.
+
+The defaults are still 12 and 1, so give both: `search CAPTURES --acct NAME --date D --screen 48 --link-screen 7`.
+
+Known limits:
+
+- `shortcut:` the screen uses one seed and a sample of placements, so a team whose sample holds no good placement is
+  lost: at the default screen of 12 the best of the 20 teams was missed on one floor and found on the other (above; two
+  floors, one pool).
+- At `--screen 48 --link-screen 7` a twins team is screened on 160 placements in phase 3 and any team of three units on 48
+  (MEASURED: `team_lists` on the phase's board, no battle; 28 and 12 at the defaults). A team counts by its best placement,
+  so on a floor where no screen battle wins, the twins teams have more chances at the 8 places: a floor reported with no win is
+  weaker evidence against teams without the twins. A floor with a win in the screen is not affected, because a win ranks above
+  any damage.
+- `shortcut:` a team with a subordinate unit has 5,040 placements on 10 squares. A placed twins team is played on all
+  its link placements and on 986 of the 4,928 others. In the three twins teams of the four-hero pool (above) the best
+  placement with nobody between ranked 1, 2 and 5 of 5,040, and at `--link-screen` 1 and 2 the best placement found for the funnel's
+  team ranked 6 of 5,040 (at screen 48 with 1, that team was the one without the twins), so this sample can miss a
+  team's best placement.
+- Square relations of heroes other than the twins are in place only for placed teams of three units, which play all 720
+  placements (990 in phase 2); the screen does not seek them. Nine relations (eight of squares, one of the
+  partners' damage kind) were each played satisfied against broken (`play`, MEASURED, 1 run): every battle was lost, so the
+  comparisons decide nothing and all nine stay ASSUMED.
+- `shortcut:` `show` gives the most any team of the roster can have: its least cut and its highest bonus may need
+  different teams. Whether a floor can be damaged at all depends on the cut alone, and that part is exact.
+- Solo only: a team of 2 or 3 players needs the partners' heroes, which the player's own login does not hold.
+- The site does not show these results yet.
+
+**UNVERIFIED against the server.** No battle of the mode is recorded. One capture of opening the event and playing one
+floor settles the standard level the server sends for the day, whether the server's battle data equals ours (rule,
+levels, buffs), and whether the host reproduces a battle under field effect 91. A second try on a lost floor in the same
+capture shows whether tries are limited. After it, `reference` prints the counts.

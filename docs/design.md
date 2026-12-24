@@ -157,6 +157,13 @@ mention "the other group" mean earlier work by this project's own author; it is 
    --from-floor A --to-floor B] -- <lineup options>` finds, per open floor of the day's tower (cap from IdolTowerPeriod), a team
    that wins; `legend-trial <captures> [--date D --tower TYPE --from-floor A --to-floor B] -- <lineup options>` (OPT-35) does the same for
    the open Legend Trial towers (floors, unlock phase and race limit read from TowerFloor/BattlePrLimit; pool filtered by `Unit.UnitRace`). Results go to `WORK/modes/`.
+   `python -m tools.raid` (OPT-60) is the adapter of Stellar Ascent (TowerRaid, mode 81), beside `tools.modes`: `floors` counts
+   what the config holds, `check --raid R` counts the engine facts on every floor with plain heroes, `reference <captures>`
+   compares own battles of the mode with the host, `show <captures> --acct NAME` prints the day's level cut per floor, `search`
+   finds a team of three and its squares per floor (`--plan` plays nothing), `validate` measures the search against every
+   placement of a small pool, `play --team IDS --slots SQUARES` plays one team on given squares (a controlled comparison;
+   it writes no file), and `report FOLDER --date D` prints one line per floor from the result files. Every result is
+   UNVERIFIED: no battle of the mode is recorded. See [sim/optimizer.md](sim/optimizer.md#stellar-ascent-opt-60).
    `python -m tools.arena` (OPT-42) rebuilds a local-arena battle from the opponent list the client was shown: `check [DIR ...]` counts how many of the captured challenges the builders reproduce (BtData, opponent team, own player and team, replay); `play [DIR ...] [--account-from DIR] [--list newest|all] [--seeds K]` plays each distinct list entry against the saved attack formation through the hosted engine (both placements of a hero on two squares); `fetch plan|run [--what oppos history]` reads the open challenge and the arena history through `ArenaSession`, which sends only `openPanel`, `queryOppo`, `queryHis` and `queryBtRecord` (never `refreshOppo`, which spends a ticket); `--live` is the maintainer's to order. Sessions and results go to `<main work>/arena/`. See [sim/optimizer.md](sim/optimizer.md#arena-opponents-opt-42).
    `python -m tools.nearby` (OPT-44) finds a winner for a stage from the nearest winners (lower or higher, lower first on a tie) of its line: `plan STAGE...` prints the sources and the 21- and 126-team rungs and starts nothing; `run STAGE... [--fallback full|none] [common options] [-- fallback options]` plays each rung as `tools.stage_pngs <stage> --pool <heroes> --place 0` and falls back to the plain command; `backtest` counts, over the history store opened read-only, how often the pool holds a winner. It changes no existing file. See [sim/optimizer.md](sim/optimizer.md#nearby-winners-first-opt-44).
    `python -m tools.ladder` (OPT-66) plays the stored record formations of the stages ahead with the account's newest login and says how far copying climbs: `plan` prints the stages in scope and the battles a run would play and starts nothing; `run` (`--ahead N`, default 30, `--all`, `--lines`, `--stage`, `--rerun`) plays every formation that fits on 3 seeds, one stage a worker task, and writes `<main work>/ladder/<acct>/stages/<Stage ID>.json` (`--out-dir` for another folder), skipping stages whose file is fresh; `report` (`--verbose`) prints the reach of each line from those files; `check` compares the pooled play with `tools.records transfer`. The pick in a file is what `tools.played --want` reads. See [sim/optimizer.md](sim/optimizer.md#record-ladder-opt-66).
@@ -341,6 +348,8 @@ is built and counts as missing until its file exists.
 | Counter rule check | `python -m tools.today check --acct NAME` |
 | Re-score a saved lineup | `python -m tools.modes dream-hunt --teams FILE --budget 0` |
 | Record ladder (after a new login) | `python -m tools.ladder run --acct NAME` |
+| Stellar Ascent, the day's search (then `python -m tools.raid report FOLDER --date D`) | `python -m tools.raid search CAPTURES --acct NAME --date D` |
+| Controlled comparison of one team on given squares in Stellar Ascent | `python -m tools.raid play CAPTURES --acct NAME --date D --floors A-B --team IDS --slots SQUARES --slots SQUARES` |
 | Fetch queue | `python -m tools.fetch_queue plan QUEUE` |
 | Site restart | `scripts/site_restart.py` |
 | Mode play by AdbAutoPlayer | `python -m tools.capture_run` |
