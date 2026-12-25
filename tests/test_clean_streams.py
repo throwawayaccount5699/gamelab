@@ -481,6 +481,17 @@ class CheckTest(Folder):
         self.put("afk-work/modes/a.json", TOKEN)
         self.assertEqual(self.check().hits, {("file", "raw"): 1})
 
+    def test_the_token_of_a_live_snapshot_is_looked_for_though_its_stream_does_not_travel(self):
+        name = "001_10.0.0.1.5-10.0.0.2.900_up.bin"
+        self.put(f"afk-work/snapshot/streams/fetch-a/{name}", stream(frame(sdk_login())))
+        self.put(f"afk-work/snapshot/local/fetch-b/{name}", stream(frame(login())))   # a server of this machine
+        self.put("afk-work/modes/a.json", TOKEN)
+        self.put("afk-work/keys/request.key", KEY)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(cs.cmd_check(self.base), 1)
+        self.assertIn(" 0 streams, ", out.getvalue())
+        self.assertIn("1 of 1 values", out.getvalue())
+
     def test_game_packs_are_searched_for_the_value_itself(self):
         self.game()
         self.put("afk-work/igame/a.lua", OTHER.hex().encode())

@@ -12,27 +12,37 @@ by this file; docs/second-machine.md holds the machine's setup and rules.
     .venv/bin/python scripts/pc.py start NAME [--decided TEXT --decided-on DATE] [--after RUN] -- MODULE [ARG...]
         # name files of the work folders as they are here: the run gets the same files of the PC
     .venv/bin/python scripts/pc.py look NAME | wait NAME [--every S] [--max S] | stop NAME | resume NAME
+    .venv/bin/python scripts/pc.py live NAME [--every S] [--once] [--max S] [--tree PATH]  # its finished results, now
     .venv/bin/python scripts/pc.py fetch NAME [--tree PATH] [--partial]  # what the run wrote, verified and put in place
     .venv/bin/python scripts/pc.py spool NAME [--plan]       # its battles, into this machine's history store
-    .venv/bin/python scripts/pc.py parity [--tree PATH]      # do both machines replay the recorded battles alike?
+    .venv/bin/python scripts/pc.py parity [--tree PATH]      # does the PC replay every recorded battle exactly?
     .venv/bin/python scripts/pc.py gate [--tree PATH] [--beside]  # scripts/pr_gate.py there, and its verdict
-    .venv/bin/python scripts/pc.py drop NAME                 # done with it; what it wrote goes to the PC's trash
+    .venv/bin/python scripts/pc.py drop NAME [--keep|--withdraw]  # done with it; what it wrote goes to the PC's trash
     .venv/bin/python scripts/pc.py runs [--local]  # every run; --local: the ones not fetched, without asking the PC
 
 `start` checks the rules R1 to R13 of docs/second-machine.md before anything is written, each with its own line. What
 may run is MODULES. A search is the maintainer's decision: --decided holds their words and --decided-on the day.
 
 Equality (R13). WORK/pc-runs/records/ says for one state of the code (state_key()) what was shown: `parity` writes
-parity-<key>.json, and the fetch of a run started with --canary writes <module>-<key>.json. --canary spool replays
-battles of the run here before anything is adopted; --canary overlap=FILE compares the run's file with FILE, the
+parity-<key>.json when tools.replay_all on the PC finds every recorded battle exact (the outcomes that the game's server
+recorded are the second machine; this one plays none), and the fetch of a run started with --canary writes
+<module>-<key>.json. This machine plays no battle: when a search that logs battles ends with exit 0, the PC's runner
+plays REPLAYED of them again in a new process, and replay() reads what came out. --canary spool needs that before
+anything is adopted; --canary overlap=FILE compares the run's file with FILE, the
 same unit computed here, and adopts nothing. A canary is one unit (one_unit()). A spool canary needs --decided like any
 other search. An overlap canary runs under the maintainer's standing decision (OVERLAP_DECIDED), and its ticket says so,
 when not_covered() finds that FILE is this module's finished result of the same unit with the same settings; otherwise,
-and with --unchecked, it needs --decided too. Its battles are never merged. A canary that fails stays open: `fetch`
-compares again, `drop` ends it. One whose battles came out differently is suspect and never passes.
+and with --unchecked, it needs --decided too. Its battles are never merged. A canary that fails stays open: an overlap is
+compared again by the next `fetch`, `drop` ends it. One whose battles came out differently is suspect and never passes.
 
 A run that did not end with exit 0 is not fetched: `resume` it, or `fetch --partial` takes what it finished and closes
 it, with exit 1.
+
+Live results (ENV-12). `live` puts each finished result of a search in its place while the run goes on. It asks with a
+verb that takes no lock and writes nothing there. Its only state is WORK/pc-runs/NAME/live.json: the sha256 of each file
+by what became of it (`files`: placed here, `same`: was here already, `held`: another file is in its place), and beside
+it live-placing.jsonl while a round places files: live_settle() ends a round that was killed. `fetch`
+still brings and verifies everything; until then nothing is proven complete.
 
 The gate. `gate` starts scripts/pr_gate.py --sim --base as a run gate-<n>, waits for it and fetches it; when the wait
 is cut, `wait` and `fetch` do the rest. Its last line counts the tests against the ones collected here. MAC_LINES is
@@ -76,8 +86,10 @@ detail of a failure goes to WORK/logs/pc-*.log, scrubbed too.
 """
 import argparse
 import base64
+import contextlib
 import datetime
 import difflib
+import fcntl
 import gzip
 import hashlib
 import io
@@ -88,7 +100,6 @@ import posixpath
 import re
 import shlex
 import shutil
-import sqlite3
 import subprocess
 import sys
 import tarfile
@@ -103,7 +114,7 @@ import pc_remote  # noqa: E402
 import q  # noqa: E402
 from gamelab import accounts, paths  # noqa: E402
 from gamelab.server import codec  # noqa: E402
-from tools import clean_streams, history  # noqa: E402
+from tools import clean_streams  # noqa: E402
 
 CONFIG_ENV = "GAMELAB_PC_CONFIG"
 REQUIRED = ("ssh", "distro", "user", "wsl_root")
@@ -135,7 +146,8 @@ SIM_INPUTS = (
       for p in ("lineup", "hero_names.json", "artifact_names.json", LANG, "keys")),
     "afk-work/packs/*/keys")
 # The reports of tools.frontier are read by the gate's tests, by no module of MODULES: a report must not hold a start.
-GATE_INPUTS = (*SIM_INPUTS, *(f"{w}/frontier" for w in pc_remote.WORK_FOLDERS))
+# test-captures.json tells the tests which recorded captures they play (tests/real_captures.py); without it they skip there.
+GATE_INPUTS = (*SIM_INPUTS, *(f"{w}/frontier" for w in pc_remote.WORK_FOLDERS), "afk-work/test-captures.json")
 SCOPES = {"sim": SIM_INPUTS, "gate": GATE_INPUTS}
 # The words and the day of a ticket whose overlap canary was started without --decided (R1).
 OVERLAP_DECIDED = "standing decision: overlap canaries need no words (R1)", "any day"
@@ -162,9 +174,10 @@ LINEUP_INPUTS = {*SHARED_INPUTS, *LINEUP_FIELDS.values(), "stages", "effort", "f
                  "pool", "battle_field", "buff", "regular_line", "template_hash", "cost"}
 
 # What may run on the PC. `adopt`: where its results go; `machine`: the fields of a result that name the machine, not
-# the battle; `canary`: how the first unit shows that both machines agree; `pack`: "hot" when the run is told to play
-# the hot-update pack, None when the module chooses by itself. A module gets a row after its source was read for what
-# it connects to, writes and logs, and which pack it plays with GAMELAB_WORK_DIR unset and on the hot-update folder.
+# the battle; `canary`: how the first unit is checked, `spool` by the PC's own replay, `overlap` against the same unit
+# from this machine; `pack`: "hot" when the run is told to play the hot-update pack, None when the module chooses by
+# itself. A module gets a row after its source was read for what it connects to, writes and logs, and which pack it
+# plays with GAMELAB_WORK_DIR unset and on the hot-update folder.
 LINEUP = {"kind": "search", "pack": "hot", "canary": ("spool", "overlap"), "adopt": ("afk-work*/lineup/*.json",),
           "machine": ("inputs/captures", "inputs/cost")}
 MODULES = {
@@ -172,7 +185,9 @@ MODULES = {
     "tools.stage_pngs": LINEUP,
     "tools.lineup": LINEUP,
     "tools.raid": {"kind": "search", "pack": "hot", "canary": ("overlap",), "adopt": ("afk-work*/modes/**/*.json",),
-                   "machine": ("inputs/captures",)}}
+                   "machine": ("inputs/captures",)},
+    "tools.packdiff": {"kind": "check", "pack": None, "canary": (), "machine": (),
+                       "adopt": ("afk-work/packscope/compare/*/report.json",)}}
 ON_PC = "--on-pc"  # the option of scripts/pr_gate.py that leaves the personal check's private list for the Mac
 # What of a pull request's checks only this machine can show: the PC has neither the keys nor the private list.
 GATE_ARGUMENTS = ["--sim", "--base", ON_PC]  # of scripts/pr_gate.py on the PC; a part of gate_key()
@@ -183,8 +198,9 @@ TO_ROOT = "../../../../"  # from a run tree, the current folder of a run, to the
 MAX_LOAD = 8
 MIN_DISK, MIN_MEMORY = 20 * 10**9, 12 * 10**9
 START_WAIT = 30  # seconds for the runner to show up
+LIVE_EVERY = 90  # seconds between two rounds of `live`
 GATE_EVERY = 30  # seconds between two looks at a gate, which takes about half an hour
-REPLAYED = 32  # battles of a run that are replayed here
+REPLAYED = 32  # battles of a run that the PC plays again in a new process
 LOOK_CODE = {"queued": 10, "running": 10, "died": 12, "stopped": 12}
 
 
@@ -194,6 +210,10 @@ class PcError(Exception):
     def __init__(self, line, code=3, detail=""):
         super().__init__(line)
         self.code, self.detail = code, detail
+
+
+class Busy(PcError):
+    """Another `live` of the run holds live_lock()."""
 
 
 class Damaged(PcError):
@@ -652,7 +672,8 @@ def do_inputs(pc, args, say):
 def do_sweep(pc, args, say):
     patterns = SCOPES[args.scope]
     files, _ = mac_manifest(patterns, scrub=pc.scrub)
-    c = clean_streams.check(pc_remote.scope_files(mac_base(), patterns)[0], stream_key())
+    c = clean_streams.check(pc_remote.scope_files(mac_base(), patterns)[0], stream_key(),
+                            clean_streams.private_streams(mac_base()))
     say(f"travels: {c.streams} streams, {c.cleaned} cleaned ({c.fields} fields), {c.blanked} blanked; left: "
         f"{c.fields_left} fields, {c.values_left} of {c.values} values in {c.files} files"
         + (f"; {len(c.unsure) + c.disguised} not judged" if c.unsure or c.disguised else "")
@@ -713,12 +734,16 @@ def module_kind(module, arguments, canary):
     row = MODULES.get(module)
     if row is None:
         refuse(f"{q.clean(module)} is not in the table of what may run on the PC")
+    ruled = () if module == "tools.packdiff" else RULED  # no rule reads its options, and its --a and --out begin like some
     for a in arguments:
         name = a.partition("=")[0]
-        if a == "--" or name.startswith("--") and name not in RULED and any(r.startswith(name) for r in RULED):
+        if a == "--" or name.startswith("--") and name not in ruled and any(r.startswith(name) for r in ruled):
             refuse(f"write options in full, without {q.clean(name)}")
     if module == "tools.replay_all" and arguments:
         refuse("tools.replay_all takes no arguments here")
+    if module == "tools.packdiff" and arguments[:1] != ["compare"]:
+        refuse("of tools.packdiff only `compare` may run: `sample`, `audit`, `control` and `carry` read the history "
+               "store, which the PC does not have")
     if module == "tools.raid" and arguments[:1] != ["search"]:
         refuse("of tools.raid only `search` may run")
     if module == "tools.raid":
@@ -985,7 +1010,7 @@ def state_key(digests):
 
 
 def agreed(args, kind, module, digests):
-    """R13: a search needs the record that both machines replay alike, a batch also its module's canary."""
+    """R13: a search needs the record that the PC replays the recorded battles exactly, a batch also its module's canary."""
     if kind != "search":
         return
     records, key = paths.work_dir("pc-runs") / "records", state_key(digests)
@@ -1102,6 +1127,8 @@ def do_start(pc, args, say):
               "workers": args.workers, "decided": words, "decided_on": day,
               "adopt": [*MODULES[module]["adopt"], *args.adopt], "audit": args.audit, "unchecked": args.unchecked,
               "canary": canary, "pack": pack, "after": args.after, "uv": pc.config["uv"]}
+    if kind == "search" and "spool" in MODULES[module]["canary"]:
+        ticket["cross"] = REPLAYED
     prepare(pc, ticket, inputs)
     rewritten = sum(a != b for a, b in zip(typed, arguments))
     if rewritten:
@@ -1240,7 +1267,7 @@ def do_runs(pc, args, say):
         folder = paths.work_dir("pc-runs")
         tickets = [json.loads(p.read_text(encoding="utf-8")) for p in sorted(folder.glob("*/ticket.json"))
                    if not (p.parent / "fetched").exists()]
-        rows = [describe(t) for t in tickets]
+        rows = [describe(t) + live_note(t["name"]) for t in tickets]
         say(f"pc runs not fetched: {len(rows)}")
     else:
         rows, before = [], None
@@ -1253,6 +1280,8 @@ def do_runs(pc, args, say):
                 cut = r["fetched"] == "fetched" and r["kind"] == "search" and not clean(r)
                 state = r["fetched"] + (f", partial ({state.removeprefix('ended, ')})" if cut else
                                         ", check failed" if failed else "")
+            else:
+                state += live_note(r["name"], r)
             gap = f"; gap {duration(max(r['began'] - before, 0))}" if r["began"] and before else ""
             rows.append(f"{describe(r)}; {state}{gap}")
             before = r["ended"] or before
@@ -1289,10 +1318,8 @@ class Results:
         self.packed = self.pc.call("pack", timeout=CODE_TIMEOUT, name=self.name, what=self.what,
                                    again=self.ledger.get("damaged", False))[0]
         if self.ledger.get("sha256") != self.packed["sha256"]:
-            # battles of an earlier attempt that are merged and not replayed yet: merge_spool() adds them to the new ones
-            done = self.ledger.get("replayed", [1])[0] == 0  # not when they came out differently
-            owed = [] if done else self.ledger.get("keys") or self.ledger.get("owed")
-            self.ledger = {"sha256": self.packed["sha256"], "chunks": [], **({"owed": owed} if owed else {})}
+            # battles of an earlier attempt that are merged and not checked yet stay owed: do_spool()
+            self.ledger = {"sha256": self.packed["sha256"], "chunks": [], "owed": self.ledger.get("owed", {})}
         chunks = self.ledger["chunks"]
         self.archive.touch()
         with open(self.archive, "r+b") as f:
@@ -1337,28 +1364,301 @@ class Results:
     def verified(self, m, data):
         return [len(data), hashlib.sha256(data).hexdigest()] == self.packed["members"][m.name]
 
-    def adopt(self, m, data):
-        """Put a result in its place, never over another one: `adopted`, `same` or `held`."""
+    @contextlib.contextmanager
+    def placing(self):
+        """One hand at a time in the places of this run's files: `live` and `fetch` may run beside each other."""
+        with open(self.folder / "place.lock", "a", encoding="utf-8") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            yield
+
+    def aside(self, target):
+        return target.parent / f"{pc_remote.NEW}{self.name}-{target.name}.old"
+
+    def put_back(self, rel):
+        """End what take_aside() began, also when that process was killed: the file goes back to its place, or, when
+        that has another one now, to `replaced/`."""
+        target = self.base / rel
+        aside = self.aside(target)
+        if not os.path.lexists(aside):
+            return
+        try:
+            if aside.is_symlink():
+                os.symlink(os.readlink(aside), target)
+            else:
+                os.link(aside, target)
+            aside.unlink()
+        except FileExistsError:
+            if not aside.is_symlink() and target.is_file() and os.path.samefile(aside, target):
+                aside.unlink()
+                return
+            kept = self.folder / "replaced" / ("link" if aside.is_symlink() else file_sha(aside)[:12]) / rel
+            kept.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(aside, kept)
+
+    def take_aside(self, rel, sha):
+        """Move the file at `rel` to aside() if its bytes have `sha`. They are looked at again after the move: what
+        somebody else wrote in between goes back."""
+        target = self.base / rel
+        aside = self.aside(target)
+        try:
+            if sha is None or target.is_symlink() or file_sha(target) != sha:
+                return False
+            os.rename(target, aside)
+        except OSError:  # it is gone, or no file
+            return False
+        if aside.is_symlink() or file_sha(aside) != sha:
+            self.put_back(rel)
+            return False
+        return True
+
+    def adopt(self, m, data, placed=None, before=None):
+        """Put a result in its place, never over another one: `adopted`, `same` or `held`. `placed` is the sha256 of
+        what `live` put there for this run: while the place still has it, it is `replaced` and kept in `replaced/`.
+        `before` gets the file that will be linked to the place, before it is written and again when it is whole."""
         target = self.base / m.name
         folder = paths.ensure_outside_repo(target.parent)
         if not pc_remote.may_hold(self.base, target) or not pc_remote.allowed(m.name):
             return "held"
         folder.mkdir(parents=True, exist_ok=True)
-        new = folder / f"{pc_remote.NEW}{os.getpid()}"
-        write_file(new, m, data)
-        try:
-            os.link(new, target)  # fails when the name is taken
-            return "adopted"
-        except FileExistsError:
-            return "same" if target.is_file() and target.read_bytes() == data else "held"
-        finally:
-            new.unlink()
+        new = folder / f"{pc_remote.NEW}{self.name}-{os.getpid()}"
+        with self.placing():
+            self.put_back(m.name)
+            if before:
+                before(new)
+            try:
+                write_file(new, m, data)
+                if before:
+                    before(new)
+                try:
+                    os.link(new, target)  # fails when the name is taken
+                    return "adopted"
+                except FileExistsError:
+                    if target.is_file() and target.read_bytes() == data:
+                        return "same"
+                if not self.take_aside(m.name, placed):
+                    return "held"
+                try:
+                    os.link(new, target)
+                    return "replaced"
+                except FileExistsError:  # written by somebody else just now
+                    return "held"
+                finally:
+                    self.put_back(m.name)
+            finally:
+                new.unlink(missing_ok=True)
+
+
+def file_sha(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def write_file(path, member, data):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(data)
     os.utime(path, (member.mtime, member.mtime))
+
+
+def live_ledger(name):
+    """What is noted of a run: {relative path: sha256} for each of `files` (placed by `live`), `same`, `held`, and
+    `fetched` (placed by `fetch`; only a suspect run looks at it), and in `stamps` the PC's pc_remote.file_stamp()."""
+    try:
+        ledger = json.loads((paths.work_dir("pc-runs") / name / "live.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        ledger = {}
+    return {kind: ledger.get(kind, {}) for kind in ("files", "same", "held", "fetched", "stamps")}
+
+
+def journal_line(rel, sha, new):
+    return json.dumps([rel, sha, new.stat().st_ino if new.exists() else None, new.name]) + "\n"
+
+
+def live_settle(run):
+    """Read the ledger of `run`, under live_lock(), and finish what a `live` or a `fetch` that was killed had begun.
+    live-placing.jsonl, and fetch-placing.jsonl of a `fetch`, have two lines for each file: the name it is written under,
+    and, before it is linked to its place, its inode too: a file there with that inode and those bytes is the one that
+    was placed."""
+    with run.placing():  # to the end: a `fetch` may be writing its journal beside this
+        run.ledger, journals = live_ledger(run.name), []
+        for rel in run.ledger["files"]:
+            run.put_back(rel)
+        for file, kind in (("live-placing.jsonl", "files"), ("fetch-placing.jsonl", "fetched")):
+            journal = run.folder / file
+            if not journal.exists():
+                continue
+            journals.append(journal)
+            for line in journal.read_text(encoding="utf-8").splitlines():
+                try:
+                    rel, sha, inode, new = json.loads(line)
+                except ValueError:  # cut in the middle of the line, so before the file was placed
+                    continue
+                run.put_back(rel)
+                target = run.base / rel
+                if target.is_file() and not target.is_symlink() and target.stat().st_ino == inode \
+                        and file_sha(target) == sha:
+                    if kind == "files":
+                        for noted in run.ledger.values():
+                            noted.pop(rel, None)
+                    run.ledger[kind][rel] = sha
+                (target.parent / new).unlink(missing_ok=True)  # the name is this run's, and nobody else is placing()
+        if journals:
+            run.note()
+        for journal in journals:
+            journal.unlink()
+
+
+def live_count(ledger):
+    """(how many of the files that `live` placed or found are on the disk, how many are gone)."""
+    base, noted = mac_base(), [*ledger["files"], *ledger["same"]]
+    here = sum((base / rel).is_file() for rel in noted)
+    return here, len(noted) - here
+
+
+def live_here(ledger):
+    here, gone = live_count(ledger)
+    return f"{here} files here" + (f", {gone} gone since" if gone else "")
+
+
+def live_note(name, seen=None):
+    """What `runs` adds for a run with live results; `seen` is its entry of the PC, None when nobody asked."""
+    ledger = live_ledger(name)
+    over = seen and seen["state"] not in ("queued", "running") and not clean(seen)
+    how = seen and (f"ended with exit {seen['exit']}" if seen["state"] == "ended" else seen["state"])
+    return (f"; live: {live_here(ledger)}" + (f"; {name} {'' if seen['state'] == 'ended' else 'is '}{how}: resume, or "
+                                              "fetch --partial" if over else "")) if any(live_count(ledger)) else ""
+
+
+@contextlib.contextmanager
+def live_lock(folder):
+    """Hold the run's `live.lock` on this machine. The kernel frees it when its holder dies."""
+    with open(folder / "live.lock", "a", encoding="utf-8") as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Busy(f"another `live {folder.name}` is at work on this machine", 5) from None
+        yield
+
+
+def live_round(pc, run, tree):
+    """One question to the PC, and each file of the answer in its place: (the answer, the counts). The ledger is written
+    when the round is over; live-placing.jsonl covers a round that is killed."""
+    if pc_remote.ticket_of(run.folder).get("suspect"):  # a `spool` or a `fetch` may have found it out since the last round
+        raise PcError(f"{run.name} is suspect: its results are not placed", 1)
+    ledger, count = run.ledger, dict.fromkeys(("new", "same", "replaced", "held", "damaged"), 0)
+    noted = {**ledger["same"], **ledger["held"], **ledger["files"]}
+    have = {rel: [sha, ledger["stamps"].get(rel)] for rel, sha in noted.items()}
+    seen, download = pc.call("live", packed_manifest(have), timeout=LINK_TIMEOUT, name=run.name, limit=PART)
+    if seen["known"]:
+        ledger["stamps"].update(seen["known"])
+        run.note()
+    if not seen["files"]:
+        return seen, count
+    code_is_there(run, tree)
+    data, journal = memoryview(gzip.decompress(download)), run.folder / "live-placing.jsonl"
+    with open(journal, "w", encoding="utf-8", newline="\n") as f:
+        try:
+            for rel, size, sha, mtime, stamp in seen["files"]:
+                piece, data = bytes(data[:size]), data[size:]
+                if [len(piece), hashlib.sha256(piece).hexdigest()] != [size, sha]:
+                    count["damaged"] += 1  # not noted, so it comes again
+                    continue
+                if not pc_remote.safe(rel) or not rel.endswith(".json") or \
+                        pc_remote.classify(rel, run.ticket["adopt"]) != "adopt":
+                    raise PcError("the PC's answer holds a file that is refused; it was not placed", 1, repr(rel))
+
+                def before(new, rel=rel, sha=sha):
+                    f.write(journal_line(rel, sha, new))
+                    f.flush()
+                member = tarfile.TarInfo(rel)
+                member.mtime = mtime
+                mine = ledger["files"].get(rel)
+                result = run.adopt(member, piece, mine, before)
+                if result == "held":
+                    write_file(run.folder / "live-held" / rel, member, piece)
+                kind = result if result == "held" or result == "same" and mine != sha else "files"
+                for k in ledger:
+                    if k != "fetched" or kind == "files":  # else the file there is still the one that `fetch` placed
+                        ledger[k].pop(rel, None)
+                ledger[kind][rel], ledger["stamps"][rel] = sha, stamp
+                count["new" if result == "adopted" else result] += 1
+        finally:
+            run.note()
+    journal.unlink()  # after an exception it stays, for live_settle()
+    return seen, count
+
+
+def code_is_there(run, tree):
+    """R14 for `live`."""
+    moved = pc_remote.unequal(run.ticket["digests"]["mac"], mac_digests(tree))
+    if moved:
+        raise PcError(f"nothing placed: the tree here has other {', '.join(moved)} than the run (R14); again with "
+                      "--tree", 1)
+
+
+def do_live(pc, args, say):
+    name, run = args.name, Results(pc, args.name, "results", "live")
+    if (run.folder / "fetched").exists():
+        if (run.folder / "fetched").read_text(encoding="utf-8").strip() == "dropped":
+            raise PcError(f"{name} is dropped", 4)
+        if run.ticket.get("suspect"):
+            raise PcError(f"{name} is suspect: its results are not placed", 1)
+        say(f"live {name}: fetched already")
+        return 0
+    if run.ticket["kind"] != "search" or run.ticket["canary"]:
+        raise PcError(f"{name} is a {'canary' if run.ticket['canary'] else run.ticket['kind']}: only the results of a "
+                      "batch come live; fetch it when it is over", 2)
+    top = Path(git(args.tree, "rev-parse", "--show-toplevel", code=2))
+    end = time.monotonic() + args.max if args.max is not None else math.inf
+    with live_lock(run.folder):
+        live_settle(run)
+        code_is_there(run, top)
+        seen, failing, last_look = None, False, False
+        while True:
+            pause = args.every
+            try:
+                seen, count = live_round(pc, run, top)
+                failing = False
+            except PcError as e:
+                if (run.folder / "fetched").exists():  # by another session, meanwhile
+                    say(f"live {name}: {(run.folder / 'fetched').read_text(encoding='utf-8').strip()} meanwhile")
+                    return 0
+                if e.code != 3 or args.once:
+                    raise
+                if not failing:
+                    where = "; log: " + write_log(pc.scrub, f"{e}\n{e.detail}\n") if e.detail else ""
+                    say(f"live {name}: {e}{where}; asked again every {args.every:g} s")
+                failing = True
+            else:
+                if any(count.values()):
+                    said = ", ".join(f"{n} {what}" for what, n in count.items() if n)
+                    say(f"live {name}: attempt {seen['attempt'] or 1}: {said}; {live_here(run.ledger)}"
+                        + (f"; {seen['writing']} being written" if seen["writing"] else "")
+                        + (f"; {seen['left']} more ready" if seen["left"] else ""))
+                if seen["left"] and sum(count.values()) > count["damaged"] and time.monotonic() < end:
+                    continue
+                if seen["state"] not in ("queued", "running"):
+                    if last_look or not (seen["left"] or seen["writing"] or count["damaged"]):
+                        break
+                    last_look, pause = True, pc_remote.SETTLED + 1  # a file written just before the end is ready by then
+                    time.sleep(pause)
+                    continue
+                last_look = False
+                if args.once:
+                    break
+            if time.monotonic() >= end:
+                break
+            time.sleep(min(pause, max(end - time.monotonic(), 0)))
+    here, gone = live_here(run.ledger), live_count(run.ledger)[1]
+    if failing or seen["state"] in ("queued", "running"):
+        say(f"live {name}: {'no answer' if failing else seen['state']}; {here}")
+        return 10
+    held, rest = len(run.ledger["held"]), seen["left"] + seen["writing"] + count["damaged"]
+    here += (f", {held} held (pc-runs/{name}/live-held)" if held else "") + (f", {rest} not finished" if rest else "")
+    if clean(seen):
+        say(f"live {name}: ended with exit 0; {here}; scripts/pc.py fetch {name} proves the whole run")
+        return 1 if held or rest or gone else 0
+    how = f"ended with exit {seen['exit']}" if seen["state"] == "ended" else seen["state"]
+    say(f"live {name}: {how}; {here}; scripts/pc.py resume {name}, or fetch {name} --partial")
+    return 11 if seen["state"] == "ended" else LOOK_CODE[seen["state"]]
 
 
 def do_fetch(pc, args, say):
@@ -1393,8 +1693,25 @@ def do_fetch(pc, args, say):
     passed, crossed, merged, twins = not canary, "", None, []
     if canary == "spool" and not moved:
         merged = merge_spool(pc, args.name)
-        passed, crossed = replay(pc, merged, top)
+        passed, crossed = replay(pc, merged)
         crossed += "; the run is suspect" if merged.ticket.get("suspect") else ""
+        run.ticket = merged.ticket
+    checked = None  # what the PC found for a run that is no canary: its files may be here already, from `live`
+    if kind == "search" and not canary and clean(seen) and run.ticket.get("cross"):
+        checked = replay(pc, run)
+    suspect, back = kind == "search" and run.ticket.get("suspect"), ""
+    if any((run.folder / f).exists() for f in ("live.json", "live-placing.jsonl", "fetch-placing.jsonl")):
+        # A `live` that is at work settles by itself. From a suspect run it must not place more behind this one's back.
+        with contextlib.nullcontext() if suspect else contextlib.suppress(Busy), live_lock(run.folder):
+            placed = Results(pc, name, "results", "live")
+            live_settle(placed)
+            if suspect:
+                back = withdrawn(placed)
+    live, still = live_ledger(name), 0
+
+    def before(new, rel, sha):  # opened for each line, because live_settle() may take the file away between two
+        with open(run.folder / "fetch-placing.jsonl", "a", encoding="utf-8", newline="\n") as f:
+            f.write(journal_line(rel, sha, new))
     inbox = run.folder / "inbox"
     shutil.rmtree(inbox, ignore_errors=True)  # of a fetch that did not end
     verified, results, last_log = 0, 0, (0, None)
@@ -1424,10 +1741,20 @@ def do_fetch(pc, args, say):
             if result != "broken" and pc_remote.classify(m.name, MODULES[run.ticket["module"]]["adopt"]) == "adopt":
                 results += 1
             if result != "broken" and passed and not moved and pc_remote.classify(m.name, run.ticket["adopt"]) == "adopt":
-                result = run.adopt(m, data)
+                if suspect:
+                    target = run.base / m.name
+                    result = "same" if target.is_file() and target.read_bytes() == data else "held"
+                else:
+                    result = run.adopt(m, data, live["files"].get(m.name),
+                                       lambda new, m=m: before(new, m.name, packed["members"][m.name][1]))
+                still += result == "same" and m.name in live["files"]
+                result = "adopted" if result == "replaced" else result
             count[result] += 1
             if result in ("held", "broken"):
                 write_file(inbox / m.name, m, data)
+    if (run.folder / "fetch-placing.jsonl").exists():
+        with contextlib.suppress(Busy), live_lock(run.folder):  # else it stays for the next live_settle()
+            live_settle(Results(pc, name, "results", "live"))
     if last_log[0]:
         (run.folder / "log.txt").write_bytes(last_log[1])
     empty = canary == "spool" and not results
@@ -1453,6 +1780,7 @@ def do_fetch(pc, args, say):
             placed = "nothing adopted" + ("" if passed else f"; no record; all are in pc-runs/{name}/inbox")
         elif empty:
             placed += "; no record: the run wrote no result"
+        placed += f"; {still} were here from live fetches" if still else ""
         lines = [f"{head}: {verified} of {total} files verified; "
                  f"{f'cross-check: {crossed}; ' if crossed else ''}{placed}"]
         if merged:
@@ -1460,6 +1788,14 @@ def do_fetch(pc, args, say):
         elif packed["spool"][0] and not canary:
             lines.append(f"spool: {packed['spool'][0]} files, {packed['spool'][1] / 1e6:.1f} MB, still on the PC "
                          f"(scripts/pc.py spool {name})")
+    if checked:
+        lines.append(f"cross-check: {checked[1]}{'; the run is suspect' if suspect else ''}")
+    if suspect:
+        left = "; the files that the PC still has: scripts/pc.py inputs --prune" if count["held"] and not canary else ""
+        lines.append(already_here(run, packed["members"]) + back + left)
+    lost = sorted({rel for kind in live.values() for rel in kind} - set(packed["members"]))
+    if lost:
+        lines.append(f"from live fetches, and not among the run's files: {len(lost)}: {q.clean(', '.join(lost[:5]))}")
     if packed["never"]:
         lines.append(f"never fetched: {len(packed['never'])}: {q.clean(', '.join(packed['never'][:5]))}")
     if "read" in packed:
@@ -1473,8 +1809,9 @@ def do_fetch(pc, args, say):
             more = f" and {number - 1} more" if number > 1 else ""
             lines.append(f"outside: {q.clean(names[0].encode('utf-8', 'replace').decode())}{more} ({file.name})")
     held = count["held"] and canary != "overlap"
-    code = 1 if moved or not passed or not clean(seen) or empty or verified < total or held or count["broken"] \
-        or packed["never"] else 0
+    differs = checked and checked[0] is False
+    code = 1 if moved or not passed or differs or not clean(seen) or empty or verified < total or held \
+        or count["broken"] or packed["never"] or lost else 0
     if kind == "gate":
         lines.append(last)
         code = said or code
@@ -1518,40 +1855,15 @@ def close(pc, name, seen, packed):
         raise
 
 
-def new_battles(files):
-    """The first REPLAYED keys, in key order, of the battles in these spool files that the store does not hold."""
-    heads, inputs = {}, {}
-    for path in files:
-        run_id = path.stem.rpartition("-")[0]
-        for line in path.read_bytes().splitlines():
-            try:
-                record = json.loads(line)
-                if record["k"] == "run":
-                    heads.setdefault(run_id, (record["pack_hash"], record["engine_digest"]))
-                elif record["k"] == "battle":
-                    inputs.setdefault(run_id, set()).add(record["input_hash"])
-            except (ValueError, KeyError, TypeError):  # the last line of a run that was stopped; the sweep counts them
-                pass
-    keys = sorted({history.battle_key(i, *heads[r]) for r in inputs if r in heads for i in inputs[r]})
-    store = paths.work_dir("history") / "battles.db"
-    if not store.is_file():
-        return keys[:REPLAYED]
-    found, db = [], sqlite3.connect(f"{store.as_uri()}?mode=ro", uri=True)
-    try:
-        for key in keys:
-            if db.execute("SELECT 1 FROM battles WHERE battle_key=?", (key,)).fetchone() is None:
-                found.append(key)
-                if len(found) == REPLAYED:
-                    break
-    finally:
-        db.close()
-    return found
+def owed(run):
+    """{spool file: battles} that are merged and not checked. An older ledger has their number only."""
+    noted = run.ledger.get("owed") or {}
+    return noted if isinstance(noted, dict) else {"": noted}
 
 
 def merge_spool(pc, name):
-    """A run's battles into the history store, once. The ledger then has the `line` to print and the `keys` to replay,
-    of the last `attempt` that had any: a run that was resumed after its spool has new files. Battles of an attempt
-    before it that were not replayed yet are among the `keys`."""
+    """A run's battles into the history store, once. The ledger then has the `line` to print, of the last
+    `attempt` that had any: a run that was resumed after its spool has new files."""
     run = Results(pc, name, "spool", "spool")
     there = pc.call("pack", timeout=CODE_TIMEOUT, name=name, what="spool")[0]
     if "line" in run.ledger and (there.get("spooled") or not there["members"]):
@@ -1573,8 +1885,9 @@ def merge_spool(pc, name):
     # A sweep must never see half a file, nor a worker's file before the run's first one: rename, `-0` files first.
     first = {f.rpartition("-")[0] for f in good if f.endswith("-0.jsonl")}
     ready = sorted((f for f in good if f.rpartition("-")[0] in first), key=lambda f: (not f.endswith("-0.jsonl"), f))
-    if "keys" not in run.ledger:  # noted before the merge: afterwards the store holds them all
-        run.note(keys=sorted({*run.ledger.get("owed", []), *new_battles([incoming / f for f in ready])}))
+    # Noted before the merge, by file: after a merge that was cut, a new archive has the same files once more.
+    run.note(owed={**owed(run),
+                   **{f: sum(1 for _ in pc_remote.battle_lines(incoming / f)) for f in ready}})
     (store / "spool").mkdir(exist_ok=True)
     for file in ready:
         os.replace(incoming / file, store / "spool" / file)
@@ -1594,30 +1907,33 @@ def merge_spool(pc, name):
     return run
 
 
-def replay(pc, run, tree):
-    """Play the noted battles of a merged spool in `tree`: (whether all that could be compared are the same, the
-    counts as text). A difference marks the run `suspect` on both machines, and a suspect run never passes again. What tools.history_replay cannot rebuild
-    is counted and is no difference."""
-    keys = run.ledger.get("keys", [])
-    if not keys:
-        return False, "nothing could be compared: no battle that is new here"
-    hot = paths.hotupdate_work_dir()  # the pack that the runs and the digests choose
-    done = subprocess.run([str(tree / ".venv" / "bin" / "python"), "-m", "tools.history_replay",
-                           "--dir", str(paths.work_dir("history")), *(x for k in keys for x in ("--key", k))],
-                          cwd=tree, env={**os.environ, **({"GAMELAB_WORK_DIR": str(hot)} if hot.is_dir() else {})},
-                          stdin=subprocess.DEVNULL, capture_output=True, text=True)
+def replay(pc, run):
+    """What came out when the PC played battles of the run again (pc_remote.cross_check()): (True when all that could be
+    compared are the same, False when not, None when there was nothing to compare, the counts as text). Nothing is played
+    here; cross.txt in the run's folder keeps the output. A difference marks the run `suspect` on both machines, and a
+    suspect run never passes again. What tools.history_replay cannot rebuild is counted and is no difference."""
+    if not run.ticket.get("cross"):
+        return None, "none, the run is older than the PC's own replay"
+    there = pc.call("cross", name=run.name)[0]
+    cross = there["record"].get("cross")
+    if cross is None:
+        return False, f"none, {run.name} did not end with exit 0"
+    with open(run.folder / "cross.txt", "w", encoding="utf-8", newline="\n") as f:
+        f.write(pc.scrub(there["log"]))
 
     def counts(pattern):
-        found = re.search(pattern, done.stdout)
+        found = re.search(pattern, there["log"])
         return [int(n) for n in found.groups()] if found else None
     selected = counts(r"selected rows: (\d+) \(this pack (\d+), other pack (\d+)\)")
     rebuilt = counts(r"stored input hash: (\d+) of")
     errors = counts(r"error rows that replay to a result: (\d+) of .*same error (\d+), other error (\d+)")
     results = counts(r"stored outcome: (\d+) of \d+ \(differ (\d+), raise (\d+)\)") or [0, 0, 0]
-    if not (selected and rebuilt and errors):
-        raise PcError(f"tools.history_replay gave no counts (exit {done.returncode})", detail=done.stdout + done.stderr)
+    if cross["exit"] == 0 and not cross["battles"]:
+        return None, "nothing could be compared: no battle was logged"
+    if cross["exit"] not in (0, 1) or not (selected and rebuilt and errors):
+        return False, f"the PC's cross-check did not run (exit {cross['exit']})"
     same, differ = results[0] + errors[1], results[1] + results[2] + errors[0] + errors[2]
-    text = f"{same} of {len(keys)} battles same"
+    text = f"{same} of {selected[0]} battles same"
     if differ:
         text += f", {differ} differ"
         pc.call("suspect", name=run.name)
@@ -1626,10 +1942,28 @@ def replay(pc, run, tree):
     if selected[1] > rebuilt[0]:
         text += f", {selected[1] - rebuilt[0]} not rebuilt"
     if selected[2]:
-        text += f", {selected[2]} of another pack than the one here"
+        text += f", {selected[2]} of another pack than the run's"
     elif not same and not differ:
         text = f"nothing could be compared: {text}"
     return same > 0 and not differ and not selected[2] and not run.ticket.get("suspect"), text
+
+
+def already_here(run, members):
+    """The line that names the files of a suspect run that are in the work folders with the bytes the run gave them:
+    of `members` ({path: [size, sha256]}), and of what `live` and earlier fetches placed (the run's live.json)."""
+    told = {(rel, sha) for rel, (_, sha) in members.items()}
+    file = run.folder / "live.json"
+    if file.is_file():
+        live = json.loads(file.read_text(encoding="utf-8"))
+        told |= {pair for kind in ("files", "same", "fetched") for pair in live.get(kind, {}).items()}
+    here = sorted({rel for rel, sha in told if pc_remote.safe(rel) and (run.base / rel).is_file()
+                   and hashlib.sha256((run.base / rel).read_bytes()).hexdigest() == sha})
+    with open(run.folder / "suspect.txt", "w", encoding="utf-8", newline="\n") as f:
+        f.write("".join(f"{rel}\n" for rel in here))
+    if not here:
+        return "suspect: none of its files is here"
+    more = f" and {len(here) - 5} more (pc-runs/{run.name}/suspect.txt)" if len(here) > 5 else ""
+    return f"suspect: {len(here)} of its files are already here: {q.clean(', '.join(here[:5]))}{more}"
 
 
 def leaves(value, path=()):
@@ -1679,23 +2013,26 @@ def do_spool(pc, args, say):
     run = merge_spool(pc, name)
     say(run.ledger["line"])
     if "replayed" not in run.ledger:
-        if not run.ledger.get("keys"):
-            run.note(replayed=[0, "cross-check: no battle that is new here"])
-        else:
-            top = Path(git(args.tree, "rev-parse", "--show-toplevel", code=2))
-            moved = pc_remote.unequal(run.ticket["digests"]["mac"], mac_digests(top))
-            if moved:
-                say(f"cross-check: not done: the tree here has other {', '.join(moved)} than the run (R14); spool "
-                    "again with --tree")
-                return 1
-            passed, text = replay(pc, run, top)
-            text = f"cross-check: {text}" + ("; the run is suspect" if run.ticket.get("suspect") else "")
-            if not passed and not run.ticket.get("suspect"):  # another try may be able to compare
-                say(text)
-                return 1
-            run.note(replayed=[0 if passed else 1, text])
+        passed, text = replay(pc, run)
+        suspect, unchecked = run.ticket.get("suspect"), 0 if passed else sum(owed(run).values())
+        text = f"cross-check: {text}" + ("; the run is suspect" if suspect else "")
+        if not suspect and run.ticket.get("cross") and (passed is False or unchecked):  # `resume` may bring another answer
+            say(text + (f"; {unchecked} battles are merged here and not checked" if unchecked else ""))
+            return 1
+        run.note(replayed=[1 if suspect else 0, text], owed={})
     code, text = run.ledger["replayed"]
     say(text)
+    if run.ticket.get("suspect"):
+        try:
+            members = pc.call("pack", timeout=CODE_TIMEOUT, name=name, what="results")[0]["members"]
+        except PcError as e:
+            if e.code not in (4, 5):  # dropped, or another run has to be fetched first
+                raise
+            members = {}
+        here, placed = already_here(run, members), live_ledger(name)
+        placed = (placed["files"] or placed["fetched"]) and "are already here" in here
+        away = f"drop {name} --withdraw" if (run.folder / "fetched").exists() else f"fetch {name}"
+        say(here + (f"; scripts/pc.py {away} moves away those that came with `live` or `fetch`" if placed else ""))
     return code
 
 
@@ -1705,25 +2042,39 @@ def next_name(pc, stem):
     return f"{stem}-{max(taken, default=0) + 1}"
 
 
-def mac_replay(tree, digests):
-    """What tools.replay_all prints here in this state of the code, from the last time when there was one: (its exit
-    code, the output, whether it is an old one)."""
-    file = paths.ensure_outside_repo(paths.work_dir("pc-runs") / "records" / f"{state_key(digests)}.mac.txt")
-    if file.is_file():
-        return 0, file.read_text(encoding="utf-8"), True
-    done = subprocess.run([str(tree / ".venv" / "bin" / "python"), "-u", "-m", "tools.replay_all"], cwd=tree,
-                          env={**os.environ, "PYTHONUTF8": "1"}, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                          stderr=subprocess.STDOUT)
-    text = done.stdout.decode("utf-8", "replace").replace("\r\n", "\n")
-    if done.returncode == 0:
-        file.parent.mkdir(parents=True, exist_ok=True)
-        with open(file, "w", encoding="utf-8", newline="\n") as f:
-            f.write(text)
-    return done.returncode, text, False
+def mac_replay(digests):
+    """What tools.replay_all printed on this machine in this state of the code, when it still played here (before
+    ENV-12), else None. Nothing is started."""
+    file = paths.work_dir("pc-runs") / "records" / f"{state_key(digests)}.mac.txt"
+    return file.read_text(encoding="utf-8") if file.is_file() else None
+
+
+TOTALS = (r"^(\d+) of (\d+) recorded battles reproduce exactly$",  # the last three lines of tools.replay_all
+          r"^(\d+) of (\d+) recorded battles equal in every number \((\d+) numbers compared\)$",
+          r"^played (\d+) of (\d+) enumerated battles; not played \d+(?: \(no pack: .*\))?$")
+
+
+def exact(text):
+    """An output of tools.replay_all: (its total as `N of M`, or None, why it proves nothing, "" when it does). It needs
+    the three TOTALS, of the same number of battles, with numbers compared, and every other count full. A pack that no
+    recorded battle needs says `0 of 0 ... (no battle)`; that is no gap."""
+    found, why = [re.findall(p, text, re.M)[-1:] for p in TOTALS], []
+    counts = [m for line in text.splitlines() if not line.endswith("(no battle)")
+              for m in re.findall(r"\b(\d+) of (\d+) (?:recorded battles|enumerated battles|reproduce exactly)\b", line)]
+    short = sum(n != of or int(of) == 0 for n, of in counts)
+    if short:
+        why.append(f"{short} counts are not full")
+    if not all(found):
+        why.append(f"{sum(map(len, found))} of 3 total lines: the output is cut")
+    elif len({f[0][1] for f in found}) > 1:
+        why.append("the totals are of different numbers of battles")
+    elif int(found[1][0][2]) == 0:
+        why.append("no number was compared")
+    return " of ".join(found[0][0]) if found[0] else None, "; ".join(why)
 
 
 def do_parity(pc, args, say):
-    """R13: tools.replay_all on both machines, and a record when they print the same."""
+    """R13: tools.replay_all on the PC, and a record when every recorded battle is exact there."""
     name = next_name(pc, "parity")
     do_start(pc, argparse.Namespace(
         name=name, tree=args.tree, command=["tools.replay_all"], after=args.after, canary=None, decided=None,
@@ -1731,34 +2082,28 @@ def do_parity(pc, args, say):
     folder = paths.work_dir("pc-runs") / name
     digests = pc_remote.ticket_of(folder)["digests"]
     top = Path(git(args.tree, "rev-parse", "--show-toplevel", code=2))
-    here_code, here, old = mac_replay(top, digests["mac"])  # while the PC plays
     seen = until_over(pc, name, 5)
     do_fetch(pc, argparse.Namespace(name=name, tree=args.tree, partial=False), lambda line: None)
     if seen["exit"] != 0:
         raise PcError(f"{state_line(name, seen)}; no record; its log is pc-runs/{name}/log.txt", 1)
-    if here_code:
-        raise PcError(f"tools.replay_all ended with exit {here_code} on this machine; no record", 1, here)
     if pc_remote.unequal(digests["mac"], mac_digests(top)):
-        raise PcError("the tree on this machine changed during the replay; no record", 6)
+        raise PcError("the tree on this machine changed during the run; no record", 6)
     there = (folder / "log.txt").read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
-    counts = [re.findall(r"^(\d+) of (\d+) recorded battles reproduce exactly$", t, re.M)[-1:] for t in (here, there)]
+    (total, why), kept = exact(there), mac_replay(digests["mac"])
     equal = [k for k in ("code", "engine", "pack") if k not in pc_remote.unequal(digests["mac"], digests["pc"])]
-    a, b = here.splitlines(), there.splitlines()
+    a, b = (there if kept is None else kept).splitlines(), there.splitlines()
     differ = sum(max(i2 - i1, j2 - j1) for tag, i1, i2, j1, j2 in
                  difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes() if tag != "equal")
-    full = counts[0] == counts[1] and bool(counts[0]) and counts[0][0][0] == counts[0][0][1] != "0"
-    said = [" of ".join(c[0]) if c else "no count" for c in counts]
-    line = f"parity: digests {len(equal)} of 3 equal; " + (
-        f"{said[0]} recorded battles on both" if counts[0] == counts[1] else
-        f"recorded battles: {said[0]} here, {said[1]} on the PC")
-    line += f"; outputs differ in {differ} lines" if differ else "; outputs identical"
-    if len(equal) < 3 or not full or differ:
-        say(line + "; no record")
-        if old:
+    line = f"parity: digests {len(equal)} of 3 equal; {total or 'no count of'} recorded battles exact on the PC; " \
+           "this machine played none"
+    if len(equal) < 3 or why or differ:
+        line += f"; {why}" if why else ""
+        say(line + (f"; {differ} lines differ from the output kept here" if differ else "") + "; no record")
+        if differ:
             say(f"the output of this machine is an earlier one, pc-runs/records/{state_key(digests['mac'])}.mac.txt: "
                 "delete it if the recorded battles have changed since")
         return 1
-    write_record("parity", digests["mac"], run=name, battles=said[0])
+    write_record("parity", digests["mac"], run=name, battles=total)
     say(line)
     return 0
 
@@ -1860,15 +2205,62 @@ def verdict(run, seen, tree):
     return [*lines, count], code if passed + len(skipped) == known else 1, facts
 
 
+def withdraw(run):
+    """Move what `live` placed, and for a suspect run what `fetch` placed too, to `withdrawn/`, unless somebody has
+    written it since: (how many files are in `withdrawn/`, the names of the others)."""
+    placed = [run.ledger["files"], run.ledger["fetched"] if run.ticket.get("suspect") else {}]
+    with run.placing():
+        for rel in sorted({rel for noted in placed for rel in noted}):
+            shas, to = [noted[rel] for noted in placed if rel in noted], run.folder / "withdrawn" / rel
+            if any(run.take_aside(rel, sha) for sha in shas):
+                to.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(run.aside(run.base / rel), to)
+            elif not to.is_file() or file_sha(to) not in shas:  # else a drop that was killed had moved it
+                continue
+            for noted in placed:
+                noted.pop(rel, None)
+    run.note()
+    return sum(p.is_file() for p in (run.folder / "withdrawn").rglob("*")), sorted({*placed[0], *placed[1]})
+
+
+def withdrawn(run):
+    """withdraw(), as the end of a line."""
+    moved, left = withdraw(run)
+    names = f": {q.clean(', '.join(left[:5]))}" if run.ticket.get("suspect") else ""
+    return f"; {moved} live files moved to pc-runs/{run.name}/withdrawn" \
+           + (f", {len(left)} left: changed or gone since{names}" if left else "")
+
+
 def do_drop(pc, args, say):
+    mine = paths.work_dir("pc-runs") / args.name
+    closed = (mine / "fetched").exists()
+    if not (mine / "ticket.json").is_file() or closed and not args.withdraw:
+        return drop(pc, args, say)
+    with live_lock(mine):  # before the ledger is read: a first `live` round may be under way
+        run = Results(pc, args.name, "results", "live")
+        live_settle(run)
+        placed = run.ledger["files"]
+        if placed and not closed and not (args.keep or args.withdraw):
+            raise PcError(f"{len(placed)} files of {args.name} came here with live fetches: --keep leaves them, "
+                          "--withdraw moves them away; nothing was dropped", 2)
+        moves = placed or run.ticket.get("suspect") and run.ledger["fetched"]
+        return drop(pc, args, say, run if moves and args.withdraw else None)
+
+
+def drop(pc, args, say, live=None):
+    """`live`: the run whose live results are withdrawn when the PC has dropped it, or when it is suspect."""
     gone = pc.call("drop", timeout=CODE_TIMEOUT, name=args.name)[0]
     word = gone["fetched"]
-    mine = paths.work_dir("pc-runs") / args.name
+    mine, back = paths.work_dir("pc-runs") / args.name, ""
+    if live and (word == "dropped" or live.ticket.get("suspect")):
+        back = withdrawn(live)
+    elif live:
+        back = "; nothing withdrawn: its results are fetched"
     if mine.is_dir() and not (mine / "fetched").exists() and word == "dropped":
         (mine / "fetched").write_text("dropped\n", encoding="utf-8")
     moved = f"; {gone['moved']} files moved to trash/{gone['n']}" if gone.get("moved") else ""
     kept = f"; {gone['kept']} kept: changed since" if gone.get("kept") else ""
-    say(f"{args.name}: {word}{moved}{kept}")
+    say(f"{args.name}: {word}{moved}{kept}{back}")
 
 
 def describe(ticket):
@@ -1960,6 +2352,13 @@ def main(argv, transport=Ssh, out=None):
         if verb == "wait":
             p.add_argument("--every", type=float, default=30, metavar="S")
             p.add_argument("--max", type=float, metavar="S", help="give up waiting after S seconds (exit 10)")
+    live = verbs.add_parser("live", help="place the finished results of a run that is still going, round by round")
+    live.add_argument("name")
+    live.add_argument("--every", type=float, default=LIVE_EVERY, metavar="S", help=f"between two rounds ({LIVE_EVERY})")
+    live.add_argument("--once", action="store_true", help="what is ready now, without waiting for the end")
+    live.add_argument("--max", type=float, metavar="S", help="give up after S seconds (exit 10)")
+    live.add_argument("--tree", default=ROOT, help="the tree on this machine that the results are for")
+    live.set_defaults(do=do_live)
     fetch = verbs.add_parser("fetch", help="bring back what a run wrote")
     fetch.add_argument("name")
     fetch.add_argument("--tree", default=ROOT, help="the tree on this machine that the results are for")
@@ -1968,9 +2367,8 @@ def main(argv, transport=Ssh, out=None):
     spool = verbs.add_parser("spool", help="bring back a run's battles into the history store")
     spool.add_argument("name")
     spool.add_argument("--plan", action="store_true", help="say how much it is and fetch nothing")
-    spool.add_argument("--tree", default=ROOT, help="the tree on this machine that replays some of the battles")
     spool.set_defaults(do=do_spool)
-    parity = verbs.add_parser("parity", help="replay the recorded battles on both machines and compare")
+    parity = verbs.add_parser("parity", help="replay the recorded battles on the PC and count the exact ones")
     parity.add_argument("--tree", default=ROOT, help="the tree on this machine that the record is for")
     parity.add_argument("--after", metavar="RUN", help="begin when RUN, the last of the chain, is over")
     parity.set_defaults(do=do_parity)
@@ -1985,6 +2383,9 @@ def main(argv, transport=Ssh, out=None):
     gate.set_defaults(do=do_gate)
     drop = verbs.add_parser("drop", help="be done with a run without its results")
     drop.add_argument("name")
+    after = drop.add_mutually_exclusive_group()
+    after.add_argument("--keep", action="store_true", help="leave the files that `live` placed here")
+    after.add_argument("--withdraw", action="store_true", help="move the files that `live` placed here away")
     drop.set_defaults(do=do_drop)
     runs = verbs.add_parser("runs", help="every run and its state")
     runs.add_argument("--local", action="store_true", help="the runs not fetched yet, without asking the PC")

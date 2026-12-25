@@ -1044,11 +1044,11 @@ def server_addresses(work):
 
 
 def other_sessions():
-    """The folders with the accounts' replies that `_all_folders` does not list: the arena's fetches and the streams of
-    recorded routes."""
+    """The folders with the accounts' replies that `_all_folders` does not list: the arena's fetches, the streams of
+    recorded routes and the live account snapshots."""
     from tools import lineup
     work = paths.work_dir()
-    found = [*work.glob("arena/sessions/*"), *work.glob("macros/shots/*/streams/*")]
+    found = [*work.glob("arena/sessions/*"), *work.glob("macros/shots/*/streams/*"), *work.glob("snapshot/streams/*")]
     return sorted(d for d in found if d.is_dir() and not lineup.is_offline_run(d))
 
 

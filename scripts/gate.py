@@ -18,19 +18,21 @@ share it.
    with the tests that the PC skipped, the data check and the personal check with the private list. It has a process
    group of its own, so that a signal, a terminal's Ctrl-C too, reaches it exactly once: from here.
    SIGKILL cannot be passed on: it leaves this machine's part running.
+   A test that would play a battle here fails and is named: battles belong on the PC (gamelab/no_battle.py).
 
 The last line is `gate: PASS; ...` only when both parts passed and the tree, origin/main and the inputs are still the
 same. The lines that the PC skipped, which nothing makes up for here, are printed before it.
 
 Exit codes: 0 both parts passed; 1 a part failed, the PC's pass was not recorded, or the inputs or the tree changed
 meanwhile; 2 bad use, or no usable PC config; 6 the tree has changes, no .venv or one that is not as uv.lock says, or a
-scripts/pr_gate.py without --after-pc, or a link of the inputs leads to what the PC cannot have; 128 + N signal N ended
-this machine's part. Any other code is that of `scripts/pc.py gate` (3 no answer, 4 refused, as when a pass
-could not be recorded, 5 busy, 10 still running, 12 died or stopped). With 2 or 3 from there the last line names the gate that needs no PC; it is never started from
-here, because it loads this machine for long.
+scripts/pr_gate.py without --after-pc, or whose gamelab does not install no_battle.py, or a link of the inputs
+leads to what the PC cannot have; 128 + N signal N ended this machine's part. Any other code is that of `scripts/pc.py gate` (3 no answer, 4 refused, as when a pass
+could not be recorded, 5 busy, 10 still running, 12 died or stopped). With 2 from there the last line names the gate that needs no PC; it is never started from
+here, because it loads this machine for long and plays battles on it. With 3 it says to ask again.
 """
 import argparse
 import json
+import os
 import re
 import shutil
 import signal
@@ -43,12 +45,15 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(ROOT), str(ROOT / "scripts")]
 
 import pc  # noqa: E402
-from gamelab import paths  # noqa: E402
+from gamelab import no_battle, paths  # noqa: E402
 
 AFTER_PC = "--after-pc"
 FIELDS = {"key": str, "run": str, "day": str, "tree": str, "commit": str, "base": str, "collected": int, "passed": int,
           "skipped": list, "lines": list}
+# Ends with 0 when importing gamelab puts the guard before every other import finder.
+GUARDED = "import sys, gamelab; sys.exit(type(sys.meta_path[0]).__module__ != 'gamelab.no_battle')"
 HERE = "on this machine: scripts/pr_gate.py"
+LATER = "gate: the PC gave no answer; give the same command again when it does"
 
 
 def say(line):
@@ -63,6 +68,10 @@ def checked_tree(path):
         raise pc.PcError(f"scripts/pr_gate.py of this tree has no {AFTER_PC}: bring the tree up to date with main", 6)
     if not (top / ".venv" / "bin" / "python").exists():
         raise pc.PcError("the tree has no .venv: run `uv sync` in it", 6)
+    if subprocess.run([str(top / ".venv" / "bin" / "python"), "-B", "-c", GUARDED], cwd=top, stdin=subprocess.DEVNULL,
+                      env={**os.environ, no_battle.VARIABLE: os.devnull}, capture_output=True).returncode:
+        raise pc.PcError("`import gamelab` of this tree does not install gamelab/no_battle.py, so its tests could play "
+                         "battles here: bring it up to date with main", 6)
     return top, pc.git(top, "rev-parse", "--verify", f"{commit}^{{tree}}")
 
 
@@ -103,7 +112,8 @@ def read_record(key):
 
 def run_here(top, ids):
     """This machine's part, in the tree `top`; its output goes where this command's goes. Returns the exit code. A
-    signal is passed on once, and this command ends when the child has."""
+    signal is passed on once, and this command ends when the child has. A battle that no_battle refused makes the
+    code 1, whatever the test made of the error."""
     child, early, got = None, False, []
 
     def pass_on(number, frame):
@@ -116,7 +126,7 @@ def run_here(top, ids):
         else:
             child.send_signal(number)
     with tempfile.TemporaryDirectory(prefix="gate_") as tmp:
-        file = Path(tmp) / "after-pc.txt"
+        file, battles = Path(tmp) / "after-pc.txt", Path(tmp) / "battles.txt"
         with open(file, "w", encoding="utf-8", newline="\n") as f:
             f.write("".join(f"{i}\n" for i in ids))
         # One that is ignored (nohup) stays ignored, here and in the child.
@@ -124,13 +134,18 @@ def run_here(top, ids):
                if signal.getsignal(s) is not signal.SIG_IGN}
         try:
             child = subprocess.Popen([str(top / ".venv" / "bin" / "python"), str(top / "scripts" / "pr_gate.py"),
-                                      AFTER_PC, str(file), "--report"], cwd=top, stdin=subprocess.DEVNULL, process_group=0)
+                                      AFTER_PC, str(file), "--report"], cwd=top, stdin=subprocess.DEVNULL,
+                                     process_group=0, env={**os.environ, no_battle.VARIABLE: str(battles)})
             if early:
                 child.send_signal(got[0])
             code = child.wait()
         finally:
             for number, handler in old.items():
                 signal.signal(number, handler)
+        refused = battles.read_text(encoding="utf-8").splitlines() if battles.is_file() else []
+    for test in dict.fromkeys(refused):
+        say(f"gate: {test} would play a battle here: it belongs on the PC")
+        code = code or 1
     if got:
         say(f"gate: stopped by {signal.Signals(got[0]).name}")
         sys.exit(128 + got[0])
@@ -162,8 +177,8 @@ def gate(args, on_pc, here):
     else:
         code = on_pc(["pc.py", "gate", "--recorded", "--tree", str(top)])
         if code:
-            if code in (2, 3):
-                say(HERE)
+            if code in (2, 3):  # without an answer nothing is advised that could play battles on this machine
+                say(HERE if code == 2 else LATER)
             return code
         record = read_record(key)
         if not record or (before and record["run"] == before["run"]):  # an old record is not this pass

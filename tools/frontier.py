@@ -15,7 +15,7 @@ Sources, all READ IN CODE:
   not is counted and printed (`curStageID` is then not trusted: the position is `first + point`);
 - the stage lines: `tools.stage_lines.load_catalog` (first and last Stage ID, category, the phase cap Stage ID);
 - the current phase: `tools.phase_buff.phase_at` over the `SeasonPhase` rows, as the client's `ed.GetSeasonPhase`;
-- the saved results: `gamelab.web.data.saved_entries` and `winners` over `lineup/` of the work folder and of the
+- the saved results: `gamelab.web.data.saved_entries` and `saved_winners` over `lineup/` of the work folder and of the
   hot-update work folder (the decoded pack the client runs, `gamelab.paths.hotupdate_work_dir`);
 - the account today: `tools.lineup.read_account`, `play_account`, `account_state`, `pack_hash`, exactly as a lineup
   run reads it (the newest login by server time; `--account-from none` reads the capture folders only).
@@ -25,7 +25,7 @@ Definitions (ours; each is a rule of this tool, not a client fact):
   out and counted; a result with no `uid` (saved before OPT-17) is eligible. Fresh results (below) decide a stage
   when it has any; else the stale ones. Within the deciding results one winner makes the stage won, and a disagreement
   is counted (`conflicts`; `overruled` is a stale result the fresh ones contradict);
-- a winner is a team with at least `--min-wins` saved wins (default 1, `winners(doc, 1)` as the site reads it; the
+- a winner is a team with at least `--min-wins` saved wins (default 1, `saved_winners(doc, 1)`, the site's `winners`; the
   results play 3 seeds, so `--min-wins 3` asks for a team that won on every seed);
 - a blocker has a saved result and no saved winner; a stage with no saved result is unknown and ends the playable
   run, so nothing behind it is counted. A blocker's prize is the run of won stages right after it;
@@ -101,6 +101,24 @@ def is_fresh(inputs, today, buff_for, stage):
     return (b.get("id"), b.get("level"), b.get("mode")) == tuple(buff_for(stage))
 
 
+def saved_winners(doc, min_wins=1):
+    """`gamelab.web.data.winners` with the placed teams that have no row in `ranking` counted too, each by its best row, with
+    its own order, squares and artifact. `winners` starts from `ranking` and would drop them. MEASURED (1,146 stage documents,
+    1,298 placed rows): every placed team has a ranking row, because `lineup_seeds.merge` adds one; this holds for a file that
+    does not."""
+    from gamelab.sim import search_key
+    from gamelab.web.data import winners
+    ranked, best = {tuple(sorted(r["team"])) for r in doc["ranking"]}, {}
+    for p in sorted(doc.get("placed") or (), key=search_key.row_key, reverse=True):
+        team = tuple(sorted(p["team"]))
+        if team not in ranked:
+            best.setdefault(team, {"seeds": None, **p})
+    if not best:
+        return winners(doc, min_wins)
+    more = list(best.values())  # first in `placed` too: `winners` takes a team's first row there
+    return winners({**doc, "ranking": [*doc["ranking"], *more], "placed": [*more, *doc["placed"]]}, min_wins)
+
+
 def stage_verdicts(entries, uid, today, buff_for, min_wins=1, unlabelled=None):
     """({stage: verdict}, Counter of left-out results) from `saved_entries` rows. A verdict is {"won", "fresh",
     "results", "conflict", "overruled"}. Left out (counted by reason): "what_if" (a what-if run), "other uid", "malformed"
@@ -118,9 +136,8 @@ def stage_verdicts(entries, uid, today, buff_for, min_wins=1, unlabelled=None):
         if not result_is_of(acc, uid, unlabelled):
             skipped["other uid"] += 1
             continue
-        from gamelab.web.data import winners
         try:
-            won = bool(winners(e["doc"], min_wins))
+            won = bool(saved_winners(e["doc"], min_wins))
         except (KeyError, TypeError, AttributeError):
             skipped["malformed"] += 1
             continue
@@ -1209,7 +1226,6 @@ def line_stage_ids(row, cur, point, horizon, cap=None):
 def winning_teams(entries, uid, unlabelled=None):
     """{stage: hero order} of the first saved winning team of each stage (results of what-if runs and of other uids left
     out), in the order the results are read."""
-    from gamelab.web.data import winners
     out = {}
     for e in entries:
         inputs = e["inputs"] if isinstance(e["inputs"], dict) else {}
@@ -1219,7 +1235,7 @@ def winning_teams(entries, uid, unlabelled=None):
         if not result_is_of(acc, uid, unlabelled):
             continue
         try:
-            w = winners(e["doc"])
+            w = saved_winners(e["doc"])
         except (KeyError, TypeError, AttributeError):
             continue
         if w:
@@ -1510,9 +1526,8 @@ def own_ranking(docs):
 
 def near_winners(stage, row, docs_by_stage, near=NEAR_STAGES, per=NEAR_WINNERS):
     """The best `per` saved winners of each of the `near` stages of the line nearest to `stage` that have one, the lower
-    stage first on a tie: [{"order", "slots", "artifact"}]. A winner is `winners(doc)` of the stage's documents, best
+    stage first on a tie: [{"order", "slots", "artifact"}]. A winner is `saved_winners(doc)` of the stage's documents, best
     (wins, damage) first, one per distinct (order, squares)."""
-    from gamelab.web.data import winners
     cands = []
     for s in sorted(docs_by_stage):
         if s == stage or not row["first"] <= s <= row["last"]:
@@ -1520,7 +1535,7 @@ def near_winners(stage, row, docs_by_stage, near=NEAR_STAGES, per=NEAR_WINNERS):
         ws = []
         for doc in docs_by_stage[s]:
             try:
-                ws += winners(doc)
+                ws += saved_winners(doc)
             except (KeyError, TypeError, AttributeError):
                 continue
         if ws:
@@ -1602,7 +1617,152 @@ def rank_levers(data, roster, rules, ctx, jobs, camps, tids, hero_levers=False, 
     return cand.levers, cand.skipped, Counter(x.kind for x in cand.levers)
 
 
-def rank_plan(blockers, formations_of, levers_of, seeds=SEEDS, baseline=False, artifact_of=None):
+def parse_levers(specs):
+    """The Levers of `rank --lever SPEC ...` in the order given, each canonical text once (a repeated spec is played
+    once) and without `none` (every run plays it). Raises LeverError for a spec that does not parse."""
+    from tools import levers as lv
+    by_text = {lv.text(x): x for x in map(lv.parse, specs)}
+    return [x for t, x in by_text.items() if t != "none"]
+
+
+def resolve_played(levers, ids):
+    """[(lever, [the given specs it stands for])] with `artifact:played=+N` replaced by one `artifact:ID=+N` for each of
+    `ids`, the artifacts the blockers' formations play. `played` is another artifact on another blocker, so as one lever
+    it would sum upgrades that are bought apart; an ID is valued and priced alone. With no `ids` it stays as given."""
+    from dataclasses import replace
+    from tools import levers as lv
+    out = {}
+    for x in levers:
+        each = [replace(x, target=i) for i in ids] if x.kind == "artifact" and x.target == "played" else []
+        for y in each or [x]:
+            out.setdefault(lv.text(y), (y, []))[1].append(lv.text(x))
+    return list(out.values())
+
+
+def explicit_levers(levers, data, roster, rules, ctx, fielded):
+    """The given `levers` of one blocker, in the shape of `rank_levers`. A lever is played when its gate is open and
+    `fielded(lever)`, the indexes of the formations it is played on, is not empty; any other goes to `skipped` with the
+    reason. What the balances do not cover is played too: the caller asked for it, and the result says "needs saving"."""
+    from tools import levers as lv
+    out, skipped = [], []
+    for x in levers:
+        try:
+            res = lv.apply(data, roster, x, rules, ctx)[2]
+        except lv.LeverError as e:
+            skipped.append((lv.text(x), str(e)))
+            continue
+        why = "not fielded" if not fielded(x) else res.note or (res.gate if res.gate != "open" else "")
+        if why:
+            skipped.append((lv.text(x), why))
+        else:
+            out.append(x)
+    return out, skipped, Counter(x.kind for x in out)
+
+
+WINNERS = 3  # formations of a flipped pair that are listed and played on the held-out seeds
+NO_LEVER_PLAYED = {"stale": "no lever is played: the saved verdicts are too stale to rank against",
+                   "undecided": "no lever is played: the stale rule is undecided",
+                   "unplayed": "not established: not stored"}  # `--show` with no pair of today's inputs
+
+
+def pair_row(got, status, i, text_, show=False):
+    """(the row, None) of the pair (blocker `i`, lever `text_`) of one line of `rank_flow`'s result, or (None, why there
+    is none). `got` is the line's entry; it is read only when `status` is "ok"."""
+    if status != "ok":
+        return None, NO_LEVER_PLAYED[status] + (": a baseline is not stored" if show and status == "undecided" else "")
+    base, blockers = got["res"]["baseline"][i], got["res"]["blockers"]
+
+    def unknown(t):
+        return "host errors" if (base["stage"], t) in got["errored"] else "not stored" if show else "not played"
+    if i < len(blockers) and text_ in blockers[i]["tested"]:
+        row = blockers[i]["tested"][text_]
+        return row, None if row is not None else "not established: " + unknown(text_)
+    if base["none"] is None:
+        return None, "not established: the baseline: " + unknown("none")
+    if base["winnable"]:
+        return None, "the blocker is winnable today, with no upgrade"
+    return None, "not tested: no flip of the blocker before it is established"
+
+
+def lever_pairs(line_info, inp, status, lines, min_wins, show=False):
+    """The `pairs` of `rank-levers.json`: one entry for every (blocker, given lever), played or not (the fields are in
+    docs/sim/optimizer.md, "Explicit levers"). `status` and `lines` are `rank_flow`'s. Plays nothing."""
+    from tools import levers as lv
+    out = []
+    for n, ln in enumerate(x for x in line_info if x["stages"]):
+        for i, s in enumerate(ln["stages"]):
+            fs = inp.formations_of(s)[0]
+            skipped = dict(inp.levers_of(s, fs)[1])
+            for x, asked in inp.levers:
+                t = lv.text(x)
+                row, why = (None, skipped[t]) if t in skipped else \
+                    pair_row(lines[n] if status == "ok" else None, status, i, t, show)
+                wins = row["wins"] if row else None
+                best = sorted((j for j, w in enumerate(wins or []) if sum(w) >= min_wins), key=lambda j: -sum(wins[j]))
+                out.append({"kind": ln["kind"], "stage": s, "shown": inp.srows[s][3], "prize": ln["prizes"][i],
+                            "lever": t, "asked": asked, "artifact": x.target if x.kind == "artifact" else None,
+                            **inp.facts(s, x, fs), "played": row is not None, "reason": why,
+                            "formations": len(fs), "fielded": inp.fielding(s, x, fs), "wins": wins,
+                            "winners": [{"formation": j, "wins": sum(wins[j]), **fs[j],
+                                         **(inp.own if fs[j]["artifact"] is None else {})} for j in best[:WINNERS]]})
+    return out
+
+
+def play_held_out(pairs, seeds, line_of, held_job, ranker, runner_for):
+    """Play each winner of `pairs` on the held-out `seeds`, under its lever and under `none`, and set its `held_out`:
+    {"seeds", "lever", "none"}, each side {"wins", "n", "low"} (`low`: the lower end of `winprob.estimate`) or None when
+    it is not established (host errors, or not played). `held_job(stage, text, formation index, seeds)` -> Job. A line's
+    battles are one batch, each key once: a team that wins under two levers plays its `none` battles once."""
+    from tools.winprob import estimate
+    todo, by_line = [], {}
+    for p in pairs:
+        for w in p["winners"]:
+            js = {side: held_job(p["stage"], t, w["formation"], seeds) for side, t in (("lever", p["lever"]),
+                                                                                      ("none", "none"))}
+            by_line.setdefault(line_of[p["stage"]], {}).update({j.key: j for j in js.values()})
+            todo.append((w, js))
+    rows = {}
+    for k, js in by_line.items():
+        rows.update(zip(js, ranker.fetch(list(js.values()), runner_for(k))))
+
+    def side(row):
+        if row is None:
+            return None
+        e = estimate(row["wins"][0])
+        return {"wins": e["wins"], "n": e["n"], "low": e["low"]}
+    for w, js in todo:
+        w["held_out"] = {"seeds": list(seeds), **{name: side(rows[j.key]) for name, j in js.items()}}
+
+
+def held_out_line(pairs, n):
+    """What `--held-out N` prints: counts only."""
+    ws = [w["held_out"] for p in pairs for w in p["winners"]]
+    done = sum(h["lever"] is not None and h["none"] is not None for h in ws)
+    return (f"held-out: {len(ws)} winners of {sum(bool(p['winners']) for p in pairs)} flipped pairs on {n} fresh seeds, "
+            f"under the lever and under `none`; established {done} of {len(ws)}")
+
+
+def lever_lines(line_info, inp, verbose=False, plan=False):
+    """One line per `--lever` that is not played on a blocker, with the reason; with `plan` also one per lever that is,
+    with the formations it is played on. Lines and blockers are numbered as `rank_lines` numbers them. A hero lever is
+    not named unless `verbose`."""
+    from tools import levers as lv
+    out = []
+    for k, ln in enumerate((x for x in line_info if x["stages"]), 1):
+        for i, s in enumerate(ln["stages"], 1):
+            fs = inp.formations_of(s)[0]
+            levers, skipped, _ = inp.levers_of(s, fs)
+            rows = [(t, f"not played: {why}") for t, why in skipped]
+            if plan:
+                rows = [(lv.text(x), f"played on {len(inp.fielding(s, x, fs))} of {len(fs)} formations")
+                        for x in levers] + rows
+            for t, what in rows:
+                name = "a hero lever (--verbose names it)" if t.startswith("hero:") and not verbose else t
+                out.append(f"line {k}, blocker {i}: {name}: {what}")
+    return out
+
+
+def rank_plan(blockers, formations_of, levers_of, seeds=SEEDS, baseline=False, artifact_of=None, fielding=None):
     """The size of a `rank` run. `blockers` [(line kind, [blocker Stage IDs])] one entry per line in progress;
     `formations_of(stage)` -> (formations, Counter) and `levers_of(stage, formations)` -> (levers, skipped
     [(spec, why)], {kind: levers of that kind}). -> dict: "lines", "lines_without_blocker", "blockers" [{"kind",
@@ -1613,7 +1773,8 @@ def rank_plan(blockers, formations_of, levers_of, seeds=SEEDS, baseline=False, a
     levers times its
     formations (see `time_text`). With `baseline`
     only `none` is played on every blocker: no lever is looked up and the bound is formations times seeds. With
-    `artifact_of(formations)` -> (artifact, how many formations play it) each blocker also says that."""
+    `artifact_of(formations)` -> (artifact, how many formations play it) each blocker also says that. With
+    `fielding(stage, lever, formations)` -> the indexes a lever is played on, only those count."""
     out = {"lines": len(blockers), "lines_without_blocker": sum(not b for _, b in blockers), "blockers": [],
            "sources": Counter(), "dropped": Counter(), "skipped": Counter(), "levers_by_kind": Counter(), "seeds": seeds,
            "bound": 0, "baseline": baseline, "batches": []}
@@ -1629,9 +1790,10 @@ def rank_plan(blockers, formations_of, levers_of, seeds=SEEDS, baseline=False, a
             out["levers_by_kind"].update(by_kind)
             out["blockers"].append({"kind": kind, "formations": len(fs), "levers": len(levers),
                                     "artifact": artifact_of(fs)[1] if artifact_of else None})
-            out["bound"] += (1 + len(levers)) * len(fs) * seeds
+            tasks = sum(len(fielding(s, x, fs)) for x in levers) if fielding else len(levers) * len(fs)
+            out["bound"] += (len(fs) + tasks) * seeds
             line_tasks += len(fs)
-            lever_batches.append(len(levers) * len(fs))
+            lever_batches.append(tasks)
         base.append(line_tasks)  # one `fetch` call plays the baselines of the whole line
     out["batches"] = [x for x in base + lever_batches if x]
     return out
@@ -1680,22 +1842,28 @@ def rank_plan_lines(plan, time_line):
                 f"baseline only (`none` on every blocker, no lever): seeds {plan['seeds']}; most battles {plan['bound']:,} "
                 f"(every formation on every seed)" if nb else "nothing to rank: no line has a blocker within the horizon",
                 time_line]
+    explicit = plan.get("explicit")
+    which = ("given with --lever, in place of the default candidates" if explicit else
+             "open, single steps of the line's own classes and camps; "
+             + ("hero levers: the formations' heroes' single steps that are open and buyable now"
+                if plan.get("hero_levers") else "hero levers not included"))
     out = [f"lines {plan['lines']}, of them with no blocker within the horizon {plan['lines_without_blocker']}; "
            f"blockers to rank {nb}",
            f"formations: {sum(b['formations'] for b in plan['blockers'])} over {nb} blockers by source: {src}; "
            f"dropped: {drop}" + (f"; {other}" if other else ""),
-           f"levers (open, single steps of the line's own classes and camps; "
-           + ("hero levers: the formations' heroes' single steps that are open and buyable now" if plan.get("hero_levers")
-              else "hero levers not included") + "): "
-           f"{sum(b['levers'] for b in plan['blockers'])} over {nb} blockers by kind: {lv_}",
+           f"levers ({which}): {sum(b['levers'] for b in plan['blockers'])} over {nb} blockers by kind: {lv_}",
            f"candidates skipped by reason: {sk}",
+           "a pet or artifact lever is played only on the formations that field it; a lever that needs saving is "
+           "played too"
+           if explicit else
            f"levers left out as needing saving: {left['saving']}; with a cost not resolved: {left['unresolved']}"
            if not plan.get("include_saving") else "levers that need saving are included (--include-saving)"]
     out += [f"blocker {i}: " + (f"artifact lever on the artifact {b['artifact']} of {b['formations']} formations play"
                                 if b["artifact"] else "no formation plays an artifact: no artifact lever")
             for i, b in enumerate(plan["blockers"], 1) if b.get("artifact") is not None]
     out += [f"seeds {plan['seeds']}; most battles {plan['bound']:,} (per blocker: `none` and each lever, on every "
-           f"formation and seed)" if nb else "nothing to rank: no line has a blocker within the horizon", time_line]
+           f"formation{' it is played on' if explicit else ''} and seed)" if nb else
+           "nothing to rank: no line has a blocker within the horizon", time_line]
     return out
 
 
@@ -1810,6 +1978,17 @@ def flips_on_all(row):
     return None if row is None else any(w and all(w) for w in row["wins"])
 
 
+def with_baseline(none, row, fielded):
+    """The full row of a lever played only on the formations `fielded` (indexes; None: on all of them): the other
+    formations keep the results of the baseline row `none`, since the lever changes no battle of theirs."""
+    if row is None or fielded is None:
+        return row
+    out = {**row, "wins": list(none["wins"]), "share": list(none["share"])}
+    for i, wins, share in zip(fielded, row["wins"], row["share"]):
+        out["wins"][i], out["share"][i] = wins, share
+    return out
+
+
 def closest(row):
     """The lowest enemy HP share left over the pair's battles, or None."""
     if row is None:
@@ -1838,6 +2017,7 @@ class Ranker:
         self.seconds = 0.0
         self.seen = {}  # key -> (battles, host errors) of every row handed out (rows with errors are never handed out)
         self.errored = {}  # key -> (errors, battles) of every pair played with a host error
+        self.missing = {}  # key -> Job of every pair asked for with no runner (`--show`) that is not stored
 
     def fetch(self, jobs, runner=None):
         import time
@@ -1851,6 +2031,8 @@ class Ranker:
                     self.reused += row["battles"]
             elif runner is None or j.key in self.errored or self.broken:
                 out[j.key] = None
+                if runner is None:
+                    self.missing[j.key] = j
             else:
                 todo.append(j)
         if todo:
@@ -2158,14 +2340,15 @@ def rank_flow(line_info, texts_for, job_of, ranker, runner_for, min_wins, show=F
         if not ln["stages"]:
             continue
         info = {}
+        base = dict(zip(ln["stages"], nones[k]))
 
-        def fetch(stage, texts, k=k, info=info):
+        def fetch(stage, texts, k=k, info=info, base=base):
             js = [job_of(stage, t) for t in texts]
             for j in js:
                 info.setdefault(j.lever, j.info)
             rows = ranker.fetch(js, runner_for(k))
             errs[k] |= {(stage, t) for t, j in zip(texts, js) if j.key in ranker.errored}
-            return dict(zip(texts, rows))
+            return {t: with_baseline(base[stage], r, j.info.get("fielded")) for t, r, j in zip(texts, rows, js)}
         lines.append({"kind": ln["kind"], "info": info, "errored": errs[k],
                       "res": evaluate_line(ln["stages"], texts_for, fetch, ln["prizes"], min_wins)})
     return "ok", won, total, lines
@@ -2211,14 +2394,36 @@ def cmd_rank(args, ap):
         ap.error("--plan and --show are two different commands")
     if not 1 <= args.min_wins <= args.seeds:
         ap.error("--min-wins must be from 1 to --seeds")
+    if args.held_out < 0:
+        ap.error("--held-out must be 0 or more")
+    args.levers = []
+    if args.lever:
+        if args.hero_levers:
+            ap.error("--lever replaces the default candidates: give hero steps as --lever hero:..., not --hero-levers")
+        if args.include_saving:
+            ap.error("--lever plays what needs saving anyway: --include-saving is for the default candidates")
+        from tools.levers import LeverError
+        try:
+            args.levers = parse_levers(args.lever)
+        except LeverError as e:
+            ap.error(f"--lever {e}")
+        args.baseline = args.baseline or not args.levers  # `--lever none` alone
+        if args.baseline:
+            args.levers = []
+    if args.held_out and not args.levers:
+        ap.error("--held-out confirms the flips of given levers: it needs --lever SPEC, and not --baseline")
     ctx = _common(args, ap)
     if ctx is None:
         return 1
     inp = _rank_inputs(args, ctx)
+    explicit = bool(args.levers)
     if args.plan:
         from gamelab.paths import work_dir
         from tools import run_cost
-        plan = rank_plan(inp.by_line, inp.formations_of, inp.levers_of, args.seeds, args.baseline, inp.artifact_of)
+        plan = rank_plan(inp.by_line, inp.formations_of, inp.levers_of, args.seeds, args.baseline,
+                         None if explicit else inp.artifact_of, inp.fielding if explicit else None)
+        if explicit:
+            plan["explicit"] = True
         plan["include_saving"] = bool(args.include_saving)
         plan["hero_levers"] = bool(args.hero_levers) and not args.baseline
         rates_file = work_dir("run_cost") / "rates.json"
@@ -2228,11 +2433,18 @@ def cmd_rank(args, ap):
         print("\n".join(rank_plan_lines(plan, time_text(plan["batches"], args.seeds, source, workers, rates["team"],
                                                      host_))))
         print(run_cost.sleep_line_for_plan())
+        if explicit:
+            print("\n".join(lever_lines(inp.line_info, inp, args.verbose, plan=True)))
+            plan["held_out"] = args.held_out  # which pairs flip is not known: every pair, with the most winners
+            plan["held_out_bound"] = sum(b["levers"] for b in plan["blockers"]) * WINNERS * 2 * args.held_out
+        if args.held_out:
+            print(f"held-out: at most {plan['held_out_bound']:,} more battles, not in the time above (every pair flips "
+                  f"with {WINNERS} winners, each on {args.held_out} seeds under the lever and under `none`)")
         if args.verbose:
             print("\n".join(blocker_id_lines(inp.line_info, inp.srows)))
         doc = {k: (dict(v) if isinstance(v, Counter) else v) for k, v in plan.items()}
         doc["rates_source"] = source
-        _write(args, "rank-plan.json", doc)
+        _write(args, "rank-levers-plan.json" if explicit else "rank-plan.json", doc)
         return 0
     return _rank_run(args, ctx, inp)
 
@@ -2243,7 +2455,7 @@ def _rank_inputs(args, ctx):
     from dataclasses import replace
     from gamelab.web.data import saved_entries
     from tools import levers as lv
-    from tools import lineup
+    from tools import lineup, what_if
     roster, rules, lctx = _today(ctx, args)
     dirs = [Path(d) for d in args.results] if args.results else lineup_dirs()
     entries = [e for d in dirs for e in saved_entries(d)[0]]
@@ -2312,13 +2524,44 @@ def _rank_inputs(args, ctx):
             camps |= {c for c, u in camp_unit.items() if u in team_info(stage, f["order"])[1]}
         return jobs, camps, tids
 
+    def plays(f):
+        return lctx.played_artifact if f["artifact"] is None else f["artifact"]
+    given = getattr(args, "levers", None) or []
+    if given:
+        given = resolve_played(given, sorted({plays(f) for s in rows_of for f in formations_of(s)[0]} - {None}))
+
+    def fielding(stage, lever, fs):
+        """The indexes of the formations whose battle `lever` can change: for a pet the teams that field it, for an
+        artifact those that play it (a formation with none plays the account's own), else all."""
+        if lever.kind == "pet":
+            unit = camp_unit.get(lever.target)
+            return [i for i, f in enumerate(fs) if unit in team_info(stage, f["order"])[1]]
+        if lever.kind == "artifact":
+            return [i for i, f in enumerate(fs) if plays(f) == lever.target]
+        return list(range(len(fs)))
+
+    def facts(stage, lever, fs):
+        """The gate, cost and cover of a lever on a blocker; no gate when the config or the account rules it out."""
+        try:
+            c = lctx_for(stage, fs)
+            res = lv.apply(ctx["data"], roster, lever, rules, c)[2]
+        except lv.LeverError:
+            return {"gate": None, "cost": {"assets": [], "unresolved": []}, "covered": None}
+        return {"gate": res.gate, "covered": what_if.affordable(res, c.balances),
+                "cost": {"assets": [[t, i, a] for (t, i), a in sorted(res.cost.items())],
+                         "unresolved": sorted(set(res.unresolved))}}
+
     def levers_of(stage, fs):
+        if given:
+            return explicit_levers([x for x, _ in given], ctx["data"], roster, rules, lctx_for(stage, fs),
+                                   lambda x: fielding(stage, x, fs))
         jobs, camps, tids = fielded(stage, fs)
         return rank_levers(ctx["data"], roster, rules, lctx_for(stage, fs), jobs, camps, tids,
                            getattr(args, "hero_levers", False), getattr(args, "include_saving", False))
     return SimpleNamespace(by_line=by_line, line_info=line_info, rows_of=rows_of, srows=srows, roster=roster,
                            rules=rules, lctx=lctx, formations_of=formations_of, levers_of=levers_of, lctx_for=lctx_for,
-                           team_info=team_info, lua=lua, fielded=fielded,
+                           team_info=team_info, lua=lua, fielded=fielded, fielding=fielding, facts=facts, levers=given,
+                           own={"artifact": lctx.played_artifact, "level": levels.get(lctx.played_artifact)},
                            artifact_of=lambda fs: played_artifact(fs, lctx.played_artifact))
 
 
@@ -2370,17 +2613,29 @@ def _rank_session(args, ctx, inp, pools):
             by_text[stage] = {lv.text(x): x for x in inp.levers_of(stage, fs)[0]}
         return list(by_text[stage])
 
+    def build_job(stage, text_, only=None, on_seeds=None):
+        """The Job of a pair; with `only` (a formation's index) that team alone, on `on_seeds`: a pair of its own, whose
+        seeds are in its stamp."""
+        fs = inp.formations_of(stage)[0]
+        lever = lv.Lever("none") if text_ == "none" else by_text.get(stage, {}).get(text_) or lv.parse(text_)
+        c = inp.lctx_for(stage, fs)
+        d, new, res = lv.apply(stage_data(stage), inp.roster, lever, inp.rules, c)
+        group, rule = inp.srows[stage][0], inp.srows[stage][1]
+        info = {"afford": what_if.affordable(res, c.balances), "cost": what_if.cost_text(res, c.balances),
+                "share": scarce_share(res.cost, c.balances)}
+        played = fs if only is None else [fs[only]]
+        if only is None and getattr(args, "levers", None):
+            on = inp.fielding(stage, lever, fs)
+            if len(on) < len(fs):  # with all of them the pair and its key are the default run's
+                info["fielded"], played = on, [fs[i] for i in on]
+        st = stamp if on_seeds is None else {**stamp, "seeds": list(on_seeds)}
+        return make_job(st, stage, ctx["buff_for"](stage), text_, d, new, played, group, rule,
+                        seeds if on_seeds is None else on_seeds, res.artifact, info,
+                        template=template_of(line_of[stage])[1])
+
     def job_of(stage, text_):
         if (stage, text_) not in jobs:
-            fs = inp.formations_of(stage)[0]
-            lever = lv.Lever("none") if text_ == "none" else by_text.get(stage, {}).get(text_) or lv.parse(text_)
-            c = inp.lctx_for(stage, fs)
-            d, new, res = lv.apply(stage_data(stage), inp.roster, lever, inp.rules, c)
-            group, rule = inp.srows[stage][0], inp.srows[stage][1]
-            info = {"afford": what_if.affordable(res, c.balances), "cost": what_if.cost_text(res, c.balances),
-                    "share": scarce_share(res.cost, c.balances)}
-            jobs[(stage, text_)] = make_job(stamp, stage, ctx["buff_for"](stage), text_, d, new, fs, group, rule, seeds,
-                                            res.artifact, info, template=template_of(line_of[stage])[1])
+            jobs[(stage, text_)] = build_job(stage, text_)
         return jobs[(stage, text_)]
     progress = run_cost.Progress()
     pools.callback(progress.end)  # closes a progress line left on a terminal, after the pools shut down
@@ -2417,14 +2672,46 @@ def _rank_session(args, ctx, inp, pools):
             runners[k] = pool_runner(ex, progress)
         return runners[k]
     return SimpleNamespace(ranker=ranker, job_of=job_of, texts_for=texts_for, runner_for=runner_for, folder=folder,
-                           jobs=jobs, progress=progress, template_of=template_of)
+                           jobs=jobs, progress=progress, template_of=template_of, held_job=build_job, line_of=line_of,
+                           stamp=stamp)
+
+
+def levers_inputs(args, ctx, stamp, stages):
+    """The `inputs` of `rank-levers.json`: the account, the pack and the code, the clock with what it decides (the season
+    phase and the daily buff played on each of `stages`), and what was asked. A reader compares them with its own."""
+    from tools import levers as lv
+    today = ctx["today"]
+    return {"uid": today["uid"], "state": today["state"], "login_ms": today["login_ms"], "pack_hash": today["pack_hash"],
+            "engine": stamp["engine"], "code": stamp["code"], "levers_py": sha(Path(lv.__file__).read_bytes())[:16],
+            "frontier_py": sha(Path(__file__).read_bytes())[:16],
+            "when": args.when, "now": ctx["now"], "season": args.season, "phase": ctx["phase"],
+            "buffs": {str(s): dict(zip(("id", "level", "mode"), ctx["buff_for"](s))) for s in stages},
+            "levers": [lv.text(x) for x in args.levers], "seeds": args.seeds, "min_wins": args.min_wins,
+            "held_out": args.held_out, "blockers": args.blockers, "horizon": args.horizon,
+            "max_formations": args.max_formations, "results": args.results}
+
+
+def levers_doc(inputs, run_at, status, blockers, ranker, pairs):
+    """`rank-levers.json`: what an explicit run was asked, on what inputs, and its `pairs`. It holds upgrades the account
+    does not have (`what_if`), so nothing may read it as a stage result. `run_at`: the epoch second the command began."""
+    return {"what_if": True, "run_at": run_at, "status": status, "blockers": blockers, "played": ranker.played,
+            "reused": ranker.reused, "host_errors": ranker.host_errors(), "pairs_errored": len(ranker.errored),
+            "pool_broken": ranker.broken, "inputs": inputs, "pairs": pairs}
+
+
+def missing_line(missing):
+    """What an explicit `--show` prints for the Jobs asked for that are not stored: lever, seeds and how many."""
+    what = Counter((("a hero lever" if j.lever.startswith("hero:") else j.lever), len(j.seeds)) for j in missing)
+    return "not stored: " + ", ".join(f"{t} on {n} seeds" + (f" ({c} pairs)" if c > 1 else "")
+                                      for (t, n), c in sorted(what.items()))
 
 
 def _rank_run(args, ctx, inp):
     """`rank` and `rank --show`: baseline of every blocker, the stop check, then the levers line by line."""
     import contextlib
+    import time
     from tools import run_cost
-    show = args.show
+    show, levers, pairs, run_at = args.show, getattr(args, "levers", None), [], int(time.time())
     pools = contextlib.ExitStack()
     with pools:
         ss = _rank_session(args, ctx, inp, pools)
@@ -2434,8 +2721,20 @@ def _rank_run(args, ctx, inp):
         texts_for, job_of, runner_for = ss.texts_for, ss.job_of, ss.runner_for
         status, won, total, lines = rank_flow(inp.line_info, texts_for, job_of, ranker, runner_for, args.min_wins, show,
                                               args.baseline)
+        if levers:
+            if status != "empty":
+                pairs = lever_pairs(inp.line_info, inp, status, lines, args.min_wins, show)
+            if args.held_out:
+                from tools.winprob import fresh_seeds
+                play_held_out(pairs, fresh_seeds(args.held_out, ss.stamp["seeds"]), ss.line_of, ss.held_job, ranker,
+                              runner_for)
+            if args.json or not show:  # the default document is only ever that of a run that plays
+                _write(args, "rank-levers.json", levers_doc(levers_inputs(args, ctx, ss.stamp, sorted(inp.rows_of)),
+                                                            run_at, status, total, ranker, pairs))
     # a pair with host errors was not stored and not used, or the pool broke: the run is not complete
-    failed = 1 if ranker.errored or ranker.broken else 0
+    failed = 1 if ranker.errored or ranker.broken or (levers and ranker.missing) else 0
+    if levers and ranker.missing:
+        print(missing_line(ranker.missing.values()))
     if status == "empty":
         print("nothing to rank: no line has a blocker within the horizon")
         return 0
@@ -2467,9 +2766,13 @@ def _rank_run(args, ctx, inp):
                                                  "host_errors": ranker.host_errors(), "pairs_errored": len(ranker.errored),
                                                  "winnable": won, "blockers": total})
         return failed
-    print("\n".join(rank_lines(lines, args.min_wins, args.seeds, args.verbose, closeness_passed(folder))))
+    print("\n".join(rank_lines(lines, args.min_wins, args.seeds, args.verbose, closeness_passed(folder))
+                    + (lever_lines(inp.line_info, inp, args.verbose) if levers else [])
+                    + ([held_out_line(pairs, args.held_out)] if levers and args.held_out else [])))
     print("flips are 'at least': a fixed formation list finds fewer winners than a search")
     print("\n".join(run_summary(ranker, show)))
+    if levers:
+        return failed
     _write(args, "rank.json", {"min_wins": args.min_wins, "seeds": args.seeds, "played": ranker.played,
                                     "reused": ranker.reused, "host_errors": ranker.host_errors(),
                                     "pairs_errored": len(ranker.errored),
@@ -2751,6 +3054,12 @@ def main(argv=None):
         kp_.add_argument("--json", metavar="PATH", help="the plan or the result (default under <work>/frontier/)")
     kp.add_argument("--include-saving", action="store_true", help="also offer the levers the balances do not cover yet "
                                                                   "(default: only levers buyable now)")
+    kp.add_argument("--lever", action="append", metavar="SPEC", help="play this lever (tools.levers grammar, e.g. "
+                                                                     "pet:2=+5) in place of the default candidates; "
+                                                                     "repeatable; not with --hero-levers")
+    kp.add_argument("--held-out", type=int, default=0, metavar="N", help="with --lever: play the winners of each flipped "
+                                                                         "pair on N fresh seeds, under the lever and "
+                                                                         "under `none` (default 0: none)")
     kp.add_argument("--baseline", action="store_true", help="play or read only `none` on every ranked blocker and stop "
                                                             "(with `--plan`, print that size)")
     cheap.add_argument("--stage", type=int, required=True, help="the config Stage ID of a blocker to search (`rank --plan --verbose` prints them)")

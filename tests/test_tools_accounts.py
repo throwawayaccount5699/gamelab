@@ -1452,7 +1452,7 @@ class ReplyNumbers(Work):
     def test_the_arenas_and_the_routes_sessions_are_read_too(self):
         self.register(one=U1)
         stream = (self.folder("one", self.dn(i=98765)) / "1_10.0.0.1.5000-203.0.113.5.6000_dn.bin").read_bytes()
-        for n, name in enumerate(("arena/sessions/a", "macros/shots/b/streams/c"), 98766):
+        for n, name in enumerate(("arena/sessions/a", "macros/shots/b/streams/c", "snapshot/streams/d"), 98766):
             there = self.work / name
             there.mkdir(parents=True)
             (there / "1_10.0.0.1.5000-203.0.113.5.6000_dn.bin").write_bytes((self.folder("two", self.dn(i=n)) / "1_10.0.0.1.5000-203.0.113.5.6000_dn.bin").read_bytes())
@@ -1460,9 +1460,9 @@ class ReplyNumbers(Work):
         offline.mkdir()
         (offline / "1_10.0.0.1.5000-127.0.0.1.6000_dn.bin").write_bytes(stream)
         self.folder("two", self.dn(i=98765))
-        self.assertEqual([d.name for d in accounts.other_sessions()], ["a", "c"])
+        self.assertEqual([d.name for d in accounts.other_sessions()], ["a", "c", "d"])
         self.seeds()
-        self.assertEqual((self.keys / accounts.REPLY_FILE).read_text(encoding="utf-8"), "98765\n98766\n98767\n")
+        self.assertEqual((self.keys / accounts.REPLY_FILE).read_text(encoding="utf-8"), "98765\n98766\n98767\n98768\n")
 
     def test_the_files_carry_the_time_the_reading_began(self):
         self.register(one=U1)

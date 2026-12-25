@@ -34,8 +34,8 @@ for a frame of a kind that its direction does not have (KINDS): RULES say nothin
 gate scope): 0 files of either sort.
 
 `check` searches everything that would travel for the emptied values, also URL-encoded, JSON-escaped, in base64 and in
-hex. The limit: a token whose login was not captured is in no list of values. In a game frame only its field tells it
-(the schema test), in an HTTP head only a field name: a head that still has one of WORDS makes `check` fail.
+hex, and for those of the account snapshots' streams, which never travel. The limit: a token whose
+login was not captured is in no list of values. In a game frame only its field tells it (the schema test), in an HTTP head only a field name: a head that still has one of WORDS makes `check` fail.
 
 A reconnect's reply repeats messages that the client missed: `conn.Dn_CachedMsg.bin` is a plain `cs.Dn`, or a plain
 `push.Push` when `type` says so (READ IN CODE, game script: `DecodeMsg`, `DecodePushMsg`). The last row of RULES reaches
@@ -310,10 +310,11 @@ def _is_pack(rel):
     return any(part.startswith("igame") for part in rel.split("/")[:-1])
 
 
-def check(found, key):
+def check(found, key, private=()):
     """Counts over `found` ({relative path: path}): cleans every stream in memory, then searches the cleaned streams
     (raw and opened) and every other file for the values that were emptied; in the game packs for the value as it is
-    only. Game packs are read only when there is a value to look for."""
+    only. Game packs are read only when there is a value to look for. `private`: streams that stay here, whose values are
+    looked for too."""
     from tools.capture_coverage import classify
     cleaned = blanked = heads = fields_left = 0
     unsure, texts, kinds, values = {}, {}, {}, []
@@ -346,6 +347,11 @@ def check(found, key):
             if of.kind == "http":
                 heads += 1
                 words.update(word.decode() for word in WORDS if word in new.lower())
+    for path in private:
+        try:
+            values += clean(Path(path).read_bytes(), side(path.name), key)[1]
+        except Unsure as e:
+            unsure[str(path)] = str(e)
     wanted, find, left, files_left, files, hits, others = set(values), _finder(set(values)), set(), 0, 0, Counter(), 0
     for rel, path in found.items():
         if _is_pack(rel) and rel not in texts and not wanted:
@@ -377,6 +383,11 @@ def _scope(base=None):
     return base, pc_remote.scope_files(base, pc.GATE_INPUTS)[0]
 
 
+def private_streams(base):
+    """The stream files of the live account snapshots (`tools.snapshot`): their logins hold tokens, and they never travel."""
+    return [p for p in sorted((base / paths.WORK_DIR_NAME).glob("snapshot/streams/*/*")) if side(p.name)]
+
+
 def _key(base):
     path = base / paths.WORK_DIR_NAME / "keys" / "request.key"
     return path.read_bytes().strip() if path.is_file() else None
@@ -393,7 +404,7 @@ def _list(counts):
 
 def cmd_check(base=None):
     base, found = _scope(base)
-    c = check(found, _key(base))
+    c = check(found, _key(base), private_streams(base))
     _print_unsure(c.unsure.values())
     print("not game streams: " + _list({f"{kind}{' to our own server' * own}": n
                                                   for (kind, own), n in c.unframed.items()})

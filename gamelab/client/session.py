@@ -20,8 +20,9 @@ transport's stream files hold it and `tools.records harvest` stores it.
 Stop rules (`EXIT`, one code each, no retry): refusal (an error reply), signature (the client's own check failed:
 `errorx.Code.SignCheckFailed` = 1018, or its log line), disconnect, control frame (flag bit 0x08, the server closing),
 account (13, ENV-2: the login reply's uid is not `expect_uid`, checked before any other request; `expect_uid=None` is
-allowed only on a transport that is not `live`), yidun (`needReportYiDunToken` in the login reply: a captcha the client
-would show), timeout (no reply in
+allowed only on a transport that is not `live`; also an sdk reply with `isNewAccount`, before the game login that would
+create a character), yidun (`needReportYiDunToken` in the login reply or in a push at any time: a captcha the client
+would show), server (15, `SnapshotSession` only: an error code that is not a feature's own), timeout (no reply in
 `reply_timeout`), budget (`max_requests` sent, logins included), error (10: any other failure, with the exception class
 name in `Outcome.detail`: a transport `send` that raised, a protobuf stand-in (`encode`/`decode`) that raised (the client
 calls no callback after its own "proto decode failed", so this stop replaces a 15 s wait), a frame the transport called a ProtocolError (len 0 or above
@@ -32,6 +33,7 @@ The timeout default is 15 s, below the client's own `TickReconnect` (`_timeout_p
 hu_game_base.lua 11024, 14402-14463): at 30 s the client's own close always came first and a silent server read as a
 disconnect. Heartbeats are not counted in `max_requests`.
 `PanelSession` (OPT-32, below) reuses all of it for the mode panels: after the logins, one `openPanel` per panel.
+`SnapshotSession` (OPT-72, below) sends reviewed read requests and skips a refused one.
 `ShareSession` (OPT-47 F1, below) fetches shared-lineup lists (`share_lineup.queryLineup`, `share_body`, read back by
 `parse_share_list`) and the records they name, under its own allow list (`SHARE_ALLOWED`, `SHARE_WIRE_IDS`).
 ASSUMED: a list reply without a `btrecord` body counts as an empty list (the error field is what says refusal).
@@ -42,8 +44,15 @@ from gamelab import wire
 from gamelab.client.hosted import HostedRpc
 
 EXIT = {"refusal": 3, "signature": 4, "disconnect": 5, "control": 6, "yidun": 7, "timeout": 8, "budget": 9,
-        "error": 10, "state": 11, "weekly": 12, "account": 13}
+        "error": 10, "state": 11, "weekly": 12, "account": 13, "server": 15}   # 14: tools.accounts.live_guard
 SIGN_CHECK_FAILED = 1018   # errorx.Code.SignCheckFailed (WORK/protos/errorx_errorx.proto)
+# The error codes that say one feature is closed to the account, and nothing about the session. READ IN CODE (names:
+# WORK/protos errorx_errorx.proto; `ed.RpcHelper:HandleErrorCode`, hu_game_base.lua, takes what to do from the `ErrorCode`
+# table's AlertType): each is Tips, a message after which the client goes on. That alone is no proof: 1005
+# (MessageRateLimit) is Tips too. Not here: 1002 (UnknownRequest), on which the client quits, and 1017
+# (FunctionNotExist), because a server without the function means that the request or the pack is wrong.
+# ASSUMED: that the server answers a closed panel with one of these; any other code stops the run.
+FEATURE_CODES = {1009: "ModuleSwitchNotOpen", 62033: "GuildNotIn", 82002: "ScheduleClosed", 82010: "ScheduleNotActive"}
 CONTROL = 0x08             # flag bit of a control (close) frame (docs/protocol/transport.md)
 
 
@@ -55,7 +64,7 @@ class Stop(Exception):
 
 class Outcome:
     """What a run did: `stop` (a key of EXIT, or None), `detail` (an exception class name for a disconnect or error
-    stop that has one), requests sent, and `groups` = [{grp, svr_ms, listed, queried}]
+    stop that has one, the error code of a `server` stop), requests sent, and `groups` = [{grp, svr_ms, listed, queried}]
     of the groups that finished (a group the run stopped inside is not in it)."""
 
     def __init__(self):
@@ -91,6 +100,12 @@ def parse_list(dn):
     return svr_ms, ids
 
 
+LOGIN_IDS = frozenset({"11/1", "11/12", "11/11"})   # the logins and the client's own heartbeat
+# Every frame a records fetch may put on the wire (the transport's `allowed_ids`): `btrecord` recommendBtRecord and
+# queryBtRecord besides the logins.
+RECORDS_WIRE_IDS = LOGIN_IDS | {"1019/3", "1019/1"}
+
+
 class RecordsSession:
     def __init__(self, transport, request_key, sign_key, game_config, template, groups, known_ids=(), *, expect_uid,
                  pool=None, pace=2.0, max_requests=600, reply_timeout=15.0, clock=time.monotonic, step=0.05):
@@ -107,6 +122,7 @@ class RecordsSession:
         self._connected = []
         self._log_seen = 0
         self._next_at = 0.0
+        self.refusal_code = None   # the code of the last error reply; never printed by the sessions
         self.rpc = HostedRpc(transport, request_key, sign_key, clock, pool=pool)
         self.rpc.configure(game_config)
         transport.register(on_connected=lambda: self._connected.append(1), on_message=self._on_message,
@@ -131,6 +147,8 @@ class RecordsSession:
     def _spin(self, until, timeout=None):
         deadline = None if timeout is None else self.clock() + timeout
         while True:
+            if self.rpc.yidun_push:
+                raise Stop("yidun")
             if self.rpc.failure:
                 raise Stop(*self.rpc.failure)
             if self._stop:
@@ -157,6 +175,7 @@ class RecordsSession:
         d, c = box[0]
         self._next_at = self.clock() + self.pace   # from the reply: the send itself leaves a tick after the queueing
         if c is not None:
+            self.refusal_code = c
             raise Stop("signature" if c == SIGN_CHECK_FAILED else "refusal")
         return d
 
@@ -165,7 +184,8 @@ class RecordsSession:
         out = self.out
         try:
             self._log_seen = len(self.rpc.logs())
-            self._request(lambda cb: self.rpc.sdk_login(self.template["sdk"], cb))
+            if self._request(lambda cb: self.rpc.sdk_login(self.template["sdk"], cb))["isNewAccount"]:
+                raise Stop("account", "NewAccount")   # the game login would create a character
             svr_id, i_token = self.rpc.sdk_reply
             login = self._request(lambda cb: self.rpc.game_login(
                 {**self.template["login"], "svrID": svr_id, "iToken": i_token}, cb))
@@ -173,6 +193,7 @@ class RecordsSession:
                 raise Stop("account")   # before any other request: the pair leads to another character (ENV-2)
             if login["needReportYiDunToken"]:
                 raise Stop("yidun")
+            self._logged_in(login["login"])
             for grp in self.groups:
                 self._group(grp)
         except Stop as s:
@@ -183,6 +204,9 @@ class RecordsSession:
             self._closing = True
             self.t.close()
         return out
+
+    def _logged_in(self, login):
+        """The login reply (`conn.Dn_Login`), before the first group; nothing to do here (`SnapshotSession` reads it)."""
 
     def _group(self, grp):
         dn = self._request(lambda cb: self.rpc.send(
@@ -204,11 +228,22 @@ class RecordsSession:
         self.out.groups.append({"grp": grp, "svr_ms": svr_ms, "listed": len(ids), "queried": queried})
 
 
-# The three mode panels the client opens with an empty `openPanel` (OPT-33/35). READ IN CODE (WORK/decompiled):
+# The mode panels the client opens with an empty `openPanel` (OPT-33/35). READ IN CODE (WORK/decompiled):
 # dream-realm hu_game_module7.lua 2573-2597 (ReqOpenPanel, module "dreamBoss"), legend-trial hu_game_common2.lua
 # 17690-17727 (ReqTowerOpenPanel, "tower"), dura hu_game_common2.lua 20989-21023 (ReqIdolTowerOpenPanel, "idolTower").
 # Catalog 1129/1, 1137/1, 1083/1. The wire module name is camelCase (the byte comparison in tests/test_modes.py).
-PANELS = {"dream-realm": "dreamBoss", "legend-trial": "tower", "dura": "idolTower"}
+# "charms" (OPT-72) is the charm inventory: no login carries it (`Dn_Gem` holds one flag, `hasGem`; READ IN CODE,
+# WORK/protos cs_common.proto). `ed.HeroGemProxy:OpenPanel` sends module "gem", `openPanel = Const.EmptyTable`
+# (hu_game_common1.lua 208564-208604, 209196-209238); its reply handler only stores id and amount
+# (`HeroGemModel:InitGems`, 207950-207990). Catalog 1084/1. `gem.recycle` takes an empty message too, so a panel is
+# named here by module, never found by its shape.
+PANELS = {"dream-realm": "dreamBoss", "legend-trial": "tower", "dura": "idolTower", "charms": "gem"}
+PANEL_IDS = {"dream-realm": "1129/1", "legend-trial": "1137/1", "dura": "1083/1", "charms": "1084/1"}
+
+
+def panel_wire_ids(panels):
+    """Every frame a fetch of `panels` (keys of `PANELS`) may put on the wire (the transport's `allowed_ids`)."""
+    return LOGIN_IDS | {PANEL_IDS[p] for p in panels}
 
 
 class PanelSession(RecordsSession):
@@ -236,8 +271,8 @@ ARENA_WIRE_IDS = frozenset({"11/1", "11/12", "11/11", "1032/1", "1032/7", "1032/
 
 
 class Forbidden(Exception):
-    """A request the arena session does not send: not on `ARENA_ALLOWED`, not exactly one action, or `queryOppo`
-    before a panel that says `isChallenging`. Raised before the client's Lua is called, so nothing is queued."""
+    """A request a session does not send. The arena session: not on `ARENA_ALLOWED`, not exactly one action, or
+    `queryOppo` before a panel that says `isChallenging`. `SnapshotSession`: not one of its rows. Raised before the client's Lua is called, so nothing is queued."""
 
 
 def _sub(buf, *path):
@@ -374,6 +409,73 @@ class ArenaSession(RecordsSession):
         out.groups.append({"grp": "arena"})
         if out.state_after == "changed":
             raise Stop("state")
+
+
+# ---- the account snapshot (OPT-72), read-only
+def snapshot_wire_ids(rows):
+    """Every frame a snapshot of `rows` may put on the wire (the transport's `allowed_ids`)."""
+    return LOGIN_IDS | {r.id for r in rows}
+
+
+class SnapshotSession(RecordsSession):
+    """Send reviewed read requests (`gamelab.client.screens.Row`, only of kind `read-only`) after the logins, each once,
+    or with `twice` the whole list a second time. `gates_of(login)` gives the gate names open for the account, from the
+    login reply; a row is sent when all of its `gate` are among them.
+
+    The allow list is the rows themselves: `_send` refuses any other module or body with `Forbidden` before it is
+    counted or queued. A row answered with one of `FEATURE_CODES` is skipped, and not asked again in the second pass; one
+    more than `max_refusals` stops the run with `refusal`. Every other error code (rate limit, duplicate login,
+    maintenance, a kicked or banned user, a code nobody has read) stops the run at once with `server`, the code in
+    `Outcome.detail`, and the row is not among the refused. A refused login, and every other stop rule, ends the run at
+    once as in `RecordsSession`.
+
+    Results, on `out`: `opened` {row key: times opened}, `refused` {row key: error code}, `closed` (keys whose gate is
+    not open), `gates_read` (False when the run stopped before the login reply was read)."""
+
+    def __init__(self, transport, request_key, sign_key, game_config, template, rows, *, gates_of, twice=False,
+                 max_refusals=2, **kw):
+        rows = list(rows)
+        for r in rows:
+            if r.kind != "read-only":
+                raise Forbidden(f"{r.module}.{r.action} is {r.kind}, not read-only")
+        super().__init__(transport, request_key, sign_key, game_config, template, rows * (2 if twice else 1), **kw)
+        self.rows, self.gates_of, self.max_refusals = rows, gates_of, max_refusals
+        self._bodies = {r.module: [] for r in rows}
+        for r in rows:
+            self._bodies[r.module].append(r.body)
+        self.out.opened, self.out.refused = {}, {}
+        self.out.closed, self.out.gates_read = [], False
+
+    def _logged_in(self, login):
+        gates = self.gates_of(login)
+        self.out.closed = [r.key for r in self.rows if not r.gate or not set(r.gate) <= set(gates)]
+        self.out.gates_read = True
+
+    def _check(self, module, body):
+        if body not in self._bodies.get(module, ()):
+            raise Forbidden(f"a request of {module} that is not one of the snapshot's rows")
+
+    def _send(self, module, body, on_reply):
+        self._check(module, body)
+        self.rpc.send(module, body, on_reply)
+
+    def _group(self, row):
+        out = self.out
+        if row.key in out.closed or row.key in out.refused:
+            return
+        self._check(row.module, row.body)
+        try:
+            self._request(lambda cb: self._send(row.module, row.body, cb))
+        except Stop as s:
+            if s.reason != "refusal":
+                raise
+            if self.refusal_code not in FEATURE_CODES:
+                raise Stop("server", f"code {self.refusal_code}") from None
+            out.refused[row.key] = self.refusal_code
+            if len(out.refused) > self.max_refusals:
+                raise
+            return
+        out.opened[row.key] = out.opened.get(row.key, 0) + 1
 
 
 # ---- shared lineups (OPT-47 F1), read-only

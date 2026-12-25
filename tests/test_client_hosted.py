@@ -460,6 +460,8 @@ class HostedLoginTests(unittest.TestCase):
     def test_start_cli_seq_sets_the_next_request(self):
         self.sdk()
         self.game(start=500)
+        login = self.out[1][1].pop("login")   # the message itself (OPT-72); the other keys are as before
+        self.assertEqual((login.DESCRIPTOR.full_name, login.startCliSeq), ("conn.Dn_Login", 500))
         self.assertEqual(self.out[1], ("game", {"needReportYiDunToken": True, "startCliSeq": 500, "uid": 0}, None))
         self.assertEqual(self.rpc.login_state(), "game")
         self.rpc.send("btrecord", {"queryBtRecord": ID36}, lambda dn, c: None)

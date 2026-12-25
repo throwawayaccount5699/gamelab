@@ -26,6 +26,9 @@ if __name__ == "__main__":
     with open(os.environ["GATE_SAID"], "w", encoding="utf-8") as f:
         json.dump([sys.argv[0], sys.argv[1], sys.argv[3:], os.getcwd(), ids, sys.argv[2]], f)
     print("said by this machine's part")
+    if "GATE_BATTLES" in os.environ:  # what gamelab.no_battle writes when it refuses a battle
+        with open(os.environ["GAMELAB_NO_BATTLE"], "a", encoding="utf-8") as f:
+            f.write(os.environ["GATE_BATTLES"])
     sys.exit(int(os.environ.get("GATE_EXIT", "0")))
 """
 SKIPPED = ["tests/test_a.py::A::test_b", "tests/test_a.py::test_c[x y-\u00e9]"]
@@ -69,7 +72,9 @@ class GateTest(unittest.TestCase):
         self.tree = self.tmp / "tree"
         self.tree.mkdir()
         self.git("init", "-q", "-b", "main")
-        self.commit({".gitignore": ".venv/\n", "scripts/pr_gate.py": PR_GATE})
+        self.commit({".gitignore": ".venv/\n", "scripts/pr_gate.py": PR_GATE,
+                     **{f"gamelab/{f}.py": (ROOT / "gamelab" / f"{f}.py").read_text(encoding="utf-8")
+                        for f in ("__init__", "no_battle")}})
         self.git("update-ref", "refs/remotes/origin/main", "HEAD")
         self.commit({"a.txt": "the item"})
         self.venv(self.tree)
@@ -224,7 +229,8 @@ class GateTest(unittest.TestCase):
         for code in (1, 3, 5, 6, 10, 12):
             self.pc_code = code
             got, lines = self.run_gate()
-            self.assertEqual((got, lines), (code, [gate.HERE] if code == 3 else []))
+            self.assertEqual((got, lines), (code, [gate.LATER] if code == 3 else []))
+            self.assertNotIn("pr_gate", "".join(lines))  # it can play battles on this machine
         self.assertEqual(self.here, [])
 
     def test_no_record_follows_the_pc_gate(self):
@@ -376,6 +382,29 @@ class GateTest(unittest.TestCase):
         self.commit({"scripts/pr_gate.py": "print('an older gate')\n"})
         self.refused(6, "has no --after-pc")
 
+    def test_a_tree_without_the_guard(self):
+        self.git("rm", "-q", "gamelab/no_battle.py")
+        self.git("commit", "-q", "-m", "c")
+        self.refused(6, "does not install gamelab/no_battle.py")
+
+    def test_a_tree_that_has_the_guard_and_does_not_install_it(self):
+        self.commit({"gamelab/__init__.py": "from gamelab import no_battle\n"})
+        self.refused(6, "does not install gamelab/no_battle.py")
+
+    def test_a_battle_refused_here_fails_the_gate(self):
+        """Also when this machine's part ends with 0, because the test caught the error."""
+        self.record()
+        for own, code in (("0", 1), ("3", 3)):
+            out = io.StringIO()
+            with mock.patch.dict(os.environ, {"GATE_BATTLES": "tests/a.py::A::b\ntests/c.py::d\ntests/a.py::A::b\n",
+                                              "GATE_EXIT": own}), contextlib.redirect_stdout(out):
+                self.assertEqual(gate.run_here(self.tree, SKIPPED), code)
+            self.assertEqual(out.getvalue().splitlines(), [
+                f"gate: {t} would play a battle here: it belongs on the PC" for t in ("tests/a.py::A::b", "tests/c.py::d")])
+        with mock.patch.dict(os.environ, {"GATE_BATTLES": "tests/a.py::A::b\n"}):
+            self.assertEqual(self.run_gate(here=gate.run_here)[1][-1], NOT_HERE)
+        self.assertEqual(gate.run_here(self.tree, SKIPPED), 0)
+
     def test_no_pc_config(self):
         code, lines = self.run_gate(on_pc=pc.main)
         self.assertEqual((code, len(lines), lines[1]), (2, 2, "on this machine: scripts/pr_gate.py"), lines)
@@ -428,7 +457,7 @@ class GateTest(unittest.TestCase):
                 stack.enter_context(mock.patch.object(pc, name, return_value=value))
             prepare = stack.enter_context(mock.patch.object(pc, "prepare", side_effect=pc.PcError("not begun")))
             code, lines = self.run_gate(on_pc=lambda argv: pc.main(argv, transport=Never))
-        self.assertEqual((code, lines), (3, ["gate: not begun", gate.HERE]))
+        self.assertEqual((code, lines), (3, ["gate: not begun", gate.LATER]))
         ticket = prepare.call_args.args[1]
         self.assertEqual(ticket["arguments"], pc.GATE_ARGUMENTS)
         top, tree = gate.checked_tree(self.tree)

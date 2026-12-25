@@ -2,7 +2,7 @@
 
     GAMELAB_WORK_DIR=<work folder whose igame/ is the pack the battles ran on> \\
         python -m tools.modes check <capture dir> [...]
-    python -m tools.modes fetch plan|run --panel dream-realm|legend-trial|dura [...] [--pace S] [--max-requests N]
+    python -m tools.modes fetch plan|run --panel dream-realm|legend-trial|dura|charms [...] [--pace S] [--max-requests N]
         (--live | --to 127.0.0.1:PORT)
 
 Why: the optimizer plays a team against a stage's own monsters from a stage template. A mode battle (Dream Realm 14,
@@ -33,14 +33,15 @@ recorded teams and the config.
 `fetch` (OPT-32 step 6) opens the mode panels the way the client does and keeps the server's replies: logins as
 `tools.fetch_records` does them, then one `{openPanel = {}}` per panel, in the order given, each once
 (`gamelab.client.session.PanelSession`; modules and code places in `session.PANELS`). `plan` touches no network and
-prints the request count. `run` needs `--live` (the official server, on the maintainer's say-so) or `--to
-127.0.0.1:PORT`; the stream files go to `WORK/modes/state/fetch-<UTC>/` (an empty folder is removed). Pace, budget,
+prints the request count. `run` takes the Lua and the schemas of the pack in use, as `tools.snapshot` does, prints its
+number and refuses (exit 1) one with a file that is changed, missing or not in its manifest. It needs `--live` (the
+official server, on the maintainer's say-so) or `--to 127.0.0.1:PORT`; the stream files go to `WORK/modes/state/fetch-<UTC>/` (an empty folder is removed). Pace, budget,
 stop rules and exit codes are `tools.fetch_records`' (3 refusal ... 10 error); only counts are printed. Bad arguments
 exit 2 before any file or socket is touched: no `--panel`, an unknown panel, `--pace` under 2, `--max-requests` above
 600 or under the plan's count (2 logins + panels), both or neither of `--live` / `--to`, a `--to` that is not loopback.
 
 `fetch plan|run --records union-campaign|dura|legend-trial [--ahead N]` and `--share dream-hunt|dream-realm [--per-id N]`
-(OPT-47 F2 step 17a) take exactly one of `--panel`, `--records`, `--share` and need `--acct`. They resolve the ids from the
+(OPT-47 F2 step 17a) take exactly one of `--panel`, `--records`, `--share` and need `--acct`; `run` verifies the pack as for `--panel`. They resolve the ids from the
 account's newest login and the state folders, then call `tools.fetch_records` (the fetch, the store, the freshness
 rule `--max-age`, the pace and the stop rules are its): Union Campaign the next stage and the `ahead - 1` after it
 (`pick_stage`), Dura per tower the floors after the finished one, Legend Trial per open tower of the newest tower panel
@@ -154,7 +155,7 @@ from gamelab.paths import work_dir  # noqa: E402
 from gamelab.server import codec  # noqa: E402
 from gamelab.sim import search_key  # noqa: E402
 from gamelab.web.build import read_mode_names  # noqa: E402
-from tools import accounts, fetch_records, lineup, replay_battles, team_split  # noqa: E402
+from tools import accounts, fetch_records, lineup, replay_battles, score_pool, team_split  # noqa: E402
 
 MODES = (14, 73, 20, 96)
 MODE_NAMES = {14: "Dream Realm", 73: "Dura's Trials", 20: "Legend Trial", 96: "Union Campaign"}
@@ -410,26 +411,20 @@ def fetch_plan(args, panels, out=print):
     return 0
 
 
-def fetch(args, rk, sk, cfg, roots, panels, out=print, *, uid):
-    """The `fetch run` command after the arguments and inputs are checked; returns the exit code. `uid` is the
-    account (`--acct`): its template, and with `--live` the uid the login reply must carry (ENV-2)."""
-    from gamelab.client.hosted import hot_update_pool
-    from gamelab.client.session import PanelSession
+def fetch(args, rk, sk, cfg, roots, panels, base, pool, out=print, *, uid):
+    """The `fetch run` command after the arguments and inputs are checked and the pack is chosen; returns the exit code.
+    `base` is where the session folder goes, `pool` the pack's schemas. `uid` is the account (`--acct`): its template,
+    and with `--live` the uid the login reply must carry (ENV-2)."""
+    from gamelab.client.session import PanelSession, panel_wire_ids
     try:
-        base = work_dir("modes") / "state"   # inside the repository: refused here, before a socket
-    except Exception as e:
-        print(f"cannot use the state folder: {e}", file=sys.stderr)
-        return 1
-    try:
-        tpl = fetch_records.template(roots, rk, hot_update_pool(), uid=uid)
+        tpl = fetch_records.template(roots, rk, pool, uid=uid)
     except fetch_records.Missing as e:
         print(f"cannot run, missing: {e}", file=sys.stderr)
         return 1
-    pool = hot_update_pool()
     gate = fetch_records.first_gate(cfg, rk, sk, pool) if args.live else args.to
     cfg = {**cfg, "host": {**cfg["host"], "gate": [gate], "aoi": []}}
     folder = fetch_records.session_folder(base)
-    transport = fetch_records.make_transport(folder, args.live)
+    transport = fetch_records.make_transport(folder, args.live, panel_wire_ids(panels), rk)
     outcome = PanelSession(transport, rk, sk, cfg, tpl, panels, pool=pool, pace=args.pace,
                            max_requests=args.max_requests, expect_uid=uid if args.live else None).run()
     if not any(folder.iterdir()):
@@ -566,12 +561,23 @@ def fetch_named(args, name, uid, now=None, out=print):
     """`fetch plan|run --records|--share` after the arguments are checked; returns the exit code. Resolves the ids
     (`fetch_items`), checks them as `tools.fetch_records` does (record groups need `group_failures`), prints the item
     count and the request upper bound, exits 2 when the bound is above `--max-requests`, and for `run` hands the items
-    to `tools.fetch_records.run` (one live session per account: `accounts.guarded`)."""
-    share = args.share is not None
+    to `tools.fetch_records.run` (one live session per account: `accounts.guarded`). `run` chooses and verifies the pack
+    as `--panel` does, before the ids are read from it: a process holds the schemas of one pack."""
+    from gamelab.paths import InsideRepoError
+    from tools import mode_smoke, snapshot
+    share, base, pack = args.share is not None, None, None
     try:
         rk, sk, cfg, roots = fetch_records.inputs(need_keys=True)
+        if args.fetch_cmd == "run":
+            base = work_dir("records") / "sessions"  # in the main work folder: before the pack is chosen
+            mode_smoke.use_hotupdate_pack()
+            pack = snapshot.open_pack()
+            out(f"pack {pack.number}")
     except fetch_records.Missing as e:
         print(f"cannot {args.fetch_cmd}, missing: {e}", file=sys.stderr)
+        return 1
+    except (InsideRepoError, snapshot.PackError) as e:
+        print(f"cannot {args.fetch_cmd}: {e}", file=sys.stderr)
         return 1
     now = int(datetime.datetime.now(datetime.timezone.utc).timestamp()) if now is None else now
     try:
@@ -589,7 +595,7 @@ def fetch_named(args, name, uid, now=None, out=print):
     args.shares = items if share else []
     per_id = FETCH_PER_ID if args.per_id is None else args.per_id
     args.per_id = per_id
-    db = fetch_records.open_store().db if fetch_records.records._store_exists() else None
+    db = fetch_records.open_store(base).db if fetch_records.records._store_exists() else None
     fresh = (fetch_records.fresh_shares if share else fetch_records.fresh_groups)(
         db, set(items), args.max_age, now * 1000, uid)
     per = 1 + per_id if share else fetch_records.PER_GROUP
@@ -609,7 +615,8 @@ def fetch_named(args, name, uid, now=None, out=print):
         return 2
     if args.fetch_cmd == "plan" or not todo:
         return 0
-    return accounts.guarded(args.live, name, lambda: fetch_records.run(args, rk, sk, cfg, roots, items, uid=uid))
+    return accounts.guarded(args.live, name, lambda: fetch_records.run(args, rk, sk, cfg, roots, items, uid=uid,
+                                                                       pool=pack.pool, base=base))
 
 
 # ---- dream-realm (OPT-32 step 4) ----
@@ -645,7 +652,8 @@ def base_of(dirs):
 
 
 def default_state(dirs):
-    """The folders under `<base>/modes/state/` of each captures folder's base."""
+    """The folders under `<base>/modes/state/` of each captures folder's base, without the runs against a server on this
+    machine (`lineup.is_offline_run`): their replies are made up."""
     out, seen = [], []
     for d in map(Path, dirs):
         b = base_of([d])
@@ -653,7 +661,7 @@ def default_state(dirs):
             seen.append(b)
             sub = b / "modes" / "state"
             if sub.is_dir():
-                out += [p for p in sorted(sub.iterdir()) if p.is_dir()]
+                out += [p for p in sorted(sub.iterdir()) if p.is_dir() and not lineup.is_offline_run(p)]
     return out
 
 
@@ -839,8 +847,9 @@ def compare_recorded(best, recorded):
 
 def dream_realm(args, lineup_args, out=print):
     """The `dream-realm` command after its arguments are parsed; returns the exit code."""
-    if getattr(args, "search", None) == "climb":   # as dream-hunt: the pack is chosen before any runtime or pool exists
-        lineup.need_hotupdate_pack("dream-realm --search climb", lambda msg: sys.exit(f"modes: {msg}"))
+    search = getattr(args, "search", None)
+    if search in ("climb", "charms"):   # as dream-hunt: the pack is chosen before any runtime or pool exists
+        lineup.need_hotupdate_pack(f"dream-realm --search {search}", lambda msg: sys.exit(f"modes: {msg}"))
     from gamelab.sim import host
     if not host.available():
         sys.exit(f"no decoded pack in {host.igame_dir()}: run tools.decode_pkg (or set GAMELAB_WORK_DIR)")
@@ -960,6 +969,10 @@ def dream_realm(args, lineup_args, out=print):
     if args.search == "climb":
         return dream_climb(args, lua, acc, pool, key, boss_id, std, lim, units, [b for b, _ in bosses],
                            list(args.captures) + [str(s) for s in state], hired, out)
+    if args.search == "charms":
+        from tools import charms
+        return charms.study(args, lua, acc, pool, key, boss_id, std, lim, units,
+                            list(args.captures) + [str(s) for s in state], hired, out)
     heroes = own_pool(list(args.captures) + [str(s) for s in state], acc, pool, key, args.extra,
                       keep=lambda h: allowed(h, lim, units))
     if len(heroes) < size and mine is None:
@@ -2219,7 +2232,7 @@ def hunt_entry(point, killed, ms):
             ms if killed else ms * (1 + max(0.0, 1 - point / HUNT_POINT_SCALE)))
 
 
-class HuntScorer:
+class HuntScorer(score_pool.PooledScorer):
     """Plays one field of the week's group at a time on one engine start (OPT-47 D step 13a). `lineup._init` runs once;
     each battle sets `lineup._W["team"]` to the field's template (MEASURED: 66 of 66 plays equal with
     one start and the template switched). The score is the engine's own `ext.bossRace.entries[0]`, read through a
@@ -2228,42 +2241,50 @@ class HuntScorer:
     `UseCampPet` raises ValueError before any battle (the pet cache is keyed without the field). `MODE` is the
     BattleMode its engine start profiles (`DreamScorer` overrides it)."""
     MODE = HUNT_MODE
+    PARTS = ("work", "profile", "ults", "templates", "roster", "owned", "group", "std", "rule", "seeds")
 
     def __init__(self, state, cfg, group, std, rule, heroes, seeds):
         from gamelab.paths import work_dir
         from gamelab.sim import host
-        from tools.frontier import _Tap
         if lineup.use_camp_pet(cfg, rule):
             raise ValueError(f"attribute rule {rule} plays a camp pet: the pet cache is keyed without the field")
         data0, tpl_self, self.roster, self.owned = state
         self.group, self.std, self.rule, self.seeds = group, std, rule, tuple(seeds)
         self.templates = hunt_templates(cfg, tpl_self, rule, group, heroes)
         self.battles = self.failures = 0
-        profile = lineup.battle_profile(data0, self.MODE, std)
+        self.work, self.ults = str(work_dir()), host.default_ults(cfg, group)[0]
+        self.profile = lineup.battle_profile(data0, self.MODE, std).SerializeToString()
+        self._start_engine()
+
+    def _start_engine(self):
+        from tools.frontier import _Tap
         with quiet():
-            lineup._init(str(work_dir()), profile.SerializeToString(), self.templates[1], self.roster,
-                         host.default_ults(cfg, group)[0])
+            lineup._init(self.work, self.profile, self.templates[1], self.roster, self.ults)
         lineup._W["host"] = self.tap = _Tap(lineup._W["host"])
 
     def play(self, field, team, seed):
         """(point, killed, cost ms) of `team` on `field` with `seed`, or None when the host fails or the output has no
         `ext.bossRace` entry. A ValueError of `lineup._play` (stacked squares, an NPC square) propagates."""
+        if team[2] and team[2] not in self.owned:
+            raise ValueError(f"artifact {team[2]} is not owned")
+        self.battles += 1
+        got = self._outcome(field, team, seed)
+        self.failures += got is None
+        return got
+
+    def _battle(self, field, team, seed):
         heroes, squares, art = team
-        if art and art not in self.owned:
-            raise ValueError(f"artifact {art} is not owned")
         lineup._W["team"] = self.templates[field]
         if not isinstance(lineup._W["host"], type(self.tap)):
             lineup._W["host"] = self.tap = type(self.tap)(lineup._W["host"])  # a rebuilt `_W` keeps the tap
         task = (self.std, self.group, self.rule, tuple(heroes), seed, (art, self.owned[art]) if art else (0, 0),
                 tuple(squares))
-        self.battles += 1
         self.tap.last = None
         with quiet():
             got = lineup._play(task)
         last = self.tap.last if got[3] is not None else None
         entries = (((last or {}).get("ext") or {}).get("bossRace") or {}).get("entries") if isinstance(last, dict) else None
         if not entries:
-            self.failures += 1
             return None
         e = entries[0]
         return e.get("point", 0), bool(e.get("isKilled")), e.get("costMs", 0)
@@ -2317,19 +2338,16 @@ class DreamScorer(HuntScorer):
     def play(self, field, team, seed):
         """The damage of `team` on `field` with `seed`, or None when the host fails (`lineup._play` gives no result).
         A ValueError of `lineup._play` (stacked squares, an NPC square) propagates."""
+        return super().play(field, team, seed)
+
+    def _battle(self, field, team, seed):
         heroes, squares, art = team
-        if art and art not in self.owned:
-            raise ValueError(f"artifact {art} is not owned")
         lineup._W["team"] = self.templates[field]
         task = (self.std, self.group, self.rule, tuple(heroes), seed, (art, self.owned[art]) if art else (0, 0),
                 tuple(squares))
-        self.battles += 1
         with quiet():
             got = lineup._play(task)
-        if got[3] is None:
-            self.failures += 1
-            return None
-        return got[4]
+        return None if got[3] is None else got[4]
 
     def score(self, field, team):
         """One damage per seed, in `self.seeds` order, or None when any seed failed."""
@@ -2702,11 +2720,14 @@ def dream_climb(args, cfg, acc, pool, key, boss_id, std, lim, units, levels, dir
     if unused:
         out(f"examples skipped (they do not map on the roster): {unused}")
     seen, flag, count = {}, {"stop": False}, [0]
+    ahead = score_pool.attach(scorer, args.pool)
     start_from, start = cands[0]
     if len(cands) > 1:   # `examples`: the start battles pick the start
         best_i, best_v = None, None
         for i, (label, t) in enumerate(cands):
             try:
+                if ahead and i == 0:
+                    ahead([(0, c[0]) for _, c in cands])
                 sc = scorer.score(1, t[0])
             except KeyboardInterrupt:
                 print("dream-realm: interrupted while the start was chosen: nothing written", file=sys.stderr)
@@ -2767,9 +2788,11 @@ def dream_climb(args, cfg, acc, pool, key, boss_id, std, lim, units, levels, dir
         return s
     model = MoveOrder(dream_value) if getattr(args, "order", None) == "model" else None
     try:
+        if ahead:
+            ahead([(0, start[0])])
         res = team_split.improve(start, bench, spare, free, subs, score, ok, dream_sum, dream_sum, args.budget,
                                  len(seeds), kinds, max_heroes, min_heroes, lambda: flag["stop"],
-                                 model.order if model else None)
+                                 model.order if model else None, ahead)
     except (ValueError, KeyboardInterrupt) as e:
         if flag["stop"] or isinstance(e, KeyboardInterrupt):
             print("dream-realm: interrupted before the start was scored: nothing written", file=sys.stderr)
@@ -2795,8 +2818,10 @@ def dream_climb(args, cfg, acc, pool, key, boss_id, std, lim, units, levels, dir
     elif args.validate:
         from tools import winprob
         try:
-            validation = dream_validate(scorer, start[0], res["best"]["teams"][0],
-                                        winprob.fresh_seeds(args.validate, exclude=seeds))
+            held = winprob.fresh_seeds(args.validate, exclude=seeds)
+            if ahead:
+                ahead([(0, start[0]), (0, res["best"]["teams"][0])], held)
+            validation = dream_validate(scorer, start[0], res["best"]["teams"][0], held)
             v = validation
             note = (f"validation: {len(v['seeds']) - len(v['failed_seeds'])} of {args.validate} held-out seeds: "
                     + ("not played" if v["start"] is None else
@@ -2813,6 +2838,7 @@ def dream_climb(args, cfg, acc, pool, key, boss_id, std, lim, units, levels, dir
            "seeds": seeds, "engine_digest": history.engine_digest(), "pack_hash": lineup.pack_hash(),
            "battles": res["battles"], "start_battles": res["start_battles"], "stop": stop,
            "host_failures": scorer.failures, "failed_moves": res["failed"],
+           "lost_battles": args.pool.lost_doc(),
            "teams": [_team_json(best_team)], "damage": list(best_sc),
            "start": {"teams": [_team_json(start[0])], "damage": list(start_sc)},
            "bench": list(res["best"]["bench"]), "spare": list(res["best"]["spare"]),
@@ -2821,7 +2847,7 @@ def dream_climb(args, cfg, acc, pool, key, boss_id, std, lim, units, levels, dir
     doc["evaluated"] = [{"field": f + 1, "team": _team_json(t), "damage": None if sc is None else list(sc)}
                         for f, t, sc in res["evaluated"]]
     out(f"result: {hunt_write(path, doc)}")
-    return 130 if flag["stop"] or stop == "interrupted" else 0
+    return args.pool.end(130 if flag["stop"] or stop == "interrupted" else 0, out)
 
 
 def hunt_start(out, templates, fields, roster, owned, swaps=None):
@@ -3538,6 +3564,7 @@ def dream_hunt(args, out=print):
             out(f"validation: at most {2 * n * args.validate} battles, outside the budget")
         return 0
     seen, flag, count = {}, {"stop": False}, [0]
+    ahead = score_pool.attach(scorer, args.pool)
 
     def score(f, team):
         # f is 0-based here; the scorer's fields are 1-based
@@ -3554,8 +3581,10 @@ def dream_hunt(args, out=print):
             print(f"dream-hunt: {count[0]} evaluations, {scorer.battles} battles", file=sys.stderr)
         return s
     try:
+        if ahead:
+            ahead(list(enumerate(start)))
         res = team_split.improve(start, bench, spare, free, subs, score, ok, climb, rank, args.budget, len(seeds),
-                                 kinds, max_heroes, min_heroes, lambda: flag["stop"])
+                                 kinds, max_heroes, min_heroes, lambda: flag["stop"], ahead=ahead)
     except (ValueError, KeyboardInterrupt) as e:
         if flag["stop"] or isinstance(e, KeyboardInterrupt):
             print("dream-hunt: interrupted before the start was scored: nothing written", file=sys.stderr)
@@ -3592,8 +3621,10 @@ def dream_hunt(args, out=print):
     elif args.validate:
         from tools import winprob
         try:
-            validation = hunt_validate(scorer, start, tuple(res["best"]["teams"]),
-                                       winprob.fresh_seeds(args.validate, exclude=seeds), args.attempts)
+            held = winprob.fresh_seeds(args.validate, exclude=seeds)
+            if ahead:
+                ahead([*enumerate(start), *enumerate(res["best"]["teams"])], held)
+            validation = hunt_validate(scorer, start, tuple(res["best"]["teams"]), held, args.attempts)
             note = _validation_line(validation, args.validate, args.attempts)
         except KeyboardInterrupt:
             flag["stop"] = True
@@ -3616,6 +3647,7 @@ def dream_hunt(args, out=print):
            "attempts": args.attempts, "best_of_index": pick,
            "seeds": seeds, "moves": list(kinds), "battles": res["battles"], "start_battles": res["start_battles"],
            "stop": stop, "host_failures": scorer.failures, "failed_moves": res["failed"],
+           "lost_battles": args.pool.lost_doc(),
            "teams": best_json["teams"], "scores": best_json["scores"], "totals": best_json["totals"],
            "best_of": best_json["best_of"],
            "bench": list(res["best"]["bench"]), "spare": list(res["best"]["spare"]),
@@ -3624,7 +3656,7 @@ def dream_hunt(args, out=print):
     if share_doc is not None:
         doc["share"] = share_doc
     out(f"result: {hunt_write(path, doc)}")
-    return 130 if flag["stop"] or stop == "interrupted" else 0
+    return args.pool.end(130 if flag["stop"] or stop == "interrupted" else 0, out)
 
 
 def main(argv=None):
@@ -3641,7 +3673,7 @@ def main(argv=None):
     lp.add_argument("captures", nargs="+", help="capture stream folders (tools.pcap_streams output)")
     fp = sub.add_parser("fetch", help="open the mode panels through the client's own path (plan: no network)")
     fp.add_argument("fetch_cmd", choices=("plan", "run"))
-    fp.add_argument("--panel", action="append", nargs="+", help="dream-realm, legend-trial or dura (repeatable)")
+    fp.add_argument("--panel", action="append", nargs="+", help="dream-realm, legend-trial, dura or charms (repeatable)")
     fp.add_argument("--records", choices=FETCH_RECORDS, default=None,
                     help="the records of the stages or floors ahead of the account's progress (needs --acct)")
     fp.add_argument("--ahead", type=int, default=None, metavar="N",
@@ -3673,14 +3705,16 @@ def main(argv=None):
     dp.add_argument("--std-level", type=int, default=None, metavar="S", help="stdLvID (default: DreamBossStdLevel)")
     dp.add_argument("--extra", type=int, default=0, help="add the N strongest owned heroes to the pool")
     dp.add_argument("--show", action="store_true", help="print what was resolved and stop")
-    dp.add_argument("--search", choices=("enumerate", "climb"), default="enumerate",
+    dp.add_argument("--search", choices=("enumerate", "climb", "charms"), default="enumerate",
                     help="enumerate: every team of the pool through tools.lineup (default); climb: a one-field climb "
-                         "from a start team (tools.team_split), on the hot-update pack")
+                         "from a start team (tools.team_split), on the hot-update pack; charms: one team with every "
+                         "charm set (tools.charms), on the hot-update pack")
     dp.add_argument("--teams", metavar="FILE", default=None, help="climb: the start: a JSON file "
                     '{"teams": [{"heroes": [...], "squares": [...], "artifact": id}]}, share:K (the K-th stored shared '
                     'lineup: this level first, then the other levels of the group by damage) or examples (the default: '
                     'the newest own battle and the first --examples usable example rows, then shared lineups, each '
-                    'scored; the best starts)')
+                    'scored; the best starts); charms: a FILE with the one team, squares included (default: the newest '
+                    'own battle)')
     dp.add_argument("--examples", type=int, default=None, metavar="N",
                     help="climb with --teams examples: the example rows and shared lineups tried as starts (default 3)")
     dp.add_argument("--examples-file", metavar="FILE", default=None,
@@ -3689,9 +3723,11 @@ def main(argv=None):
     dp.add_argument("--bench", type=int, default=None, metavar="N", help="climb: bench size (default 20)")
     dp.add_argument("--artifacts", type=int, nargs="+", default=None, metavar="ID",
                     help="climb: the spare artifacts (default: all owned and unused)")
-    dp.add_argument("--seeds", type=int, default=None, metavar="S", help="climb: seeds per evaluation (default 3)")
+    dp.add_argument("--seeds", type=int, default=None, metavar="S", help="climb: seeds per evaluation (default 3); charms: seeds per variant (default 8)")
     dp.add_argument("--seed", type=int, action="append", default=None, metavar="N",
-                    help="climb: an explicit seed (repeatable; replaces --seeds)")
+                    help="climb, charms: an explicit seed (repeatable; replaces --seeds)")
+    dp.add_argument("--fresh", type=int, default=None, metavar="K",
+                    help="charms: play the base and the K best variants again on new engine starts (default 3)")
     dp.add_argument("--budget", type=int, default=None, metavar="B",
                     help="climb: battles the search may play (default 0: the start only)")
     dp.add_argument("--moves", default=None, metavar="LIST",
@@ -3701,7 +3737,9 @@ def main(argv=None):
                          "this run's own battles)")
     dp.add_argument("--validate", type=int, default=None, metavar="V",
                     help="climb: play the start and the best on V held-out seeds after the search (default 0)")
-    dp.add_argument("--out", metavar="FILE", default=None, help="climb: result path (default: the results folder)")
+    dp.add_argument("--out", metavar="FILE", default=None, help="climb: result path (default: the results folder); "
+                    "charms: result path (default: studies/ beside it)")
+    score_pool.add_argument(dp, "climb, charms: ")
     dp.add_argument("--back-test", action="store_true",
                     help="play each recorded own battle through the scorer and count the damage equal to the recorded "
                          "one; reads no --acct")
@@ -3785,6 +3823,7 @@ def main(argv=None):
     hp.add_argument("--moves", default=",".join(team_split.KINDS), metavar="LIST",
                     help="move kinds, comma separated: " + ",".join(team_split.KINDS) + " (default all)")
     hp.add_argument("--out", metavar="FILE", default=None, help="result path (default: the results folder)")
+    score_pool.add_argument(hp)
     hp.add_argument("--back-test", action="store_true",
                     help="the week rule at each recorded own battle against its group and std level; reads no --acct")
     argv = list(sys.argv[1:] if argv is None else argv)
@@ -3803,13 +3842,25 @@ def main(argv=None):
         if args.show and args.back_test:
             ap.error("--show and --back-test are exclusive")
         climb_only = [n.replace("_", "-") for n in ("teams", "examples", "examples_file", "bench", "artifacts", "seeds",
-                                                    "seed", "budget", "moves", "order", "validate", "out")
+                                                    "seed", "budget", "moves", "order", "validate", "out", "workers")
                       if getattr(args, n) is not None]
-        if args.search != "climb" and climb_only:
+        if args.search == "enumerate" and climb_only:
             ap.error(f"--{climb_only[0]} goes with --search climb")
-        if args.search == "climb":
+        if args.search != "charms" and args.fresh is not None:
+            ap.error("--fresh goes with --search charms")
+        if args.search == "charms":
+            for name in climb_only:
+                if name not in ("teams", "seeds", "seed", "out", "workers"):
+                    ap.error(f"--{name} is not used with --search charms")
+            if args.teams is not None and (args.teams == "examples" or args.teams.startswith(SHARE_PREFIX)):
+                ap.error(f"--teams {args.teams}: --search charms takes a file with one team")
+            args.fresh = 3 if args.fresh is None else args.fresh
+            if args.fresh < 0:
+                ap.error("--fresh must be 0 or more")
+        args.workers = score_pool.workers_of(ap, args.workers) if args.search != "enumerate" else 1
+        if args.search in ("climb", "charms"):
             if rest:
-                ap.error(f"{rest[0]}: lineup options after -- are not used with --search climb")
+                ap.error(f"{rest[0]}: lineup options after -- are not used with --search {args.search}")
             if args.extra:
                 ap.error("--extra goes with --search enumerate")
             try:
@@ -3861,7 +3912,8 @@ def main(argv=None):
         for name in ("boss_group", "level", "std_level"):
             if getattr(args, name) is not None and getattr(args, name) < 1:
                 ap.error(f"--{name.replace('_', '-')} must be 1 or more")
-        return dream_realm(args, rest)
+        with score_pool.Pool(args.workers) as args.pool:
+            return dream_realm(args, rest)
     if args.cmd == "dura":
         try:
             args.date_value = (parse_date(args.date) if args.date is not None
@@ -3939,7 +3991,8 @@ def main(argv=None):
         args.moves = [x for x in args.moves.split(",")]
         if not args.moves or any(x not in team_split.KINDS for x in args.moves) or len(set(args.moves)) != len(args.moves):
             ap.error(f"--moves: names from {','.join(team_split.KINDS)}, each once")
-        return dream_hunt(args)
+        with score_pool.Pool(score_pool.workers_of(ap, args.workers)) as args.pool:
+            return dream_hunt(args)
     if args.cmd == "rounds":
         rounds(args.captures, ap.error)
         return 0
@@ -3953,12 +4006,23 @@ def main(argv=None):
         if args.fetch_cmd == "plan":
             return fetch_plan(args, panels)
         name, uid = accounts.resolve(ap, args.acct)
+        from gamelab.paths import InsideRepoError
+        from tools import mode_smoke, snapshot
         try:
+            # both in the main work folder: before the pack is chosen, and a folder inside the repository is refused here
+            base = work_dir("modes") / "state"
             rk, sk, cfg, roots = fetch_records.inputs(need_keys=True)
+            mode_smoke.use_hotupdate_pack()
+            pack = snapshot.open_pack()
         except fetch_records.Missing as e:
             print(f"cannot run, missing: {e}", file=sys.stderr)
             return 1
-        return accounts.guarded(args.live, name, lambda: fetch(args, rk, sk, cfg, roots, panels, uid=uid))
+        except (InsideRepoError, snapshot.PackError) as e:
+            print(f"cannot run: {e}", file=sys.stderr)
+            return 1
+        print(f"pack {pack.number}")
+        return accounts.guarded(args.live, name,
+                                lambda: fetch(args, rk, sk, cfg, roots, panels, base, pack.pool, uid=uid))
     check(args.dirs)
     return 0
 

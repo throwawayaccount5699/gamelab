@@ -6,7 +6,8 @@ the top players' shared lineups with its pet pass (OPT-59 steps B1, B3 and B4).
         [--boss ID] [--date YYYY-MM-DD] [--pool-share X | --hp-left N]
     python -m tools.primal climb <captures> [...] --acct NAME [--start own|share:K|FILE] [--budget B]
         [--seeds S | --seed N ...] [--bench N] [--bench-heroes ID,ID,...] [--artifacts ID ...] [--moves LIST]
-        [--order fixed|model] [--validate V] [--attempts K] [--no-pet-pass] [--out FILE] [the options of show]
+        [--order fixed|model] [--validate V] [--attempts K] [--no-pet-pass] [--workers N] [--out FILE]
+        [the options of show]
 
 Why: the mode had no adapter (docs/sim/optimizer.md row "Primal Lord"), and the existing ones do not fit it for three
 reasons. The mode brief is in docs/sim/optimizer.md, "Primal Lord (OPT-59)"; "brief section N" below is a section of its
@@ -117,7 +118,7 @@ if __package__ in (None, ""):
 from gamelab.learn.order import MoveOrder  # noqa: E402
 from gamelab.server import codec  # noqa: E402
 from gamelab.web import modes as web_modes  # noqa: E402
-from tools import accounts, lineup, modes, primal_starts, replay_battles, team_split  # noqa: E402
+from tools import accounts, lineup, modes, primal_starts, replay_battles, score_pool, team_split  # noqa: E402
 
 MODE = 36            # enumx BattleMode_MegaBoss_Boss_Single (brief section 1)
 SCHEDULE_TYPE = 6    # enumx ScheduleType_MegaBoss: `Schedule.ParamID` is the boss id
@@ -414,7 +415,7 @@ def boss_dyn(profile, wave, hp_left, hp_max):
     return profile
 
 
-class LordScorer:
+class LordScorer(score_pool.PooledScorer):
     """Plays the boss's one field on one engine start, scored by the damage of `lineup._play`. What `modes.HuntScorer`
     does at its start, without the camp-pet refusal (one field: the pet cache needs no field key) and with the boss's
     HP in the profile (`boss_dyn`) before `lineup._init`; std level 0 (no recorded battle names one). A team is
@@ -422,11 +423,11 @@ class LordScorer:
     never a pet's; artifact 0 for none. `state` is `modes.round_state`'s tuple. `boss_input` is the profile's
     `oppo.dyns` as bytes, one per entry (the back test compares it with the record's)."""
     MODE = MODE
+    PARTS = ("work", "profile", "ults", "templates", "roster", "owned", "group", "std", "rule", "seeds")
 
     def __init__(self, state, cfg, group, rule, heroes, seeds, hp_left, hp_max):
         from gamelab.paths import work_dir
         from gamelab.sim import host
-        from tools.frontier import _Tap
         data0, tpl_self, self.roster, self.owned = state
         self.cfg, self.group, self.std, self.rule, self.seeds = cfg, group, 0, rule, tuple(seeds)
         self.hp_left, self.hp_max = hp_left, hp_max
@@ -435,9 +436,14 @@ class LordScorer:
         self.last_secs = self.score_secs = None
         profile = boss_dyn(lineup.battle_profile(data0, self.MODE, self.std), first_wave(cfg, group), hp_left, hp_max)
         self.boss_input = [d.SerializeToString(deterministic=True) for d in profile.oppo.dyns]
+        self.work, self.ults = str(work_dir()), host.default_ults(cfg, group)[0]
+        self.profile = profile.SerializeToString()
+        self._start_engine()
+
+    def _start_engine(self):
+        from tools.frontier import _Tap
         with modes.quiet():
-            lineup._init(str(work_dir()), profile.SerializeToString(), self.templates[1], self.roster,
-                         host.default_ults(cfg, group)[0])
+            lineup._init(self.work, self.profile, self.templates[1], self.roster, self.ults)
         lineup._W["host"] = self.tap = _Tap(lineup._W["host"])
 
     def set_pets(self, squares):
@@ -457,24 +463,40 @@ class LordScorer:
         """The damage of `team` on `field` with `seed`, or None when the host fails (`lineup._play` gives no result);
         the battle's `battleSecs` is kept in `last_secs` (None after a failure). A ValueError of `lineup._play`
         (stacked squares, a hero on a pet square) propagates."""
+        if team[2] and team[2] not in self.owned:
+            raise ValueError(f"artifact {team[2]} is not owned")
+        self.battles += 1
+        self.last_secs = None
+        got = self._outcome(field, team, seed)
+        if got is None:
+            self.failures += 1
+            return None
+        self.last_secs = got[1]
+        return got[0]
+
+    def key(self, field, team, seed, pets=None):
+        """The battle on the pet squares `pets`, or on the ones reserved now."""
+        return pets or self.templates[1].get("pet_start"), field, team, seed
+
+    def run_key(self, key):
+        if key[0]:
+            self.set_pets(key[0])
+        return self._battle(*key[1:])
+
+    def _battle(self, field, team, seed):
         heroes, squares, art = team
-        if art and art not in self.owned:
-            raise ValueError(f"artifact {art} is not owned")
         lineup._W["team"] = self.templates[field]
         if not isinstance(lineup._W["host"], type(self.tap)):
             lineup._W["host"] = self.tap = type(self.tap)(lineup._W["host"])  # a rebuilt `_W` keeps the tap
         task = (self.std, self.group, self.rule, tuple(heroes), seed, (art, self.owned[art]) if art else (0, 0),
                 tuple(squares))
-        self.battles += 1
-        self.tap.last = self.last_secs = None
+        self.tap.last = None
         with modes.quiet():
             got = lineup._play(task)
         if got[3] is None:
-            self.failures += 1
             return None
         last = self.tap.last
-        self.last_secs = last.get("battleSecs") if isinstance(last, dict) else None
-        return got[4]
+        return got[4], last.get("battleSecs") if isinstance(last, dict) else None
 
     def score(self, field, team):
         """One damage per seed, in `self.seeds` order, or None when any seed failed. `score_secs` keeps the battles'
@@ -1196,12 +1218,15 @@ def climb(args, out=print):
             print(f"primal: {count[0]} evaluations, {scorer.battles} battles", file=sys.stderr)
         return sc
     model = MoveOrder(modes.dream_value) if args.order == "model" else None
+    ahead = score_pool.attach(scorer, args.pool)
 
     def search(start, on_bench, on_spare, open_squares, budget, move_kinds):
         return team_split.improve((start,), on_bench, on_spare, (open_squares,), subs, score, ok, modes.dream_sum,
                                   modes.dream_sum, budget, len(seeds), move_kinds, max_heroes, min_heroes,
-                                  lambda: flag["stop"], model.order if model else None)
+                                  lambda: flag["stop"], model.order if model else None, ahead)
     try:
+        if ahead:
+            ahead([(0, team)])
         res = search(team, bench, spare, free, args.budget, kinds)
     except (ValueError, KeyboardInterrupt) as e:
         if flag["stop"] or isinstance(e, KeyboardInterrupt):
@@ -1228,8 +1253,15 @@ def climb(args, out=print):
         if not units:
             pet_lines.append("pet pass: no pet in this team")
             break
-        got = pet_pass(score_at, seen, best, best_pets,
-                       primal_starts.pet_candidates(field["free"], best[1], units, best_pets),
+        placements = primal_starts.pet_candidates(field["free"], best[1], units, best_pets)
+        if ahead:   # the placements the pass will play, on the climb's seeds
+            placements = list(placements)
+            new = [p for p in placements if (best, p) not in seen][:(args.budget - battles) // len(seeds)]
+            try:
+                args.pool.ahead([scorer.key(1, best, sd, p) for p in new for sd in seeds])
+            except KeyboardInterrupt:
+                flag["stop"] = True
+        got = pet_pass(score_at, seen, best, best_pets, placements,
                        args.budget - battles, len(seeds), lambda: flag["stop"])
         battles, pet_battles, failed = battles + got["battles"], pet_battles + got["battles"], failed + got["failed"]
         evaluated += [(best, pair, sc) for pair, sc in got["played"]]
@@ -1278,8 +1310,10 @@ def climb(args, out=print):
     elif args.validate:
         from tools import winprob
         try:
-            v = validation = lord_validate(scorer, team, pets, best, best_pets,
-                                           winprob.fresh_seeds(args.validate, exclude=seeds), k)
+            held_out = winprob.fresh_seeds(args.validate, exclude=seeds)
+            if ahead:
+                args.pool.ahead([scorer.key(1, t, sd, p) for sd in held_out for t, p in ((team, pets), (best, best_pets))])
+            v = validation = lord_validate(scorer, team, pets, best, best_pets, held_out, k)
             note = (f"validation: {len(v['seeds']) - len(v['failed_seeds'])} of {args.validate} held-out seeds: "
                     + ("not played" if v["start"] is None else
                        f"start {_stats_text(v['start']['stats'], k)} -> best {_stats_text(v['best']['stats'], k)}: "
@@ -1318,7 +1352,7 @@ def climb(args, out=print):
            "login_ms": acc.get("user_ms"), "seeds": seeds, "attempts": k, "budget": args.budget, "moves": list(kinds),
            "order": {"kind": "model", **model.info()} if model else {"kind": "fixed"},
            "battles": battles, "start_battles": start_battles, "pet_battles": pet_battles, "stop": stop,
-           "host_failures": scorer.failures, "failed_moves": failed,
+           "host_failures": scorer.failures, "failed_moves": failed, "lost_battles": args.pool.lost_doc(),
            "engine_digest": history.engine_digest(), "pack_hash": lineup.pack_hash(), "start_from": start_from,
            "teams": [team_doc(best, played(best, best_pets), best_pets)], "damage": list(best_sc),
            "secs": list(secs[(best, best_pets)]), "stats": stats,
@@ -1330,7 +1364,7 @@ def climb(args, out=print):
                          for t, pair, sc in evaluated],
            "validation": validation}
     out(f"result: {modes.hunt_write(path, doc)}")
-    return 130 if flag["stop"] or stop == "interrupted" else 0
+    return args.pool.end(130 if flag["stop"] or stop == "interrupted" else 0, out)
 
 
 def _share(text):
@@ -1419,6 +1453,7 @@ def main(argv=None):
     cp.add_argument("--no-pet-pass", action="store_true",
                     help="leave the pet on the start's squares (default: after the climb, try its other squares)")
     cp.add_argument("--out", metavar="FILE", default=None, help="result path (default: the results folder)")
+    score_pool.add_argument(cp)
     args = ap.parse_args(argv)
     if args.cmd == "back-test":
         _, pool, key, cfg = _engine()
@@ -1459,7 +1494,8 @@ def main(argv=None):
             ensure_outside_repo(served_name(args.out))
         except (InsideRepoError, ValueError) as e:
             ap.error(str(e))
-    return climb(args)
+    with score_pool.Pool(score_pool.workers_of(ap, args.workers)) as args.pool:
+        return climb(args)
 
 
 if __name__ == "__main__":

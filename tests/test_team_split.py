@@ -408,5 +408,57 @@ class OrderArgTests(unittest.TestCase):
         self.assertEqual(len(run_ordered(None)["evaluated"]), 2 + run_ordered(None)["battles"])
 
 
+class AheadArgTests(unittest.TestCase):
+    """ENV-12: `ahead` is a hint. It names the pass's cache misses in order, cut at the budget, and changes
+    nothing in the result."""
+
+    def go(self, **kw):
+        calls, hints = [], []
+        a = dict(start=two_teams(), bench=(5, 6), spare=(8,), free=FREE, subs={}, score=fake_score(calls),
+                 allowed=allow_all, key=ts.reach_key, rank=ts.rank_key, budget=1000, cost=1)
+        a.update(kw)
+        if "bad" in a:
+            a["score"] = fake_score(calls, a.pop("bad"))
+        plain = ts.improve(**a)
+        n = len(calls)
+        got = ts.improve(**a, ahead=lambda pairs: hints.append((len(calls) - n, list(pairs))))
+        self.assertEqual(got, plain)
+        self.assertEqual(calls[:n], calls[n:])
+        return plain, calls[:n], hints
+
+    def test_each_pass_is_announced_in_the_order_it_is_scored(self):
+        r, calls, hints = self.go()
+        self.assertGreater(len(r["accepted"]), 1)
+        self.assertEqual(len(hints), len(r["accepted"]) + 1)                 # each pass, so after each accepted move
+        self.assertEqual(hints[0][0], 2)                                     # after the start's two scores
+        for (at, pairs), (end, _) in zip(hints, hints[1:] + [(len(calls), None)]):
+            self.assertEqual(pairs[:end - at], calls[at:end])                # what was scored is a prefix of the hint
+            self.assertEqual(len(set(pairs)), len(pairs))
+        self.assertEqual(hints[-1][1], calls[hints[-1][0]:])                 # the last pass is scored to its end
+
+    def test_the_hint_ends_where_the_budget_does(self):
+        for budget in range(0, 12):
+            r, calls, hints = self.go(budget=budget, cost=2)
+            for at, pairs in hints:
+                self.assertLessEqual(2 * (at - 2 + len(pairs)), budget)
+            if r["stop"] == "budget":
+                self.assertEqual(hints[-1][1], calls[hints[-1][0]:])
+
+    def test_none_scores_and_an_order_and_a_stop(self):
+        r, _, _ = self.go(bad=lambda f, t: f == 0 and 5 in t[0])
+        self.assertGreater(r["failed"], 0)
+        _, calls, hints = self.go(order=lambda c, t, k: list(reversed(c)))
+        self.assertEqual(calls[2], hints[0][1][0])                           # the hint follows the returned order
+        r, _, _ = self.go(should_stop=iter([False] * 9 + [True] + [False] * 9 + [True]).__next__)
+        self.assertEqual(r["stop"], "interrupted")
+
+    def test_ctrl_c_in_the_hint_ends_the_search_as_one_in_a_score(self):
+        def stop(pairs):
+            raise KeyboardInterrupt
+        r = ts.improve(two_teams(), (5,), (), FREE, {}, fake_score(), allow_all, ts.reach_key, ts.rank_key, 9, 1,
+                       ahead=stop)
+        self.assertEqual((r["stop"], r["battles"]), ("interrupted", 0))
+
+
 if __name__ == "__main__":
     unittest.main()

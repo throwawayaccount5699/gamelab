@@ -1151,7 +1151,8 @@ class DataMachine(Case):
 
     def test_files_older_than_the_newest_session(self):
         for folder in ("captures/x", "captures/streams/x", "captures-old/x", "captures-old/streams/x",
-                       "records/sessions/x", "modes/state/x", "arena/sessions/x", "macros/shots/made-up/streams/x"):
+                       "records/sessions/x", "modes/state/x", "arena/sessions/x", "macros/shots/made-up/streams/x",
+                       "snapshot/streams/x"):
             self.session(folder, age=100)
             for path in (self.values, self.replies):
                 os.utime(path, (time.time() - 200,) * 2)

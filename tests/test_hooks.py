@@ -16,7 +16,8 @@ NOREPLY = "1+zorb@users.noreply.github.com"
 WORD = "zorblattia"
 FILES = (".githooks/pre-commit", ".githooks/pre-merge-commit", ".githooks/prepare-commit-msg", ".githooks/commit-msg",
          ".githooks/pre-push", "scripts/install_hooks.sh", "scripts/check_personal.py", "scripts/check_no_game_data.py", ".analysis-root",
-         "scripts/publisher.py", "scripts/issue_row.py", "scripts/notes.py", "gamelab/__init__.py", "gamelab/paths.py")
+         "scripts/publisher.py", "scripts/issue_row.py", "scripts/notes.py", "gamelab/__init__.py", "gamelab/paths.py",
+         "gamelab/no_battle.py")
 A, B = 7 * 11 ** 9, 5 * 13 ** 9  # made-up values, in no file of the repository
 GH = """#!/bin/sh
 case "$*" in

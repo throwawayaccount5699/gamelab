@@ -4,6 +4,7 @@ Synthetic: a hand-made schema with the field names of msg.BtData. Real data (ski
 own Dream Realm and Dura's Trials battle of the captures, rebuilt from its capture's stage template and
 login, gives the host's outcome on the server's own input.
 """
+import collections
 import contextlib
 import io
 import json
@@ -19,6 +20,11 @@ from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
 
 from tests import real_captures
 from tools import lineup
+
+
+def setUpModule():
+    """The fake scorers here play in this process: no worker processes (tests/test_score_pool.py has those)."""
+    os.environ["GAMELAB_WORKERS"] = "1"
 
 U32, MSG, BOOL, I64 = 13, 11, 8, 3
 ONE, MANY = 1, 3
@@ -303,6 +309,8 @@ class FetchArguments(unittest.TestCase):
             ("fetch", "run", "--to", "127.0.0.1:9"),                                   # no --panel
             ("fetch", "plan"),
             ("fetch", "run", "--panel", "arena", "--to", "127.0.0.1:9"),               # unknown panel
+            ("fetch", "run", "--panel", "gem", "--to", "127.0.0.1:9"),                 # the module, not the panel's name
+            ("fetch", "run", "--panel", "charms", "--to", "127.0.0.1:9", "--max-requests", "2"),
             ("fetch", "run", *ok, "--pace", "1.9"),                                    # pace below 2
             ("fetch", "run", *ok, "--pace", "nan"),
             ("fetch", "run", *ok, "--max-requests", "601"),                            # above 600
@@ -322,6 +330,22 @@ class FetchArguments(unittest.TestCase):
                      out=out)
         self.assertEqual(code, 0)
         self.assertIn("requests: 4 (2 logins + 2 panels)", out.getvalue())
+
+    def test_the_charms_panel_alone_with_another_and_given_twice(self):
+        for argv, want in ((("--panel", "charms"), "panels: 1 (charms); requests: 3 (2 logins + 1 panels), budget 600"),
+                           (("--panel", "charms", "dura"), "panels: 2 (charms, dura); requests: 4 (2 logins + 2 panels)"),
+                           (("--panel", "charms", "--panel", "charms"), "panels: 1 (charms); requests: 3 ")):
+            out = io.StringIO()
+            self.assertEqual(parse("fetch", "plan", *argv, out=out), 0)
+            self.assertIn(want, out.getvalue())
+
+    def test_an_unknown_panel_is_exit_2_and_the_message_lists_charms(self):
+        from tools import modes
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as e:
+            modes.main(["fetch", "plan", "--panel", "charm"])
+        self.assertEqual(e.exception.code, 2)
+        self.assertIn("unknown panel(s): charm (choose from dream-realm, legend-trial, dura, charms)", err.getvalue())
 
 
 
@@ -345,10 +369,12 @@ class FetchAccount(unittest.TestCase):
 
     def run_main(self, *argv, guard=None):
         from tools import modes as MOD
-        def fake(args, rk, sk, cfg, roots, what, out=print, *, uid=None):
+        from tools import snapshot
+        def fake(args, rk, sk, cfg, roots, what, base, pool, out=print, *, uid=None):
             self.calls.append((args.live, uid))
             return 0
         with mock.patch.object(MOD, "fetch", fake), \
+                mock.patch.object(snapshot, "open_pack", lambda: snapshot.Pack("1", None, None)), \
                 mock.patch.object(MOD.fetch_records, "inputs", lambda need_keys: (b"k", b"s", {}, [])), \
                 mock.patch.object(MOD.accounts, "live_guard", guard or MOD.accounts.live_guard):
             return parse(*argv)
@@ -379,13 +405,59 @@ class FetchAccount(unittest.TestCase):
 class FetchRun(unittest.TestCase):
     def test_a_state_folder_inside_the_repository_is_refused_before_a_socket(self):
         from tools import fetch_records, modes
+        from tools import snapshot
         repo = Path(__file__).resolve().parent.parent
-        args = mock.Mock(live=False, to="127.0.0.1:9", pace=2.0, max_requests=600)
         with mock.patch.dict(os.environ, {"GAMELAB_WORK_DIR": str(repo / "tmp-work")}), \
+                mock.patch.object(modes.accounts, "resolve", return_value=("acct1", 1)), \
+                mock.patch.object(fetch_records, "inputs", lambda need_keys: (b"", b"", {"host": {}}, [])), \
+                mock.patch.object(snapshot, "open_pack", lambda: snapshot.Pack("1", None, None)), \
                 mock.patch.object(fetch_records, "template", return_value={}), \
                 mock.patch.object(fetch_records, "make_transport", side_effect=AssertionError("socket")), \
-                contextlib.redirect_stderr(io.StringIO()):
-            self.assertEqual(modes.fetch(args, b"", b"", {"host": {}}, [], ["dura"], uid=1), 1)
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(modes.main(["fetch", "run", "--panel", "dura", "--to", "127.0.0.1:9", "--acct", "acct1"]), 1)
+        self.assertIn("cannot run: ", err.getvalue())
+
+    @unittest.skipUnless(__import__("gamelab.sim.host", fromlist=["x"]).available(), "needs WORK/igame")
+    def test_a_pack_with_a_changed_or_unlisted_file_is_refused_before_a_login(self):
+        from gamelab.paths import hotupdate_work_dir
+        from tests.pack_state import hot_update_pack
+        from tools import fetch_records, modes, packdiff
+        hot = hotupdate_work_dir() / "igame"
+        if not hot.is_dir():
+            self.skipTest("no hot-update pack")
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "keys").mkdir()
+            (Path(d) / "keys" / "acct1.uid").write_text("555000111\n", encoding="utf-8")
+            (Path(d) / "igame").symlink_to(hot.resolve())
+            entries = packdiff.entries_of(Path(d))
+            lua = next(n for n, _ in entries if n.endswith(".luae"))
+            for why, given in (("", entries), ("1 not in it", [e for e in entries if e[0] != lua]),
+                               ("1 files differ", [(n, "0" * 64 if n == lua else sha) for n, sha in entries])):
+                asked, out, err = [], io.StringIO(), io.StringIO()
+                with self.subTest(why=why), mock.patch.dict(os.environ, {"GAMELAB_WORK_DIR": d}), hot_update_pack(), \
+                        mock.patch.object(packdiff, "entries_of", lambda folder, given=given: given), \
+                        mock.patch.object(fetch_records, "inputs", lambda need_keys: (b"", b"", {}, [])), \
+                        mock.patch.object(modes, "fetch", lambda *a, **kw: asked.append(a) or 0), \
+                        contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    code = modes.main(["fetch", "run", "--panel", "charms", "--to", "127.0.0.1:9", "--acct", "acct1"])
+                    self.assertEqual((code, len(asked)), (1, 0) if why else (0, 1), err.getvalue())
+                    self.assertIn(why, err.getvalue())
+                    if not why:   # the session folder is in the work folder of the caller, the schemas are the pack's
+                        self.assertEqual(asked[0][6], Path(d).resolve() / "modes" / "state")
+                        self.assertIsNotNone(asked[0][7].FindMessageTypeByName("cs.Up"))
+                        self.assertRegex(out.getvalue(), r"^pack \d+(-[0-9a-f]{8})?\n")
+
+    def test_the_pack_in_use_is_chosen_after_the_folders_of_the_main_work_folder(self):
+        from tools import fetch_records, mode_smoke, modes, snapshot
+        seen = []
+        with mock.patch.object(modes, "work_dir", lambda sub: seen.append(sub) or Path(sub)), \
+                mock.patch.object(modes.accounts, "resolve", return_value=("acct1", 1)), \
+                mock.patch.object(fetch_records, "inputs", lambda need_keys: seen.append("inputs") or (b"", b"", {}, [])), \
+                mock.patch.object(mode_smoke, "use_hotupdate_pack", lambda: seen.append("hot-update")), \
+                mock.patch.object(snapshot, "open_pack", lambda: seen.append("opened") or snapshot.Pack("1", None, None)), \
+                mock.patch.object(modes, "fetch", lambda *a, **kw: 0), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(modes.main(["fetch", "run", "--panel", "dura", "--to", "127.0.0.1:9", "--acct", "acct1"]), 0)
+        self.assertEqual(seen, ["modes", "inputs", "hot-update", "opened"])
 
     def test_the_session_gets_the_uid_only_on_a_live_run_and_the_template_is_asked_for_it(self):
         from gamelab.client import session
@@ -403,19 +475,52 @@ class FetchRun(unittest.TestCase):
         for live in (False, True):
             args = mock.Mock(live=live, to="127.0.0.1:9", pace=2.0, max_requests=600)
             with tempfile.TemporaryDirectory() as d, \
-                    mock.patch.object(modes, "work_dir", lambda sub=None: Path(d) / sub), \
                     mock.patch.object(fetch_records, "template", lambda *a, uid=None: asked.append(uid) or {}), \
                     mock.patch.object(fetch_records, "first_gate", lambda *a: "203.0.113.5:443"), \
-                    mock.patch.object(fetch_records, "make_transport", lambda folder, live: folder), \
-                    mock.patch("gamelab.client.hosted.hot_update_pool", lambda: None), \
+                    mock.patch.object(fetch_records, "make_transport", lambda folder, live, ids, key: folder), \
                     mock.patch.object(session, "PanelSession", Fake), \
                     contextlib.redirect_stdout(io.StringIO()):
-                modes.fetch(args, b"", b"", {"host": {}}, [], ["dura"], uid=77)
+                modes.fetch(args, b"", b"", {"host": {}}, [], ["dura"], Path(d), None, uid=77)
         self.assertEqual((asked, seen), ([77, 77], [None, 77]))
+
+    def test_the_state_folders_leave_out_runs_against_a_local_server(self):
+        from tools import modes
+        with tempfile.TemporaryDirectory() as d:
+            for name, peer in (("fetch-a", "203.0.113.5.443"), ("fetch-b", "127.0.0.1.9001")):
+                (Path(d) / "modes" / "state" / name).mkdir(parents=True)
+                (Path(d) / "modes" / "state" / name / f"000_{peer}-10.0.0.2.5000_dn.bin").write_bytes(b"")
+            got = modes.default_state([Path(d) / "captures" / "streams" / "s"])
+        self.assertEqual([p.name for p in got], ["fetch-a"])
+
+    @unittest.skipUnless(__import__("gamelab.sim.host", fromlist=["x"]).available(), "needs WORK/igame")
+    def test_a_request_the_lua_makes_by_itself_ends_the_run_and_is_not_sent(self):
+        from gamelab.client import session
+        from tests import test_client_session as tc
+        from tools import fetch_records, modes
+        now = [0.0]
+
+        def clock():
+            now[0] += 0.05
+            return now[0]
+        t = tc.PanelServer(clock)
+
+        def make(folder, live, ids=None, key=None):
+            t.allowed_ids, t.request_key = ids, key
+            return t
+
+        def rogue(self, login):   # straight into the client's queue; a panel, but not one that was asked for
+            self.rpc.send("gem", {"openPanel": {}}, lambda d, c: None)
+        args = mock.Mock(live=False, to="127.0.0.1:9", pace=2.0, max_requests=600)
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(fetch_records, "template", return_value=tc.TEMPLATE), \
+                mock.patch.object(fetch_records, "make_transport", make), \
+                mock.patch.object(session.PanelSession, "_logged_in", rogue), \
+                contextlib.redirect_stdout(io.StringIO()):
+            code = modes.fetch(args, tc.KEY, tc.SIGN_KEY, tc.CFG, [], ["dura"], Path(d), None, uid=1)
+        self.assertEqual((code, [i for i, _ in t.seen], len(t.sent)), (10, ["11/1", "11/12"], 2))
 
     @unittest.skipUnless(__import__("gamelab.sim.host", fromlist=["x"]).available(), "needs WORK/igame")
     def test_run_on_a_fake_server_sends_each_panel_once_and_removes_an_empty_folder(self):
-        from gamelab.client import hosted
         from tests import test_client_session as tc
         from tools import fetch_records, modes
         now = [0.0]
@@ -426,15 +531,14 @@ class FetchRun(unittest.TestCase):
         t = tc.PanelServer(clock)
         args = mock.Mock(live=False, to="127.0.0.1:9", pace=2.0, max_requests=600)
         with tempfile.TemporaryDirectory() as d, \
-                mock.patch.object(modes, "work_dir", lambda sub=None: Path(d) / sub), \
                 mock.patch.object(fetch_records, "template", return_value=tc.TEMPLATE), \
-                mock.patch.object(hosted, "hot_update_pool", return_value=None), \
                 mock.patch.object(fetch_records, "make_transport", return_value=t), \
                 contextlib.redirect_stdout(io.StringIO()):
-            code = modes.fetch(args, tc.KEY, tc.SIGN_KEY, tc.CFG, [], modes.panel_list(["dura", "dura", "dream-realm"]), uid=1)
+            code = modes.fetch(args, tc.KEY, tc.SIGN_KEY, tc.CFG, [], modes.panel_list(["dura", "dura", "dream-realm"]), Path(d), None,
+                               uid=1)
             self.assertEqual(code, 0)
             self.assertEqual([i for i, _ in t.seen], ["11/1", "11/12", "1083/1", "1129/1"])
-            self.assertEqual(list((Path(d) / "modes" / "state").iterdir()), [])   # nothing recorded: removed
+            self.assertEqual(list(Path(d).iterdir()), [])   # nothing recorded: removed
 
 
 class FetchNamedPicks(unittest.TestCase):
@@ -504,6 +608,7 @@ class FetchNamed(unittest.TestCase):
     """OPT-47 F2 step 17a: `fetch plan|run --records|--share` through main, with the ids resolved by a stand-in (no
     capture, no network); the arguments are checked before any file."""
     U1 = 555000111
+    refuses = False   # whether the pack is refused
 
     def setUp(self):
         from tools import modes
@@ -522,13 +627,22 @@ class FetchNamed(unittest.TestCase):
         self.items = [(6, 4242)]
 
     def go(self, *argv, items=None, failures=None, out=None):
-        from tools import modes
+        from tools import modes, snapshot
         items = self.items if items is None else items
+        self.steps = []
 
-        def fake_run(args, rk, sk, cfg, roots, groups, out=print, *, uid):
+        def fake_run(args, rk, sk, cfg, roots, groups, out=print, *, uid, pool, base):
             self.runs.append((groups, args.shares, args.per_id, uid))
+            self.given = pool, base
             return 0
-        with mock.patch.object(modes, "fetch_items", lambda *a, **k: list(items)), \
+
+        def open_pack():
+            self.steps.append("pack")
+            if self.refuses:
+                raise snapshot.PackError("pack 1 is mixed")
+            return snapshot.Pack("1", "its schemas", None)
+        with mock.patch.object(modes, "fetch_items", lambda *a, **k: self.steps.append("ids") or list(items)), \
+                mock.patch.object(snapshot, "open_pack", open_pack), \
                 mock.patch.object(modes.fetch_records, "run", fake_run), \
                 mock.patch.object(modes.fetch_records, "group_failures", lambda g: failures or {}):
             return parse(*argv, out=out)
@@ -614,6 +728,29 @@ class FetchNamed(unittest.TestCase):
                                  items=[5, 6]), 0)
         self.assertEqual(self.runs, [([5, 6], [], 10, self.U1)])   # records: no shares
 
+    def test_run_verifies_the_pack_before_the_ids_and_plan_opens_none(self):
+        for what in (("--records", "dura"), ("--share", "dream-hunt")):
+            out, run = io.StringIO(), ("fetch", "run", *what, "--acct", "acct1", "--to", "127.0.0.1:9")
+            self.assertEqual(self.go(*run, out=out), 0)
+            self.assertEqual(self.steps, ["pack", "ids"])
+            self.assertEqual(out.getvalue().splitlines()[0], "pack 1")
+            self.assertEqual(self.given, ("its schemas", Path(os.environ["GAMELAB_WORK_DIR"]).resolve() / "records" / "sessions"))
+            self.runs.clear()
+            self.refuses = True
+            self.assertEqual(self.go(*run), 1)
+            self.assertEqual((self.steps, self.runs), (["pack"], []))
+            self.assertEqual(self.go("fetch", "plan", *what, "--acct", "acct1"), 0)
+            self.assertEqual(self.steps, ["ids"])
+            self.refuses = False
+
+    def test_the_sessions_folder_is_of_the_main_work_folder_when_the_pack_moves_it(self):
+        from tools import mode_smoke
+        main = Path(os.environ["GAMELAB_WORK_DIR"]).resolve()
+        with tempfile.TemporaryDirectory() as hot, mock.patch.dict(os.environ), \
+                mock.patch.object(mode_smoke, "use_hotupdate_pack", lambda: os.environ.update(GAMELAB_WORK_DIR=hot)):
+            self.assertEqual(self.go("fetch", "run", "--records", "dura", "--acct", "acct1", "--to", "127.0.0.1:9"), 0)
+        self.assertEqual(self.given[1], main / "records" / "sessions")
+
     def test_the_panel_fetch_prints_the_same_lines_as_before(self):
         out = io.StringIO()
         self.assertEqual(parse("fetch", "plan", "--panel", "dura", "--pace", "2", out=out), 0)
@@ -622,36 +759,91 @@ class FetchNamed(unittest.TestCase):
 
 
 class OpenPanelBytes(unittest.TestCase):
-    def test_every_captured_open_panel_request_is_emitted_byte_equal(self):
-        """Each panel body, through the client's own Send, equals every captured request of its kind (cs.Up without
-        cliSeq / svrSeq: the request counters differ by connection)."""
-        import json
+    @staticmethod
+    def strip(pb):   # cs.Up without cliSeq (1) and svrSeq (2)
         from gamelab import wire
+        return [(n, w, v) for n, w, v in wire.parse(pb) if n not in (1, 2)]
+
+    @staticmethod
+    def captured(root, rk):
+        """(ID, cs.Up) of every request below the stream folder `root`."""
+        from gamelab.server import codec
+        from tools import fetch_records
+        for up in sorted(p for r in root.iterdir() if r.is_dir() for p in r.glob("*_up.bin")):
+            try:
+                bodies = fetch_records.frames(up)
+            except Exception:   # a stream of another host (TLS), not a gate stream
+                continue
+            for body in bodies:
+                try:
+                    yield codec.decode_request(body, rk)["id"], codec.open_body(body, rk)[2]
+                except Exception:
+                    continue
+
+    def test_a_fetch_on_the_pack_in_use_sends_the_captured_bytes_of_every_panel(self):
+        from gamelab.client.hosted import pool_from
+        from gamelab.client.session import PANEL_IDS
+        from gamelab.paths import hotupdate_work_dir, work_dir
+        from gamelab.server import codec
+        from tests import test_client_session as tc
+        from tests.pack_state import hot_update_pack
+        from tools import fetch_records, modes
+        rk, root, hot = codec.request_key(), work_dir("captures") / "streams", hotupdate_work_dir()
+        if rk is None or not root.is_dir() or not (hot / "igame" / "Pb" / "igame.pbe").is_file():
+            self.skipTest("no request key, capture streams or hot-update pack")
+        now = [0.0]
+
+        def clock():
+            now[0] += 0.05
+            return now[0]
+        t = tc.PanelServer(clock)
+        args = mock.Mock(live=False, to="127.0.0.1:9", pace=2.0, max_requests=600)
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"GAMELAB_WORK_DIR": str(hot)}), hot_update_pack(), \
+                mock.patch.object(fetch_records, "template", return_value=tc.TEMPLATE), \
+                mock.patch.object(fetch_records, "make_transport", return_value=t), \
+                contextlib.redirect_stdout(io.StringIO()):
+            code = modes.fetch(args, tc.KEY, tc.SIGN_KEY, tc.CFG, [], list(PANEL_IDS), Path(d),
+                               pool_from(hot / "igame" / "Pb" / "igame.pbe"), uid=1)
+        self.assertEqual(code, 0)
+        sent = {codec.decode_request(b, tc.KEY)["id"]: self.strip(codec.open_body(b, tc.KEY)[2]) for b in t.sent}
+        self.assertEqual(set(sent), {"11/1", "11/12", *PANEL_IDS.values()})
+        want = [(i, self.strip(pb)) for i, pb in self.captured(root, rk) if i in PANEL_IDS.values()]
+        same = collections.Counter(i for i, pb in want if pb == sent[i])
+        print(f"modes fetch on the pack in use, byte-equal: {same.total()} of {len(want)} ({dict(same)})")
+        self.assertEqual(same.total(), len(want))
+        self.assertTrue(want)
+
+    def test_every_captured_open_panel_request_is_emitted_byte_equal(self):
+        """The body of each panel and of each reviewed row with an empty request, through the client's own Send, equals
+        every captured request of its kind (cs.Up without cliSeq / svrSeq: the request counters differ by connection)."""
+        import json
+        from gamelab.client import screens
         from gamelab.client.hosted import HostedRpc, hot_update_pool
-        from gamelab.client.session import PANELS
+        from gamelab.client.session import PANEL_IDS, PANELS
         from gamelab.client.transport import MemoryTransport
         from gamelab.server import codec
         from gamelab.sim import host
-        from tools import fetch_records
         rk, sk = codec.request_key(), codec.sign_key()
         game = host.igame_dir() / "jsone" / "Game.json"
         from gamelab.paths import work_dir
         root = work_dir("captures") / "streams"
         if rk is None or sk is None or not game.is_file() or not root.is_dir():
             self.skipTest("no keys, Game.json or capture streams")
-        ids = {"dreamBoss": "1129/1", "tower": "1137/1", "idolTower": "1083/1"}
+        rows = {r.id: r for r in screens.ROWS if r.request == screens.EMPTY}
+        self.assertEqual({(PANELS[p], "openPanel"): i for p, i in PANEL_IDS.items()},
+                         {r.key: i for i, r in rows.items() if i in PANEL_IDS.values()})
         cfg = json.loads(game.read_text(encoding="utf-8"))
         cfg = {**cfg, "host": {**cfg["host"], "gate": ["127.0.0.1:1"], "aoi": []}}
         pool = hot_update_pool()
 
-        def emitted(module):
+        def emitted(module, body):
             now, t, con, got = [0.0], MemoryTransport(), [], []
             rpc = HostedRpc(t, rk, sk, lambda: now[0], pool=pool)
             rpc.configure(cfg)
             t.register(on_connected=lambda: con.append(1))
             orig = rpc._encode
             rpc._lua.globals().PY.encode = lambda n, tbl: got.append(orig(n, tbl)) or got[-1]
-            rpc.send(module, {"openPanel": {}}, lambda d, c: None)
+            rpc.send(module, body, lambda d, c: None)
             for _ in range(60):
                 now[0] += 0.25
                 rpc.tick()
@@ -663,26 +855,17 @@ class OpenPanelBytes(unittest.TestCase):
             self.assertEqual(len(got), 1)
             return got[0], codec.decode_request(t.sent[0], rk)["id"]
 
-        def strip(pb):   # cs.Up without cliSeq (1) and svrSeq (2)
-            return [(n, w, v) for n, w, v in wire.parse(pb) if n not in (1, 2)]
-        want = {m: emitted(m) for m in PANELS.values()}
+        strip = self.strip
+        want = {i: emitted(r.module, r.body) for i, r in rows.items()}
         total = same = 0
-        for up in sorted(p for r in root.iterdir() if r.is_dir() for p in r.glob("*_up.bin")):
-            try:
-                bodies = fetch_records.frames(up)
-            except Exception:   # a stream of another host (TLS), not a gate stream
-                continue
-            for body in bodies:
-                try:
-                    req = codec.decode_request(body, rk)
-                except Exception:
-                    continue
-                for module, rid in ids.items():
-                    if req["id"] == rid:
-                        total += 1
-                        pb, sent_id = want[module]
-                        same += sent_id == rid and strip(pb) == strip(codec.open_body(body, rk)[2])
-        print(f"open-panel requests emitted byte-equal: {same} of {total}")
+        seen = dict.fromkeys(rows, 0)
+        for rid, payload in self.captured(root, rk):
+            if rid in rows:
+                total += 1
+                seen[rid] += 1
+                pb, sent_id = want[rid]
+                same += sent_id == rid and strip(pb) == strip(payload)
+        print(f"open-panel requests emitted byte-equal: {same} of {total} (by id: {seen})")
         self.assertTrue(total)
         self.assertEqual(same, total)
 

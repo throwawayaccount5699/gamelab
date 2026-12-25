@@ -1,12 +1,15 @@
 """scripts/pc_remote.py: the PC's half, imported and run on a temporary root (ENV-8)."""
 import ast
+import contextlib
 import gzip
 import hashlib
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -33,6 +36,82 @@ class SourceTest(unittest.TestCase):
                 names.add(node.module.split(".")[0])
         self.assertTrue(names)
         self.assertEqual(names - set(sys.stdlib_module_names), set())
+
+
+class CrossTest(unittest.TestCase):
+    """cross_check() and the verb `cross`, without a run: the programs are not started."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.folder = self.root / "runs" / "smoke-1"
+        self.folder.mkdir(parents=True)
+        self.ticket = {"name": "smoke-1", "adopt": [], "cross": 7}
+        pc_remote.write_json(self.folder / "ticket.json", self.ticket)
+
+    def cross(self, *codes, own=("ab-0", "ab-5", "cd-0"), away=(), refused=None, size=7):
+        """cross_check() of attempt 1 with programs that end with `codes`: (its answer, what was started). Each file of
+        `own`, and of `away` (moved by `spooled`), holds 4 battles, the first without a result."""
+        self.ticket["cross"] = size
+        spool = self.root / "afk-work" / "history" / "spool"
+        outbox = self.root / "afk-work" / "history" / "outbox-smoke-1"
+        for folder, names in ((spool, own), (outbox, away)):
+            folder.mkdir(parents=True, exist_ok=True)
+            for name in names:
+                (folder / f"{name}.jsonl").write_text('{"k": "run"}\n[1, "battle"]\n' + "".join(
+                    json.dumps({"k": "battle", "input_hash": f"{name}-{n}", "result": n or None}) + "\n"
+                    for n in range(4)) + '{"k": "battle", "inp', encoding="utf-8")
+        started, codes = [], list(codes)
+
+        def run(argv, **k):
+            store = Path(argv[argv.index("--dir") + 1])
+            files = sorted(store.glob("spool/*"))
+            started.append((argv[3], argv[6:], [p.name for p in files], k["env"]))
+            if argv[3] == "tools.history":
+                with contextlib.closing(sqlite3.connect(store / "battles.db")) as db, db:
+                    db.execute("CREATE TABLE battles (battle_key, result)")
+                    db.executemany("INSERT INTO battles VALUES (?, ?)", [
+                        (r["input_hash"], r["result"]) for p in files for r in pc_remote.battle_lines(p)])
+            return subprocess.CompletedProcess(argv, codes.pop(0))
+        rels = [f"afk-work/history/spool/{n}.jsonl" for n in own] + ["afk-work/history/battles.db"]
+        with mock.patch.object(pc_remote.subprocess, "run", run), \
+                mock.patch.object(pc_remote, "own_files", side_effect=refused, return_value=rels):
+            return pc_remote.cross_check(self.root, self.folder, 1, self.ticket, {"A": "b"}), started
+
+    def test_cross_check_starts_the_sweep_and_the_replay(self):
+        answer, started = self.cross(0, 1, size=6)
+        files = ["ab-0.jsonl", "ab-5.jsonl"]  # 6 results: the next run is not needed
+        keys = ["ab-0-0", "ab-0-1", "ab-0-2", "ab-0-3", "ab-5-1", "ab-5-2"]  # one of 6 is an error
+        self.assertEqual(answer, {"exit": 1, "battles": 8})
+        self.assertEqual(started, [("tools.history", ["sweep"], files, {"A": "b"}),
+                                   ("tools.history_replay", [w for k in keys for w in ("--key", k)], files, {"A": "b"})])
+        self.assertFalse((self.folder / "cross-1").exists())
+
+    def test_cross_check_adds_history_runs_until_there_are_enough(self):
+        answer, started = self.cross(0, 0, own=("ab-0", "cd-0", "ef-0"), away=("aa-0", "bb-9"), size=9)
+        self.assertEqual((answer, started[0][2]), ({"exit": 0, "battles": 16}, ["aa-0.jsonl", "ab-0.jsonl", "cd-0.jsonl"]))
+        self.assertEqual(len(started[1][1]), 2 * 9)
+
+    def test_cross_check_without_a_replay(self):
+        self.assertEqual(self.cross(3)[0], {"exit": 3, "battles": 12})  # the sweep failed
+        self.assertEqual(self.cross(own=()), ({"exit": 0, "battles": 0}, []))
+        answer, started = self.cross(0, own=("ab-5",))  # no first file, so nothing is merged
+        self.assertEqual((answer, len(started)), ({"exit": 125, "battles": 4}, 1))
+        self.assertEqual(self.cross(refused=pc_remote.Refused("fetch the other first")), ({"exit": 125, "battles": 0}, []))
+        self.assertIn("fetch the other first", (self.folder / "cross-1.log").read_text(encoding="utf-8"))
+        (self.folder / "stop-1").touch()
+        self.assertEqual(self.cross(), (None, []))
+
+    def test_the_verb_cross(self):
+        self.assertEqual(pc_remote.VERBS["cross"](self.root, {"name": "smoke-1"}, b""), ({"record": {}, "log": ""}, b""))
+        pc_remote.write_json(self.folder / "attempt-2.json", {"exit": 0, "cross": {"exit": 0, "battles": 1}})
+        (self.folder / "cross-1.log").write_text("old", encoding="utf-8")
+        (self.folder / "cross-2.log").write_text("x" * 70000 + "end", encoding="utf-8")
+        data = pc_remote.VERBS["cross"](self.root, {"name": "smoke-1"}, b"")[0]
+        self.assertEqual(data["record"]["cross"], {"exit": 0, "battles": 1})
+        self.assertEqual((len(data["log"]), data["log"][-3:]), (65536, "end"))
+        self.assertFalse((self.root / "staging").exists())  # it takes no lock and writes nothing
 
 
 class InfoTest(unittest.TestCase):
@@ -65,6 +144,29 @@ class InfoTest(unittest.TestCase):
         if record is not None:
             (folder / f"attempt-{attempt}.json").write_text(json.dumps(record), encoding="utf-8")
         return folder
+
+    def test_settle_of_a_run_that_ends_while_its_state_is_read(self):
+        folder = self.run_folder("smoke-1", {"pid": 1, "start": "1", "began": time.time()})
+        (folder / "ticket.json").write_text('{"kind": "search"}', encoding="utf-8")
+        done = {"pid": 1, "start": "1", "began": time.time(), "exit": 0, "ended": time.time(), "seconds": 1}
+
+        def ends(pid):  # the runner writes its exit code and is gone
+            self.run_folder("smoke-1", done, ticket=False)
+            return None
+        with mock.patch.object(pc_remote, "pid_start", ends):
+            self.assertEqual(pc_remote.settle(self.root, folder), "ended")
+        self.assertEqual(pc_remote.last_attempt(folder), (1, done))
+
+    def test_settle_of_a_run_that_died(self):
+        gone = subprocess.Popen([sys.executable, "-c", "pass"])
+        gone.wait()
+        folder = self.run_folder("smoke-1", {"pid": gone.pid, "start": "1", "began": time.time() - 5})
+        (folder / "ticket.json").write_text('{"kind": "search"}', encoding="utf-8")
+        self.assertEqual(pc_remote.settle(self.root, folder), "died")
+        record = pc_remote.last_attempt(folder)[1]
+        self.assertEqual((record["state"], "exit" in record, round(record["seconds"])), ("died", False, 5))
+        self.assertEqual(pc_remote.settle(self.root, folder), "died")
+        self.assertEqual(pc_remote.last_attempt(folder)[1], record)  # written once
 
     def test_runs_by_state(self):
         me = {"pid": os.getpid(), "start": pc_remote.pid_start(os.getpid())}
@@ -250,6 +352,136 @@ class SweepTest(unittest.TestCase):
         found, _ = pc_remote.sweep(self.root, {"roots": []}, gzip.compress(json.dumps(
             {"full": {hashlib.sha256(b"full").hexdigest(): 4}, "streams": {}}).encode("ascii")))
         self.assertEqual((found["full"][0], len(found["full"][1])), (205, 200))
+
+
+class LiveTest(unittest.TestCase):
+    """`live`: which files of a run are ready, and that asking changes nothing."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.folder = self.root / "runs" / "smoke-1"
+        self.folder.mkdir(parents=True)
+        self.write("ticket.json", {"adopt": ["afk-work/modes/**/*.json"], "after": None, "kind": "search"})
+        (self.folder / "before.json.gz").write_bytes(gzip.compress(b"{}"))
+        self.me = {"pid": os.getpid(), "start": pc_remote.pid_start(os.getpid()), "began": time.time() - 100}
+        self.write("attempt-1.json", self.me)
+
+    def write(self, name, value):
+        (self.folder / name).write_text(json.dumps(value), encoding="utf-8")
+
+    def put(self, rel, data=b"{}", old=9):
+        path = self.root / "afk-work" / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        os.utime(path, (time.time() - old,) * 2)
+        return path
+
+    def ask(self, have=None, limit=1000):
+        """The reply, with the content of each file by its name."""
+        data, download = pc_remote.live(self.root, {"name": "smoke-1", "limit": limit},
+                                        gzip.compress(json.dumps(have or {}).encode("ascii")))
+        rest, found = gzip.decompress(download), {}
+        for rel, size, sha, mtime, stamp in data["files"]:
+            found[rel], rest = rest[:size], rest[size:]
+            self.assertEqual(hashlib.sha256(found[rel]).hexdigest(), sha)
+            self.assertEqual(stamp, pc_remote.file_stamp(self.root / rel))
+            self.assertAlmostEqual(mtime, (self.root / rel).stat().st_mtime, places=3)
+        self.assertEqual(rest, b"")
+        return data, found
+
+    def test_live_what_is_ready(self):
+        self.put("modes/a/ready.json", b"[1]")
+        self.put("modes/known.json", b"[2]")
+        self.put("modes/changed.json", b"[3]")
+        for name, data, old in (("cut", b'{"a": [1, 2', 9), ("empty", b"", 9), ("young", b"{}", 0), ("bytes", b"\xff", 9)):
+            self.put(f"modes/{name}.json", data, old)
+        for rel in ("modes/a.txt", "held.json", "history/spool/ab-0.jsonl", "modes/keys/a.json", "modes/logs/a.json"):
+            self.put(rel)
+        have = {f"afk-work/modes/{n}.json": [hashlib.sha256(b"[2]").hexdigest(), None] for n in ("known", "changed")}
+        data, found = self.ask(have)
+        self.assertEqual(found, {"afk-work/modes/a/ready.json": b"[1]", "afk-work/modes/changed.json": b"[3]"})
+        self.assertEqual({k: data[k] for k in ("state", "attempt", "exit", "left", "writing")},
+                         {"state": "running", "attempt": 1, "exit": None, "left": 0, "writing": 4})
+
+    def test_live_a_file_that_changes_while_it_is_read(self):
+        path = self.put("modes/a.json", b"[1]")
+        real = Path.read_bytes
+
+        def read(this):
+            data = real(this)
+            if this == path:
+                self.put("modes/a.json", b"[2]", 5)
+            return data
+        with mock.patch.object(Path, "read_bytes", read):
+            data, found = self.ask()
+        self.assertEqual((found, data["writing"]), ({}, 1))
+        self.assertEqual(self.ask()[1], {"afk-work/modes/a.json": b"[2]"})
+
+    def test_live_reads_no_file_again_that_was_sent(self):
+        for name in "abc":
+            self.put(f"modes/{name}.json")
+        have = {rel: [sha, stamp] for rel, _, sha, _, stamp in self.ask()[0]["files"]}
+        real, read = Path.read_bytes, []
+        with mock.patch.object(Path, "read_bytes", lambda p: read.append(p.name) or real(p)):
+            self.assertEqual((self.ask(have)[1], [n for n in read if n in ("a.json", "b.json", "c.json")]), ({}, []))
+            self.put("modes/a.json", b"[]")  # the size of before, another time
+            s = (self.root / "afk-work/modes/b.json").stat()
+            new = self.put("modes/b.new", b"[]")  # the size and the time of before, another inode
+            os.utime(new, ns=(s.st_mtime_ns, s.st_mtime_ns))
+            os.replace(new, self.root / "afk-work/modes/b.json")
+            self.put("modes/c.json", b"{}", 5)  # touched
+            data, found = self.ask(have)
+        self.assertEqual(found, {"afk-work/modes/a.json": b"[]", "afk-work/modes/b.json": b"[]"})
+        self.assertEqual(data["known"], {"afk-work/modes/c.json": pc_remote.file_stamp(self.root / "afk-work/modes/c.json")})
+
+    def test_live_a_run_that_ends_while_its_state_is_read(self):
+        self.put("modes/a.json")
+        real = pc_remote.pid_start
+
+        def ends(pid):  # the runner writes its exit code and is gone
+            self.write("attempt-1.json", {**self.me, "exit": 0, "ended": time.time()})
+            return None
+        with mock.patch.object(pc_remote, "pid_start", ends):
+            data, _ = self.ask()
+        self.assertEqual((data["state"], data["exit"]), ("ended", 0))
+        self.write("attempt-1.json", {**self.me, "start": "1"})
+        with mock.patch.object(pc_remote, "pid_start", real):
+            self.assertEqual(self.ask()[0]["state"], "died")
+
+    def test_live_limit(self):
+        for n in range(3):
+            self.put(f"modes/{n}.json", b'"%s"' % (b"x" * 98))
+        for limit, sent in ((1, 1), (100, 1), (250, 2), (300, 3)):
+            data, found = self.ask(limit=limit)
+            self.assertEqual((len(found), data["left"]), (sent, 3 - sent))
+
+    def test_live_writes_nothing_in_any_state(self):
+        self.put("modes/a.json")
+        self.put("modes/cut.json", b"{")
+        gone = {**self.me, "pid": 2 ** 22 + 1, "start": "1"}
+        for state, record in (("running", self.me), ("died", gone), ("stopped", {**gone, "state": "stopped"}),
+                              ("ended", {**gone, "exit": 0, "ended": time.time()})):
+            self.write("attempt-1.json", record)
+            before = {p: (p.stat().st_mtime_ns, p.stat().st_size) for p in self.root.rglob("*")}
+            data, found = self.ask()
+            self.assertEqual((data["state"], list(found), data["writing"]), (state, ["afk-work/modes/a.json"], 1))
+            self.assertEqual({p: (p.stat().st_mtime_ns, p.stat().st_size) for p in self.root.rglob("*")}, before)
+        (self.folder / "attempt-1.json").unlink()
+        data, found = self.ask()
+        self.assertEqual((data["state"], found, data["writing"]), ("queued", {}, 0))
+
+    def test_live_of_a_closed_or_unknown_run(self):
+        for word in ("fetched", "dropped"):
+            (self.folder / "fetched").write_text(word + "\n", encoding="utf-8")
+            with self.assertRaises(pc_remote.Refused) as e:
+                self.ask()
+            self.assertEqual((e.exception.code, str(e.exception)), (4, f"smoke-1 is {word}"))
+        (self.folder / "ticket.json").unlink()
+        with self.assertRaises(pc_remote.Refused) as e:
+            self.ask()
+        self.assertEqual(e.exception.code, 2)
 
 
 class ClassTest(unittest.TestCase):

@@ -1190,7 +1190,7 @@ the `frontier/` folder of the hot-update work folder: not `WORK/lineup`, the sha
     .venv/bin/python -m tools.frontier closeness [--sets N] [--plan]
     .venv/bin/python -m tools.frontier levers    [--account-from ...]
     .venv/bin/python -m tools.frontier check     [--account-from ...]
-    .venv/bin/python -m tools.frontier rank      [--plan | --show] [--hero-levers] [--include-saving] [--baseline] [--blockers N] [--seeds N] [--min-wins N] [--verbose]
+    .venv/bin/python -m tools.frontier rank      [--plan | --show] [--lever SPEC ... [--held-out N] | [--hero-levers] [--include-saving]] [--baseline] [--blockers N] [--seeds N] [--min-wins N] [--verbose]
     .venv/bin/python -m tools.frontier cheapest  --stage ID [--plan | --show] [--hero-levers] [...as rank]
 
 What each command answers:
@@ -1242,6 +1242,49 @@ worker-seconds a battle (`tools/run_cost.py`). For `rank --plan` a batch is each
 levers times formations, and the baselines are one batch for the whole line because one call plays them;
 for `cheapest --plan` one batch per probe. A real run holds `run_cost.keep_awake()` and prints
 progress.
+
+**Explicit levers.** `rank --lever SPEC` (repeatable, the grammar below) replaces the default candidates; `--plan` and
+`--show` take it too. A spec that does not parse, or `--hero-levers` or `--include-saving` beside it, exits 2. A repeated
+spec is played once, and `--lever none` alone is `--baseline`. It writes `rank-levers.json` (`--plan`:
+`rank-levers-plan.json`), never the `rank.json` and `rank-plan.json` of a default run. A pet or artifact lever is played
+only on the formations that field it (a formation with no artifact plays the account's own); the others keep their
+baseline result, because the lever changes no battle of theirs. `artifact:played=+N` becomes one lever `artifact:ID=+N`
+for each artifact the blockers' formations play: each is valued and priced alone, since they are bought apart.
+When every formation fields a lever, its stored pair is the one a default run plays, if the default run offers the same
+spec. An artifact lever is never shared: the spec is in the key, and a default run's is `artifact:played=+N`. A lever whose
+gate is not open, or that no formation of a blocker fields ("not fielded"), is listed with its reason and plays no battle there.
+A lever the balances do not cover is played and marked "needs saving".
+
+`rank-levers.json` is a what-if, not a stage result: it says `what_if: true`, and nothing of it goes to the history
+store, `WORK/lineup` or the share folder. `run_at` is the epoch second its command began. `inputs` has the account (`uid`,
+`state`, `login_ms`), the `pack_hash`, the digests (`engine`, `code`, `levers_py`, `frontier_py`), the clock (`when` as
+given, `now`, `season`, `phase`, and `buffs`: the played buff `id`, `level` and `mode` by Stage ID) and what was asked
+(`levers`: the canonical specs, `seeds`, `min_wins`, `held_out`, `blockers`, `horizon`, `max_formations`, `results`: null
+for the default folders). **A reader compares** `uid`, `state`, `login_ms`, `pack_hash`, the four digests, `phase`, `buffs`,
+the options (`season`, `seeds`, `min_wins`, `held_out`, `blockers`, `horizon`, `max_formations`, `results`) and the asked
+`levers` as a set with its own, and refuses the document when one differs
+(`tools.upgrades value` takes the pairs of the levers it shares with the document and names the others): an interrupted run
+writes none, so the file may be the answer to an earlier question. `now` and `run_at` differ on every run and are for information, as is `when` (what
+it decides is in `phase` and `buffs`). `status` is `ok`, `empty` (no blocker), `stale` or `undecided` (the stale rule: no
+lever is played), or `unplayed` (`--show` with nothing stored for today's inputs).
+`pairs` has one entry for every (blocker, given lever), played or not:
+
+| Field | Meaning |
+|---|---|
+| `kind`, `stage`, `shown`, `prize` | the line's kind, the config Stage ID, the displayed stage number, the won stages right after the blocker |
+| `lever`, `asked`, `artifact` | the spec played, the given specs it stands for (`artifact:played=+N` or itself), the artifact ID (null for another kind) |
+| `gate`, `cost`, `covered` | its gate (null when the config or the account rules the step out), the priced assets `[type, id, amount]` and what is not resolved, whether the balances cover it (null: not resolved) |
+| `played`, `reason` | whether there is a usable result, else why not; "not established: ..." is never a loss |
+| `formations`, `fielded`, `wins` | how many formations, the indexes that field the lever, the wins per formation and seed (the others' are the baseline's) |
+| `winners` | at most 3 formations that won at least `--min-wins` seeds, most wins first, then list order: `formation` (its index), `wins`, `order`, `slots`, `artifact` and `level` (the one the team plays, the account's own when the formation names none, at the account's level before the lever), `source` |
+
+`--held-out N` (default 0, only with `--lever`) then plays each winner of each flipped pair on N seeds the run did not use
+(`winprob.fresh_seeds`), under the lever and under `none`. The winner's `held_out` has the `seeds` and, for `lever` and
+`none`, the wins, `n` and `low`, the lower end of `winprob.estimate`; null is "not established" (a host error, not
+played, or not stored). Each is a stored pair of its own, because the seeds are in the key. `--plan` prints the upper bound: every played
+pair times 3 winners times 2N. Only a run that plays writes `rank-levers.json`. `--show` prints, and
+writes the same document from the stored pairs only where `--json PATH` says so, a pair that is not stored with that
+reason. It exits 1 and names what is missing when a pair asked for, held-out ones included, is not stored.
 
 ### Levers (`tools/levers.py`)
 
@@ -1328,6 +1371,88 @@ artifact most formations play (a formation with none counts as the template's, a
 - **The pool.** Rows are equal when the formations are submitted forward and reversed (MEASURED, first ticks only).
   State left over between full battles in a pool process is untested.
 - The closeness column of `rank` appears only after a `closeness.json` that says PASS.
+
+## Upgrade planner (OPT-69)
+
+`tools.upgrades` says what to spend the season's upgrade materials on. It plays no battle.
+
+    .venv/bin/python -m tools.upgrades ledger|check|plan|all --acct NAME [--out DIR]
+    .venv/bin/python -m tools.upgrades value --acct NAME [--plan] [--out DIR]
+
+**The income, as the contract.** The season's materials are the catalyst of the pet levels, the vestiges of the pet advances
+and the materials of the season artifacts. They come from three tables and nothing else:
+
+| Source | Row | Taken when |
+|---|---|---|
+| Stage points | `StagePointReward.FirstReward` | claimed: the login's claim pointer names the last row taken |
+| Resonance | `KnightEpLevel.CampTalentLevelReward` | the resonance level is reached |
+| Legend Trial | `TowerFloor.Rewards`, behind `UnlockCondition` | the floor is won |
+
+MEASURED (pack 1463096, 1 run): the rows of each of the 7 materials add up to the cost of every level of every pet and season
+artifact, 7 of 7. So the planner decides the order, not the split. `check` counts this again, with the claim pointers and the
+pairs of logins that the rows explain.
+
+**What is bought now** (`gamelab/upgrade.py`). A chain is every level of a pet or artifact up to its cap: the last level whose
+gate is open and whose advance materials are held or still to come from open rows. A buy is safe when no contender's shortfall
+for its whole chain is larger after it than before. The balance holds only what is collected at that point: claims, then a
+resonance step that is open and covered, then plays that saved wins of today's inputs prove.
+
+**What decides an order**, the first that applies:
+
+1. Confirmed rows of a value round of today's inputs that advance the reach. Their levels are bought first, whatever they take
+   from another chain, and only when the balance covers the whole lever: a part of it was not played. Else those levels pass the
+   ordinary test like any other, and the plan says what the lever still needs. A covered row that goes through an advance also
+   makes its target the only contender; past the row's end the test holds again. The rows are taken in order, each with what the
+   ones before it leave, and behind the first that is not covered no other target is bought or decided this way.
+2. Our own teams, when every own source that names a target names the same one and the records use it most on those fronts.
+   The label says whether those teams are of today's inputs. A source names what most of its teams that field a pet (or an
+   artifact) field.
+3. Nothing: the family is undecided and every fielded target contends. The plan then says how many whole runs of plain levels
+   are safe together, and what buying all of them would cost.
+
+**Records never decide.** They are printed beside our level, as a benchmark: they show what others field, not what an upgrade
+is worth to our teams.
+
+**The check.** `gamelab/upgrade_verify.py` shares no code with the planner. It replays the file from the raw rows and the
+login; the command finds the gates, prices and the end of each chain again. The module's docstring lists what stays on trust.
+A failed check is printed and exits 1.
+
+**The value round.** `value --plan` asks, for each pet a stage line fields, for its plain run, through the next advance, to the
+level below the one after and to the cap; and for the first artifact, for the levels bought now and through its next skill
+level. It prints the size and the command for the PC, and says so when `scripts/pc.py` refuses that command. The clock
+decides the phase and the daily buffs, so that command and the `value` line under it both name the day the round was sized on;
+a round read on a day with another phase or buff is refused by name. **On another day than the round's, `plan` needs the same
+`--when DAY`**; the steps end with that line, and without it `plan` leaves the round out when the phase or a buff has changed.
+`value` reads the `rank-levers.json` of that run ("Explicit levers", above) and writes `valued.json`. A pair whose lower end (`low`) is not the one its wins and battles give is
+refused. One verdict a pair:
+
+| Verdict | When |
+|---|---|
+| `confirmed` | the lower end of the held-out wins is at least one half with the lever, and every winner of that blocker, in any lever's pair, is known to win fewer than half of its held-out seeds without one |
+| `weak` | that end is under one half for every winner |
+| `not the upgrade` | some team of that blocker, in any lever's pair, wins half or more of its held-out seeds without a lever (5 of 10, 5 of 9): the stage was winnable without spending |
+| `no flip` | no formation won with it |
+| `not established` | a battle that decides is missing, or a side was not played on every held-out seed that was asked (10 at least); never a loss |
+| `out of date` | a saved team of today's inputs wins that blocker on every seed of its search: a later search beat it |
+| `not played` | with the reason `rank` gives |
+
+A lever of today's plan that the document lacks is listed as not valued, one the plan does not ask for is left out, and either
+way the pairs in both are used. Blockers count in stage order, and a confirmed one behind a blocker that stands advances
+nothing. `plan` looks again for a later search that beat a blocker, so an old `valued.json` does not steer it. A stage is won
+when a team wins in any place of its saved result: `ranking`, `placed` (squares of its own) or a placed team's artifact rows
+(`frontier.saved_winners`, which decides the blockers too). A `ranking` row alone says nothing: it holds the default squares. `value` exits 1 when there is no usable document or the round is not complete. A `stale` one
+means that the saved verdicts are wrong, not the upgrades: refresh the reach first.
+
+**A newer pack.** When the work folder holds a newer pack than the run reads, `plan` reads the season's costs, income, gates and
+phases from both and says whether they are the same (`newer_tables` in `plan.json`: `equal`, `differ` or `unknown`).
+With two packs of the newest patch (`hotupdate-N` and `hotupdate-N-<sha8>`) it is `unknown`: their names do not say which is newer.
+
+**Limits.**
+
+- A tower floor is taken to pay once, at its first clear (ASSUMED).
+- What a reset pays back is not read, so the plan never proposes one.
+- Whether what is left carries over to the next season is not read; the plan counts it as lost (ASSUMED).
+- `rank` plays no tower floor, so a pet that only a tower fields has no value round.
 
 ## Formation limits in the mode adapters (OPT-47)
 
@@ -1509,6 +1634,16 @@ in place of enumerating every team of a pool. One boss, one field, on the hot-up
 Limits: example rows come before the stored shared lineups, and only the first `--examples` entries are scored, so
 enough examples keep every shared lineup out of the start. Local moves only, so a team that needs two changes at once can be missed, and there are no twin seeds. The score
 is a mean over seeds (see the brief above).
+
+**Charm study** (`--search charms`, `tools/charms.py`, ENV-12). One fixed team (`--teams FILE`, else the newest own battle)
+against the boss of the date; only the charms change. It plays every full set that is enabled for each hero, whether the
+game recommends its series or not, the sets on all heroes at once, none, and each hero's best single set together, all on
+the same seeds (default 8). The column `now` says what the account can do with a set: `worn`, `take off`, `equip`, `craft`, `short` (a
+cost is not covered), `after qN` (a missing charm needs the owned charm of quality N of its position), `floor N` (Idol
+Tower); READ IN CODE hu_game_common1.lua:402130-402413 (`CheckHeroGemPosForg`). The last table ranks the single changes that
+can be made now. `--fresh K` plays the base and the K best variants again on new engine starts. The result is a
+what-if (`kind`) with the time of the login and of the charm panel it reads; it goes to `studies/<account>/` in the work
+folder, one file per team, login and seed list, not to the folder the modes page lists.
 
 ## Learned move order (OPT-53)
 

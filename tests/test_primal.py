@@ -20,6 +20,11 @@ from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
 
 from tools import lineup, modes, primal, primal_starts, winprob
 
+
+def setUpModule():
+    """The fake scorers here play in this process: no worker processes (tests/test_score_pool.py has those)."""
+    os.environ["GAMELAB_WORKERS"] = "1"
+
 try:
     from lupa import lua54
 except ImportError:  # a runner without lupa: the config reader's test is skipped

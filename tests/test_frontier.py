@@ -53,6 +53,48 @@ def view(entries, first=100, cur=None, point=0, horizon=30, cap=None, count=100)
     return F.line_view(r, first + point if cur is None else cur, point, v, horizon, cap)
 
 
+def unranked(wins, stage=110, more=(), art=None, **kw):
+    """A saved result whose ranked team loses and whose placed team, with `wins`, has no ranking row."""
+    e = saved(stage, won=False, **kw)
+    team = {"team": [6, 7], "order": [7, 6], "slots": [4, 5, 9], "wins": wins, "seeds": 3, "damage": 8}
+    e["doc"]["placed"] = [*more, team]
+    e["doc"]["artifacts"] = [{"order": [7, 6], "ranking": [{"artifact": 5, "level": 2, "wins": art, "damage": 9}]}] if art else []
+    return e
+
+
+class PlacedOnly(unittest.TestCase):
+    """A stage won only by a placed team that has no row in `ranking` is no blocker."""
+
+    def test_it_is_won_and_no_blocker(self):
+        for wins, won in ((3, True), (1, True), (0, False)):
+            v = verdicts_of([unranked(wins)])[0]
+            self.assertEqual(v[110]["won"], won)
+            self.assertEqual(F.blocker_stages(row(2, 100, 100), 110, 10, v, 30), [] if won else [110])
+        self.assertFalse(verdicts_of([unranked(2)], min_wins=3)[0][110]["won"])
+        self.assertTrue(verdicts_of([unranked(0, art=3)])[0][110]["won"])  # with another artifact
+
+    def test_a_fresh_one_beats_and_a_stale_one_does_not(self):
+        self.assertFalse(verdicts_of([unranked(3, state="old"), saved(110, won=False)])[0][110]["won"])
+        self.assertTrue(verdicts_of([unranked(3), saved(110, won=False)])[0][110]["won"])
+
+    def test_the_formation_keeps_its_order_squares_and_artifact(self):
+        w = F.saved_winners(unranked(2, art=3)["doc"])
+        self.assertEqual([(x["order"], x["slots"], x["artifact"], x["wins"]) for x in w], [([7, 6], [4, 5, 9], 5, 3)])
+        worse = {"team": [7, 6], "order": [6, 7], "slots": [1, 2, 3], "wins": 1, "seeds": 3, "damage": 1}
+        w = F.saved_winners(unranked(2, more=[worse])["doc"])
+        self.assertEqual([(x["order"], x["wins"]) for x in w], [([7, 6], 2)])  # the team's best row, once
+        near = F.near_winners(111, row(2, 100, 100), {110: [unranked(3)["doc"]]})
+        self.assertEqual(near, [{"order": [7, 6], "slots": (4, 5, 9), "artifact": None}])
+        self.assertEqual(F.winning_teams([unranked(3)], UID), {110: (7, 6)})
+
+    def test_a_ranked_team_is_read_as_the_site_reads_it(self):
+        from gamelab.web.data import winners
+        d = doc(0)
+        d["placed"] = [{"team": [5, 4, 3, 2, 1], "order": [5, 4, 3, 2, 1], "slots": None, "wins": 3, "seeds": 3, "damage": 8}]
+        self.assertEqual(F.saved_winners(d), winners(d))
+        self.assertEqual(len(F.saved_winners(d)), 1)
+
+
 class LineView(unittest.TestCase):
     def test_next_stage_won(self):
         v = view([saved(110), saved(111, won=False)], point=10)
@@ -3375,6 +3417,590 @@ class StaleRule(unittest.TestCase):
             code = F.main(["rank", "--baseline"])
         self.assertEqual(code, 1)
         self.assertIn("the stale rule is undecided: 2 of 3 baselines are not established", out.getvalue())
+
+
+# ---- OPT-69: `rank --lever` ------------------------------------------------------------------------------------------
+
+class PickledData(tl.Msg):
+    """A BtData stand-in that a block can carry."""
+    seed = 7
+
+    def SerializeToString(self, deterministic=False):
+        import pickle
+        return pickle.dumps(self.__dict__)
+
+    @classmethod
+    def FromString(cls, b):
+        import pickle
+        return cls(**pickle.loads(b))
+
+
+class PickledHero(Hero):
+    def SerializeToString(self, deterministic=False):
+        return super().SerializeToString()
+
+
+class ExplicitLevers(unittest.TestCase):
+    """`rank --lever` through the real `_rank_inputs` and `_rank_session`, with a fake Lua, a fake pool and one blocker
+    (stage 111). Its formations, in order: PET (fields the pet of camp 2, plays the account's artifact 10), ART (no pet,
+    plays artifact 20) and PLAIN (no pet, artifact 10)."""
+    PET, ART, PLAIN = [5, 4, 3, 2, 1], [1, 2, 3, 4, 5], [1, 2, 3, 5, 4]
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name) / "lineup"
+        self.dir.mkdir()
+        self.save(111)
+        self.blocks, self.wins, self.camp_pet = [], lambda block, order: False, True
+        self.now, self.phase, self.buff = 1000, 3, BUFF
+        self.err, self.stop = lambda block: False, None  # which blocks have a host error; (blocks to finish, exception)
+        self.doc = None
+        self.store = Path(self.tmp.name) / "store"
+
+    def save(self, *blockers, **arts):
+        """The saved results: 110 won, `blockers` lost; `arts` {"s112": the teams that play artifact 20 there}."""
+        blocked = {s: sdoc([], placed=[(self.PET, None, 0, 9), (self.ART, None, 0, 5)],
+                           arts=[(o, 20, 1, 0, 5) for o in arts.get(f"s{s}", [self.ART])]) for s in blockers}
+        top = {"inputs": saved(110)["inputs"],
+               "stages": {"110": sdoc([(self.PLAIN, 3, 5)]), **{str(s): d for s, d in blocked.items()}}}
+        (self.dir / "a.json").write_text(json.dumps(top), encoding="utf-8")
+
+    def write(self, args, name, doc):
+        self.doc = (name, doc)
+        self.real_write(args, name, doc)
+
+    def pool(self, blocks):
+        for i, b in enumerate(blocks):
+            if self.stop and len(self.blocks) >= self.stop[0]:
+                raise self.stop[1]
+            self.blocks.append(b)
+            err = self.err(b)
+            yield i, [result(not err and self.wins(b, t[3]), err, None if err else 0.5) for t in b["tasks"]]
+
+    def held(self):
+        """[(the pet level, the team, how many seeds)] of the held-out blocks of the last command."""
+        return [(self.pet_level(b), b["tasks"][0][3], b["seeds"]) for b in self.blocks if b["seeds"] != 3]
+
+    def files(self):
+        return {p.name: p.read_bytes() for p in self.store.glob("rank-*.json") if b'"wins"' in p.read_bytes()
+                and p.name != "rank-levers.json"}
+
+    def pet_level(self, block, camp=2):
+        return {c.camp: c.lv for c in PickledData.FromString(block["data"]).self.players[0].campPets}[camp]
+
+    def played(self):
+        """[the orders of each block's formations, one entry a formation] of the last command, in the order played."""
+        return [[t[3] for t in b["tasks"][::3]] for b in self.blocks]
+
+    def rank(self, *argv, **lctx):
+        from gamelab.sim import host
+        from tools import accounts, phase_buff, stage_pngs
+        self.blocks, self.real_write = [], F._write
+        roster = {t: PickledHero(t) for t in (1, 2, 3, 4, 5)}
+        data = PickledData(**tl.make_data().__dict__)
+        rules = tl.make_rules()
+        rules.what_if.heroes.update({t: twi.HeroRules(17, 1, 29, frozenset(), ()) for t in roster})
+        lua = mock.MagicMock()
+        lua.eval.side_effect = lambda src: (lambda *a: None if "SubordinateID" in src else 100 + a[0])
+        ctx = {"uid": UID, "acc": {"up": NS(fields=[NS(self="s")])}, "data": data, "lua": lua, "today": TODAY,
+               "progress": {2: {"cur": 110, "point": 10}}, "catalog": CATALOG, "phase": self.phase,
+               "buff_for": lambda s: self.buff, "now": self.now}
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.ExitStack() as st:
+            for target, name, value in (
+                    (F, "load_context", lambda *a: ctx), (F, "_today", lambda *a: (roster, rules, tl.make_ctx(**lctx))),
+                    (F, "rule_flags", lambda *a: {"UseEpGrowth": True, "UseCampPet": self.camp_pet}),
+                    (F, "pool_runner", lambda ex, progress=None: self.pool),
+                    (F, "_write", self.write),
+                    (lineup, "stage_rows", lambda *a: {111: (1, 4, 2, "n"), 112: (1, 4, 2, "m")}),
+                    (lineup, "team_pets", lambda lua, order, rule, subs: (102,) if order == self.PET else ()),
+                    (lineup, "use_camp_pet", lambda *a: self.camp_pet), (lineup, "template_team", lambda *a: {}),
+                    (lineup, "add_config_subs", lambda *a: None), (host, "lua_shape", lambda x: x),
+                    (accounts, "area", lambda *a: self.store),
+                    (phase_buff, "resolve", lambda *a: ("off", None, None, None)),
+                    (phase_buff, "template_buff", lambda *a: None),
+                    (history, "engine_digest", lambda: "e"), (stage_pngs, "code_digest", lambda: "c")):
+                st.enter_context(mock.patch.object(target, name, value))
+            st.enter_context(mock.patch("concurrent.futures.ProcessPoolExecutor", mock.MagicMock()))
+            st.enter_context(mock.patch("tools.run_cost.load_rates", return_value=({"team": 1.1}, "reference")))
+            st.enter_context(mock.patch.dict("os.environ", {"GAMELAB_KEEP_AWAKE": "0"}))
+            st.enter_context(contextlib.redirect_stdout(out))
+            st.enter_context(contextlib.redirect_stderr(err))
+            try:
+                code = F.main(["rank", "--results", str(self.dir), *argv])
+            except SystemExit as e:
+                code = e.code
+        return code, out.getvalue(), err.getvalue()
+
+    def test_a_spec_that_does_not_parse_exits_2_before_the_account_is_read(self):
+        for bad in ("pet:2=5", "pet:2=+0", "bogus=+1", "", "hero:x"):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as cm, \
+                    mock.patch.object(F, "load_context", side_effect=AssertionError("must not load")):
+                F.main(["rank", "--plan", "--lever", "none", "--lever", bad])
+            self.assertEqual(cm.exception.code, 2, bad)
+            self.assertIn("--lever", err.getvalue())
+
+    def test_lever_with_hero_levers_is_refused(self):
+        code, _, err = self.rank("--plan", "--lever", "pet:2=+3", "--hero-levers")
+        self.assertEqual(code, 2)
+        self.assertIn("--lever replaces the default candidates", err)
+        self.assertEqual(self.rank("--plan", "--lever", "hero:5:epLevel=+1")[0], 0)  # one hero step, named
+
+    def test_lever_with_include_saving_is_refused(self):
+        code, _, err = self.rank("--plan", "--lever", "pet:2=+3", "--include-saving")
+        self.assertEqual(code, 2)
+        self.assertIn("--lever plays what needs saving anyway", err)
+        self.assertEqual(self.rank("--plan", "--include-saving")[0], 0)
+
+    def test_an_explicit_run_and_a_default_run_never_write_each_others_files(self):
+        own = {"rank.json", "rank-plan.json"}
+        given = {"rank-levers.json", "rank-levers-plan.json"}
+        self.store.mkdir()
+        for mine, others, argv in ((given, own, ["--lever", "resonance=+5"]), (own, given, [])):
+            for name in own | given:
+                (self.store / name).write_bytes(b"kept " + name.encode())
+            for extra in ([], ["--show"], ["--plan"]):
+                self.assertEqual(self.rank(*argv, *extra)[0], 0)
+            for name in others:
+                self.assertEqual((self.store / name).read_bytes(), b"kept " + name.encode())
+            for name in mine:
+                self.assertTrue({"seeds", "inputs"} & set(json.loads((self.store / name).read_text(encoding="utf-8"))))
+        there = self.store / "mine.json"
+        self.rank("--lever", "resonance=+5", "--json", str(there))
+        self.assertTrue(there.is_file())  # --json still decides
+        self.assertEqual((self.store / "rank-levers.json").read_bytes(), b"kept rank-levers.json")
+
+    def test_a_repeated_spec_is_played_once(self):
+        self.assertEqual([lv.text(x) for x in F.parse_levers(["gear:1=max", "none", "gear:tank=max", "pet:2=+3"])],
+                         ["gear:tank=max", "pet:2=+3"])  # the canonical text decides
+        code, _, err = self.rank("--lever", "pet:2=+3", "--lever", " pet:2=+3")
+        self.assertEqual((code, len(self.blocks)), (0, 2), err)  # `none` and the pet
+
+    def test_none_alone_is_the_baseline(self):
+        a = self.rank("--lever", "none")
+        self.assertEqual((a[0], self.played()), (0, [[self.PET, self.ART, self.PLAIN]]))
+        self.assertIn("baseline: winnable today 0 of 1 blockers", a[1])
+        self.assertEqual(self.doc[0], "rank-baseline.json")
+        self.assertEqual([p.name for p in self.store.glob("rank-*.json") if "wins" not in p.read_text()],
+                         ["rank-baseline.json"])  # besides the stored pair
+        plan = self.rank("--plan", "--lever", "none")[1]
+        self.assertEqual(plan, self.rank("--plan", "--baseline")[1])
+        self.assertIn("baseline only", plan)
+
+    def test_only_the_given_levers_are_played_and_a_pet_only_on_the_formations_that_field_it(self):
+        self.wins = lambda b, order: self.pet_level(b) == 9 and order == self.PET
+        code, out, err = self.rank("--lever", "pet:2=+3")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.played(), [[self.PET, self.ART, self.PLAIN], [self.PET]])
+        self.assertEqual([self.pet_level(b) for b in self.blocks], [6, 9])
+        self.assertIn("pet:2=+3: flips at least 1 of 1 blockers (1 also hold on all 3 seeds); line advances +1 stages; "
+                      "needs saving", out)  # played although the balances do not cover it
+        self.assertIn("battles actually played 12,", out)
+
+    def test_an_artifact_is_played_on_the_formations_that_play_it(self):
+        self.rank("--lever", "artifact:20=+1", "--lever", "artifact:10=+1", knight_ep=720)
+        self.assertEqual(self.played()[1:], [[self.ART], [self.PET, self.PLAIN]])
+        self.assertEqual({t[5] for t in self.blocks[1]["tasks"]}, {(20, 2)})
+        self.assertEqual({t[5] for t in self.blocks[2]["tasks"]}, {None})  # the account's own, at its level in the data
+
+    def test_played_is_one_lever_for_each_artifact_the_formations_play(self):
+        self.save(111, 112, s112=[self.PET, self.ART])  # most teams play the account's 10 on 111 and 20 on 112
+
+        def wins(b, order):
+            if b["tasks"][0][0] == 111:  # won by one more level of 10, 112 by one more of 20
+                own = PickledData.FromString(b["data"]).self.players[0].fairies[0]
+                return order == self.PET and (own.tid, own.level) == (10, 3)
+            return (20, 2) in [t[5] for t in b["tasks"]]
+        self.wins = wins
+        code, out, err = self.rank("--lever", "artifact:played=+1", knight_ep=720)
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("artifact:played", out)
+        self.assertNotIn("flips at least 2 of 2", out)  # two purchases, never one upgrade
+        self.assertIn("artifact:10=+1: flips at least 1 of 2 blockers", out)
+        got = self.pairs()
+        self.assertEqual({k: (p["artifact"], p["asked"], p["played"], bool(p["winners"])) for k, p in got.items()}, {
+            (111, "artifact:10=+1"): (10, ["artifact:played=+1"], True, True),
+            (111, "artifact:20=+1"): (20, ["artifact:played=+1"], True, False),
+            (112, "artifact:10=+1"): (10, ["artifact:played=+1"], True, False),
+            (112, "artifact:20=+1"): (20, ["artifact:played=+1"], False, False)})  # it did not flip 111
+        self.assertEqual([got[111, f"artifact:{i}=+1"]["cost"]["assets"] for i in (10, 20)],
+                         [[[1001, 9, 20]], [[1001, 9, 5]]])  # each its own price
+        w, = got[111, "artifact:10=+1"]["winners"]
+        self.assertEqual((w["artifact"], w["level"]), (10, 2))  # the account's own, at today's level
+        self.rank("--lever", "artifact:played=+1", "--lever", "artifact:20=+1", knight_ep=720)
+        self.assertEqual(self.pairs()[111, "artifact:20=+1"]["asked"], ["artifact:played=+1", "artifact:20=+1"])
+
+    def test_played_with_no_artifact_known_stays_as_given_and_is_listed(self):
+        x = lv.parse("artifact:played=+1")
+        self.assertEqual(F.resolve_played([x], []), [(x, ["artifact:played=+1"])])
+        self.save()  # no blocker, so no formation
+        self.assertEqual(self.rank("--lever", "artifact:played=+1")[0], 0)
+        self.assertEqual(self.doc[1]["inputs"]["levers"], ["artifact:played=+1"])
+
+    def test_the_other_formations_keep_the_baselines_results(self):
+        none = {"wins": [[0], [1], [0]], "share": [[0.5], [0.0], [0.9]], "key": "n"}
+        row = {"wins": [[1]], "share": [[0.1]], "key": "p", "battles": 1}
+        self.assertEqual(F.with_baseline(none, row, [2]),
+                         {"wins": [[0], [1], [1]], "share": [[0.5], [0.0], [0.1]], "key": "p", "battles": 1})
+        self.assertEqual(none["wins"], [[0], [1], [0]])  # the baseline row is not changed
+        self.assertIs(F.with_baseline(none, row, None), row)
+        self.assertIsNone(F.with_baseline(none, None, [2]))
+
+    def test_a_locked_lever_is_listed_and_not_played(self):
+        code, out, err = self.rank("--lever", "pet:2=+20", "--lever", "resonance=+5")
+        self.assertEqual((code, len(self.blocks)), (0, 2), err)  # `none` and resonance
+        self.assertIn("line 1, blocker 1: pet:2=+20: not played: locked (step to level 16: gap limit 5 reached", out)
+        plan = self.rank("--plan", "--lever", "pet:2=+20")[1]
+        self.assertIn("pet:2=+20: not played: locked", plan)
+        self.assertIn("most battles 9 ", plan)  # `none` alone
+
+    def test_a_step_the_config_or_the_account_lacks_is_listed_with_its_reason(self):
+        _, out, _ = self.rank("--lever", "pet:9=+1", "--lever", "artifact:99=+1", "--lever", "days=+3")
+        self.assertEqual(len(self.blocks), 1)
+        self.assertIn("pet:9=+1: not played: pet:9=+1: the account has no camp 9 pet", out)
+        self.assertIn("artifact:99=+1: not played: artifact:99=+1: the account has no such artifact", out)
+        self.assertIn("days=+3: not played:", out)
+
+    def test_a_pet_no_formation_fields_is_not_fielded_and_plays_no_battle(self):
+        code, out, _ = self.rank("--lever", "pet:1=+1")
+        self.assertEqual((code, len(self.blocks)), (0, 1))  # the baseline only
+        self.assertIn("line 1, blocker 1: pet:1=+1: not played: not fielded", out)
+        self.assertIn("candidates skipped by reason: not fielded 1", self.rank("--plan", "--lever", "pet:1=+1")[1])
+
+    def test_plan_counts_only_the_battles_of_the_given_levers(self):
+        code, out, err = self.rank("--plan", "--lever", "pet:2=+3", "--lever", "resonance=+5", "--lever", "pet:1=+1")
+        self.assertEqual((code, self.blocks), (0, []), err)
+        self.assertIn("levers (given with --lever, in place of the default candidates): 2 over 1 blockers by kind: pet 1, "
+                      "resonance 1", out)
+        self.assertIn("line 1, blocker 1: pet:2=+3: played on 1 of 3 formations", out)
+        self.assertIn("line 1, blocker 1: resonance=+5: played on 3 of 3 formations", out)
+        self.assertIn("most battles 21 ", out)  # (3 + 1 + 3) formations x 3 seeds
+        self.assertEqual((self.doc[1]["bound"], self.doc[1]["batches"]), (21, [3, 4]))
+        self.rank("--lever", "pet:2=+3", "--lever", "resonance=+5", "--lever", "pet:1=+1")
+        self.assertEqual(sum(len(b["tasks"]) for b in self.blocks), 21)  # the run plays what the plan said
+
+    def test_show_reads_the_pairs_of_the_given_levers_and_plays_nothing(self):
+        code, _, err = self.rank("--show", "--lever", "pet:2=+3")
+        self.assertEqual((code, self.blocks), (1, []))
+        self.assertIn("nothing played yet", err)
+        self.wins = lambda b, order: self.pet_level(b) == 9
+        ran = self.rank("--lever", "pet:2=+3", "--lever", "pet:1=+1")[1]
+        code, out, _ = self.rank("--show", "--lever", "pet:2=+3", "--lever", "pet:1=+1")
+        self.assertEqual((code, self.blocks), (0, []))
+        table = lambda t: [x for x in t.splitlines() if x.startswith(("line", "  "))]  # noqa: E731
+        self.assertEqual(table(out), table(ran))
+        self.assertIn("reused from stored pairs 12", out)
+        self.assertIn("not played yet: 1 pairs", self.rank("--show", "--lever", "resonance=+5")[1])
+
+    def test_a_stored_pair_with_equal_lever_text_and_formations_is_reused(self):
+        rich = {"balances": {(1001, 7): 10**9, (1001, 9): 10**6, (1001, 5): 10**6}}
+        self.rank(**rich)  # the default candidates, each on every formation
+        texts = [[t[3] for t in b["tasks"][::3]] for b in self.blocks]
+        self.assertTrue(len(texts) > 1 and all(len(x) == 3 for x in texts))  # the default run is as it was
+        code, out, _ = self.rank("--lever", "resonance=+5", **rich)
+        self.assertEqual((code, self.blocks), (0, []))
+        self.assertIn("reused from stored pairs 18", out)
+        self.rank("--lever", "pet:2=+3", **rich)
+        self.assertEqual(self.played(), [[self.PET]])
+        self.rank("--lever", "pet:2=+3", "--lever", "pet:2=+4", **rich)
+        self.assertEqual([self.pet_level(b) for b in self.blocks], [10])  # only the new spec
+
+    # ---- the pairs of `rank-levers.json` and `--held-out`
+    def pet_wins(self, *levels):
+        self.wins = lambda b, order: order == self.PET and self.pet_level(b) in levels
+
+    def pairs(self):
+        return {(p["stage"], p["lever"]): p for p in self.doc[1]["pairs"]}
+
+    def test_the_document_holds_every_pair_given_with_its_facts_and_winners(self):
+        self.pet_wins(9)
+        code, out, err = self.rank("--lever", "pet:2=+3", "--lever", "pet:1=+1", "--lever", "pet:2=+20",
+                                   "--lever", "pet:9=+1")
+        self.assertEqual((code, self.doc[0]), (0, "rank-levers.json"), err)
+        doc = json.loads((self.store / "rank-levers.json").read_text(encoding="utf-8"))
+        self.assertIs(doc["what_if"], True)
+        self.assertEqual({k: doc["inputs"][k] for k in (*TODAY, "engine", "code")}, {**TODAY, "engine": "e", "code": "c"})
+        self.assertEqual([p["lever"] for p in doc["pairs"]], ["pet:2=+3", "pet:1=+1", "pet:2=+20", "pet:9=+1"])
+        self.assertEqual(doc["pairs"][0], {
+            "kind": "regular AFK", "stage": 111, "shown": "n", "prize": 0, "lever": "pet:2=+3", "asked": ["pet:2=+3"],
+            "artifact": None, "gate": "open",
+            "cost": {"assets": [[1001, 5, 7 + 8 + 9]], "unresolved": []}, "covered": False, "played": True,
+            "reason": None, "formations": 3, "fielded": [0], "wins": [[1, 1, 1], [0, 0, 0], [0, 0, 0]],
+            "winners": [{"formation": 0, "wins": 3, "order": self.PET, "slots": None, "artifact": 10, "level": 2,
+                         "source": "own placed rows"}]})
+        got = [(p["played"], p["reason"], p["winners"], p["wins"]) for p in doc["pairs"][1:]]
+        self.assertEqual(got[0], (False, "not fielded", [], None))
+        self.assertTrue(got[1][1].startswith("locked (") and doc["pairs"][2]["gate"].startswith("locked ("))
+        self.assertIn("the account has no camp 9 pet", got[2][1])
+        self.assertIsNone(doc["pairs"][3]["gate"])
+        self.assertNotIn("111", out)  # the output stays counts
+
+    def test_the_inputs_name_the_clock_the_question_and_the_price_rules(self):
+        import hashlib
+        import time
+        self.buff = (97, 4, "computed")
+        self.save(111, 112)
+        t0 = int(time.time())
+        self.rank("--lever", " pet:2=+3", "--lever", "gear:1=max", "--held-out", "10", "--blockers", "2", "--horizon",
+                  "9", "--max-formations", "8", "--when", "2026-12-20")
+        got = self.doc[1]["inputs"]
+        digest = lambda m: hashlib.sha256(Path(m.__file__).read_bytes()).hexdigest()[:16]  # noqa: E731
+        self.assertEqual({k: v for k, v in got.items() if k not in (*TODAY, "engine", "code")}, {
+            "levers_py": digest(lv), "frontier_py": digest(F), "when": "2026-12-20", "now": 1000, "season": 108,
+            "phase": 3, "buffs": {s: {"id": 97, "level": 4, "mode": "computed"} for s in ("111", "112")},
+            "levers": ["pet:2=+3", "gear:tank=max"], "seeds": 3, "min_wins": 1, "held_out": 10, "blockers": 2,
+            "horizon": 9, "max_formations": 8, "results": [str(self.dir)]})
+        self.assertTrue(t0 <= self.doc[1]["run_at"] <= time.time())
+        self.now, self.phase, self.buff = 2000, 2, (97, 5, "computed")
+        self.rank("--lever", "pet:2=+3")
+        later = self.doc[1]["inputs"]
+        self.assertEqual([k for k in ("now", "phase", "buffs", "levers") if later[k] == got[k]], [])
+
+    def test_a_blocker_the_lever_is_not_tested_on_says_why(self):
+        self.save(111, 112)
+        self.pet_wins(9)  # +3 flips both, +4 neither
+        self.rank("--lever", "pet:2=+3", "--lever", "pet:2=+4")
+        got = {k: (p["played"], p["reason"]) for k, p in self.pairs().items()}
+        self.assertEqual(got, {(111, "pet:2=+3"): (True, None), (111, "pet:2=+4"): (True, None),
+                               (112, "pet:2=+3"): (True, None), (112, "pet:2=+4"): (
+                                   False, "not tested: no flip of the blocker before it is established")})
+        self.assertEqual(self.pairs()[112, "pet:2=+3"]["shown"], "m")
+
+    def test_a_stale_rank_an_undecided_one_and_no_blocker_write_the_document_too(self):
+        self.wins = lambda b, order: True
+        self.rank("--lever", "pet:2=+3", "--held-out", "10")
+        self.assertEqual((self.doc[1]["status"], self.pairs()[111, "pet:2=+3"]["reason"], len(self.blocks)),
+                         ("stale", "no lever is played: the saved verdicts are too stale to rank against", 1))
+        self.store = self.store.with_name("other")
+        self.err = lambda b: True
+        self.assertEqual(self.rank("--lever", "pet:2=+3")[0], 1)
+        self.assertEqual((self.doc[1]["status"], self.pairs()[111, "pet:2=+3"]["played"]), ("undecided", False))
+        self.save()
+        self.assertEqual(self.rank("--lever", "pet:2=+3", "--held-out", "10")[0], 0)
+        self.assertEqual((self.doc[1]["status"], self.doc[1]["blockers"], self.doc[1]["pairs"]), ("empty", 0, []))
+
+    def test_a_pair_with_host_errors_has_no_winners_and_is_not_established(self):
+        self.pet_wins(9, 10)
+        self.err = lambda b: self.pet_level(b) == 9
+        code, _, _ = self.rank("--lever", "pet:2=+3", "--lever", "pet:2=+4", "--held-out", "10")
+        bad, good = (self.pairs()[111, t] for t in ("pet:2=+3", "pet:2=+4"))
+        self.assertEqual((code, bad["played"], bad["reason"], bad["winners"], bad["wins"]),
+                         (1, False, "not established: host errors", [], None))
+        self.assertEqual(good["winners"][0]["held_out"]["lever"]["wins"], 10)  # the other pair is unchanged
+
+    def test_the_reasons_of_a_line_with_no_established_baseline(self):
+        base = [{"stage": 1, "none": {"wins": []}, "winnable": True}, {"stage": 2, "none": None, "winnable": False},
+                {"stage": 3, "none": None, "winnable": False}]
+        got = {"res": {"baseline": base, "blockers": [{"tested": {}}, {"tested": {}}]}, "errored": {(2, "none")}}
+        self.assertEqual([F.pair_row(got, "ok", i, "a")[1] for i in range(3)],
+                         ["the blocker is winnable today, with no upgrade", "not established: the baseline: host errors",
+                          "not established: the baseline: not played"])
+
+    def test_at_most_three_winners_most_wins_first_then_list_order(self):
+        wins = [[1, 0, 0], [1, 1, 0], [0, 0, 0], [1, 1, 1], [1, 1, 0], [1, 1, 0]]
+        fs = forms(6)
+        inp = NS(formations_of=lambda s: (fs, Counter()), levers_of=lambda s, fs: ([], [], Counter()),
+                 levers=[(lv.parse("resonance=+5"), ["resonance=+5"])], own={}, facts=lambda *a: {}, fielding=lambda *a: list(range(6)), srows={5: (1, 2, 3, "n")})
+        got = {"res": {"baseline": [], "blockers": [{"tested": {"resonance=+5": {"wins": wins}}}]}, "errored": set()}
+        got["res"]["baseline"] = [{"stage": 5, "none": {"wins": []}, "winnable": False}]
+        info = [{"kind": "k", "stages": [], "prizes": []}, {"kind": "k", "stages": [5], "prizes": [4]}]
+        for min_wins, expect in ((1, [3, 1, 4]), (3, [3])):
+            p, = F.lever_pairs(info, inp, "ok", [got], min_wins)
+            self.assertEqual(([w["formation"] for w in p["winners"]], p["prize"]), (expect, 4))
+
+    def test_a_flip_is_played_on_the_held_out_seeds_under_the_lever_and_under_none(self):
+        from tools import winprob
+        self.pet_wins(9)
+        code, out, err = self.rank("--lever", "pet:2=+3", "--held-out", "10")
+        self.assertEqual((code, self.held()), (0, [(9, self.PET, 10), (6, self.PET, 10)]), err)
+        run = [t[4] for t in self.blocks[0]["tasks"][:3]]
+        h = self.pairs()[111, "pet:2=+3"]["winners"][0]["held_out"]
+        self.assertEqual(h["seeds"], winprob.fresh_seeds(10, exclude=run))
+        self.assertEqual([t[4] for t in self.blocks[-1]["tasks"]], h["seeds"])
+        self.assertFalse(set(h["seeds"]) & set(run))
+        self.assertEqual(h["lever"], {"wins": 10, "n": 10, "low": winprob.estimate([1] * 10)["low"]})
+        self.assertEqual(h["none"], {"wins": 0, "n": 10, "low": 0.0})
+        self.assertIn("held-out: 1 winners of 1 flipped pairs on 10 fresh seeds, under the lever and under `none`; "
+                      "established 1 of 1", out)
+
+    def test_no_flip_means_no_held_out_battle(self):
+        code, out, _ = self.rank("--lever", "pet:2=+3", "--held-out", "10")
+        self.assertEqual((code, self.held(), len(self.blocks)), (0, [], 2))
+        self.assertIn("held-out: 0 winners of 0 flipped pairs", out)
+
+    def test_a_formation_that_wins_under_two_levers_plays_its_none_battles_once(self):
+        self.pet_wins(9, 10)
+        self.rank("--lever", "pet:2=+3", "--lever", "pet:2=+4", "--held-out", "10")
+        self.assertEqual(sorted(x[0] for x in self.held()), [6, 9, 10])
+        a, b = (self.pairs()[111, t]["winners"][0]["held_out"] for t in ("pet:2=+3", "pet:2=+4"))
+        self.assertEqual((a["none"], a["none"]["n"]), (b["none"], 10))
+
+    def test_held_out_is_refused_without_a_lever_with_baseline_and_below_zero(self):
+        for argv in (["--held-out", "10"], ["--held-out", "10", "--plan"], ["--held-out", "10", "--lever", "none"],
+                     ["--held-out", "10", "--lever", "pet:2=+3", "--baseline"],
+                     ["--held-out", "-1", "--lever", "pet:2=+3"]):
+            code, _, err = self.rank(*argv)
+            self.assertEqual((code, self.blocks), (2, []), argv)
+            self.assertIn("--held-out", err)
+
+    def test_the_plan_counts_the_upper_bound_of_the_held_out_battles_and_plays_none(self):
+        code, out, _ = self.rank("--plan", "--lever", "pet:2=+3", "--lever", "resonance=+5", "--lever", "pet:1=+1",
+                                 "--held-out", "10")
+        self.assertEqual((code, self.blocks), (0, []))
+        self.assertIn("held-out: at most 120 more battles", out)  # 2 played pairs x 3 winners x 2 x 10
+        self.assertEqual((self.doc[0], self.doc[1]["held_out_bound"], self.doc[1]["bound"]),
+                         ("rank-levers-plan.json", 120, 21))
+        self.assertNotIn("held-out", self.rank("--plan", "--lever", "pet:2=+3")[1])
+        self.assertIs(self.doc[1]["explicit"], True)
+
+    def test_a_default_plan_document_has_no_key_of_an_explicit_one(self):
+        self.rank("--plan")
+        self.assertEqual((self.doc[0], sorted(self.doc[1])), ("rank-plan.json", [
+            "baseline", "batches", "blockers", "bound", "dropped", "hero_levers", "include_saving", "levers_by_kind",
+            "lines", "lines_without_blocker", "rates_source", "seeds", "skipped", "sources"]))
+
+    def test_held_out_0_plays_none(self):
+        self.pet_wins(9)
+        _, out, _ = self.rank("--lever", "pet:2=+3", "--held-out", "0")
+        self.assertEqual((self.held(), len(self.blocks)), ([], 2))
+        self.assertNotIn("held_out", self.pairs()[111, "pet:2=+3"]["winners"][0])
+        self.assertNotIn("held-out", out)
+
+    def test_a_rerun_plays_nothing_and_show_writes_the_same_document(self):
+        self.pet_wins(9)
+        argv = ["--lever", "pet:2=+3", "--lever", "pet:1=+1", "--held-out", "10"]
+        self.rank(*argv)
+        first = self.doc[1]
+        for extra in ([], ["--show", "--json", str(self.store / "shown.json")]):
+            self.assertEqual((self.rank(*argv, *extra)[0], self.blocks), (0, []))
+            self.assertEqual((self.doc[1]["pairs"], self.doc[1]["inputs"]), (first["pairs"], first["inputs"]))
+            self.assertEqual((self.doc[1]["played"], self.doc[1]["reused"]), (0, first["played"]))
+
+    def test_an_explicit_show_never_touches_the_default_document(self):
+        self.save(111, 112)
+        self.wins = lambda b, order: order == self.PET and self.pet_level(b) == 9 and b["tasks"][0][0] == 111
+        ask = ["--lever", "pet:2=+3", "--lever", "resonance=+5"]
+        for argv in ([*ask, "--held-out", "10"], ["--lever", "pet:2=+4"], ask):
+            self.rank(*argv)
+        self.rank(*ask, "--held-out", "10")  # the fullest document is the one in place, and all of it is stored
+        path = self.store / "rank-levers.json"
+        full = path.read_bytes()
+        today, buff = dict(TODAY), self.buff
+        for what, argv, change, expect in (
+                ("the same question", [*ask, "--held-out", "10"], {}, 0),
+                ("another buff", [*ask, "--held-out", "10"], {"buff": (97, 5, "computed")}, 1),
+                ("another login", [*ask, "--held-out", "10"], {"login": 2000}, 0),  # the pairs are the same battles
+                ("another state", [*ask, "--held-out", "10"], {"state": "new"}, 1),
+                ("levers in another order", [*ask[2:], *ask[:2], "--held-out", "10"], {}, 0),
+                ("a subset of the levers", [*ask[:2], "--held-out", "10"], {}, 0),
+                ("fewer blockers", [*ask, "--held-out", "10", "--blockers", "1"], {}, 0),
+                ("no held-out", ask, {}, 0), ("more held-out seeds", [*ask, "--held-out", "20"], {}, 1),
+                ("another lever", ["--lever", "pet:2=+2"], {}, 1), ("nothing stored", ask, {"state": "x"}, 1)):
+            self.buff = change.get("buff", buff)
+            with mock.patch.dict(TODAY, {**today, "login_ms": change.get("login", 1000),
+                                         "state": change.get("state", today["state"])}):
+                code, _, err = self.rank("--show", *argv)
+            self.assertEqual((code, self.blocks, path.read_bytes() == full), (expect, [], True), (what, err))
+
+    def test_show_with_json_writes_what_is_stored_and_names_what_is_not(self):
+        self.pet_wins(9)
+        self.rank("--lever", "pet:2=+3", "--held-out", "10")
+        there = Path(self.tmp.name) / "shown.json"
+
+        def show(*argv):
+            there.unlink(missing_ok=True)
+            code, out, _ = self.rank("--show", "--json", str(there), *argv)
+            doc_ = json.loads(there.read_text(encoding="utf-8"))
+            return code, out, doc_, {p["lever"]: p for p in doc_["pairs"]}
+        code, out, _, got = show("--lever", "pet:2=+3", "--lever", "pet:2=+4", "--held-out", "10")
+        self.assertEqual((code, got["pet:2=+3"]["played"], got["pet:2=+4"]["played"], got["pet:2=+4"]["reason"]),
+                         (1, True, False, "not established: not stored"))
+        self.assertEqual(got["pet:2=+3"]["winners"][0]["held_out"]["lever"]["wins"], 10)
+        self.assertIn("not stored: pet:2=+4 on 3 seeds", out)
+        code, out, _, got = show("--lever", "pet:2=+3", "--held-out", "20")
+        h = got["pet:2=+3"]["winners"][0]["held_out"]
+        self.assertEqual((code, h["lever"], h["none"]), (1, None, None))
+        self.assertIn("not stored: none on 20 seeds, pet:2=+3 on 20 seeds", out)
+        code, out, doc_, _ = show("--lever", "pet:2=+3", "--held-out", "10")
+        self.assertEqual((code, doc_["played"], "not stored: " in out), (0, 0, False))
+        self.save(111, 112)  # the baseline of 112 was never played
+        code, out, doc_, got = show("--lever", "pet:2=+3", "--held-out", "10")
+        self.assertEqual((code, doc_["status"], got["pet:2=+3"]["reason"]),
+                         (1, "undecided", "no lever is played: the stale rule is undecided: a baseline is not stored"))
+        self.assertIn("not stored: none on 3 seeds", out)
+        self.store = self.store.with_name("other")
+        code, _, doc_, got = show("--lever", "pet:2=+3", "--lever", "pet:1=+1", "--held-out", "10")
+        self.assertEqual((code, doc_["status"], [p["reason"] for p in doc_["pairs"][:2]]),
+                         (1, "unplayed", ["not established: not stored", "not fielded"]))
+        self.assertFalse((self.store / "rank-levers.json").exists())
+
+    def test_an_interrupted_run_leaves_a_document_that_names_other_levers(self):
+        self.rank("--lever", "pet:2=+3")
+        self.stop = (0, KeyboardInterrupt())
+        with self.assertRaises(KeyboardInterrupt):
+            self.rank("--lever", "pet:2=+4")
+        doc = json.loads((self.store / "rank-levers.json").read_text(encoding="utf-8"))
+        self.assertEqual(doc["inputs"]["levers"], ["pet:2=+3"])
+        self.assertIsInstance(doc["run_at"], int)
+
+    def test_show_with_no_stored_pair_keeps_the_document_there_is(self):
+        self.store.mkdir()
+        (self.store / "rank-levers.json").write_bytes(b"kept")
+        self.assertEqual(self.rank("--show", "--lever", "pet:2=+3", "--held-out", "10")[0], 1)
+        self.assertEqual((self.store / "rank-levers.json").read_bytes(), b"kept")
+
+    def test_an_interrupted_held_out_phase_resumes(self):
+        self.pet_wins(9)
+        argv = ["--lever", "pet:2=+3", "--held-out", "10"]
+        self.stop = (3, KeyboardInterrupt())  # after the baseline, the lever and one held-out pair
+        with self.assertRaises(KeyboardInterrupt):
+            self.rank(*argv)
+        self.assertEqual(self.held(), [(9, self.PET, 10)])
+        self.stop = None
+        self.assertEqual(self.rank(*argv)[0], 0)
+        self.assertEqual([(self.pet_level(b), b["seeds"]) for b in self.blocks], [(6, 10)])  # only what was missing
+
+    def test_a_pool_that_breaks_in_the_held_out_phase_stops_there(self):
+        self.pet_wins(9)
+        self.stop = (3, F.PoolBroken())
+        code, out, _ = self.rank("--lever", "pet:2=+3", "--held-out", "10")
+        self.assertEqual((code, len(self.blocks)), (1, 3))
+        self.assertIn("process pool broke", out)
+        self.assertIn("established 0 of 1", out)
+        h = self.pairs()[111, "pet:2=+3"]["winners"][0]["held_out"]
+        self.assertEqual((h["lever"]["wins"], h["none"], self.doc[1]["pool_broken"]), (10, None, True))
+        self.store = self.store.with_name("other")
+        self.stop = (1, F.PoolBroken())  # in the pairs phase: no held-out pair is given to the pool
+        self.assertEqual(self.rank("--lever", "pet:2=+3", "--held-out", "10")[0], 1)
+        self.assertEqual((len(self.blocks), self.pairs()[111, "pet:2=+3"]["reason"]),
+                         (1, "not established: not played"))
+
+    def test_a_host_error_on_the_held_out_seeds_is_not_a_loss(self):
+        self.pet_wins(9)
+        self.err = lambda b: b["seeds"] == 10 and self.pet_level(b) == 9
+        code, _, _ = self.rank("--lever", "pet:2=+3", "--held-out", "10")
+        h = self.pairs()[111, "pet:2=+3"]["winners"][0]["held_out"]
+        self.assertEqual((code, h["lever"], h["none"]["n"]), (1, None, 10))
+
+    def test_a_default_runs_stored_pairs_are_unchanged(self):
+        self.pet_wins(9)
+        self.rank()
+        before = self.files()
+        self.assertGreater(len(before), 1)
+        self.rank("--lever", "pet:2=+3", "--held-out", "10")
+        after = self.files()
+        self.assertEqual({k: after[k] for k in before}, before)
+        self.assertEqual(len(after), len(before) + 3)  # the lever's pair and its two held-out ones
+        self.rank()
+        self.assertEqual((self.blocks, self.doc[0], "pairs" in self.doc[1]), ([], "rank.json", False))
+
+    def test_a_hero_lever_is_named_only_with_verbose(self):
+        out = self.rank("--plan", "--lever", "hero:5:epLevel=+1")[1]
+        self.assertIn("a hero lever (--verbose names it)", out)
+        self.assertNotIn("hero:5", out)
+        self.assertIn("hero:5:epLevel=+1: ", self.rank("--plan", "--verbose", "--lever", "hero:5:epLevel=+1")[1])
 
 
 class BaselineBatch(unittest.TestCase):

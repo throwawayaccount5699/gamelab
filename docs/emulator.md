@@ -138,8 +138,19 @@ with `GAMELAB_WORK_DIR` unset; in a temporary worktree write the work folder as 
 in the folder name that step 1 prints.
 
 1. `.venv/bin/python -m tools.emu pull-pack` copies the pack from the emulator, which the maintainer has opened, to
-   `WORK/android/hotupdate-<patch>/`. It reads two files over adb and taps nothing. A `<patch>` that is decoded already is
-   no new pack: stop here.
+   `WORK/android/hotupdate-<patch>/`. It reads two files over adb and taps nothing. With two emulators registered, set
+   `GAMELAB_ADB_SERIAL`. A `<patch>` that is decoded already is no new pack: stop here. It never writes over an older
+   pack, and its exit code says what happened:
+
+   | Exit | Meaning |
+   |---|---|
+   | 0 | the pack is in `hotupdate-<patch>/`; `already there` when the same bytes were |
+   | 1 | adb failed, or there is no asset key to check the pack with; nothing kept |
+   | 3 | `hotupdate-<patch>/` holds other bytes: the new pack is beside it, in `hotupdate-<patch>-<sha8>/` |
+   | 4 | the device has no pack, is between two patches, or changed it during the copy: nothing kept, let the client finish its update and run it again. Or the index does not fit the pack or an entry does not decode: kept as `hotupdate-<patch>.rejected/` |
+
+   `<patch>` is the highest `igame_patch_<n>.kv` on the device, where the markers of earlier patches stay, and the
+   highest `FullFileHash.Android.<n>.*` must name the same one.
 2. `.venv/bin/python -m tools.decode_pkg ../afk-work/android/hotupdate-<patch> --out ../afk-work/packscope/<patch>/igame`
    decodes it into a folder of its own. Never decode over `WORK/igame-hotupdate-*` or a folder of `WORK/packs/`: recorded
    battles are replayed on those.

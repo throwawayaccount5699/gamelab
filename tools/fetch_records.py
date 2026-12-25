@@ -80,8 +80,8 @@ and counted (`control frames skipped by the replay`; delivering it made the clie
 heartbeats). After the last request the replay delivers the remaining down frames (a control frame is counted and not delivered), then counts the requests whose reply is on file (a response frame with their
 cliSeq; heartbeats excluded) and whose callback ran. A request with a reply on file and no callback is a MISMATCH line
 and exit 1, with the class name when a protobuf stand-in raised (`HostedRpc.failure`). `check` also replays the fetch
-session folders (WORK/records/sessions, WORK/modes/state, the arena sessions) and prints a `fetch sessions:` line with
-the same counts; their MISMATCH lines say `session connection`.
+session folders (WORK/records/sessions, WORK/modes/state, the arena sessions, WORK/snapshot/streams) and prints a `fetch
+sessions:` line with the same counts; their MISMATCH lines say `session connection`.
 """
 import argparse
 import json
@@ -95,7 +95,7 @@ if __package__ in (None, ""):
 
 from gamelab import wire  # noqa: E402
 from gamelab.client.hosted import hot_update_pool  # noqa: E402
-from gamelab.client.session import SHARE_WIRE_IDS, RecordsSession, ShareSession  # noqa: E402
+from gamelab.client.session import RECORDS_WIRE_IDS, SHARE_WIRE_IDS, RecordsSession, ShareSession  # noqa: E402
 from gamelab.framing import Framing  # noqa: E402
 from gamelab.paths import work_dir  # noqa: E402
 from gamelab.server import codec, replay  # noqa: E402
@@ -427,16 +427,16 @@ def replay_connection(n, up_path, dn_path, rk, sk, cfg, pin_btrecord, counts, ho
             counts.pairs_ok += len(ok) == 2 and all(ok)
 
 
-def check(stream_roots, rk, sk, cfg, out=print, session_roots=()):
+def check(stream_roots, rk, sk, cfg, out=print, session_roots=(), pool=None):
     """Replay every fresh-login gate connection (the fetch sessions of `session_roots` too, counted on their own
-    line); returns the Counts (and prints the report lines)."""
+    line); returns the Counts (and prints the report lines). `pool`: the schemas (default `hot_update_pool()`)."""
     from gamelab.client.hosted import stand_ins
     fresh, reconnects, others = connections(stream_roots, rk)
     if not fresh:
         raise Missing("no official fresh-login gate connection in WORK/captures/streams")
     sess_fresh = connections(session_roots, rk)[0] if session_roots else []
     pinned, unpinned, sess = Counts(), Counts(), Counts()
-    hot = hot_update_pool()
+    hot = pool or hot_update_pool()
     for n, (up, dn) in enumerate(fresh, 1):
         replay_connection(n, up, dn, rk, sk, cfg, True, pinned, hot)
         replay_connection(n, up, dn, rk, sk, cfg, False, unpinned, hot)
@@ -578,7 +578,8 @@ def session_folder(base, now=None):
             n += 1
 
 
-def open_store():
+def open_store(sessions=None):
+    """The history store with the fetch tables. `sessions`: as for `migrate_uids`."""
     store = records.open_store()
     store.db.execute(FETCHES)
     if "live" not in {r[1] for r in store.db.execute("PRAGMA table_info(record_fetches)")}:
@@ -586,19 +587,20 @@ def open_store():
     store.db.execute(FETCH_ACCOUNTS)
     store.db.execute(SHARE_FETCHES)
     store.db.commit()
-    migrate_uids(store.db)
+    migrate_uids(store.db, sessions)
     return store
 
 
-def migrate_uids(db):
+def migrate_uids(db, base=None):
     """Give each session of `record_fetches` with no row in `record_fetch_accounts` the single uid of its session
     folder (`accounts.folder_uids`: all three kinds of evidence, login or reconnect, continued connection and own battle, not only the frames' own login). It also places the rows an older checkout
     wrote after the last open. A session whose folder is gone, has no evidence or holds two accounts gets no row and
-    is fresh for no account. Running it again changes nothing that was settled."""
+    is fresh for no account. Running it again changes nothing that was settled. `base`: the session folders (default
+    WORK/records/sessions)."""
     sessions = [s for s, in db.execute(
         "SELECT DISTINCT f.session FROM record_fetches f LEFT JOIN record_fetch_accounts a ON a.session = f.session "
         "WHERE a.session IS NULL")]
-    base = work_dir("records") / "sessions"
+    base = base or work_dir("records") / "sessions"
     todo = [s for s in sessions if (base / s).is_dir()]
     if not todo:
         return
@@ -780,18 +782,20 @@ def first_gate(cfg, rk, sk, pool):
     return f"{h}:{p}"
 
 
-def run(args, rk, sk, cfg, roots, groups, out=print, *, uid):
+def run(args, rk, sk, cfg, roots, groups, out=print, *, uid, pool=None, base=None):
     """The `run` command after the arguments and the inputs are checked; returns the exit code. `uid` is the account
-    (`--acct`): its template, its fetch rows and, with `--live`, the uid the login reply must carry."""
+    (`--acct`): its template, its fetch rows and, with `--live`, the uid the login reply must carry. A caller that
+    has chosen the hot-update pack gives its schemas (`pool`) and the folder for the session, which is in the main work
+    folder (`base`)."""
     from gamelab.sim import host
     share = bool(getattr(args, "shares", None))   # `groups` then holds the (type, id) items
     try:
-        tpl = template(roots, rk, hot_update_pool(), uid=uid)
+        tpl = template(roots, rk, pool or hot_update_pool(), uid=uid)
     except Missing as e:
         print(f"cannot run, missing: {e}", file=sys.stderr)
         return 1
     try:
-        store = open_store()
+        store = open_store(base)
     except Exception as e:  # InsideRepoError and a store that will not open: say so, change nothing
         print(f"cannot open the store: {e}", file=sys.stderr)
         return 1
@@ -804,19 +808,19 @@ def run(args, rk, sk, cfg, roots, groups, out=print, *, uid):
         out(f"{'items' if share else 'groups'}: {len(groups)}, fetched within {args.max_age:g} h: {len(fresh)}, to fetch: {len(todo)}")
         if not todo:
             return 0
-        pool = hot_update_pool()
+        pool = pool or hot_update_pool()
         if args.live:
             cfg = {**cfg, "host": {**cfg["host"], "gate": [first_gate(cfg, rk, sk, pool)], "aoi": []}}
         else:
             cfg = {**cfg, "host": {**cfg["host"], "gate": [args.to], "aoi": []}}
-        base = work_dir("records") / "sessions"
+        base = base or work_dir("records") / "sessions"
         folder = session_folder(base)
         if share:
             transport = make_transport(folder, args.live, SHARE_WIRE_IDS, rk)
             session = ShareSession(transport, rk, sk, cfg, tpl, todo, per_id=args.per_id, known_ids=known, pool=pool,
                                    pace=args.pace, max_requests=args.max_requests, expect_uid=uid if args.live else None)
         else:
-            transport = make_transport(folder, args.live)
+            transport = make_transport(folder, args.live, RECORDS_WIRE_IDS, rk)
             session = RecordsSession(transport, rk, sk, cfg, tpl, todo, known, pool=pool, pace=args.pace,
                                      max_requests=args.max_requests, expect_uid=uid if args.live else None)
         outcome = session.run()
@@ -903,10 +907,11 @@ def main(argv=None):
 
 
 def session_roots():
-    """The fetch session folders: WORK/records/sessions, WORK/modes/state and the arena sessions, in that order; a
-    missing base is skipped."""
+    """The fetch session folders: WORK/records/sessions, WORK/modes/state, the arena sessions and the live ones of
+    `tools.snapshot`, in that order; a missing base is skipped."""
     from tools import arena
-    bases = [work_dir("records") / "sessions", work_dir("modes") / "state", arena.sessions_dir()]
+    bases = [work_dir("records") / "sessions", work_dir("modes") / "state", arena.sessions_dir(),
+             work_dir("snapshot") / "streams"]
     return [p for b in bases if b.is_dir() for p in sorted(b.iterdir()) if p.is_dir()]
 
 

@@ -365,6 +365,14 @@ class ReplayTests(unittest.TestCase):
                 Fake.session = mock.Mock(diffs=[])
                 self.assertEqual(fr.check_command(), 0)
 
+    def test_the_session_roots_are_of_every_tool_that_logs_in(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"GAMELAB_WORK_DIR": d}), \
+                mock.patch("tools.arena.sessions_dir", lambda: Path(d).resolve() / "arena" / "sessions"):
+            for sub in ("records/sessions", "modes/state", "arena/sessions", "snapshot/streams", "snapshot/local"):
+                (Path(d) / sub / "fetch-a").mkdir(parents=True)
+            got = [p.relative_to(Path(d).resolve()).as_posix() for p in fr.session_roots()]
+        self.assertEqual(got, [f"{sub}/fetch-a" for sub in ("records/sessions", "modes/state", "arena/sessions", "snapshot/streams")])
+
     def test_no_session_roots_print_connections_0(self):
         with tempfile.TemporaryDirectory() as d:
             self.make_streams(d)
@@ -572,6 +580,20 @@ class CommandTests(unittest.TestCase):
         self.transports = []
         _FakeSession.script = outcome()
 
+    def test_the_pool_and_the_session_folder_of_the_caller_are_used(self):
+        """`tools.modes fetch run --records` has chosen the hot-update pack: WORK is then another folder."""
+        given, main = object(), Path(self.tmp.name) / "main" / "records" / "sessions"
+        args = mock.Mock(live=False, to="127.0.0.1:9", pace=2.0, max_requests=600, max_age=24.0, shares=[])
+        with mock.patch.object(fr, "migrate_uids") as migrate, mock.patch.object(fr, "RecordsSession") as session, \
+                mock.patch.object(fr, "template", return_value={}) as template:
+            session.return_value.run.return_value = outcome()
+            self.assertEqual(fr.run(args, KEY, SIGN_KEY, CFG, [], [10], out=lambda *a: None, uid=UID, pool=given, base=main), 0)
+        self.assertIs(session.call_args.kwargs["pool"], given)
+        self.assertIs(template.call_args.args[2], given)
+        self.assertEqual(migrate.call_args.args[1], main)
+        self.assertEqual(session.call_args.args[0].parent, main)
+        self.assertFalse((Path(self.tmp.name) / "records").exists())
+
     def make_transport(self, folder, live, allowed_ids=None, request_key=None):
         self.transports.append({"live": live, "allowed": allowed_ids, "key": request_key})
         return folder
@@ -631,6 +653,12 @@ class CommandTests(unittest.TestCase):
             with self.subTest(argv=argv):
                 self.assertEqual(self.main(*argv)[0], 2)
         self.assertEqual(_FakeSession.calls + _FakeShare.calls, [])
+
+    def test_a_records_run_guards_the_wire(self):
+        from gamelab.client.session import RECORDS_WIRE_IDS
+        self.main("run", "1", "--to", "127.0.0.1:9")
+        self.assertEqual(self.transports, [{"live": False, "allowed": RECORDS_WIRE_IDS, "key": KEY}])
+        self.assertEqual(RECORDS_WIRE_IDS, {"11/1", "11/12", "11/11", "1019/1", "1019/3"})
 
     def test_a_repeated_group_and_a_stage_with_its_own_group_count_once(self):
         _FakeSession.script = outcome(groups=[{"grp": 10, "svr_ms": 5, "listed": 1, "queried": 1},
@@ -839,7 +867,7 @@ class CommandTests(unittest.TestCase):
             with self.subTest(reason=reason):
                 _FakeSession.script = outcome(reason)
                 self.assertEqual(self.main("run", "1", "--to", "127.0.0.1:9")[0], want)
-        self.assertEqual(sorted(EXIT.values()), list(range(3, 14)))
+        self.assertEqual(sorted(EXIT.values()), [*range(3, 14), 15])   # 14: live_guard
 
     def live_rows(self):
         st = fr.open_store()

@@ -487,6 +487,13 @@ def _gem_options(tid, hr, above=None, below=None):
     return out
 
 
+def gem_sets(tid, hr):
+    """[(quality, series)] of every full charm set of hero `tid`: all three positions enabled in the Gem config, whether
+    the game recommends the series or not, by quality, then series."""
+    ids = {decode_gem(g)[2:] for g in hr.gems}
+    return sorted((q, s) for q, s in ids if all(gem_id(tid, p, q, s) in hr.gems for p in (1, 2, 3)))
+
+
 def candidates(hero, rules, down=False):
     """The single-step candidates for one hero as [(label, edits)], edits as parse_spec's. Counts: epLevel 3 (or
     fewer at the cap), EX activation when quality allows and not activated (+ the levels of EX_LEVELS above the

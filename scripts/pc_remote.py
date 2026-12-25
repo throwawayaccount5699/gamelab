@@ -26,6 +26,10 @@ Results. Everything a run wrote falls into the first class of CLASSES that names
 one archive, `chunk` serves it in pieces, `shipped` ends the run: its tree and the archive go, and a file `fetched`
 in its folder says so (with the word `dropped` when nobody wanted the results: `drop` moves them to the trash).
 
+The cross-check. When the ticket of a search has `cross` and its module ended with exit 0, the runner plays that many of
+the run's battles again in a new process, from a scratch store in the run's folder (cross_check()). It has to happen here
+and before the end, because `shipped` removes the run tree. The verb `cross` tells what came out.
+
 Login tokens. `sweep` looks for capture streams that a token may be in: the Mac tells the sha256 of its full files. It
 only reads, and follows no link.
 
@@ -50,6 +54,7 @@ import re
 import shlex
 import shutil
 import signal
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -67,7 +72,7 @@ NOT_COMPARABLE = "not comparable"
 HOT = "afk-work-hotupdate"
 WORK_FOLDERS = ("afk-work", HOT)
 KEY_NAMES = ("request.key", "*.uid")  # all that a keys folder may give: a simulation reads them, no login uses them
-NEVER_FOLDERS = ("env7", "pc-sync", "pc-runs")  # directly under a work folder
+NEVER_FOLDERS = ("env7", "pc-sync", "pc-runs", "snapshot")  # directly under a work folder; snapshot: other players' data
 NEW = ".pc-new-"  # a file on its way into its place
 # compared in lower case
 NEVER_NAMES = ("*.key", "*.password", "*.email", "accounts.json", "account-values*", "account-seeds*", "personal.list*",
@@ -125,6 +130,7 @@ CLASSES = (
 RUN_FILE = r"run/(attempt-\d+\.log|junit\.xml)"  # the members of an archive that are not files of the work folders
 CHUNK = 4 * 1000 * 1000
 OUTSIDE = 200  # names of files that a run read outside its scope
+SETTLED = 2  # seconds that a file must be unchanged before live() sends it
 SWEPT = 200  # names of each kind that sweep() tells
 ARCHIVES = (".tar", ".tgz", ".gz", ".zip", ".7z", ".rar", ".xz", ".txz", ".bz2", ".tbz2", ".zst", ".tzst", ".lz4", ".wim",
             ".vhd", ".vhdx")  # sweep() does not look into them
@@ -733,21 +739,35 @@ def changed_files(root, folder):
     return changed
 
 
+def ran_since(root, folder, until):
+    """The folders of the runs that began after the first attempt of this one, up to `until`, and may have written files
+    of the work folders in between. A gate beside a search counts the search's files among its own, so it takes none away."""
+    first = (folder / "before.json.gz").stat().st_mtime
+    return [p.parent for p in befores(root)
+            if p.parent != folder and first < p.stat().st_mtime <= until and not beside_a_search(p.parent)]
+
+
+def fetch_first(root, folder, others):
+    """Raise when one of `others` wrote files and is not fetched or dropped: only then it is written down which files
+    are its own."""
+    for other in others:
+        if not (other / "fetched").exists() and changed_files(root, other):
+            raise Refused(f"{folder.name} would own files of {other.name}, which ran after it began: fetch {other.name} "
+                          "first", code=5)
+
+
 def own_files(root, folder):
-    """changed_files() without what other runs wrote in between, when this one was resumed after them. Those have to
-    be fetched (or dropped) first: only then it is written down which files are theirs. A gate beside this run counts
-    this run's files among its own, so it takes none away."""
+    """changed_files() without what other runs wrote in between, when this one was resumed after them. `resume` has seen to
+    it that those are fetched."""
     own = changed_files(root, folder)
     if not own:
         return []
-    first, began = (folder / "before.json.gz").stat().st_mtime, last_run(folder)["began"]
-    for other in (p.parent for p in befores(root) if p.parent != folder and first < p.stat().st_mtime <= began):
-        if beside_a_search(other):
-            continue
-        if not (other / "fetched").exists():
-            raise Refused(f"{folder.name} was resumed after {other.name} ran: fetch {other.name} first", code=5)
-        theirs = json.loads((other / "files.json").read_text(encoding="utf-8"))
-        own = [rel for rel in own if theirs.get(rel) != stamp(root, rel)]
+    others = ran_since(root, folder, last_run(folder)["began"])
+    fetch_first(root, folder, others)
+    for other in others:
+        if (other / "files.json").is_file():
+            theirs = json.loads((other / "files.json").read_text(encoding="utf-8"))
+            own = [rel for rel in own if theirs.get(rel) != stamp(root, rel)]
     return own
 
 
@@ -797,6 +817,8 @@ def set_aside_broken(root, folder):
 def settle(root, folder):
     """run_state(); the first time it finds that a run died, the record says so from then on."""
     state = run_state(folder)
+    if state == "died":  # as in live(): the runner may have ended well between the two looks of run_state()
+        state = run_state(folder)
     n, record = last_attempt(folder)
     if state == "died" and record.get("state") != "died":
         set_aside_broken(root, folder)
@@ -920,6 +942,82 @@ def set_base(clone, base):
         git(clone, "update-ref", ref, base)
 
 
+def battle_lines(path):
+    """The battle records of a spool file. A line that is cut or is no JSON is left out; the sweep counts those."""
+    with open(path, "rb") as f:
+        for line in f:
+            if b'"battle"' in line:
+                try:
+                    record = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(record, dict) and record.get("k") == "battle":
+                    yield record
+
+
+def sample(store, size):
+    """The keys of `size` battles of a store, by key. Up to a quarter of them are battles that ended with an error, which
+    are rare: one that has a result when it is played again is a difference too. Fewer results leave room for more."""
+    db = sqlite3.connect(f"{(store / 'battles.db').as_uri()}?mode=ro", uri=True)
+    try:
+        failed, played = ([key for key, in db.execute(f"SELECT battle_key FROM battles WHERE result IS {word} "
+                                                      "ORDER BY battle_key LIMIT ?", (size,))]
+                          for word in ("NULL", "NOT NULL"))
+    finally:
+        db.close()
+    first = max(size // 4, size - len(played))
+    return (failed[:first] + played)[:size]
+
+
+def cross_check(root, folder, n, ticket, env):
+    """Play ticket["cross"] battles of the run again in a new process (ENV-12), from a scratch store. The store gets the
+    history runs of all attempts, by run id, until that many battles with a result are in it; also those that `spooled`
+    moved away, which nothing has checked yet when the run was resumed. The output is `cross-<n>.log`. Returns {"exit": of the
+    program that failed, or of the replay, "battles": how many were found}; None after a `stop`. 0 battles only when no
+    file of the run holds one."""
+    store, run_tree, found = folder / f"cross-{n}", tree_path(root, ticket["name"]), 0
+    with open(folder / f"cross-{n}.log", "w", encoding="utf-8") as log:
+        def play(*arguments):
+            if (folder / f"stop-{n}").exists():
+                return None
+            code = subprocess.run([str(run_tree / ".venv" / "bin" / "python"), "-u", "-m", arguments[0], "--dir", str(store),
+                                   *arguments[1:]], cwd=run_tree, env=env, stdin=subprocess.DEVNULL, stdout=log,
+                                  stderr=subprocess.STDOUT).returncode
+            return 128 - code if code < 0 else code
+        try:
+            files = [root / rel for rel in own_files(root, folder) if classify(rel, ticket["adopt"]) == "spool"]
+            history_runs = {}
+            for path in files + sorted((root / "afk-work" / "history" / f"outbox-{folder.name}").glob("*.jsonl")):
+                history_runs.setdefault(path.name.rpartition("-")[0], []).append(path)
+            results = set()
+            (store / "spool").mkdir(parents=True)
+            for run_id in sorted(history_runs):
+                begun = any(path.name == f"{run_id}-0.jsonl" for path in history_runs[run_id])
+                for path in history_runs[run_id]:
+                    for record in battle_lines(path):
+                        found += 1
+                        if begun and record.get("result") is not None:
+                            results.add(record.get("input_hash"))
+                    if begun:  # without its first file nobody knows the pack of a run
+                        shutil.copyfile(path, store / "spool" / path.name)
+                if len(results) >= ticket["cross"]:
+                    break
+            if not found:
+                return {"exit": 0, "battles": 0}
+            code = play("tools.history", "sweep")
+            if code == 0:
+                keys = sample(store, ticket["cross"]) if (store / "battles.db").is_file() else []
+                if not keys:
+                    raise ValueError(f"the sweep merged none of {found} battles")
+                code = play("tools.history_replay", *(word for key in keys for word in ("--key", key)))
+            return None if code is None else {"exit": code, "battles": found}
+        except Exception:  # the module's own end stays as it is
+            log.write(traceback.format_exc())
+            return {"exit": 125, "battles": found}
+        finally:
+            shutil.rmtree(store, ignore_errors=True)
+
+
 def attempt(root, folder, n):
     """The life of attempt `n`, in the process that leads its group. Signals to the group are for the run; the leader
     stays to write down how it ended."""
@@ -959,6 +1057,8 @@ def attempt(root, folder, n):
             write_json(record_file, record)
             code = child.wait()
         record["exit"] = 128 - code if code < 0 else code
+        if code == 0 and ticket.get("cross"):  # a ticket from before ENV-12 has none
+            record["cross"] = cross_check(root, folder, n, ticket, env)
     except Exception:  # nobody reads this process's output
         with open(folder / f"attempt-{n}.log", "a", encoding="utf-8") as log:
             log.write(traceback.format_exc())
@@ -966,6 +1066,7 @@ def attempt(root, folder, n):
     record.update(ended=time.time(), seconds=time.time() - record["began"])
     if stop_file.exists():
         record["state"] = "stopped"
+        record.pop("cross", None)
     write_json(record_file, record)
 
 
@@ -997,6 +1098,14 @@ def look(root, args, upload):
             f.seek(max(0, log.stat().st_size - 65536))
             out["log"] = [x[:2000] for x in f.read().decode("utf-8", "replace").rstrip("\n").split("\n")[-5:]]
     return {**out, **audited(folder, ticket, own)}, b""
+
+
+def cross(root, args, upload):
+    """The record of the last attempt, and the end of what the programs of cross_check() printed."""
+    folder = run_folder(root, args["name"])
+    n, record = last_attempt(folder)
+    log = folder / f"cross-{n}.log"
+    return {"record": record, "log": log.read_text(encoding="utf-8", errors="replace")[-65536:] if log.is_file() else ""}, b""
 
 
 def audited(folder, ticket, own):
@@ -1073,6 +1182,70 @@ def pack(root, args, upload):
         write_json(folder / "files.json", {rel: stamp(root, rel) for rel in own})
     write_json(record_file, record)
     return record, b""
+
+
+def file_stamp(path):
+    s = path.stat()
+    return [s.st_size, s.st_mtime_ns, s.st_ino]
+
+
+def finished(path, stamp):
+    """The bytes of a .json file that nobody is writing any more, else None; `stamp` is its file_stamp(). The tools
+    write results in place, and no piece of a JSON object that lacks its end parses."""
+    if time.time() - stamp[1] / 1e9 < SETTLED:
+        return None
+    data = path.read_bytes()
+    if file_stamp(path) != stamp or len(data) != stamp[0]:
+        return None
+    try:
+        json.loads(data)
+    except ValueError:
+        return None
+    return data
+
+
+def live(root, args, upload):
+    """The finished results (class adopt, .json) of a run that is not fetched, while it is running too. The upload is
+    {relative path: [sha256, file_stamp() or None]} of what the Mac has seen of them: a file with that stamp is not read
+    again. `files`: [path, size, sha256, mtime, stamp] of the others, up to `limit` bytes and at least one, their bytes
+    one after the other in the download (gzip); `known`: {path: stamp} of those that were read and have the sha256 the
+    Mac knows; `left`: how many more are ready; `writing`: how many are not finished(). No lock, and nothing is written,
+    so a call that is cut costs nothing."""
+    folder = run_folder(root, args["name"])
+    if fetched(folder):
+        raise Refused(f"{folder.name} is {fetched(folder)}", code=4)
+    seen, ticket, state = json.loads(gzip.decompress(upload)), ticket_of(folder), run_state(folder)
+    if state == "died":  # its runner may have written the exit code and gone after run_state() had read the record
+        state = run_state(folder)
+    n, record = last_attempt(folder)
+    files, parts, known, size, left, writing = [], [], {}, 0, 0, 0
+    for rel in sorted(own_files(root, folder)):
+        if not rel.endswith(".json") or classify(rel, ticket["adopt"]) != "adopt":
+            continue
+        sha_there, stamp_there = seen.get(rel, (None, None))
+        try:
+            stamp_now = file_stamp(root / rel)
+            if stamp_now == stamp_there:
+                continue
+            data = finished(root / rel, stamp_now)
+            mtime = (root / rel).stat().st_mtime
+        except FileNotFoundError:  # it went away since the folders were read
+            continue
+        if data is None:
+            writing += 1
+            continue
+        sha = hashlib.sha256(data).hexdigest()
+        if sha == sha_there:
+            known[rel] = stamp_now
+            continue
+        if left or files and size + len(data) > args["limit"]:
+            left += 1
+            continue
+        files.append([rel, len(data), sha, mtime, stamp_now])
+        parts.append(data)
+        size += len(data)
+    return {"state": state, "attempt": n, "exit": record.get("exit"), "files": files, "known": known, "left": left,
+            "writing": writing}, gzip.compress(b"".join(parts))
 
 
 def chunk(root, args, upload):
@@ -1163,7 +1336,7 @@ def spooled(root, args, upload):
 
 
 def suspect(root, args, upload):
-    """A battle of the run came out differently on the Mac: say so in the ticket, for `runs`."""
+    """A battle of the run came out differently when it was played again: say so in the ticket, for `runs`."""
     folder = over(root, args["name"])
     write_json(folder / "ticket.json", {**ticket_of(folder), "suspect": True})
     return {}, b""
@@ -1228,6 +1401,8 @@ def resume(root, args, upload):
     if (folder / "fetched").exists():
         raise Refused(f"{folder.name} is fetched: its tree is gone", code=4)
     refuse_a_second_run(active_runs(root), None)
+    if (folder / "before.json.gz").is_file():  # it ran before
+        fetch_first(root, folder, ran_since(root, folder, float("inf")))
     write_json(folder / f"attempt-{n + 1}.json", {"state": "queued"})
     return {"attempt": n + 1}, b""
 
@@ -1277,8 +1452,8 @@ def sweep(root, args, upload):
 
 VERBS = {"info": info, "init": init, "echo": echo, "blob": blob, "have": have, "receive": receive, "tree": tree,
          "untree": untree, "compare": compare, "apply": apply, "prune": prune, "runs": runs, "prepare": prepare,
-         "look": look, "stop": stop, "resume": resume, "pack": pack, "chunk": chunk, "shipped": shipped, "drop": drop,
-         "spooled": spooled, "suspect": suspect, "sweep": sweep}
+         "look": look, "cross": cross, "live": live, "stop": stop, "resume": resume, "pack": pack, "chunk": chunk,
+         "shipped": shipped, "drop": drop, "spooled": spooled, "suspect": suspect, "sweep": sweep}
 
 
 def answer(root, stdin):

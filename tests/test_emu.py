@@ -10,7 +10,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from tools import emu
+from tests.test_pkg import KEY, container, encrypt, index
+from tools import decode_pkg, emu
 
 V4_ON = """-P OUTPUT ACCEPT
 -A OUTPUT -p tcp -m tcp --dport 853 -j REJECT --reject-with icmp-port-unreachable
@@ -52,15 +53,6 @@ class Emu(unittest.TestCase):
         late = V4_ON.replace("-P OUTPUT ACCEPT\n", "-P OUTPUT ACCEPT\n-A OUTPUT -j ACCEPT\n")
         self.assertFalse(emu.is_isolated(late, V4_ON, 10038, CHAIN4, CHAIN6))
 
-    def test_pull_pack_says_to_decode_into_a_folder_of_its_own(self):
-        out = io.StringIO()
-        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(out), \
-                mock.patch.object(emu, "connect"), mock.patch.object(emu, "adb"), \
-                mock.patch.object(emu, "sh", return_value="igame_patch_123.kv other"), \
-                mock.patch.object(emu, "work_dir", lambda sub: Path(tmp) / sub):
-            self.assertEqual(emu.cmd_pull_pack(None), 0)
-        self.assertIn("/hotupdate-123 --out <WORK>/packscope/123/igame`", out.getvalue())
-
     def test_safe_name(self):
         self.assertEqual(emu.safe_name("session-1.a_b"), "session-1.a_b")
         for bad in ("../x", "/tmp/x", "a/b", ".hidden", "a..b", ""):
@@ -99,6 +91,196 @@ class Emu(unittest.TestCase):
             "   6: 00000000000000000000000001000000:D388 00000000000000000000000001000000:1F90 01 0:0 00:0 0 10038 0 7",
         ]  # 5: ::ffff:10.0.2.2, 6: ::1
         self.assertEqual(emu.outside_connections(head + "\n".join(rows), 10038), ["01010101:01BB"])
+
+
+class FakeDevice:
+    """Stands in for `subprocess.run` of adb: an `ls` of files/, the two pack files, and every command it got."""
+
+    def __init__(self, names, pack, on_pull=None):
+        self.names, self.pack, self.on_pull = list(names), dict(pack), on_pull
+        self.mtime, self.commands = 1000, []
+
+    def __call__(self, argv, **_):
+        args = argv[1:] if argv[1] == "connect" else argv[3:]  # adb connect S | adb -s S ...
+        self.commands.append(args)
+        out, code = "", 0
+        if args[0] == "pull":
+            if self.on_pull:
+                code = self.on_pull(self, args) or 0
+            if code == 0:
+                Path(args[2]).write_bytes(self.pack[args[1].rsplit("/", 1)[1]])
+        elif args[0] == "shell" and args[1].startswith("getprop"):
+            out = "1\n"
+        elif args[0] == "shell" and args[1].startswith("ls "):
+            out = "\n".join(self.names) + "\n"
+        elif args[0] == "shell" and args[1].startswith("stat "):
+            out = "".join(f"{len(self.pack[n])} {self.mtime}\n" for n in emu.PACK_FILES)
+        elif args[0] != "connect":
+            raise AssertionError(f"unexpected adb command: {args}")
+        return subprocess.CompletedProcess(argv, code, out, "adb: error: device offline" if code else "")
+
+
+def pack_pair(*payloads):
+    blob, entries = b"", []
+    for i, payload in enumerate(payloads):
+        entry = encrypt(container(payload))
+        entries.append((f"Src/{i}.luae", len(blob), len(entry)))
+        blob += entry
+    return {"igame.pkg": blob, "igame.pkg.bin": index(entries)}
+
+
+def on_device(*patches):
+    """The names in files/ after these patches, in this order."""
+    return ["data"] + [n for p in patches for n in (f"igame_patch_{p}.kv", f"FullFileHash.Android.{p}.bin",
+                                                    f"FullFileHash.Android.{p}.jsonbin")]
+
+
+class PullPack(unittest.TestCase):
+    """`pull-pack` against a fake adb: which patch it names, and that no older pack is ever written over."""
+
+    NEW, OLD = pack_pair(b"new" * 30, b"more"), pack_pair(b"old" * 30)
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.android = Path(tmp.name) / "android"
+        for p in (mock.patch.object(emu, "work_dir", lambda sub: Path(tmp.name) / sub),
+                  mock.patch.object(emu, "adb_path", lambda: "adb"),
+                  mock.patch.object(decode_pkg, "read_key", lambda: KEY)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def pull(self, device):
+        """(exit code, stdout + stderr) of one run; also checks that it only reads the device."""
+        out, text = io.StringIO(), ""
+        with mock.patch.object(emu.subprocess, "run", device), contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(out):
+            try:
+                code = emu.cmd_pull_pack(None)
+            except SystemExit as e:  # a message as the code is exit 1
+                code, text = (e.code, "") if isinstance(e.code, int) else (1, str(e.code))
+        for args in device.commands:
+            self.assertTrue(args[0] in ("connect", "pull") or args[1].split()[0] in ("getprop", "ls", "stat"), args)
+        return code, out.getvalue() + text
+
+    def folders(self):
+        return sorted(p.name for p in self.android.iterdir()) if self.android.exists() else []
+
+    def put(self, name, pair):
+        (self.android / name).mkdir(parents=True)
+        for n, data in pair.items():
+            (self.android / name / n).write_bytes(data)
+
+    def held(self, name):
+        return {p.name: p.read_bytes() for p in (self.android / name).iterdir()}
+
+    def test_pull_pack_takes_the_highest_marker(self):
+        # 999 sorts after 1000 as text: the numbers are compared, not the names
+        code, out = self.pull(FakeDevice(on_device(999, 1200, 1000), self.NEW))
+        self.assertEqual((code, self.folders()), (0, ["hotupdate-1200"]))
+        self.assertEqual(self.held("hotupdate-1200"), self.NEW)
+        self.assertIn("/hotupdate-1200 --out <WORK>/packscope/1200/igame`", out)
+
+    def test_pull_pack_between_two_patches_keeps_nothing(self):
+        no_hash = on_device(100) + ["igame_patch_200.kv"]
+        hash_ahead = on_device(100) + ["FullFileHash.Android.200.bin"]
+        for names in (no_hash, hash_ahead, ["igame_patch_200.kv"], ["igame_patch_200.kv", "FullFileHash.iOS.200.bin"]):
+            device = FakeDevice(names, self.NEW)
+            code, out = self.pull(device)
+            self.assertEqual((code, self.folders()), (4, []), names)
+            self.assertIn("between two patches", out)
+            self.assertFalse(any(c[0] == "pull" for c in device.commands))
+
+    def test_pull_pack_without_a_marker(self):
+        code, out = self.pull(FakeDevice(["data", "igame_patch_x.kv"], self.NEW))
+        self.assertEqual((code, self.folders()), (4, []))
+        self.assertIn("no igame_patch_", out)
+
+    def test_pull_pack_files_change_during_the_pull(self):
+        def touched(device, _):
+            device.mtime += 1
+
+        def grown(device, _):
+            device.pack["igame.pkg"] += b"x"
+
+        def patched(device, _):
+            device.names = on_device(100, 200)
+        for change in (touched, grown, patched):
+            code, out = self.pull(FakeDevice(on_device(100), self.NEW, change))
+            self.assertEqual((code, self.folders()), (4, []), change.__name__)
+            self.assertIn("changed on the device", out)
+
+    def test_pull_pack_failing_midway_removes_its_part_folder(self):
+        def second_fails(_, args):
+            self.assertEqual(self.folders(), [f"hotupdate-100.part-{os.getpid()}"])
+            return 1 if args[1].endswith(".bin") else 0
+        code, out = self.pull(FakeDevice(on_device(100), self.NEW, second_fails))
+        self.assertEqual((code, self.folders()), (1, []))
+        self.assertIn("device offline", out)
+
+    def test_pull_pack_equal_bytes_are_already_there(self):
+        self.put("hotupdate-100", self.NEW)
+        code, out = self.pull(FakeDevice(on_device(100), self.NEW))
+        self.assertEqual((code, self.folders()), (0, ["hotupdate-100"]))
+        self.assertIn("already there", out)
+
+    def test_pull_pack_other_bytes_go_beside_the_older_pack(self):
+        self.put("hotupdate-100", self.OLD)
+        for again in (False, True):
+            code, out = self.pull(FakeDevice(on_device(100), self.NEW))
+            self.assertEqual(code, 3)
+            self.assertEqual("already there" in out, again)
+            old, beside = self.folders()
+            self.assertRegex(beside, r"^hotupdate-100-[0-9a-f]{8}$")
+            self.assertEqual((old, self.held(old), self.held(beside)), ("hotupdate-100", self.OLD, self.NEW))
+            self.assertIn(f"/packscope/{beside.removeprefix('hotupdate-')}/igame`", out)
+
+    def test_pull_pack_half_a_pair_is_other_bytes(self):
+        half = {"igame.pkg": self.NEW["igame.pkg"]}
+        self.put("hotupdate-100", half)
+        self.assertEqual(self.pull(FakeDevice(on_device(100), self.NEW))[0], 3)
+        self.assertEqual(self.held("hotupdate-100"), half)
+
+    def test_pull_pack_fills_an_empty_folder(self):
+        self.put("hotupdate-100", {})
+        code, _ = self.pull(FakeDevice(on_device(100), self.NEW))
+        self.assertEqual((code, self.folders()), (0, ["hotupdate-100"]))
+        self.assertEqual(self.held("hotupdate-100"), self.NEW)
+
+    def test_pull_pack_a_pair_that_fails_the_index_check_is_rejected(self):
+        blob = self.NEW["igame.pkg"]
+        bad = {"gap": {**self.NEW, "igame.pkg": blob + b"\0" * 8},
+               "other pack's index": {**self.NEW, "igame.pkg.bin": self.OLD["igame.pkg.bin"]},
+               "entry": {**self.NEW, "igame.pkg": b"\0" * 8 + blob[8:]},
+               "index": {**self.NEW, "igame.pkg.bin": b"\xff" * 16},
+               "empty": {"igame.pkg": b"", "igame.pkg.bin": index([])}}
+        self.put("hotupdate-100", self.OLD)
+        for i, (what, pair) in enumerate(bad.items()):
+            code, out = self.pull(FakeDevice(on_device(100), pair))
+            self.assertEqual(code, 4, what)
+            self.assertIn(".rejected", out)
+            rejected = [n for n in self.folders() if n.endswith(".rejected")]
+            self.assertEqual(len(rejected), i + 1, what)  # one never overwrites another
+            self.assertEqual(len(self.folders()), i + 2, what)
+        self.assertEqual(self.held("hotupdate-100.rejected"), bad["gap"])
+        self.assertEqual(self.held("hotupdate-100"), self.OLD)
+
+    def test_pull_pack_without_the_key_pulls_nothing(self):
+        device = FakeDevice(on_device(100), self.NEW)
+        with mock.patch.object(decode_pkg, "read_key", side_effect=SystemExit("no key")):
+            self.assertEqual(self.pull(device)[0], 1)
+        self.assertEqual((device.commands, self.folders()), ([], []))
+
+    def test_pull_pack_two_serials_and_none_chosen(self):
+        from gamelab import accounts
+        device = FakeDevice(on_device(100), self.NEW)
+        two = {"a": {"serial": "127.0.0.1:1"}, "b": {"serial": "127.0.0.1:2"}}
+        err = io.StringIO()
+        with mock.patch.dict(os.environ), mock.patch.object(accounts, "settings", lambda: two), \
+                mock.patch.object(emu.subprocess, "run", device), contextlib.redirect_stderr(err):
+            os.environ.pop("GAMELAB_ADB_SERIAL", None)
+            self.assertEqual(emu.main(["pull-pack"]), 2)
+        self.assertEqual((device.commands, self.folders()), ([], []))
 
 
 class Redirect(unittest.TestCase):

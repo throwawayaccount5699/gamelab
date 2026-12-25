@@ -1,0 +1,19 @@
+/* /upgrades (OPT-69). Colours are site.css variables. Only "Buy now" has the gold edge: what waits has a dashed one. */
+section.up { margin: .9rem 0; padding: .2rem 1rem .5rem; background: var(--panel); border: 1px solid var(--line); border-left: 4px solid var(--gold); border-radius: var(--radius); }
+section.up h2 { margin: .6rem 0 .3rem; }
+section.up p { margin: .4rem 0; }
+section.up ol, section.up ul { margin: .4rem 0; padding-left: 1.4rem; }
+section.up li { margin: .35rem 0; overflow-wrap: anywhere; }
+section.up.wait { border-left: 4px dashed var(--muted); }
+section.up.wait h2 { color: var(--muted); }
+section.up code { overflow-wrap: anywhere; }
+section.up#records, section.up#days { border-left-color: var(--line); }
+@media (max-width: 40rem) {
+  section.up { padding: .2rem .7rem .4rem; }
+  /* the records: one block per row, each cell under its heading, so nothing has to be scrolled sideways */
+  #records table, #records tbody, #records tr, #records td { display: block; }
+  #records th { display: none; }
+  #records tr { padding: .4rem 0; }
+  #records td { padding: .1rem .6rem; border: 0; }
+  #records td[data-head]::before { content: attr(data-head); display: block; margin-top: .3rem; color: var(--gold); font-weight: 600; }
+}

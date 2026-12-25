@@ -264,6 +264,7 @@ class HostedRpc:
         self._t, self._rk, self._sk, self._clock = transport, request_key, sign_key, clock
         self._factory = message_factory
         self._pool = pool or host.pool()
+        self.yidun_push = False   # a `push.Push` with needReportYiDunToken came: the client would show a captcha
         self.push_errors = 0   # game push handlers that raised in state the headless client never built
         self.sdk_reply = None  # (svrID, iToken) of the last sdkLogin reply
         self.failure = None    # (stop reason, exception class name) of the first failure the Lua cannot show: the tick
@@ -359,6 +360,8 @@ class HostedRpc:
 
     def _decode(self, name, h):
         m = self._msg_class(name).FromString(bytes.fromhex(h))
+        if name == "push.Push" and m.needReportYiDunToken:
+            self.yidun_push = True
         return self._lua.table_from(host.lua_shape(m), recursive=True)
 
     def _reply(self, key, h):
@@ -421,8 +424,8 @@ class HostedRpc:
     def game_login(self, fields, on_reply):
         """`LoginProxy:SendLogin(appID, appUID, lang, timeZone, svrID, iToken, cmsPushID, deviceInfo, cliVersion, ip,
         hostUrl, douyinInfo)`, signed with the iToken the sdk reply gave. Refused unless the client's login state is
-        Sdk. `on_reply(result, error_code)`: result is {"needReportYiDunToken": bool, "startCliSeq": int, "uid": int} on success;
-        `uid` is `Dn_Login.user.uid` (ENV-2), 0 when the reply carries no user."""
+        Sdk. `on_reply(result, error_code)`: result is {"needReportYiDunToken": bool, "startCliSeq": int, "uid": int, "login": Dn_Login}
+        on success; `uid` is `Dn_Login.user.uid` (ENV-2), 0 when the reply carries no user; `login` is the message."""
         if self.login_state() != "sdk":
             raise ValueError("sdk_login first: the client's login state is not Sdk")
         names = ("appID", "appUID", "lang", "timeZone", "svrID", "iToken", "cmsPushID", "deviceInfo", "cliVersion",
@@ -453,7 +456,7 @@ class HostedRpc:
             cb({"isNewAccount": bool(dn.conn.sdkLogin.isNewAccount)}, None)
         else:
             cb({"needReportYiDunToken": bool(dn.conn.login.needReportYiDunToken),
-                "startCliSeq": dn.conn.login.startCliSeq, "uid": dn.conn.login.user.uid}, None)
+                "startCliSeq": dn.conn.login.startCliSeq, "uid": dn.conn.login.user.uid, "login": dn.conn.login}, None)
 
     def _check_sign_failure(self):
         """The client's own signature check refuses a reply with `HandleMsgError(Code.SignCheckFailed)` and no

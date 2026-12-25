@@ -97,6 +97,15 @@ class Gems(unittest.TestCase):
         self.assertTrue(any("CostGroup" in u for u in ap.unresolved))
 
 
+    def test_every_full_set_and_no_other(self):
+        hr = hero_rules(MADE_UP)
+        below = [(q, 0) for q in (2, 4, 5, 6, 8, 9)]
+        top = [(q, s) for q in (10, 11, 12) for s in (1, 8)]         # series 1 is not recommended, and listed
+        self.assertEqual(wi.gem_sets(MADE_UP, hr), below + top)
+        hr.gems = hr.gems - {gem_id(MADE_UP, 2, 12, 1)}              # one position is not enabled
+        self.assertEqual(wi.gem_sets(MADE_UP, hr), below + top[:4] + [(12, 8)])
+
+
 class Fields(unittest.TestCase):
     def test_ep_relative_absolute_and_gap_warning(self):
         h, ap = run("71:epLevel=+10")

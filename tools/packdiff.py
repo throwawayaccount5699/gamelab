@@ -5,6 +5,9 @@
     .venv/bin/python -m tools.packdiff carry [--pack hotupdate]
     .venv/bin/python -m tools.packdiff audit --a hotupdate --b WORK/packscope/NAME --sample 20
     .venv/bin/python -m tools.packdiff control --a hotupdate --b v125010 --tid T --sample 5
+    .venv/bin/python -m tools.packdiff sample --pack hotupdate --out FILE [--per 20] [--again]
+    .venv/bin/python -m tools.packdiff compare --sample FILE --a PACK --b PACK --out DIR [--workers N] [--heroes T1,T2]
+        [--same]
 
 Why: every stored battle names the pack that played it, so a new pack sets all of them aside, also when it changed
 view code only. `gamelab.packscope` gives a pack one key over every entry a battle may read; this command prints it,
@@ -36,27 +39,58 @@ would not show the read. Nothing is logged to the store.
 - `carry` counts the store's battles (read-only, one scan of the table) for `--pack`, default the pack of
   GAMELAB_WORK_DIR when that is set, else `hotupdate`.
 
-Only `--names` prints entry names; everything else prints counts (docs/data-policy.md).
+- `sample` and `compare` (SIM-22) measure what a pack with another key changes. `sample` plays nothing: it writes stored
+  battles of a pack into one file that holds all their inputs, so `compare` needs no store and can run on the PC. For
+  every (line, hero) it takes the first `--per` wins and `--per` losses by battle key; line and stage are those of the
+  battle's first sighting. A battle whose blobs are not all stored is `no input` and left out. A blob stands in the
+  first battle of the file that names it.
+- `compare` plays every battle of the sample on a and on b, in children with GAMELAB_WORK_DIR on the pack, through
+  `history_replay.replay` (scratch spool, nothing logged to a store), and writes `report.json` into `--out`. A battle has
+  one outcome, the first that fits: `error` (on a side), `win to loss`, `loss to win`, `other result` (two results that
+  are both no win), `damage differs`, `time only`, `equal`. The largest relative damage difference is over every battle
+  without an error, relative to the larger of the two. `input differs` counts battles whose input hash is not the stored
+  one: the pack's own tables are a part of the input. A battle without an answer from both sides (the run was
+  interrupted, or a child died) is in no table. The tables by line and by hero (most errors first, then flips, then the
+  difference) are printed too, because a PC run brings back its log only. Pack a against the store is counted
+  apart for battles that today's engine digest stored and for older ones: there the engine may be what changed.
+  Which pack was played is shown, not assumed: every child answers with the hash of the pack its engine reads, and the
+  files of both packs are compared with their manifests before and after (as `key --verify`). A child on another pack,
+  files that changed, a battle without both answers: the run is unfinished, `finished: false` in the report, with one
+  line for each reason. Two packs with one hash are refused, except with `--same`, the control run: it plays one
+  pack twice, and every battle should be equal.
 
-Exit codes: 0 done (`report`: also when the keys differ), 1 no key for a pack, a failed `--verify`, a table that cannot
-be used, or an `audit` or `control` that does not hold or has nothing to play, 2 a usage error or no history store, 3 no readable manifest in the folder.
+`report --names` prints entry names and `compare` hero numbers; everything else prints counts
+(docs/data-policy.md).
+
+Exit codes: 0 done (`report`, `compare`: also when the packs differ), 1 no key for a pack, a failed `--verify`, a table that
+cannot be used, an `audit` or `control` that does not hold or has nothing to play, no battle to sample, a sample that is
+damaged or of another pack, or a `compare` that is refused or unfinished, 2 a usage error, an output that is refused or no history store,
+3 no readable manifest (`compare`: no decoded pack) in the folder, 4 a finished `compare` with battles that fail on pack b
+and not on pack a: the tables and the report are whole, but those battles say nothing about the winner, 5 a finished
+`compare` with battles that fail on both packs and none that fails on b alone: those failures are no difference between the
+packs, but the battles were not compared. Battles that fail on pack a alone leave the code at 0; the last line counts them.
 """
 import argparse
+import bisect
 import collections
+import concurrent.futures
+import contextlib
 import hashlib
 import json
 import os
+import signal
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
 from gamelab import packs, packscope
-from gamelab.paths import REPO_ROOT, WORK_DIR_ENV, work_dir
+from gamelab.paths import REPO_ROOT, WORK_DIR_ENV, InsideRepoError, ensure_outside_repo, work_dir
 from gamelab.sim import host
-from tools import compare_pkg, history, history_replay, packtrace
+from tools import compare_pkg, history, history_replay, lineup, packtrace, run_cost
 
 AREAS = ("bundles and schema", "start-up files", "battle scripts", "config", "other")
 
@@ -69,6 +103,18 @@ class NoStore(Exception):
     pass
 
 
+class Refused(Exception):
+    """An output that is not written."""
+
+
+class BadSample(Exception):
+    pass
+
+
+class NotPlayed(Exception):
+    """`compare` stopped before it played a battle."""
+
+
 def entries_of(folder):
     """[(name, sha256 or None)] of the pack in work folder `folder`, as its manifest lists them. Raises NoPack."""
     path = folder / "igame" / "manifest.json"
@@ -78,11 +124,13 @@ def entries_of(folder):
         raise NoPack(f"no readable manifest at {path} ({type(e).__name__})") from e
 
 
-def verify(folder, entries):
+def verify(folder, entries, left_out=packscope.left_out):
     """Counter of the pack's files that are in the key: "equal", "differ" and "missing" against `entries`, and
-    "unlisted" for a file with no entry (dotfiles apart: no path the engine builds names one)."""
+    "unlisted" for a file with no entry (dotfiles apart: no path the engine builds names one) and for every link below
+    `igame/`, whatever its name: what it leads to can change. `left_out(name)`: which files are not compared (default:
+    those outside the key)."""
     root, out = folder / "igame", collections.Counter()
-    want = {n: sha for n, sha in entries if not packscope.left_out(n)}
+    want = {n: sha for n, sha in entries if not left_out(n)}
     for name, sha in want.items():
         try:
             data = (root / name).read_bytes()
@@ -92,8 +140,8 @@ def verify(folder, entries):
         out["equal" if hashlib.sha256(data).hexdigest() == sha else "differ"] += 1
     for path in root.rglob("*"):
         name = path.relative_to(root).as_posix()
-        if (name not in want and name != "manifest.json" and not packscope.left_out(name)
-                and not path.name.startswith(".") and path.is_file()):
+        if path.is_symlink() or (name not in want and name != "manifest.json" and not left_out(name)
+                                 and not path.name.startswith(".") and path.is_file()):
             out["unlisted"] += 1
     return out
 
@@ -316,6 +364,402 @@ def cmd_control(args):
     return 0 if clean and read == n else 1
 
 
+# What a battle of the sample file carries: what `history_replay` and `history.rebuild` read, and the engine.
+SAMPLED = tuple(history_replay._COLS.split(", ")) + (
+    "engine_digest", "grp", "rule", "seed", "artifact_id", "artifact_level", "artifact_swap", "units", "hero_blobs")
+READ_ROWS = 200_000  # rows of one read: a reader blocks the store's writers, which wait 60 s
+CHUNK = 50  # battles of one child: they share the template, so the child loads the pack once
+OUTCOMES = ("equal", "win to loss", "loss to win", "other result", "damage differs", "time only", "error")
+INTERRUPTED = "the run was interrupted"
+
+
+def _table(db, what, table, where="1", params=()):
+    """The rows of `table` in rowid order, read in parts so that no read lock is held for long."""
+    last = -1
+    while True:
+        rows = db.execute(f"SELECT rowid, {what} FROM {table} WHERE rowid > ? AND {where} ORDER BY rowid LIMIT ?",
+                          (last, *params, READ_ROWS)).fetchall()
+        yield from (r[1:] for r in rows)
+        if len(rows) < READ_ROWS:
+            return
+        last = rows[-1][0]
+
+
+def _heroes(units):
+    return sorted({u[1] for u in json.loads(units) if u[0] == "hero"})
+
+
+def _blob_names(row):
+    return [row["data_blob"], row["team_blob"], *json.loads(row["hero_blobs"])]
+
+
+def _line_order(line):
+    return line is None, str(line)
+
+
+def pick(db, pack_hash, per):
+    """(battle keys sorted, {key: (line, stage)}, battles with a result, how many of them have no input)."""
+    seen, places = {}, {}
+    for key, line, stage in _table(db, "battle_key, line, stage", "sightings"):
+        if key not in seen:
+            seen[key] = places.setdefault((line, stage), (line, stage))
+    stored = {sha for sha, in db.execute("SELECT sha256 FROM blobs")}
+    strata, total, no_input = collections.defaultdict(list), 0, 0
+    for key, result, units, data, team, heroes in _table(
+            db, "battle_key, result, units, data_blob, team_blob, hero_blobs", "battles",
+            "pack_hash = ? AND result IS NOT NULL", (pack_hash,)):
+        total += 1
+        if not units or not heroes or not stored.issuperset([data, team, *json.loads(heroes)]):
+            no_input += 1
+            continue
+        line = seen.get(key, (None, None))[0]
+        for tid in _heroes(units):
+            first = strata[line, tid, result == 1]
+            if len(first) < per or key < first[-1]:
+                bisect.insort(first, key)
+                del first[per:]
+    keys = sorted({k for first in strata.values() for k in first})
+    return keys, {k: seen.get(k, (None, None)) for k in keys}, total, no_input
+
+
+def _write(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    part = path.with_name(f"{path.name}.part-{os.getpid()}")
+    part.write_bytes(data)
+    os.replace(part, path)
+
+
+def cmd_sample(args):
+    out = ensure_outside_repo(args.out)
+    folder = packtrace.pack_folder(args.pack)
+    pack = packs.manifest_hash(folder)
+    if not pack:
+        raise NoPack(f"no manifest in {folder / 'igame'}")
+    db = open_store(store_path(args))
+    try:
+        keys, places, total, no_input = pick(db, pack, args.per)
+        if no_input:
+            print(f"no input: {no_input} battles whose blobs are not all stored are left out")
+        if not keys:
+            print(f"nothing sampled: {total} battles of pack {pack} with a result")
+            return 1
+        rows, written = [], set()
+        for key in keys:
+            values = db.execute(f"SELECT {', '.join(SAMPLED)} FROM battles WHERE battle_key = ?", (key,)).fetchone()
+            row = dict(zip(SAMPLED, values))
+            row["line"], row["stage"] = places[key]
+            new = sorted(set(_blob_names(row)) - written)
+            written.update(new)
+            row["blobs"] = {sha: bytes(db.execute("SELECT data FROM blobs WHERE sha256 = ?", (sha,)).fetchone()[0]).hex()
+                            for sha in new}
+            rows.append(row)
+    finally:
+        db.close()
+    wins = sum(1 for r in rows if r["result"] == 1)
+    head = {"pack": pack, "per": args.per, "battles": len(rows), "of": total, "no_input": no_input,
+            "lines": len({r["line"] for r in rows}), "heroes": len({t for r in rows for t in _heroes(r["units"])}),
+            "wins": wins, "losses": len(rows) - wins}
+    data = "".join(history.canon(x) + "\n" for x in [head, *rows]).encode("utf-8")
+    if out.exists() and out.read_bytes() != data:
+        if not args.again:
+            raise Refused(f"{out} holds another sample: --again replaces it")
+        _write(out, data)
+    elif not out.exists():
+        _write(out, data)
+    print(f"sample: {len(rows)} battles of {total} with a result, {head['lines']} lines, {head['heroes']} heroes, "
+          f"{wins} wins and {len(rows) - wins} losses; {len(data) / 1e6:.1f} MB")
+    return 0
+
+
+def read_sample(path):
+    """(header, battles, {sha256: hex}) of a sample file. Raises BadSample."""
+    try:
+        head, *rows = [json.loads(x) for x in Path(path).read_text(encoding="utf-8").splitlines()]
+        blobs = {sha: data for r in rows for sha, data in r.pop("blobs").items()}
+        whole = (len(rows) == head["battles"] and all(set(SAMPLED) <= r.keys() for r in rows)
+                 and blobs.keys() >= {sha for r in rows for sha in _blob_names(r)} and head["pack"])
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+        raise BadSample(f"no readable sample at {path} ({type(e).__name__})") from e
+    if not whole:
+        raise BadSample(f"the sample at {path} is not whole")
+    return head, rows, blobs
+
+
+def play_here(rows, blobs):
+    """The child of `compare`: {"pack": the hash of the pack that this process's engine reads, "battles": {battle key:
+    outcome}} of the battles `rows` on the pack of GAMELAB_WORK_DIR. The store that `history_replay` reads is made of the
+    sample, in memory."""
+    db = sqlite3.connect(":memory:")
+    try:
+        db.execute(f"CREATE TABLE battles ({', '.join(SAMPLED)})")
+        db.execute("CREATE UNIQUE INDEX battle ON battles (battle_key)")
+        db.execute("CREATE TABLE sightings (battle_key, stage)")
+        db.execute("CREATE TABLE blobs (sha256 PRIMARY KEY, data)")
+        db.executemany(f"INSERT INTO battles VALUES ({', '.join('?' * len(SAMPLED))})",
+                       [[r[c] for c in SAMPLED] for r in rows])
+        db.executemany("INSERT INTO sightings VALUES (?, ?)", [(r["battle_key"], r["stage"]) for r in rows])
+        db.executemany("INSERT INTO blobs VALUES (?, ?)", [(sha, bytes.fromhex(x)) for sha, x in blobs.items()])
+        out = {}
+        for row, verdict, detail, line in history_replay.replay(SimpleNamespace(db=db), rows):
+            got = {k: line[k] for k in ("result", "damage", "battle_secs", "error")} if line else {
+                "result": None, "damage": None, "battle_secs": None, "error": detail or verdict}
+            out[row["battle_key"]] = {**got, "verdict": verdict}
+        return {"pack": lineup.pack_hash(), "battles": out}  # after the play, so it is the pack the runtime was loaded from
+    finally:
+        db.close()
+
+
+def cmd_play(args):
+    ask = json.loads(Path(args.ask).read_text(encoding="utf-8"))
+    Path(args.answer).write_text(json.dumps(play_here(ask["rows"], ask["blobs"])), encoding="utf-8")
+    return 0
+
+
+class Children:
+    """The running children of `compare`, so that an interrupted run ends them and starts no other."""
+
+    def __init__(self):
+        self.lock, self.running, self.stopped = threading.Lock(), set(), False
+
+    def run(self, cmd, env):
+        """The exit code, or None when the run was stopped before the child started."""
+        with self.lock:
+            if self.stopped:
+                return None
+            child = subprocess.Popen(cmd, cwd=REPO_ROOT, env=env, stdout=subprocess.DEVNULL)
+            self.running.add(child)
+        try:
+            return child.wait()
+        finally:
+            with self.lock:
+                self.running.discard(child)
+
+    def stop(self):
+        with self.lock:
+            self.stopped = True
+            for child in self.running:
+                child.kill()
+
+
+def play_on(folder, rows, blobs, children):
+    """`play_here` in a child on the pack of `folder`; None when the child gave no answer."""
+    env = {**os.environ, WORK_DIR_ENV: str(folder)}
+    env.pop(history.HISTORY_ENV, None)
+    with tempfile.TemporaryDirectory() as tmp:
+        ask, answer = Path(tmp) / "ask.json", Path(tmp) / "answer.json"
+        ask.write_text(json.dumps({"rows": rows, "blobs": blobs}), encoding="utf-8")
+        code = children.run([sys.executable, "-m", "tools.packdiff", "play", str(ask), str(answer)], env)
+        if code == 0:
+            return json.loads(answer.read_text(encoding="utf-8"))
+        if code is not None and not children.stopped:
+            print(f"a child ended with code {code}: {len(rows)} battles have no answer", file=sys.stderr)
+        return None
+
+
+@contextlib.contextmanager
+def _signals():
+    """SIGTERM and SIGHUP interrupt the block as SIGINT does; after the first, all are ignored until its end."""
+    names = [getattr(signal, n) for n in ("SIGINT", "SIGTERM", "SIGHUP") if hasattr(signal, n)]
+
+    def stop(*_):
+        for s in names:
+            signal.signal(s, signal.SIG_IGN)
+        raise KeyboardInterrupt
+    old = {s: signal.signal(s, stop) for s in names}
+    try:
+        yield
+    finally:
+        for s, handler in old.items():
+            signal.signal(s, handler)
+
+
+def play_both(folders, hashes, rows, blobs, workers):
+    """({key: outcome} on a, the same on b, [why the run is not finished]). What a child played on another pack than the
+    one of `hashes` is left out."""
+    same = collections.defaultdict(list)
+    for r in sorted(rows, key=lambda r: r["battle_key"]):
+        same[r["data_blob"], r["team_blob"], r["ults"]].append(r)
+    chunks = [group[i:i + CHUNK] for _, group in sorted(same.items()) for i in range(0, len(group), CHUNK)]
+    children, sides, faults, wrong = Children(), ({}, {}), [], collections.Counter()
+    pool = concurrent.futures.ThreadPoolExecutor(workers)
+    try:
+        jobs = {}
+        for chunk in chunks:
+            need = {sha: blobs[sha] for r in chunk for sha in _blob_names(r)}
+            for side, folder, pack in zip(sides, folders, hashes):
+                jobs[pool.submit(play_on, folder, chunk, need, children)] = side, pack
+        for job in concurrent.futures.as_completed(jobs):
+            (side, pack), answer = jobs[job], job.result()
+            if answer and answer["pack"] == pack:
+                side.update(answer["battles"])
+            elif answer:
+                wrong[pack, answer["pack"] or "(none)"] += 1
+    except KeyboardInterrupt:
+        faults.append(INTERRUPTED)
+    finally:
+        children.stop()
+        pool.shutdown(cancel_futures=True)
+    faults += [f"{n} children for pack {pack} played on pack {got}" for (pack, got), n in sorted(wrong.items())]
+    return *sides, faults
+
+
+def pack_faults(folders, hashes):
+    """[what is wrong with the files of the packs], [] when they are what the manifests with `hashes` say."""
+    faults = []
+    for folder, pack in dict(zip(folders, hashes)).items():
+        try:
+            got = verify(folder, entries_of(folder))
+        except NoPack as e:
+            faults.append(str(e))
+            continue
+        if packs.manifest_hash(folder) != pack:
+            faults.append(f"the manifest of pack {pack} is another one now")
+        if got["differ"] or got["missing"] or got["unlisted"]:
+            faults.append(f"the files of pack {pack} are not those of its manifest: differ {got['differ']}, "
+                          f"missing {got['missing']}, not in the manifest {got['unlisted']}")
+    return faults
+
+
+def outcome(a, b):
+    """The one of OUTCOMES of a battle that came out as `a` and as `b`."""
+    if a["result"] is None or b["result"] is None:
+        return "error"
+    if (a["result"] == 1) != (b["result"] == 1):
+        return "win to loss" if a["result"] == 1 else "loss to win"
+    if a["result"] != b["result"]:
+        return "other result"
+    if a["damage"] != b["damage"]:
+        return "damage differs"
+    return "equal" if a["battle_secs"] == b["battle_secs"] else "time only"
+
+
+def _damage_difference(a, b):
+    if a["result"] is None or b["result"] is None or a["damage"] == b["damage"]:
+        return 0.0
+    return abs(a["damage"] - b["damage"]) / max(abs(a["damage"]), abs(b["damage"]))
+
+
+def tally(battles):
+    """The counts of one table row over `battles` of the report."""
+    n = collections.Counter(x["outcome"] for x in battles)
+    return {"played": len(battles), **{k: n[k] for k in OUTCOMES if k != "error"},
+            "largest damage difference": max((x["damage_difference"] for x in battles), default=0.0),
+            **{f"errors {s}": sum(1 for x in battles if x[s]["result"] is None) for s in "ab"},
+            "errors both": sum(1 for x in battles if x["a"]["result"] is None and x["b"]["result"] is None),
+            "errors b only": sum(1 for x in battles if x["b"]["result"] is None and x["a"]["result"] is not None),
+            **{f"input differs {s}": sum(1 for x in battles if x[s]["verdict"] == "hash differs") for s in "ab"},
+            "a equals the store": sum(1 for x in battles if x["a"]["verdict"] == "same")}
+
+
+def _flips(row):
+    return row["win to loss"] + row["loss to win"]
+
+
+def _errors(row):
+    return f"errors old {row['errors a']} new {row['errors b']} both {row['errors both']}"
+
+
+def _short(row):
+    return (f"played {row['played']}, {_errors(row)}, equal {row['equal']}, win to loss "
+            f"{row['win to loss']}, loss to win {row['loss to win']}, other result {row['other result']}, damage differs "
+            f"{row['damage differs']}, time only {row['time only']}, largest {row['largest damage difference']:.1%}")
+
+
+def make_report(head, hashes, rows, a, b, faults):
+    battles = []
+    for r in sorted(rows, key=lambda r: r["battle_key"]):
+        key = r["battle_key"]
+        if key in a and key in b:
+            battles.append({"key": key, "engine": r["engine_digest"], "line": r["line"], "stage": r["stage"],
+                            "heroes": _heroes(r["units"]), "store": {k: r[k] for k in ("result", "damage", "battle_secs")},
+                            "a": a[key], "b": b[key], "outcome": outcome(a[key], b[key]),
+                            "damage_difference": _damage_difference(a[key], b[key])})
+    lines, heroes = collections.defaultdict(list), collections.defaultdict(list)
+    for x in battles:
+        lines[x["line"]].append(x)
+        for tid in x["heroes"]:
+            heroes[tid].append(x)
+    engine, store = history.engine_digest(), {}
+    for name, ours in (("today's engine", True), ("older engines", False)):
+        part = [x for x in battles if (x["engine"] == engine) == ours]
+        store[name] = {"played": len(part), "equal": sum(1 for x in part if x["a"]["verdict"] == "same")}
+    if len(battles) < len(rows):
+        faults = [*faults, f"{len(battles)} of {len(rows)} battles have both answers"]
+    return {"finished": not faults, "unfinished_because": faults, "pack_a": hashes[0], "pack_b": hashes[1],
+            "engine": engine, "a_against_the_store": store, "sample": head, "asked": len(rows), "total": tally(battles),
+            "lines": [{"line": k, **tally(lines[k])} for k in sorted(lines, key=_line_order)],
+            "heroes": [{"hero": k, **tally(heroes[k])} for k in sorted(heroes)], "battles": battles}
+
+
+def cmd_compare(args):
+    out = ensure_outside_repo(args.out) / "report.json"
+    folders = [packtrace.pack_folder(p) for p in (args.a, args.b)]
+    for folder in folders:
+        if not packtrace.decoded(folder):
+            raise NoPack(f"no decoded pack in {folder / 'igame'}")
+    hashes = [packs.manifest_hash(f) for f in folders]
+    head, rows, blobs = read_sample(args.sample)
+    if head["pack"] != hashes[0]:
+        raise BadSample(f"nothing played: the sample is of pack {head['pack']}, pack a is {hashes[0]}")
+    if (hashes[0] == hashes[1]) != args.same:
+        raise NotPlayed(f"nothing played: --same is for one pack twice, a is {hashes[0]} and b is {hashes[1]}" if args.same
+                        else f"nothing played: a and b are the same pack, {hashes[0]} (--same plays it twice, as a control)")
+    faults = pack_faults(folders, hashes)
+    if faults:
+        raise NotPlayed("\n".join(f"unfinished, nothing played: {x}" for x in faults))
+    with _signals():  # also while it prints: the log is all that a PC run brings back
+        a, b, faults = play_both(folders, hashes, rows, blobs, args.workers or run_cost.workers_why()[0])
+        if INTERRUPTED not in faults:  # then it is unfinished anyway, and the PC gives it seconds to end
+            try:
+                faults += pack_faults(folders, hashes)
+            except KeyboardInterrupt:
+                faults.append(INTERRUPTED)
+        report = make_report(head, hashes, rows, a, b, faults)
+        _write(out, (json.dumps(report, indent=1, sort_keys=True) + "\n").encode("utf-8"))
+        say_report(args, report)
+        sys.stdout.flush()
+    if not report["finished"]:
+        return 1
+    total = report["total"]
+    return 4 if total["errors b only"] else 5 if total["errors both"] else 0
+
+
+def say_report(args, report):
+    of = {h["hero"]: h for h in report["heroes"]}
+    for tid in args.heroes:
+        h = of.get(tid) or tally([])
+        print(f"hero {tid}: played {h['played']}, {_errors(h)}, equal {h['equal']}, flips {_flips(h)} (win to loss "
+              f"{h['win to loss']}, loss to win {h['loss to win']}), damage differs {h['damage differs']}")
+    print("by line:")
+    for x in report["lines"]:
+        print(f"  {'no line' if x['line'] is None else x['line']}: {_short(x)}")
+    print("by hero, most errors first, then flips, then difference:")
+    for x in sorted(report["heroes"], key=lambda x: (-x["errors a"] - x["errors b"], -_flips(x), -x["largest damage difference"], x["hero"])):
+        print(f"  {x['hero']}: {_short(x)}")
+    t = report["total"]
+    print(f"input differs: old {t['input differs a']}, new {t['input differs b']}; "
+          f"largest damage difference {t['largest damage difference']:.1%}")
+    for why in report["unfinished_because"]:
+        print(f"unfinished: {why}")
+    if t["errors b only"]:
+        print(f"warning: {t['errors b only']} battles fail on the new pack and not on the old one: "
+              "they are no evidence that nothing changed")
+    lost = t["errors a"] + t["errors b only"]
+    print(f"compare: {t['played']} battles; old pack against the store: {t['a equals the store']} of {t['played']} equal ("
+          + ", ".join(f"{k} {v['equal']} of {v['played']}" for k, v in report["a_against_the_store"].items()) + "); "
+          f"new against old: {t['equal']} equal, {_flips(t)} winner flips, {t['other result']} other result, "
+          f"{t['damage differs']} damage differs, {t['time only']} time only; errors: old {t['errors a']}, new "
+          f"{t['errors b']}; "
+          + (f"{lost} battles could not be compared (both packs {t['errors both']}, old only "
+             f"{t['errors a'] - t['errors both']}, new only {t['errors b only']}); " if lost else "")
+          + f"old pack {report['pack_a']}, new pack {report['pack_b']}"
+          + (": the same pack twice, a control run" if args.same else ""))
+
+
+def _hero_list(text):
+    return [int(x) for x in text.split(",")]
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="tools.packdiff", description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -346,6 +790,28 @@ def main(argv=None):
         p.add_argument("--sample", type=history_replay._positive, required=True, metavar="N", help="battles to replay")
         p.add_argument("--dir", help=dir_help)
         p.set_defaults(run=run)
+    p = sub.add_parser("sample", help="write stored battles of a pack, with their inputs, for compare")
+    p.add_argument("--pack", required=True, help=pack_help)
+    p.add_argument("--out", required=True, metavar="FILE", help="the sample file, in the work folder")
+    p.add_argument("--per", type=history_replay._positive, default=20, metavar="N",
+                   help="wins, and losses, of each hero on each line (default 20)")
+    p.add_argument("--again", action="store_true", help="replace a file that holds another sample")
+    p.add_argument("--dir", help=dir_help)
+    p.set_defaults(run=cmd_sample)
+    p = sub.add_parser("compare", help="play the battles of a sample on two packs")
+    p.add_argument("--sample", required=True, metavar="FILE", help="what `sample` wrote, of pack a")
+    p.add_argument("--a", required=True, help=pack_help)
+    p.add_argument("--b", required=True, help=pack_help)
+    p.add_argument("--out", required=True, metavar="DIR", help="the folder of report.json, in the work folder")
+    p.add_argument("--workers", type=history_replay._positive, metavar="N",
+                   help="children at a time (default: tools.run_cost's)")
+    p.add_argument("--heroes", type=_hero_list, default=[], metavar="T1,T2", help="also print one line for each hero")
+    p.add_argument("--same", action="store_true", help="a control run: a and b are the same pack")
+    p.set_defaults(run=cmd_compare)
+    p = sub.add_parser("play", help="the child of compare: the pack of GAMELAB_WORK_DIR")
+    p.add_argument("ask")
+    p.add_argument("answer")
+    p.set_defaults(run=cmd_play)
     p = sub.add_parser("here", help="the child of audit and control: the pack of GAMELAB_WORK_DIR")
     p.add_argument("ask")
     p.add_argument("answer")
@@ -356,10 +822,10 @@ def main(argv=None):
     except NoPack as e:
         print(e, file=sys.stderr)
         return 3
-    except NoStore as e:
+    except (NoStore, Refused, InsideRepoError, run_cost.WorkersError) as e:
         print(e, file=sys.stderr)
         return 2
-    except packscope.PackKeyError as e:
+    except (packscope.PackKeyError, BadSample, NotPlayed) as e:
         print(e, file=sys.stderr)
         return 1
 

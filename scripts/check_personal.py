@@ -455,7 +455,7 @@ MIN_KEPT = 0.9  # of the local list's entries; the rule of `tools.accounts seeds
 TEST_VARIABLE, TEST_SENTENCE = "GAMELAB_TEST_WORK_DIR", "a test planted this work folder and its data is made up"
 # The folders of the work folder whose sub-folders each hold one capture or session of the accounts.
 SESSIONS = ("captures*", "captures*/streams", "records/sessions", "modes/state", "arena/sessions",
-            "macros/shots/*/streams")
+            "macros/shots/*/streams", "snapshot/streams")
 
 
 def default_work_folder():

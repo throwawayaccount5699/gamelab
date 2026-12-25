@@ -47,6 +47,8 @@ class FakeServer(MemoryTransport):
         req = codec.decode_request(body, KEY)
         self.seen.append((req["id"], req["payload"]))
         self.times.append(self.clock())
+        if self.opts.get("yidun_push") == req["id"]:   # push.Push needReportYiDunToken (22), just before the reply
+            self.queue.append(bytes([0x06]) + wire.f_varint(1, 1) + wire.f_varint(22, 1))
         self.answer(req)
 
     def reply(self, msg_id, payload, req, token=None, svr_ms=1000):
@@ -58,7 +60,7 @@ class FakeServer(MemoryTransport):
         cls = lambda n: __import__("google.protobuf.message_factory", fromlist=["x"]).GetMessageClass(  # noqa: E731
             pool.FindMessageTypeByName(n))
         if req["id"] == "11/1":
-            m = cls("conn.Dn_SDKLogin")(svrID=7, iToken=ITOKEN, isNewAccount=False)
+            m = cls("conn.Dn_SDKLogin")(svrID=7, iToken=ITOKEN, isNewAccount=o.get("new_account", False))
             self.reply("11/1", m.SerializeToString(), req, o.get("sdk_token", PTOKEN))
         elif req["id"] == "11/12":
             if o.get("close_after_sdk"):
@@ -163,6 +165,48 @@ class SessionTests(unittest.TestCase):
         out, t = self.run_session([10], yidun=True)
         self.assertEqual((out.stop, out.code), ("yidun", 7))
         self.assertNotIn("1019/3", [i for i, _ in t.seen])
+
+    def test_a_push_that_wants_a_yidun_token_stops_every_class_at_once(self):
+        def run(cls, server, args, **opts):
+            now = [0.0]
+
+            def clock():
+                now[0] += 0.05
+                return now[0]
+            t = server(clock, {10: [A, B]}, **opts)
+            return cls(t, KEY, SIGN_KEY, CFG, TEMPLATE, *args, pace=2.0, clock=clock, expect_uid=None).run(), t
+        for cls, server, args, first in (
+                (sess.RecordsSession, FakeServer, ([10],), "1019/3"),
+                (sess.PanelSession, PanelServer, (["dura", "charms"],), "1083/1"),
+                (sess.ArenaSession, ArenaServer, (), "1032/1"),
+                (sess.ShareSession, ShareServer, ([(6, 900001), (6, 900002)],), "1116/2")):
+            for at in ("11/1", "11/12", first):
+                with self.subTest(cls=cls.__name__, at=at):
+                    out, t = run(cls, server, args, yidun_push=at)
+                    self.assertEqual((out.stop, out.code), ("yidun", 7))
+                    self.assertEqual(t.seen[-1][0], at)     # nothing after it
+            self.assertIsNone(run(cls, server, args)[0].stop)   # the control: the same run without the push
+
+    def test_a_new_account_stops_before_the_game_login(self):
+        out, t = self.run_session([10], new_account=True)
+        self.assertEqual((out.stop, out.code, out.detail), ("account", 13, "NewAccount"))
+        self.assertEqual([i for i, _ in t.seen], ["11/1"])
+
+    def test_a_request_the_lua_makes_by_itself_ends_a_records_run_and_is_not_sent(self):
+        class Rogue(sess.RecordsSession):
+            def _logged_in(self, login):
+                self.rpc.send("gem", {"openPanel": {}}, lambda d, c: None)   # straight into the client's queue
+        for ids, stop, sent in ((sess.RECORDS_WIRE_IDS, ("error", "Refused"), False), (None, (None, None), True)):
+            now = [0.0]
+
+            def clock():
+                now[0] += 0.05
+                return now[0]
+            t = PanelServer(clock, {10: [A]})
+            t.allowed_ids, t.request_key = ids, KEY
+            out = Rogue(t, KEY, SIGN_KEY, CFG, TEMPLATE, [10], pace=2.0, clock=clock, expect_uid=None).run()
+            self.assertEqual(((out.stop, out.detail), "1084/1" in [i for i, _ in t.seen]), (stop, sent))
+            self.assertEqual(len(t.sent), len(t.seen))
 
     def test_reply_timeout(self):
         out, _ = self.run_session([10], silent_list=True, reply_timeout=5.0)
@@ -343,10 +387,10 @@ class AccountCheckTests(unittest.TestCase):
 
 
 class PanelServer(FakeServer):
-    """Answers the three openPanel requests (module field numbers 1129, 1137, 1083, action 1) with an empty reply."""
+    """Answers the openPanel requests (module field numbers 1129, 1137, 1083, 1084, action 1) with an empty reply."""
 
     def answer(self, req):
-        if req["id"] in ("1129/1", "1137/1", "1083/1"):
+        if req["id"] in ("1129/1", "1137/1", "1083/1", "1084/1"):
             if self.opts.get("refuse") == req["id"]:
                 self.svr += 1
                 self.queue.append(codec.encode_error(req["cliSeq"], self.svr, 1000, 1002))
@@ -381,6 +425,12 @@ class PanelSessionTests(unittest.TestCase):
         out, t = self.run_panels(["dream-realm", "dura"], refuse="1129/1")
         self.assertEqual((out.stop, out.code, out.groups), ("refusal", 3, []))
         self.assertEqual([i for i, _ in t.seen], ["11/1", "11/12", "1129/1"])
+
+    def test_charms_sends_one_empty_gem_open_panel(self):
+        out, t = self.run_panels(["charms"])
+        self.assertIsNone(out.stop)
+        self.assertEqual(t.seen[2:], [("1084/1", b"")])   # one frame after the two logins
+        self.assertEqual((out.requests, [g["grp"] for g in out.groups]), (3, ["charms"]))
 
 
 PANEL_IDS = ("1032/1", "1032/7", "1032/8")

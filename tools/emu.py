@@ -39,9 +39,11 @@ Settings: GAMELAB_ADB (default: the adb bundled with MuMuPlayer.app in ~/Applica
 com.farlightgames.igame.gp).
 """
 import argparse
+import hashlib
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import time
@@ -64,6 +66,7 @@ DNS_PORTS = (53, 853)
 CAPTURE_FILTER = "tcp and not port 5555 and not port 17408 and not port 18432"  # adbd, MuMu services (MEASURED)
 DEVICE_PCAP = "/data/local/tmp/gamelab-capture.pcap"
 DEVICE_PID = "/data/local/tmp/gamelab-capture.pid"
+PACK_FILES = ("igame.pkg", "igame.pkg.bin")
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
 
@@ -497,16 +500,110 @@ def cmd_screenshot(args):
     return 0
 
 
+class PackRefused(Exception):
+    """`pull-pack`: what the device holds cannot be named, or changed while it was copied (exit 4)."""
+
+
+def pack_patch(names):
+    """The patch the device's pack belongs to, from the names in the app's `files/`: the highest
+    `igame_patch_<n>.kv`. The markers of earlier patches stay on the device (MEASURED, 1 patch), so the first one
+    listed can be an old one. The client writes `FullFileHash.<platform>.<n>.*` for the patch it goes to (READ IN
+    CODE, `App.luae`), so the highest of those must name the same patch."""
+    def highest(pattern):
+        return max((int(m.group(1)) for n in names if (m := re.fullmatch(pattern, n))), default=None)
+    marker, hashed = highest(r"igame_patch_([0-9]+)\.kv"), highest(r"FullFileHash\.Android\.([0-9]+)\..+")
+    if marker is None:
+        raise PackRefused("no igame_patch_<n>.kv on the device: it has no hot-update pack")
+    if hashed != marker:
+        raise PackRefused(f"the device is between two patches: the highest igame_patch is {marker}, the highest "
+                          f"FullFileHash is {hashed or 'missing'}. Let the client finish its update, then run this again")
+    return marker
+
+
+def _device_pack():
+    """(patch, the size and mtime lines of the two pack files) as the device has them now."""
+    patch = pack_patch(sh(f"ls /data/data/{PACKAGE}/files/", check=True).split())
+    paths = " ".join(f"/data/data/{PACKAGE}/files/data/{name}" for name in PACK_FILES)
+    return patch, sh(f"stat -c '%s %Y' {paths}", check=True).split("\n")
+
+
+def pack_problem(folder, key):
+    """Why the pair in `folder` is not a whole pack, or None: the index must tile the pack and every entry decode,
+    the check of `tools.decode_pkg`. Writes nothing."""
+    from gamelab import pkg
+    from tools import decode_pkg
+    broken = (ValueError, OverflowError, MemoryError, struct.error)  # PkgError is a ValueError; the rest: torn headers
+    index, blob, _ = decode_pkg.read_inputs(folder)
+    try:
+        _, entries = pkg.read_index(index)
+    except broken as e:
+        return f"the index does not read: {e}"
+    if not entries or decode_pkg.tiling_gaps(entries, len(blob)):
+        return f"the index ({len(entries)} entries) does not tile the pack ({len(blob)} bytes)"
+    for name, offset, size in entries:
+        try:
+            pkg.decode(blob[offset:offset + size], key)
+        except broken as e:
+            return f"entry {name} does not decode: {e}"
+    return None
+
+
+def _pack_digests(folder):
+    return [hashlib.sha256((folder / n).read_bytes()).hexdigest() if (folder / n).is_file() else None
+            for n in PACK_FILES]
+
+
+def keep_pack(part, name, suffix=""):
+    """Give the pulled folder `part` its name beside it: `<name><suffix>`, or `<name>-<sha8><suffix>` when that one
+    holds other bytes (sha8: of the two files' digests). An empty folder is filled; a folder with content is never
+    written to. Returns (folder, True when it was there already with these bytes)."""
+    digests = _pack_digests(part)
+    sha8 = hashlib.sha256("".join(digests).encode()).hexdigest()[:8]
+    for dest in (part.with_name(name + suffix), part.with_name(f"{name}-{sha8}{suffix}")):
+        if dest.is_dir() and not any(dest.iterdir()):
+            dest.rmdir()
+        if not dest.exists():
+            os.rename(part, dest)
+            return dest, False
+        if _pack_digests(dest) == digests:
+            return dest, True
+    sys.exit(f"{dest} exists and holds other bytes: move it away, then run this again")
+
+
 def cmd_pull_pack(_):
+    """Exit 0: the pack is in `hotupdate-<n>/`. 1: adb failed or no key. 3: that folder holds other bytes, so the
+    pack is beside it. 4: the device is between two patches, or the pair is not a whole pack."""
+    from tools import decode_pkg
+    key = decode_pkg.read_key()  # before the pull: without it the pair cannot be checked
     connect()
-    files = sh(f"ls /data/data/{PACKAGE}/files/").split()
-    patch = next((m.group(1) for f in files if (m := re.fullmatch(r"igame_patch_(\d+)\.kv", f))), "unknown")
-    dest = work_dir("android") / f"hotupdate-{patch}"
-    dest.mkdir(parents=True, exist_ok=True)
-    for name in ("igame.pkg", "igame.pkg.bin"):
-        adb("pull", f"/data/data/{PACKAGE}/files/data/{name}", str(dest / name))
-    print(f"-> {dest}; decode with `python -m tools.decode_pkg {dest} --out <WORK>/packscope/{patch}/igame`")
-    return 0
+    part = None
+    try:
+        before = _device_pack()
+        name = f"hotupdate-{before[0]}"
+        part = work_dir("android") / f"{name}.part-{os.getpid()}"
+        part.mkdir(parents=True, exist_ok=True)
+        for f in PACK_FILES:
+            adb("pull", f"/data/data/{PACKAGE}/files/data/{f}", str(part / f))
+        if _device_pack() != before:
+            raise PackRefused("the pack changed on the device during the pull: nothing kept, run this again")
+        problem = pack_problem(part, key)
+        if problem:
+            dest, _ = keep_pack(part, name, ".rejected")
+            raise PackRefused(f"{problem}; kept as {dest}")
+        dest, there = keep_pack(part, name)
+    except PackRefused as e:
+        print(f"pull-pack: {e}", file=sys.stderr)
+        return 4
+    finally:
+        if part is not None:
+            shutil.rmtree(part, ignore_errors=True)
+    beside = dest.name != name
+    if beside:
+        print(f"{dest.with_name(name)} holds other bytes and is left as it is")
+    # a second pack of one patch gets a decode folder of its own too: the first one's may be in use
+    print(f"{'already there' if there else '->'} {dest}; decode with `python -m tools.decode_pkg {dest} "
+          f"--out <WORK>/packscope/{dest.name.removeprefix('hotupdate-')}/igame`")
+    return 3 if beside else 0
 
 
 def main(argv=None):

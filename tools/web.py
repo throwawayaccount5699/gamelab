@@ -863,7 +863,7 @@ def cmd_serve(args):
         print(f"web: {e}", file=sys.stderr)
         return 2
     from gamelab.web.data import Site
-    from gamelab.paths import WORK_DIR_NAME, main_checkout
+    from gamelab.paths import WORK_DIR_NAME, main_checkout, work_dir
     from gamelab.web import jobs
     try:
         site = Site.from_work(db)
@@ -885,6 +885,7 @@ def cmd_serve(args):
     app.refresher = refresh.Refresher(_art_root().parent, run=functools.partial(refresh.default_run, env=env), site_dir=args.dir)  # a newer login in the saved sessions refreshes the roster by itself
     app.ladder_root = work / "ladder"  # OPT-66: the stage files of `tools.ladder` in the main work folder; the stage page's "Copied teams" panel reads them
     app.push_root = work / "push"  # OPT-68: the plan files of `tools.push`, for the "Push plan" panel of the line and stage pages
+    app.upgrades_root = work_dir("upgrades")  # OPT-69: the plans of `tools.upgrades`, in the same work folder that tool writes to
     app.jobs = jobs.JobRunner(site.history_dir, folder_of, timeout=args.job_timeout, on_done=make_record(app, args.dir),
                               cwd=str(Path(__file__).resolve().parent.parent)).start()
     try:

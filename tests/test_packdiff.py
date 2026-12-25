@@ -4,8 +4,12 @@ import hashlib
 import io
 import json
 import os
+import signal
 import sqlite3
+import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -191,6 +195,19 @@ class Key(Case):
         self.assertEqual(code, 1)
         self.assertIn("4 of 6 equal to the manifest; differ 1, missing 1, not in the manifest 1", text)
         self.assertFalse(self.hist.exists())
+
+    def test_a_link_in_the_pack_is_not_verified_whatever_its_name(self):
+        for name in ("Config/A.luae", "Config/.hidden", "Config/New.luae", "Src/UI/Linked", "manifest.json"):
+            with self.subTest(name=name):
+                a = self.pack(name.replace("/", "-").replace(".", "-").lower())
+                path, there = Path(a) / "igame" / name, self.top / "outside"
+                if path.exists():
+                    there.write_bytes(path.read_bytes())   # the same bytes: the hash alone would let it pass
+                    path.unlink()
+                path.symlink_to(there)
+                code, text, _ = self.run_main("key", "--pack", a, "--verify")
+                self.assertEqual(code, 1)
+                self.assertIn("differ 0, missing 0, not in the manifest 1", text)
 
     def test_an_unusable_table_is_not_overwritten(self):
         self.hist.mkdir()
@@ -446,6 +463,485 @@ class Control(Replays):
         self.assertIn("raises 2\n", text)
         self.assertIn("outcomes equal to the store: 0 of 2\n", text)
         self.assertEqual(code, 0)
+
+
+class Stored(Case):
+    """A made-up store of pack a, with every input `history.rebuild` reads."""
+
+    def setUp(self):
+        super().setUp()
+        self.a, self.b = self.pack("a"), self.pack("b", {**FILES, "Config/A.luae": "2"})
+        self.out = self.top / "work" / "cmp" / "sample.jsonl"
+        history.Store(self.hist).close()
+        self.db = sqlite3.connect(self.hist / "battles.db", isolation_level=None)
+        self.addCleanup(self.db.close)
+        self.blobs = {k: self.blob(d) for k, d in (
+            ("data", b"data"), ("team", history.canon({"subs": {}, "self": {"x": b"1"}}).encode()))}
+
+    def blob(self, data):
+        self.db.execute("INSERT OR IGNORE INTO blobs VALUES (?, 'x', ?)", (history.sha(data), data))
+        return history.sha(data)
+
+    def battle(self, key, heroes, line=2, result=1, stage=5, seen=True, **more):
+        row = {"battle_key": key, "input_hash": f"i-{key}", "pack_hash": self.hash(self.a), "engine_digest": "e", "grp": 9,
+               "rule": 4, "seed": 7, "ults": '"backstage"', "artifact_swap": 0, "team_key": "t",
+               "units": json.dumps([["hero", t, i + 1] for i, t in enumerate(heroes)] + [["sub", 900, 12]]),
+               "hero_blobs": json.dumps([self.blob(f"hero {t}".encode()) for t in heroes]),
+               "data_blob": self.blobs["data"], "team_blob": self.blobs["team"], "result": result, "damage": 100,
+               "battle_secs": 30, **more}
+        self.db.execute(f"INSERT INTO battles ({', '.join(row)}) VALUES ({', '.join('?' * len(row))})", list(row.values()))
+        if seen:
+            self.sighting(key, line, stage)
+
+    def sighting(self, key, line, stage):
+        self.db.execute("INSERT INTO sightings (battle_key, stage, line) VALUES (?, ?, ?)", (key, stage, line))
+
+    def sample(self, *more, out=None):
+        return self.run_main("sample", "--pack", self.a, "--out", str(out or self.out), *more)
+
+    def read(self):
+        head, *rows = [json.loads(x) for x in self.out.read_text(encoding="utf-8").splitlines()]
+        return head, rows
+
+    def keys(self):
+        return [r["battle_key"] for r in self.read()[1]]
+
+
+class Sample(Stored):
+    def test_sample_without_a_store(self):
+        self.db.close()
+        (self.hist / "battles.db").unlink()
+        self.assertEqual(self.sample()[0], 2)
+        self.assertFalse(self.out.exists())
+
+    def test_sample_without_a_row_of_the_pack(self):
+        self.battle("k1", [1], pack_hash="other")
+        self.assertEqual(self.sample()[0], 1)
+        self.assertFalse(self.out.exists())
+
+    def test_sample_of_no_pack(self):
+        self.assertEqual(self.run_main("sample", "--pack", str(self.top / "none"), "--out", str(self.out))[0], 3)
+
+    def test_sample_per_none_is_a_usage_error(self):
+        for n in ("0", "-1", "x"):
+            with self.assertRaises(SystemExit) as e:
+                self.sample("--per", n)
+            self.assertEqual(e.exception.code, 2)
+
+    def test_sample_takes_the_first_by_key_of_each_line_hero_and_result(self):
+        for key in ("k5", "k3", "k1", "k4", "k2"):  # stored in another order than by key
+            self.battle(key, [1])
+        self.battle("l2", [1], result=2)
+        self.battle("l1", [1], result=0)
+        self.battle("l3", [1], result=2)
+        self.battle("m9", [1], line="other")
+        self.battle("m8", [1, 7])  # hero 7 has this battle only
+        code, text, _ = self.sample("--per", "2")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.keys(), ["k1", "k2", "l1", "l2", "m8", "m9"])
+        self.assertRegex(text, r"^sample: 6 battles of 10 with a result, 2 lines, 2 heroes, 4 wins and 2 losses; 0\.0 MB\n$")
+
+    def test_sample_reads_the_store_in_parts(self):
+        for i in range(7):
+            self.battle(f"k{i}", [1])
+        with mock.patch.object(packdiff, "READ_ROWS", 3):
+            self.sample()
+        self.assertEqual(self.keys(), [f"k{i}" for i in range(7)])
+
+    def test_sample_without_blobs_or_with_an_error(self):
+        self.battle("k1", [1], data_blob=None)
+        self.battle("k2", [1], team_blob="gone")
+        self.battle("k3", [1], hero_blobs='["gone"]')
+        self.battle("k4", [1], hero_blobs=None)
+        self.battle("k5", [1], result=None, error="x")
+        self.battle("k6", [1])
+        code, text, _ = self.sample("--per", "1")  # the ones without input take no place
+        self.assertEqual((code, self.keys()), (0, ["k6"]))
+        self.assertIn("no input: 4 battles", text)
+        self.assertIn("1 battles of 5 with a result", text)
+        self.assertEqual(self.read()[0]["no_input"], 4)
+
+    def test_sample_a_missing_line_is_its_own_stratum(self):
+        self.battle("k1", [1])
+        self.battle("k2", [1], line=None)
+        self.battle("k3", [1], seen=False)
+        self.sample("--per", "1")
+        self.assertEqual([(r["battle_key"], r["line"]) for r in self.read()[1]], [("k1", 2), ("k2", None)])
+        self.sample("--again")
+        self.assertEqual([(r["battle_key"], r["line"], r["stage"]) for r in self.read()[1]],
+                         [("k1", 2, 5), ("k2", None, 5), ("k3", None, None)])
+
+    def test_sample_the_first_sighting_gives_line_and_stage(self):
+        self.battle("k1", [1], line=3, stage=8)
+        self.sighting("k1", 2, 9)
+        self.sample()
+        self.assertEqual((self.read()[1][0]["line"], self.read()[1][0]["stage"]), (3, 8))
+
+    def test_sample_inside_the_repository(self):
+        self.battle("k1", [1])
+        out = paths.REPO_ROOT / "sample.jsonl"
+        self.assertEqual(self.sample(out=out)[0], 2)
+        self.assertFalse(out.exists())
+
+    def test_sample_over_another_file(self):
+        self.battle("k1", [1])
+        self.out.parent.mkdir()
+        self.out.write_text("mine", encoding="utf-8")
+        code, _, err = self.sample()
+        self.assertEqual((code, self.out.read_text(encoding="utf-8")), (2, "mine"))
+        self.assertIn("--again", err)
+        self.assertEqual(self.sample("--again")[0], 0)
+        self.assertEqual(self.keys(), ["k1"])
+
+    def test_sample_twice_is_byte_equal(self):
+        for i in range(5):
+            self.battle(f"k{i}", [3, 1, 2], result=1 + i % 2)
+        self.sample()
+        first = self.out.read_bytes()
+        self.assertEqual(self.sample()[0], 0)
+        self.sample("--again")
+        self.assertEqual(self.out.read_bytes(), first)
+        self.assertEqual([p.name for p in self.out.parent.iterdir()], ["sample.jsonl"])
+
+    def test_sample_holds_each_blob_once(self):
+        self.battle("k1", [1, 2])
+        self.battle("k2", [2, 3])
+        self.sample()
+        self.assertEqual([len(r["blobs"]) for r in self.read()[1]], [4, 1])
+
+
+class Compare(Stored):
+    """`compare` with a fake play function: no engine and no child."""
+
+    def setUp(self):
+        super().setUp()
+        self.battle("k3", [1, 7], line=3)
+        self.battle("k1", [1])
+        self.battle("k2", [7], result=2)
+        self.battle("k4", [7], seen=False)
+        self.sample()
+        self.new, self.old, self.calls, self.packs = {}, {}, [], {}
+        patch = mock.patch.object(packdiff, "play_on", self.play)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def play(self, folder, rows, blobs, children):
+        self.calls.append((str(folder), [r["battle_key"] for r in rows]))
+        self.assertEqual({sha for r in rows for sha in packdiff._blob_names(r)}, set(blobs))
+        other = self.new if str(folder) == self.b else self.old
+        return {"pack": self.packs.get(str(folder), self.hash(folder)), "battles": {
+            r["battle_key"]: {**{k: r[k] for k in ("result", "damage", "battle_secs", "error")}, "verdict": "same",
+                              **other.get(r["battle_key"], {})} for r in rows}}
+
+    def compare(self, *more, a=None, b=None):
+        return self.run_main("compare", "--sample", str(self.out), "--a", a or self.a, "--b", b or self.b,
+                             "--out", str(self.top / "work/out"), *more)
+
+    def report(self):
+        return json.loads((self.top / "work/out/report.json").read_text(encoding="utf-8"))
+
+    def test_compare_a_pack_with_itself(self):
+        for b in (self.a, self.pack("copy", rows=json.loads((Path(self.a) / "igame/manifest.json").read_text())["entries"],
+                                    build="a")):  # the same folder, then a copy with the same manifest
+            code, _, err = self.compare(b=b)
+            self.assertEqual((code, self.calls), (1, []))
+            self.assertIn(f"nothing played: a and b are the same pack, {self.hash(self.a)} (--same", err)
+        code, _, err = self.compare("--same")
+        self.assertEqual((code, self.calls), (1, []))
+        self.assertIn("--same is for one pack twice", err)
+        code, text, _ = self.compare("--same", b=self.a)
+        self.assertEqual(code, 0)
+        self.assertTrue(text.endswith("compare: 4 battles; old pack against the store: 4 of 4 equal "
+                                      "(today's engine 0 of 0, older engines 4 of 4); new against old: 4 equal, 0 winner flips, "
+                                      "0 other result, 0 damage differs, 0 time only; errors: old 0, new 0; old pack "
+                                      f"{self.hash(self.a)}, new pack {self.hash(self.a)}: the same pack twice, a control "
+                                      "run\n"), text)
+        self.assertEqual({x["outcome"] for x in self.report()["battles"]}, {"equal"})
+        self.assertTrue(self.report()["finished"])
+
+    def test_compare_each_outcome(self):
+        no = {"result": None, "damage": 0, "battle_secs": None, "error": "x", "verdict": "raises"}
+        self.new = {"k1": {"result": 2, "verdict": "differ"}, "k2": {"result": 1}, "k3": {"damage": 75}, "k4": {"battle_secs": 31}}
+        code, text, _ = self.compare("--heroes", "7,1,99")
+        self.assertEqual(code, 0)
+        self.assertEqual([x["outcome"] for x in self.report()["battles"]],
+                         ["win to loss", "loss to win", "damage differs", "time only"])
+        self.assertTrue(text.startswith(
+            "hero 7: played 3, errors old 0 new 0 both 0, equal 0, flips 1 (win to loss 0, loss to win 1), damage differs 1\n"
+            "hero 1: played 2, errors old 0 new 0 both 0, equal 0, flips 1 (win to loss 1, loss to win 0), damage differs 1\n"
+            "hero 99: played 0, errors old 0 new 0 both 0, equal 0, flips 0 (win to loss 0, loss to win 0), damage differs 0\n"), text)
+        self.assertTrue(text.endswith("older engines 4 of 4); new against old: 0 equal, 2 winner flips, 0 other result, 1 damage differs, 1 time only; "
+            f"errors: old 0, new 0; old pack {self.hash(self.a)}, new pack {self.hash(self.b)}\n"), text)
+        self.assertEqual((self.report()["pack_a"], self.report()["pack_b"]), (self.hash(self.a), self.hash(self.b)))
+        self.assertIn("largest damage difference 25.0%", text)
+        lines = self.report()["lines"]
+        self.assertEqual([(x["line"], x["played"], x["damage differs"]) for x in lines], [(2, 2, 0), (3, 1, 1), (None, 1, 0)])
+        self.new, self.old = {"k1": no, "k2": {"result": 0}}, {"k3": no}
+        code, text, _ = self.compare()
+        self.assertEqual(code, 4)
+        self.assertTrue(self.report()["finished"])
+        self.assertTrue(text.splitlines()[-2].startswith("warning: 1 battles fail on the new pack and not on the old one"))
+        total = self.report()["total"]
+        self.assertEqual((total["played"], total["errors a"], total["errors b"], total["other result"], total["equal"],
+                          total["a equals the store"]), (4, 1, 1, 1, 1, 3))
+        self.assertIn("1 equal, 0 winner flips, 1 other result, 0 damage differs, 0 time only; errors: old 1, new 1;", text)
+        self.assertIn("\n  2: played 2, errors old 0 new 1 both 0, equal 0, win to loss 0, loss to win 0, other result 1, ", text)
+        self.assertEqual([x["outcome"] for x in self.report()["battles"]], ["error", "other result", "error", "equal"])
+
+    def test_compare_errors_and_the_exit_code(self):
+        no = {"result": None, "damage": 0, "battle_secs": None, "error": "x", "verdict": "raises"}
+        for old, new, want in (({}, {"k1": no}, 4), ({"k1": no}, {}, 0), ({"k1": no}, {"k1": no}, 5),
+                               ({"k1": no}, {"k2": no}, 4), ({"k1": no}, {"k1": no, "k2": no}, 4)):
+            self.old, self.new = old, new
+            code, text, _ = self.compare()
+            self.assertEqual((code, "warning: 1 battles" in text), (want, want == 4))
+            self.assertIn(f"errors: old {len(old)}, new {len(new)};", text)
+
+    def test_compare_battles_that_fail_are_told_apart_from_equal_ones(self):
+        no = {"result": None, "damage": 0, "battle_secs": None, "error": "x", "verdict": "raises"}
+        self.old, self.new = {"k1": no, "k2": no}, {"k1": no, "k4": no}
+        code, text, _ = self.compare("--heroes", "1,7")
+        self.assertEqual(code, 4)
+        self.assertTrue(text.startswith("hero 1: played 2, errors old 1 new 1 both 1, equal 1, flips 0 "), text)
+        self.assertIn("\nhero 7: played 3, errors old 1 new 1 both 0, equal 1, flips 0 ", text)
+        self.assertIn("\n  1: played 2, errors old 1 new 1 both 1, equal 1, ", text)
+        self.assertIn("errors: old 2, new 2; 3 battles could not be compared (both packs 1, old only 1, new only 1); "
+                      "old pack ", text.splitlines()[-1])
+
+    def test_compare_battles_that_fail_on_both_packs_are_no_clean_comparison(self):
+        no = {"result": None, "damage": 0, "battle_secs": None, "error": "x", "verdict": "raises"}
+        self.assertEqual(self.compare()[0], 0)
+        self.assertNotIn("could not be compared", self.compare()[1])
+        self.old = self.new = {"k1": no}
+        code, text, _ = self.compare()
+        self.assertEqual((code, self.report()["finished"]), (5, True))
+        self.assertIn("; 1 battles could not be compared (both packs 1, old only 0, new only 0); ", text.splitlines()[-1])
+        self.assertNotIn("warning", text)
+
+    def test_compare_heroes_with_errors_come_first(self):
+        no = {"result": None, "damage": 0, "battle_secs": None, "error": "x", "verdict": "raises"}
+        self.battle("k5", [9])
+        self.sample("--again")
+        self.new = {"k2": {"result": 1}, "k5": no}
+        lines = self.compare()[1].splitlines()
+        at = lines.index("by hero, most errors first, then flips, then difference:")
+        self.assertEqual([x.split(":")[0].strip() for x in lines[at + 1:at + 4]], ["9", "7", "1"])
+        self.assertIn("played 1, errors old 0 new 1 both 0, equal 0", lines[at + 1])
+
+    def test_compare_counts_battles_with_another_input(self):
+        self.new = {k: {"verdict": "hash differs"} for k in ("k1", "k2")}
+        self.old = {"k3": {"verdict": "hash differs"}}
+        self.assertIn("input differs: old 1, new 2;", self.compare()[1])
+        total = self.report()["total"]
+        self.assertEqual((total["input differs a"], total["input differs b"]), (1, 2))
+
+    def test_compare_a_child_on_another_pack(self):
+        for side, other, both in ((self.b, self.a, "0 of 4"), (self.a, self.b, "0 of 4")):
+            self.packs = {side: self.hash(other)}
+            code, text, _ = self.compare()
+            self.assertEqual((code, self.report()["finished"]), (1, False))
+            self.assertIn(f"unfinished: 1 children for pack {self.hash(side)} played on pack {self.hash(other)}\n"
+                          f"unfinished: {both} battles have both answers\ncompare: 0 battles;", text)
+
+    def test_compare_files_that_are_not_the_manifests(self):
+        for folder in (self.a, self.b):
+            path = Path(folder) / "igame/Config/B.luae"
+            path.write_text("edited", encoding="utf-8")
+            code, _, err = self.compare()
+            self.assertEqual((code, self.calls), (1, []))
+            self.assertIn(f"unfinished, nothing played: the files of pack {self.hash(folder)} are not those of its "
+                          "manifest: differ 1, missing 0, not in the manifest 0", err)
+            path.write_text("b", encoding="utf-8")
+
+    def test_compare_files_that_change_during_the_run(self):
+        play = self.play
+        for name, said in (("Config/B.luae", "are not those of its manifest: differ 1"),
+                           ("manifest.json", "is another one now")):
+            path = Path(self.b) / "igame" / name
+            whole = path.read_bytes()
+
+            def change(folder, *rest):
+                answer = play(folder, *rest)
+                if str(folder) == self.b:
+                    path.write_bytes(whole + b" ")
+                return answer
+            with mock.patch.object(packdiff, "play_on", change):
+                code, text, _ = self.compare("--workers", "1")
+            path.write_bytes(whole)
+            self.assertEqual((code, self.report()["finished"]), (1, False), name)
+            self.assertIn(said, text)
+            self.assertIn("compare: 4 battles;", text)
+
+    def test_compare_ends_its_children_when_it_is_interrupted(self):
+        ended, started = [], threading.Event()
+
+        def play(folder, rows, blobs, children):
+            if str(folder) == self.a:
+                self.assertTrue(started.wait(10))
+                raise KeyboardInterrupt
+            started.set()
+            end = time.monotonic() + 10
+            while not children.stopped and time.monotonic() < end:
+                time.sleep(0.01)
+            ended.append(children.stopped)
+        with mock.patch.object(packdiff, "play_on", play):
+            self.assertEqual(self.compare("--workers", "2")[0], 1)
+        self.assertEqual(ended, [True])
+
+    def test_compare_prints_the_tables_before_its_last_line(self):
+        self.battle("k5", [5, 6])
+        self.battle("k6", [6])
+        self.sample("--again")
+        self.new = {"k2": {"result": 1}, "k3": {"damage": 75}, "k5": {"damage": 50}}
+        code, text, _ = self.compare()
+        self.assertEqual(code, 0)
+        lines = text.splitlines()
+        row = ("  {}: played {}, errors old 0 new 0 both 0, equal {}, win to loss 0, loss to win {}, other result 0, "
+               "damage differs {}, time only 0, largest {}%").format
+        self.assertEqual(lines[:-2], [
+            "by line:", row(2, 4, 2, 1, 1, "50.0"), row(3, 1, 0, 0, 1, "25.0"), row("no line", 1, 1, 0, 0, "0.0"),
+            "by hero, most errors first, then flips, then difference:", row(7, 3, 1, 1, 1, "25.0"),
+            row(5, 1, 0, 0, 1, "50.0"), row(6, 2, 1, 0, 1, "50.0"), row(1, 2, 1, 0, 1, "25.0")])
+        self.assertTrue(lines[-1].startswith("compare: 6 battles;"))
+
+    def test_compare_tells_todays_engine_from_older_ones(self):
+        for key in ("n1", "n2", "n3"):
+            self.battle(key, [1], engine_digest=history.engine_digest())
+        self.sample("--again")
+        self.old = {k: {"verdict": "differ"} for k in ("k1", "k2", "n3")}
+        text = self.compare()[1]
+        self.assertIn("old pack against the store: 4 of 7 equal (today's engine 2 of 3, older engines 2 of 4); new", text)
+        self.assertEqual(self.report()["a_against_the_store"], {"today's engine": {"played": 3, "equal": 2},
+                                                               "older engines": {"played": 4, "equal": 2}})
+
+    def test_compare_a_sample_of_another_pack(self):
+        code, _, err = self.compare(a=self.b, b=self.a)
+        self.assertEqual((code, self.calls), (1, []))
+        self.assertIn("the sample is of pack", err)
+
+    def test_compare_a_damaged_or_missing_sample(self):
+        whole = self.out.read_text(encoding="utf-8").splitlines(keepends=True)
+        for text in ("", "x", whole[0], "".join(whole[:-1]), whole[0] + "".join(whole[2:]) + whole[-1], None):
+            self.out.unlink() if text is None else self.out.write_text(text, encoding="utf-8")
+            self.assertEqual((self.compare()[0], self.calls), (1, []), text)
+
+    def test_compare_with_a_pack_that_is_not_decoded(self):
+        (Path(self.b) / "igame/Src/game_base.luae").unlink()
+        for b in (self.b, str(self.top / "none")):
+            self.assertEqual((self.compare(b=b)[0], self.calls), (3, []))
+
+    def test_compare_interrupted(self):
+        play = self.play
+
+        def stop(folder, rows, blobs, children):
+            if rows[0]["battle_key"] == "k3":
+                raise KeyboardInterrupt
+            return play(folder, rows, blobs, children)
+        handlers = signal.getsignal(signal.SIGTERM)
+        with mock.patch.object(packdiff, "play_on", stop), mock.patch.object(packdiff, "CHUNK", 1):
+            code, text, _ = self.compare("--workers", "1")
+        self.assertEqual(code, 1)
+        self.assertFalse(self.report()["finished"])
+        self.assertEqual([x["key"] for x in self.report()["battles"]], ["k1", "k2"])
+        self.assertIn("unfinished: the run was interrupted\nunfinished: 2 of 4 battles have both answers\ncompare: 2 "
+                      "battles;", text)
+        self.assertIs(signal.getsignal(signal.SIGTERM), handlers)
+
+    def test_compare_a_child_that_dies(self):
+        play = self.play
+        with mock.patch.object(packdiff, "play_on",
+                               lambda folder, *rest: play(folder, *rest) if str(folder) == self.a else None):
+            code, text, _ = self.compare()
+        self.assertEqual((code, self.report()["finished"]), (1, False))
+        self.assertIn("unfinished: 0 of 4", text)
+
+    def test_compare_usage_errors(self):
+        for more in (("--workers", "0"), ("--workers", "-2"), ("--heroes", "1,x"), ("--heroes", "")):
+            with self.assertRaises(SystemExit) as e:
+                self.compare(*more)
+            self.assertEqual((e.exception.code, self.calls), (2, []))
+
+    def test_compare_out_inside_the_repository(self):
+        code = self.run_main("compare", "--sample", str(self.out), "--a", self.a, "--b", self.b, "--out",
+                             str(paths.REPO_ROOT / "out"))[0]
+        self.assertEqual((code, self.calls), (2, []))
+
+    def test_compare_the_report_does_not_depend_on_the_order_of_play(self):
+        self.compare("--workers", "1")
+        first = (self.top / "work/out/report.json").read_bytes()
+        self.assertEqual([x["key"] for x in self.report()["battles"]], ["k1", "k2", "k3", "k4"])
+        play = self.play
+
+        def slow(folder, rows, *rest):
+            time.sleep(0.05 * (4 - int(rows[0]["battle_key"][1])))
+            return play(folder, rows, *rest)
+        with mock.patch.object(packdiff, "play_on", slow), mock.patch.object(packdiff, "CHUNK", 1):
+            self.compare("--workers", "8")
+        self.assertEqual(len(self.calls), 2 + 8)
+        self.assertEqual((self.top / "work/out/report.json").read_bytes(), first)
+
+
+class ComparePlay(Stored):
+    """What the child does, up to the engine: `history_replay.replay` is made up."""
+
+    def test_compare_rebuilds_from_the_sample_as_from_the_store(self):
+        self.battle("k1", [1, 2])
+        self.battle("k2", [2], stage=6)
+        self.sample()
+        _, rows, blobs = packdiff.read_sample(self.out)
+        want = [history.rebuild(mock.Mock(db=self.db), k) for k in ("k1", "k2")]
+        got = []
+
+        def replay(store, rows):
+            got.extend(history.rebuild(store, r["battle_key"]) for r in rows)
+            line = {"result": 1, "damage": 5, "battle_secs": 9, "error": None, "units": "x"}
+            return [(rows[0], "differ", None, line), (rows[1], "not logged", "Error: x", None)]
+        with mock.patch.object(history_replay, "replay", replay), \
+                mock.patch.dict(os.environ, {"GAMELAB_WORK_DIR": self.b}):
+            out = packdiff.play_here(rows, blobs)
+        self.assertEqual(got, want)
+        self.assertEqual(out["pack"], self.hash(self.b))
+        self.assertEqual(out["battles"], {
+            "k1": {"result": 1, "damage": 5, "battle_secs": 9, "error": None, "verdict": "differ"},
+            "k2": {"result": None, "damage": None, "battle_secs": None, "error": "Error: x", "verdict": "not logged"}})
+
+    def test_compare_a_real_child_says_which_pack_it_is_on(self):
+        for folder in (self.a, self.b):  # no battle, so no engine
+            self.assertEqual(packdiff.play_on(Path(folder), [], {}, packdiff.Children()),
+                             {"pack": self.hash(folder), "battles": {}})
+
+    def test_compare_starts_the_child_on_the_pack_without_the_history(self):
+        seen = {}
+
+        class Children:
+            stopped, code = False, 0
+
+            def run(self, cmd, env):
+                seen.update(cmd=cmd, env=env, ask=json.loads(Path(cmd[-2]).read_text(encoding="utf-8")))
+                Path(cmd[-1]).write_text('{"k1": 1}', encoding="utf-8")
+                return self.code
+        self.assertEqual(packdiff.play_on(Path(self.b), ["row"], {"s": "00"}, Children()), {"k1": 1})
+        self.assertEqual((seen["env"]["GAMELAB_WORK_DIR"], seen["ask"]), (self.b, {"rows": ["row"], "blobs": {"s": "00"}}))
+        self.assertNotIn("GAMELAB_HISTORY_DIR", seen["env"])
+        Children.code = 3
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(packdiff.play_on(Path(self.b), ["row"], {}, Children()), None)
+        self.assertIn("code 3: 1 battles", err.getvalue())
+
+    def test_compare_stop_ends_the_running_child_and_starts_no_other(self):
+        children = packdiff.Children()
+        codes = []
+        thread = threading.Thread(target=lambda: codes.append(
+            children.run([sys.executable, "-c", "import time; time.sleep(60)"], dict(os.environ))))
+        thread.start()
+        while not children.running:
+            time.sleep(0.01)
+        children.stop()
+        thread.join(30)
+        self.assertEqual(len(codes), 1)
+        self.assertNotEqual(codes[0], 0)
+        self.assertIsNone(children.run([sys.executable, "-c", ""], dict(os.environ)))
 
 
 if __name__ == "__main__":

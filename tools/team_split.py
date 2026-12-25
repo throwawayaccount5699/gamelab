@@ -253,8 +253,20 @@ class _Interrupted(Exception):
     pass
 
 
+def _next_misses(cands, cache, left, cost):
+    """The (field, team) pairs a pass over `cands` scores while no move is accepted, in order: the ones not in `cache`,
+    up to the first move whose misses do not fit in `left` battles (the budget rule of `improve`)."""
+    pairs = {}
+    for _, nt, _, _, changed in cands:
+        miss = [(f, nt[f]) for f in changed if (f, nt[f]) not in cache and (f, nt[f]) not in pairs]
+        if (len(pairs) + len(miss)) * cost > left:
+            break
+        pairs.update(dict.fromkeys(miss))
+    return list(pairs)
+
+
 def improve(start, bench, spare, free, subs, score, allowed, key, rank, budget, cost, kinds=KINDS, max_heroes=None,
-            min_heroes=None, should_stop=None, order=None):
+            min_heroes=None, should_stop=None, order=None, ahead=None):
     """First-improvement climb from `start` (a tuple of teams).
 
     The start is scored first and is not counted in `budget`. The search takes the first move whose `key` is
@@ -275,7 +287,11 @@ def improve(start, bench, spare, free, subs, score, allowed, key, rank, budget, 
     pass's moves as a list (the tuples `moves` yields), the current teams and the score cache, and returns the same
     moves in the order to try; anything else (shorter, longer, a repeat, a foreign item) is a ValueError, and an
     exception in it propagates. The budget rule and `should_stop` apply to the returned order. `evaluated` lists
-    `(field, team, score)` for each cache miss scored, in order, the start first (OPT-53)."""
+    `(field, team, score)` for each cache miss scored, in order, the start first (OPT-53).
+
+    `ahead` (default None) is a hint and changes nothing in the result: before each pass (so after each accepted move
+    too) it is called with the list of (field, team) pairs the pass will score if no move is accepted, in that order
+    and cut at the budget (`_next_misses`), so that a caller can play them in parallel (`tools.score_pool`, ENV-12)."""
     start = tuple((tuple(h), tuple(s), a) for h, s, a in start)
     bench, spare = tuple(bench), tuple(spare)
     check_start(start, free, subs, allowed, max_heroes, bench, spare, min_heroes)
@@ -325,6 +341,9 @@ def improve(start, bench, spare, free, subs, score, allowed, key, rank, budget, 
                         raise ValueError("order returned a move twice or one that was not given")
                     left[id(c)] -= 1
                 cands = ordered
+            if ahead is not None:
+                cands = list(cands)
+                ahead(_next_misses(cands, cache, budget - used[0], cost))
             for text, nt, nb, ns, changed in cands:
                 if should_stop is not None and should_stop():
                     raise _Interrupted
