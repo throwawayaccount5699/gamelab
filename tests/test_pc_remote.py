@@ -115,6 +115,144 @@ class CrossTest(unittest.TestCase):
         self.assertFalse((self.root / "staging").exists())  # it takes no lock and writes nothing
 
 
+class CapTest(unittest.TestCase):
+    """The cap without real processes: their processors are the dict `have`, {process: {thread: processors}}."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        (self.root / "staging").mkdir()
+        self.have = {}
+
+        def move(thread, want):
+            for threads in self.have.values():
+                if thread in threads:
+                    threads[thread] = set(want)
+                    return
+            raise ProcessLookupError
+        for target, value in ((pc_remote, {"affinities": lambda pid: dict(self.have.get(pid, {}))}),
+                              (os, {"sched_setaffinity": move})):
+            for name, stub in value.items():
+                p = mock.patch.object(target, name, stub, create=True)
+                p.start()
+                self.addCleanup(p.stop)
+
+    def cap(self, text):
+        (self.root / pc_remote.CAP).write_text(text, encoding="ascii")
+
+    def test_the_number(self):
+        self.assertIsNone(pc_remote.cap_of(self.root))
+        for text, cap in (("14\n", 14), ("1", 1), ("0\n", None), ("", None), ("x\n", None), ("-3\n", None)):
+            self.cap(text)
+            self.assertEqual(pc_remote.cap_of(self.root), cap, text)
+
+    def test_walk_again_for_a_child_that_was_forked_meanwhile(self):
+        wide, want, lists = {0, 1, 2}, {0}, []
+        self.have = {5: {5: wide, 6: wide}, 9: {9: want}}
+
+        def processes():
+            lists.append(sorted(self.have))
+            if len(lists) == 2:
+                self.have[7] = {7: wide}  # listed by the next pass only
+            return lists[-1]
+        pc_remote.walk(want, processes)
+        self.assertEqual((lists[0], self.have[5]), ([5, 9], {5: want, 6: want}))
+        self.assertEqual(self.have.get(7), {7: wide})  # after the last pass: threads() looks again
+        pc_remote.walk(want, processes)
+        self.assertEqual(pc_remote.census(want, processes), [3, 3])
+
+    def test_a_process_that_ends_during_the_walk(self):
+        self.have = {5: {5: {0, 1}}}
+        with mock.patch.object(os, "sched_setaffinity", side_effect=ProcessLookupError):
+            pc_remote.walk({0}, lambda: [5, 6])  # 6 is gone, 5 goes now
+        self.assertEqual(pc_remote.census({0}, lambda: [5, 6]), [0, 1])
+
+    def test_a_process_on_fewer_processors_is_on_them(self):
+        self.have = {5: {5: {0}}, 6: {6: {0, 1}, 7: {1}}, 8: {8: {0, 1}, 9: {2}}, 10: {10: {1, 2}}, 11: {11: {0, 1, 2}}}
+        self.assertEqual(pc_remote.census({0, 1}, lambda: [5, 6]), [2, 2])
+        self.assertEqual([pc_remote.census({0, 1}, lambda pid=pid: [pid]) for pid in (8, 10, 11)], [[0, 1]] * 3)
+
+    def test_the_wrapper_starts_the_python_that_was_named(self):
+        programs = self.root / "programs of the PC"
+        programs.mkdir()
+        for name, text in (("python3", "echo another"), ("named", 'echo named "$@"'),
+                           ("taskset", 'echo "$1 $2"; shift 2; exec "$@"')):
+            (programs / name).write_text(f"#!/bin/sh\n{text}\n", encoding="utf-8")
+            (programs / name).chmod(0o755)
+        path = {**os.environ, "PATH": f"{programs}{os.pathsep}{os.environ['PATH']}"}
+        with mock.patch.object(pc_remote.time, "sleep"), mock.patch.object(pc_remote, "ours", lambda roots: []), \
+                mock.patch.object(pc_remote, "usable", lambda: {0}), mock.patch.object(sys, "executable", str(programs / "named")), \
+                mock.patch.object(pc_remote.shutil, "which", return_value="taskset"), \
+                mock.patch.object(os, "cpu_count", return_value=2):
+            self.have = {0: {0: {0}}}  # the call itself
+            for n, before in ((2, "-c 0-1\n"), (0, "")):
+                pc_remote.VERBS["threads"](self.root, {"n": n, "tests": "/srv/t"}, b"")
+                out = subprocess.run([self.root / pc_remote.WRAPPER, "a b", "c"], env=path, capture_output=True, text=True).stdout
+                self.assertEqual(out, f"{before}named a b c\n")
+
+    def test_threads_looks_again_after_a_while(self):
+        late = {8: {8: {0, 1}}}
+        self.have = {5: {5: {0, 1}}, 0: {0: {0, 1}}}  # 0: the call itself
+        with mock.patch.object(pc_remote.time, "sleep", side_effect=lambda s: s and self.have.update(late)) as sleep, \
+                mock.patch.object(pc_remote, "ours", lambda roots: [p for p in self.have if p]), \
+                mock.patch.object(pc_remote, "usable", lambda: {0}), \
+                mock.patch.object(pc_remote.shutil, "which", return_value="taskset"), \
+                mock.patch.object(os, "cpu_count", return_value=2):
+            data = pc_remote.VERBS["threads"](self.root, {"n": 1, "tests": "/srv/t"}, b"")[0]
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [0, pc_remote.LATER])
+        self.assertEqual(data, {"processors": 2, "cap": 1, "usable": 1, "ours": [2, 2]})
+        self.assertTrue(os.access(self.root / pc_remote.WRAPPER, os.X_OK))
+
+    def test_ours_are_what_runs_from_the_roots_and_its_children(self):
+        proc = self.root / "proc"
+        for pid, parent, command, cwd in ((10, 1, "python\0/srv/root/runs/a/x.py", "/"), (11, 10, "sh", "/"), (12, 11, "sh", "/"),
+                                          (20, 1, "sh", "/srv/root-tests/trees"), (30, 1, "sh", "/srv/root-2"),
+                                          (31, 1, "cat\0/mnt/srv/root/x", "/"), (40, 1, "x\0--dir=/srv/root", "/"),
+                                          (os.getpid(), 10, "python\0/srv/root/staging/h.py", "/")):
+            (proc / str(pid)).mkdir(parents=True)
+            (proc / str(pid) / "stat").write_text(f"{pid} (a ) b) S {parent} 1", encoding="utf-8")
+            (proc / str(pid) / "cmdline").write_text(command, encoding="utf-8")
+            (proc / str(pid) / "cwd").symlink_to(cwd)
+        (proc / "50").mkdir()  # it has ended
+        self.assertEqual(pc_remote.ours(["/srv/root", "/srv/root-tests"], proc), {10, 11, 12, 20, 40})
+
+    def test_the_workers_of_a_run_are_no_more_than_the_cap_of_now(self):
+        def workers(**ticket):
+            return pc_remote.run_environment(self.root, ticket).get("GAMELAB_WORKERS")
+        self.assertEqual((workers(workers=20, kind="search"), workers(workers=None, kind="check")), ("20", None))
+        self.cap("14\n")  # set while the run was queued: attempt() asks when it begins
+        for kind in ("search", "check"):
+            self.assertEqual([workers(workers=n, kind=kind) for n in (20, 5, None)], ["14", "5", "14"])
+        self.assertEqual([workers(workers=n, kind="gate") for n in (20, None)], ["20", None])
+        self.assertEqual(workers(workers=20), "14")  # an old ticket
+
+    def test_the_second_pass_keeps_its_own_workers(self):
+        self.cap("1\n")
+        ticket = {"name": "smoke-1", "workers": 20, "kind": "search", "twice": 5, "adopt": [], "machine": []}
+        env, seen = pc_remote.run_environment(self.root, ticket), []
+        (self.root / "runs" / "smoke-1").mkdir(parents=True)
+
+        def run(argv, **k):
+            seen.append(k["env"]["GAMELAB_WORKERS"])
+            return subprocess.CompletedProcess(argv, 0, stdout=k["env"]["GAMELAB_WORKERS"])
+        with mock.patch.object(pc_remote.subprocess, "run", run), mock.patch.object(pc_remote, "own_files", return_value=[]):
+            pc_remote.second_pass(self.root, self.root / "runs" / "smoke-1", 1, ticket, env, ["python"])
+        self.assertEqual(seen, ["1", "5"])
+
+    def test_a_call_that_began_before_the_cap_was_lowered_is_let_through(self):
+        self.cap("1\n")
+        sets = [{0, 1}, {0}]
+        with mock.patch.object(pc_remote, "usable", lambda: sets.pop(0)), mock.patch.object(pc_remote.time, "sleep"):
+            pc_remote.refuse_uncapped(self.root)
+        self.assertEqual(sets, [])
+
+    def test_only_the_helper_sets_processors(self):
+        callers = [p.name for folder in ("gamelab", "tools", "scripts") for p in (ROOT / folder).rglob("*.py")
+                   if "sched_setaffinity(" in p.read_text(encoding="utf-8")]
+        self.assertEqual(callers, ["pc_remote.py"])
+
+
 class InfoTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()

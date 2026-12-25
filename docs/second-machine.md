@@ -192,7 +192,7 @@ not name `password`. Keep the PowerShell window open until the key has worked on
    the gate its second compile line.
 3. PCROOT: a folder **inside the WSL file system**, not under `/mnt`: reading many files across that border is slow.
 4. WSL's memory share decides what is left for the Windows side. A start needs 12 GB free inside WSL and 20 GB of disk
-   (R11). If somebody wants the desktop during a run, give the run fewer workers (`start --workers N`).
+   (R11). If somebody wants the desktop during a run, cap the processors ("A cap on the processors").
 5. Idle sleep off in Windows, and mains power. Nothing here holds sleep off.
 6. On the Mac, `WORK/pc-sync/pc.json` (`GAMELAB_PC_CONFIG` names another file):
 
@@ -201,7 +201,7 @@ not name `password`. Keep the PowerShell window open until the key has worked on
    | `ssh` | the destination, `<user>@<pc>` |
    | `distro`, `user` | the WSL distro and its user |
    | `wsl_root` | PCROOT, an absolute path |
-   | `wsl_python`, `uv` | optional: `python3` and `~/.local/bin/uv` |
+   | `wsl_python`, `uv` | optional: `python3` and `~/.local/bin/uv`. With a cap, `wsl_python` is `<wsl_root>/staging/capped-python`, which starts the python that was named here before |
    | `tests_root` | optional: the root of `pc.py test`, by default `<wsl_root>-tests` |
 
    A value may hold only letters, digits and `_.@/~-`, and no dash at its start, else exit 2: these values, a run's
@@ -218,7 +218,8 @@ All are `.venv/bin/python scripts/pc.py VERB`. A long one (`parity`, `gate`, `wa
 | Verb | What it does |
 |---|---|
 | `init` | Make the run folders and the `SPOOL_ONLY` marker on the PC |
-| `check [--link]` | Reachable, processors, free memory and disk, inputs in step, runs. `--link` times 4 MB each way and says whether Tailscale's path is direct or relayed |
+| `check [--link]` | Reachable, processors, free memory and disk, inputs in step, runs. Under a cap also how many processors the call had and how many of our processes are outside the cap; exit 2 when the call itself ran on more. `--link` times 4 MB each way and says whether Tailscale's path is direct or relayed |
+| `threads [N]` | Hold everything of ours to N processors, live runs too; 0 lifts the cap; without N it only prints it ("A cap on the processors") |
 | `code [--tree PATH]` | Send the commit of a clean tree as a git bundle. `start`, `parity` and `gate` do it themselves |
 | `inputs [--push [--limit MB]] [--prune]` | Compare the files a run reads, by sha256. `--push` sends what is missing or differs (over the limit, 200 MB by default, nothing is sent: exit 4). Files only the PC has are named: the first five on the line, all of them in the log. Look, then `--prune`: it moves them to `PCROOT/trash/<n>/`. `--scope gate`, `--needs PATTERN`, `--rehash` |
 | `sweep [--scope sim\|gate] [--local] [--root PATH ...]` | Is a login token left? Reads only; run it after every push of captures. Line 1: what travels, searched for the emptied values and for HTTP heads that name a token field. Line 2: the PC's run root, and each `--root`, searched for full captures (any name, the trash too; every file with `.pcap` in its name or ending in `.cap`, in any case, is one) and for streams that are not an input in step (empty ones do not count); it also counts the archives, which it does not look into, and what it cannot read. Names go to the log. `--local` prints line 1 only and does not ask the PC. Exit 1 when any of these is found, an archive too; 6 before it looks at the PC, with `--local` too, while a stream cannot be cleaned (R15). It deletes nothing. (`test_sweep_before_and_after_the_push`, `test_sweep_of_other_folders`, `test_sweep_local_asks_nothing`, `test_sweep_is_scrubbed`, `test_sweep_of_an_unreadable_folder`, `test_sweep_without_an_answer`, `test_sweep_says_when_a_head_names_a_token_field`; `SweepTest` in `tests/test_pc_remote.py`) |
@@ -283,15 +284,17 @@ The table is `MODULES` in `scripts/pc.py`; any other module is refused (R2).
 
 | Module | Kind | Canary | Pack it plays | Argument rules, and why | Confirmed by |
 |---|---|---|---|---|---|
-| `tools.replay_all` | check | none | its own: it sets the pack of each battle's version | no arguments | `test_r2_only_what_the_table_allows`, `test_what_a_run_gets`; real run (parity) |
+| `tools.replay_all` | check | none | its own: it sets the pack of each battle's version | no arguments, or exactly `--streams records` | `test_r2_only_what_the_table_allows`, `test_replay_all_takes_one_option`, `test_what_a_run_gets`; real run (parity) |
 | `scripts/pr_gate.py` | gate | none | its own | only through `pc.py gate` | `test_r2_only_what_the_table_allows`, `test_all_pass`; real run |
 | `tools.stage_pngs` | search | `spool` or `overlap=FILE` | hot-update | `--acct`; `--plan` or `--min-wins 99`, because the PC does not draw; `--buff-date auto@YYYY-MM-DD`; no `--fit` without `--plan` | `test_r2_only_what_the_table_allows`, `test_r2_the_buff_date_is_the_tools_own_rule`, `test_battle_runs_and_fit`, `test_what_a_run_gets`; real run |
 | `tools.lineup` | search | `spool` or `overlap=FILE` | hot-update | `--buff-date auto@YYYY-MM-DD`, but none with `--battle`; no `--fit` without `--plan` | `test_r2_the_buff_date_is_the_tools_own_rule`, `test_battle_runs_and_fit`, `test_what_a_run_gets` |
 | `tools.raid` | search | `overlap=FILE` (it logs no battles) | hot-update | subcommand `search` only; `--date YYYY-MM-DD` | `test_raid_needs_a_date`, `test_r2_only_what_the_table_allows`, `test_what_a_run_gets` |
 | `tools.packdiff` | check | none | its own: each side's child gets the pack of `--a` or `--b` | subcommand `compare` only: `sample`, `audit`, `control` and `carry` read the history store, which the PC does not have; `--needs` for the pack and the sample (below) | `test_packdiff_only_compare_may_run`, `test_packdiff_out_leads_out`, `test_packdiff_needs_name_the_pack_and_the_sample`, `test_packdiff_compare_runs_without_words` |
 | `tools.frontier rank` | search | `twice` (it logs no battles) | hot-update | subcommand `rank` only; one `--acct` or `--uid`; one `--when`, a day or an epoch; `--held-out` only with `--lever`; no `--results`; `--json` only with `--plan` or `--show`, which make it a check; never beside or behind a run whose results are not fetched (below) | `test_frontier_only_rank_may_run`, `test_frontier_needs_a_fixed_day`, `test_frontier_arguments`, `test_frontier_plan_and_show_are_checks`, `test_frontier_waits_for_no_run` |
-| `tools.modes dura` | search | `spool` | hot-update | subcommand `dura`; the other commands of `tools.modes` but `dream-realm` have no row, and `fetch` talks to the game's servers; one `--acct`; one `--date YYYY-MM-DD`; at most one `--`, and after it only `--plan` and the options for the size of the search (`SIZE_OPTIONS`), `--fit` only with `--plan`; `--show`, or `--plan` after the `--`, makes it a check | `test_dura_other_subcommands_have_no_row`, `test_dura_needs_one_day`, `test_dura_options_in_full_on_both_sides`, `test_dura_only_the_size_of_the_search_goes_to_lineup`, `test_dura_a_state_outside_the_inputs` |
+| `tools.modes dura` | search | `spool` | hot-update | subcommand `dura`; `union-campaign` and the others of `tools.modes` without a line here have no row, and `fetch` talks to the game's servers; one `--acct`; one `--date YYYY-MM-DD`; at most one `--`, and after it only `--plan` and the options for the size of the search (`SIZE_OPTIONS`), `--fit` only with `--plan`; `--show`, or `--plan` after the `--`, makes it a check | `test_dura_other_subcommands_have_no_row`, `test_dura_needs_one_day`, `test_dura_options_in_full_on_both_sides`, `test_dura_only_the_size_of_the_search_goes_to_lineup`, `test_dura_a_state_outside_the_inputs` |
 | `tools.modes dream-realm` | search | none: `tools.score_pool check` makes its record | hot-update | one `--search climb` or `--search charms` (`enumerate`, the default, has no row); one `--acct`; one `--date YYYY-MM-DD`; one `--out FILE`, a new name below `modes/` or, for the charm study, `studies/`; a climb with one `--teams FILE`; `--show`, or `--back-test`, which needs no account and no day, makes it a check | `test_dream_realm_plays_climb_and_charms_only`, `test_dream_realm_climb_needs_a_team_file`, `test_dream_realm_needs_an_account`, `test_dream_realm_needs_one_day_and_one_out`, `test_dream_realm_where_the_result_goes`, `test_dream_realm_show_and_back_test_are_checks`, `test_dream_realm_files_outside_the_inputs` |
+| `tools.modes legend-trial` | search | `spool` | hot-update | as `tools.modes dura`; also one `--tower T`; `--carry`, and `--searches N` only with it; `--report` is refused, because it plays nothing | `test_legend_needs_an_account_a_day_and_a_tower`, `test_legend_options_in_full_on_both_sides`, `test_legend_searches_go_with_carry`, `test_legend_checks_and_the_report`, `test_legend_a_state_outside_the_inputs` |
+| `tools.modes dream-hunt` | search | none: `tools.score_pool check` makes its record | hot-update | one `--acct`; one `--date YYYY-MM-DD`; one `--out FILE`, a new name below `modes/`; at most one `--teams FILE`, not `share:K`; `--show`, or `--back-test`, makes it a check | `test_dream_hunt_arguments`, `test_dream_hunt_checks`, `test_dream_hunt_where_the_result_goes`, `test_dream_hunt_from_the_record_to_the_result` |
 | `tools.score_pool` | check | none | its own: each climb chooses the hot-update pack | `check` only; one `--acct`; one `--date YYYY-MM-DD` | `test_score_pool_arguments` |
 
 - **`--buff-date auto@DATE`.** `auto` is the tool's own rule for each line: no daily buff on the regular lines, the day's
@@ -337,6 +340,29 @@ The table is `MODULES` in `scripts/pc.py`; any other module is refused (R2).
   not have, another level or another account the file would lie there as the floor's real result, so only the options that say
   how much is searched may stand there. A floor played again on the
   same `--date` has the same file name: `fetch` holds the new one.
+- **`tools.modes legend-trial`** plays the floors of one tower and writes one file a floor, as Dura does. With `--carry` a
+  floor may first be left open and won by a later run of the same day, so here a floor's file is replaced: when it is still
+  the file that was there when the run began, `fetch` and `live` put the run's file in its place and keep the old one in
+  `WORK/pc-runs/NAME/replaced/`. A file with a team that wins every seed is not replaced by one without, on as many seeds
+  or fewer and of the same login, account state and pack: that one is held. (`test_legend_a_win_takes_the_place_of_a_blocker`,
+  `test_legend_a_win_is_not_replaced_by_a_loss`, `test_legend_a_newer_login_takes_the_place_of_a_win`,
+  `test_legend_a_file_changed_here_since_the_start_stays`)
+  - The number of seeds counts, for the same login, account state and pack: a win stays against a loss on as many seeds or
+    fewer and against a win on fewer; a loss on more seeds takes its place, because it is the better evidence. A result
+    that parses and has another shape never takes the place of a saved result, a loss included. (`test_which_floor_file_is_better`)
+  - The runs share one work folder on the PC, so a second run would write over a floor that nobody has fetched. While a run
+    of the same account, day and tower with a floor in common is queued or live, or has written files and is not fetched,
+    another does not start, not with `--after` either, and none is resumed (R5): wait for the first and fetch it, or stop it,
+    then `fetch --partial` or `drop`.
+    (`test_legend_a_floor_waits_for_the_fetch_of_the_run_before`, `test_legend_no_chain_on_the_same_floors`,
+    `test_legend_a_resume_waits_for_the_fetch_of_the_same_floors`)
+  - A run with `--carry` that is killed hard leaves `<floor>.json.carry` beside the floor's file. `fetch --partial` holds it
+    (`held 1`, exit 1), and the next start says `1 pc-only` (R10): look, then `inputs --prune`.
+    (`test_legend_what_a_killed_carry_leaves`)
+  `--carry` may play nothing on a floor that has a file of the day, so a canary with `--carry` on such a floor is refused
+  (R13). (`test_legend_a_canary_on_a_saved_floor`)
+- **`tools.modes dream-hunt`** searches the five teams of the week. Without `--teams` it starts from the newest own battle of
+  the captures. Its record comes from `tools.score_pool check --climb dream-hunt`, or from the check of all climbs.
 - **`tools.modes dream-realm`** climbs to a better team for the day's boss, or plays the charm sets of one team. The other
   starts of a climb, the shared lineups and the example teams, come from the history store, which the PC does not have, and the
   climb would go on without them and not say so: name the team with `--teams FILE`. The charm study without `--teams` takes the newest
@@ -354,9 +380,10 @@ The table is `MODULES` in `scripts/pc.py`; any other module is refused (R2).
   | `tools.raid search` | one `--floors N`, N a whole number and no range |
   | `tools.frontier rank` | at least one `--lever`, a value round; or `--blockers 1` without `--hero-levers` |
   | `tools.modes dura` | before the `--`: one `--tower T`, one `--from-floor F` and one `--to-floor F`, with the same F |
+  | `tools.modes legend-trial` | as `tools.modes dura` |
 - **The pack.** Of `GAMELAB_*` a run gets only what its ticket says: `GAMELAB_WORKERS` with `--workers`, and
   `GAMELAB_WORK_DIR` on the hot-update folder for a hot-update row. R9 asks the run tree which pack that is.
-- Options are written in full, and `--` is not one of the arguments, but for the one of `tools.modes dura`.
+- Options are written in full, and `--` is not one of the arguments, but for the one of `tools.modes dura` and `legend-trial`.
 
 **How a module gets a row.** Read its source for: what it connects to (nothing online may run), what it writes and
 where, whether it logs battles, which fields of its results name the machine, which defaults follow the clock or the
@@ -371,7 +398,7 @@ machine's speed, and which pack it plays with `GAMELAB_WORK_DIR` unset and on th
 | R2 | a module or an argument that "Allowed runs" does not allow, or a canary of more than one unit | 4 | `test_r2_only_what_the_table_allows`, `test_r2_a_canary_is_one_unit` and the tests of that table |
 | R3 | an argument that leads out of the run tree and the work folders | 4 | `test_r3_no_argument_leads_out`, `test_what_is_rewritten`, `test_a_path_behind_an_equals_sign` |
 | R4 | a name that is used on either side, or is not 3 to 41 of `a-z`, `0-9` and `-` | 4 | `test_r4_a_name_is_used_once` |
-| R5 | a run while another is queued or live, unless `--after` names the last of the chain, or it is a gate with `--beside` and there is no other gate; a `resume` while another run is queued or live; `tools.frontier rank` with `--after` (exit 4), or while a run that is not fetched has written files. The lock below makes it hold for two starts at once | 5 | `test_r5_one_run_at_a_time`, `test_frontier_waits_for_no_run`, `test_two_starts_at_once`, `test_resume_while_another_run_is_active`, `test_one_search_and_one_gate`, `test_beside_another_gate` |
+| R5 | a run while another is queued or live, unless `--after` names the last of the chain, or it is a gate with `--beside` and there is no other gate; a `resume` while another run is queued or live; `tools.frontier rank` with `--after` (exit 4), or while a run that is not fetched has written files; a start or a `resume` of `tools.modes legend-trial` while another run on the same floors is not fetched. The lock below makes it hold for two starts at once | 5 | `test_r5_one_run_at_a_time`, `test_frontier_waits_for_no_run`, `test_legend_no_chain_on_the_same_floors`, `test_two_starts_at_once`, `test_resume_while_another_run_is_active`, `test_one_search_and_one_gate`, `test_beside_another_gate` |
 | R6 | `inputs --push` or `--prune` while a run is queued, live or not fetched | 5 | `test_r6_inputs_stay_while_a_run_is_open` |
 | R7 | a start or a gate while the PC's load is above 8 and no run of ours is active (`--busy-ok` starts anyway). The processes that `pc.py test` holds are taken off the load first | 5 | `test_r7_a_busy_pc`, `test_a_busy_pc`, `test_slots_are_taken_off_the_load` |
 | R8 | a tree on the Mac with changes, or whose HEAD moves during the checks | 6 | `test_r8_the_tree_is_the_commit` |
@@ -379,7 +406,7 @@ machine's speed, and which pack it plays with `GAMELAB_WORK_DIR` unset and on th
 | R10 | a scope with files to send or files only the PC has, for a start and a gate (the line names `inputs --push`, `--prune` or both), or an argument that names an existing file of the work folders outside the scope (`--needs PATTERN` adds it). Compared again when the run is made; and a link of the scope that leads outside the work folders, to what never travels or in a loop (both: see Inputs) | 6 | `test_r10_inputs_out_of_step`, `test_r10_a_file_that_only_the_pc_has`, `test_a_file_that_only_the_pc_has` (gate), `test_what_is_named_must_be_in_step`, `test_the_inputs_are_compared_again_under_the_lock`, `test_r10_links_that_a_run_here_reads_through`, `test_r10_links_to_what_never_travels`, `test_a_gate_with_a_link_out_of_the_work_folders`; real run |
 | R11 | no `SPOOL_ONLY` marker, less than 20 GB of disk or 12 GB of memory free | 6 | `test_r11_marker_disk_and_memory` |
 | R12 | a key file in the commit, or in an earlier one that the PC has not yet. No manifest holds a key other than `request.key` and `*.uid`, or a capture as recorded (`*.pcap`, `*.pcapng`) | 4 | `test_r12_no_key_file_in_the_commit`, `test_r12_no_key_file_in_an_earlier_commit`, `test_private_files_are_in_no_manifest` |
-| R13 | a search, a canary too, with no parity record for its state of the code (the PC replayed every recorded battle exactly); a batch with no canary record of its row for it (not with `--unchecked`; for `tools.modes dream-realm` the record of `tools.score_pool check`) | 6 | `test_r13_a_search_needs_its_records`, `test_r13_records`, `test_dream_realm_unchecked` |
+| R13 | a search, a canary too, with no parity record for its state of the code (the PC replayed every recorded battle exactly); a batch with no canary record of its row for it (not with `--unchecked`; for `tools.modes dream-realm` and `dream-hunt` the record of `tools.score_pool check`) | 6 | `test_r13_a_search_needs_its_records`, `test_r13_records`, `test_dream_realm_unchecked` |
 | R14 | at `fetch`: the tree is no longer at the run's code. Nothing is adopted, all is in the inbox; fetch again with `--tree` | 1 | `test_r14_the_tree_has_other_code` |
 | R15 | every command that compares the inputs (`inputs`, `check`, `start`, `gate`, `sweep`, `scripts/gate.py`), while a stream of the scope cannot be cleaned of login tokens, or a file or link of another name holds one. Nothing is sent; the line has the count, the log the names and reasons. The cure: look up the name in the log. A stream cut inside a frame is what a live session leaves that still runs or was cut off: wait until the session is over, or move that one file out of the folders of the scope. A stream under another name: move it out too. Nothing is deleted. When `keys/request.key` is missing, the line says so | 6 | `test_r15_a_stream_that_cannot_be_cleaned`, `test_a_link_of_another_name_to_a_stream`, `test_a_stream_under_another_name`, `test_no_request_key`, `test_a_stream_that_cannot_be_cleaned` (`tests/test_gate.py`) |
 
@@ -408,7 +435,7 @@ A record holds for one state of the code: the three digests (code, engine, pack)
 | every search of a module that logs battles, when it ended with exit 0 | the cross-check: the PC plays up to 32 of its battles again in a new process; `spool` and `fetch` read what came out. A difference marks the run `suspect`: exit 1, `fetch` places none of its files (they go to the inbox; the PC's own go with `inputs --prune`), it moves what `live` or an earlier `fetch` had placed, and nobody has changed since, to `WORK/pc-runs/NAME/withdrawn/`, and a line names those that are still here (all of them: `suspect.txt` there). A suspect run never passes, not after a `resume` either | `test_spool_tells_the_cross_check`, `test_the_fetch_of_a_batch_tells_the_cross_check`, `test_the_fetch_of_a_batch_with_a_difference`, `test_live_results_of_a_suspect_run_are_withdrawn`, `test_the_files_that_live_placed_are_named`, `test_a_spool_that_differs_is_suspect`, `test_a_suspect_canary_never_passes` |
 
 - The machine's fields, left out of the comparison: `inputs/captures` and `inputs/cost` for the lineup modules
-  and `tools.modes dura`, `inputs/captures` for `tools.raid`, `run_at` for `tools.frontier rank`.
+  and `tools.modes dura` and `legend-trial`, `inputs/captures` for `tools.raid`, `run_at` for `tools.frontier rank`.
 - **The second pass** (`--canary twice`) shows that no outcome depends on which worker played a battle or on what that worker
   had played before. The runner moves the results of the first pass to `runs/NAME/first-<n>/`, runs the same command again and
   compares. What was stored before the run stays for both passes and is not compared; when the run wrote no pair of its own,
@@ -483,6 +510,8 @@ A record holds for one state of the code: the three digests (code, engine, pack)
   reports write. The row `tools.frontier rank` adds the files it reads itself. The other reports of `tools.frontier` stay on the Mac: they are in the scope `gate` (`GATE_INPUTS`), whose
   tests read them, and hold no start. So does `afk-work/test-captures.json`, the list of the captures that the tests on
   recorded battles play. (`test_gate_inputs_hold_the_list_of_test_captures`)
+- **The hotfix folders**, `afk-work-hotupdate/hotfix` and `afk-work/packs/*/hotfix`, are inputs of `sim` as soon as they are
+  there. (`test_a_hotfix_folder_is_an_input_once_it_is_there`)
 - **Streams are compared as they travel.** The PC's copy of a stream differs from the Mac's file, so the Mac's list has the
   size and sha256 of the cleaned bytes, and `--push` sends those with the file's own time. `in step` therefore means that
   the PC has the cleaned file; a full one there counts as `to send` and is replaced. A stream that differs only in a
@@ -536,7 +565,7 @@ What a run wrote falls into the first class that names it (`CLASSES` in `scripts
 | spool | `afk-work/history/spool/*.jsonl` | stays, counted with its size; `spool NAME` brings it, and a spool canary's `fetch` does | `test_classes`, `test_spool`; real run |
 | local | `run_cost`, `logs`, `__pycache__` and `.pytest_cache` folders, `*.lock`, the `SPOOL_ONLY` marker, `history/outbox-*`, and `share/**/index.json` (it lists what this machine drew; the Mac writes its own) | stays, not counted | `test_classes`, `test_the_share_index_stays_on_the_pc`; real run |
 | never | anything in a `keys` folder, `*.db`, `*.db-wal`, `*.db-shm` | stays, named; exit 1 | `test_classes` |
-| adopt | the row's paths (`afk-work*/lineup/*.json`; for `tools.raid` and `tools.modes dura` `afk-work*/modes/**/*.json`; for `tools.modes dream-realm` these and `afk-work*/studies/**/*.json`; for `tools.frontier rank` `rank.json` and `rank-*.json` in `afk-work*/frontier/*/`) and each `--adopt GLOB` | to the same place on the Mac if nothing is there; `same` when the bytes are equal; else held | `test_classes`; real run |
+| adopt | the row's paths (`afk-work*/lineup/*.json`; for `tools.raid` and `tools.modes dura`, `legend-trial` and `dream-hunt` `afk-work*/modes/**/*.json`; for `tools.modes dream-realm` these and `afk-work*/studies/**/*.json`; for `tools.frontier rank` `rank.json` and `rank-*.json` in `afk-work*/frontier/*/`) and each `--adopt GLOB` | to the same place on the Mac if nothing is there; `same` when the bytes are equal; a file that the row may replace (`tools.frontier rank`, `tools.modes legend-trial`) takes the place of the one that was there when the run began, which goes to `WORK/pc-runs/NAME/replaced/`; else held | `test_classes`; real run |
 | held | everything else | to `WORK/pc-runs/NAME/inbox/`; exit 1 | `test_classes`, `test_the_share_index_stays_on_the_pc`; real run |
 
 - **`fetch` asks first how the run ended.** A search that did not end with exit 0 (another code, `died`, `stopped`) is not
@@ -638,6 +667,45 @@ no proof of anything: `fetch NAME` still brings the whole run and verifies it, a
   The inputs stay frozen until the chain is fetched (R6). (`test_chain_of_three`, `test_stop_of_a_queued_run`)
 - `gate --beside` begins next to one live search; one gate at a time. It is off by default, and its effect on the
   search is not measured. (`test_beside_a_search`, `test_one_search_and_one_gate`)
+
+### A cap on the processors
+
+`pc.py threads N` holds everything of ours on the PC to the first N processors, by CPU affinity, and prints
+`cap N of P processors; K of K processes of ours on them`. A process on fewer of these processors counts as on them, one
+with a thread on any other does not (`test_a_process_on_fewer_processors_is_on_them`). Exit 1 when that count is not
+full, or when the config does not name the wrapper.
+
+- **What starts now.** Each command that `pc.py` gives the PC, a run's too, begins with the config's `wsl_python`. With a
+  cap that is `PCROOT/staging/capped-python`, a script that reads the number in `PCROOT/staging/threads` and starts
+  python on that many processors; every child inherits them. It is the python that the config named when `threads` wrote
+  the script (`test_the_wrapper_starts_the_python_that_was_named`). So the cap holds for runs of older trees and for `resume`
+  too, without a word in a ticket. (`test_every_launch_goes_through_the_python_of_the_config`,
+  `test_a_call_and_its_children_run_on_the_cap`)
+- **What is live.** The command moves every thread of the processes that run from the run root or the tests root (current
+  folder or command line) and of their descendants, and looks again after 2 seconds, for what was just starting. Other
+  processes of the WSL user stay as they are. (`test_live_processes_are_moved_and_let_go`,
+  `test_a_process_of_the_tests_root_is_ours`, `test_threads_looks_again_after_a_while`)
+- **The first time:** `pc.py threads N` writes the script and says which line the config needs. From then on a call
+  that runs on more processors than the cap is refused with exit 2 and names that line; only `check` and `threads` answer.
+  (`test_a_call_outside_the_cap_is_refused`)
+- **The script is gone**, or it does not start its python: every verb, `threads` too, ends with exit 3 and says which.
+  Set `wsl_python` back to a python of the PC (`python3`), run `pc.py threads N`, which writes the script again, and set
+  `wsl_python` to the script again. To change the python, do the same with the new one.
+  (`test_a_missing_wrapper_is_named_with_the_way_out`, `test_the_way_out_of_a_missing_wrapper`)
+- **Workers.** A run gets the smaller of its `--workers` and the cap as `GAMELAB_WORKERS`, read when its attempt begins.
+  A live run keeps the workers it has when the number is raised, until a `resume`. A gate sizes itself.
+  (`test_the_workers_of_a_run_are_no_more_than_the_cap_of_now`)
+- Runs, gates and tests that go on together share the N processors, and each is slower.
+- Affinity is no lock: a program that sets its own processors leaves the cap. Nothing of ours does
+  (`test_only_the_helper_sets_processors`), and `check` counts what is outside.
+
+### The clock of WSL is set back
+
+The wall clock of WSL can be set back while a run goes on. What
+a run wrote is told by time stamps, so a file written just before the end could be later than the end and was then left out of
+the run's results. The start and the end of an attempt and the snapshot before it are therefore stamped later than
+everything that is already there (`clock()` in `scripts/pc_remote.py`;
+`test_the_clock_is_set_back_while_a_run_ends`, `test_the_clock_is_set_back_while_a_deaf_run_is_stopped`).
 
 ### When WSL or the PC stops
 

@@ -34,7 +34,7 @@ def layout(title, body, banners=(), head=None):
             '<meta name="viewport" content="width=device-width, initial-scale=1">'
             f"<title>{e(title)}</title>"
             '<link rel="stylesheet" href="/static/site.css"></head><body>'
-            '<nav><a href="/">Stage lines</a><a href="/heroes">Heroes</a><a href="/stats">Stats</a><a href="/glossary">Glossary</a><a href="/lore">Lore</a><a href="/synergy">Synergy</a><a href="/guide">Guide</a><a href="/modes">Modes</a><a href="/account">My roster</a><a href="/upgrades">Upgrades</a>'
+            '<nav><a href="/today">Today</a><a href="/">Stage lines</a><a href="/heroes">Heroes</a><a href="/stats">Stats</a><a href="/glossary">Glossary</a><a href="/lore">Lore</a><a href="/synergy">Synergy</a><a href="/guide">Guide</a><a href="/modes">Modes</a><a href="/account">My roster</a><a href="/upgrades">Upgrades</a>'
             '<form class="search" method="get" action="/search" role="search"><input type="search" name="q" maxlength="200" '
             'placeholder="Search" aria-label="Search the site\'s text"></form></nav>'
             f"{top}{head if head is not None else f'<h1>{e(title)}</h1>'}{body}</body></html>\n")

@@ -78,14 +78,14 @@ def _site(battles, at_most, tasks, **extra):
 
 def count(shape, opts):
     """Battles per site for a run of `shape` ({stages, teams, screen: [size per placed team], artifacts, twin_teams, pet_screen: [pet placements to screen per placed team,
-    optional]})
+    optional], stage_teams: [teams of each stage, optional: when a stage plays fewer than `teams`, OPT-70]})
     under `opts` (the result options of tools.lineup `RESULT_OPTIONS`; `place_when` may be absent = "always")."""
     stages, teams = shape["stages"], shape["teams"]
     seeds, p1, top = opts["seeds"], opts["phase1_seeds"], opts["top"]
     place = opts.get("place", 0)
-    kept = min(top, teams)
-    placed = stages * min(place, top, teams)
-    n_team = stages * teams * p1 + stages * kept * seeds
+    per_stage = shape.get("stage_teams") or [teams] * stages
+    placed = sum(min(place, top, n) for n in per_stage)
+    n_team = sum(per_stage) * p1 + sum(min(top, n) for n in per_stage) * seeds
     out = {"team": _site(n_team, n_team, n_team)}
     if placed:
         kind = opts.get("place_search", "squares")

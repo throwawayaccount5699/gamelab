@@ -14,8 +14,8 @@ every battle of three real climbs (one per scorer) replayed in fresh processes, 
 process's first battle, gave the same score and the same whole engine output. `check` repeats the comparison that
 counts: each of the three climbs and the charm study (`tools.charms`) with 1 worker and with N, on the bytes of the result file and on the printed lines, and
 prints the seconds of both. It plays battles in bulk, so it belongs on the PC (docs/second-machine.md), as the climbs and
-the charm study do. `scripts/pc.py` has a row for it, for the Dream Realm climb and for the charm study, and its fetch
-writes the record that these two need; `tools.modes dream-hunt` and `tools.primal climb` have none.
+the charm study do. `scripts/pc.py` has a row for it, for the Dream Realm climb, the Dream Hunt search and the charm study, and
+its fetch writes the record that these need; `tools.primal climb` has none.
 
 The unit is one battle, a key of plain values the scorer makes (`key(field, team, seed)`) and plays (`run_key`). The
 pool holds no more battles than workers in the executor, and the rest in `todo`: `ProcessPoolExecutor` cannot take back

@@ -65,7 +65,7 @@ turns a timeout into a loss unless the mode's category has `RealFail` off or the
 | Supreme Arena (WzArena, 38) | Best of three rounds with three teams; rank swap; no time | Rule key `WzArena`. READ IN CONFIG | None | Three teams, one objective: rounds won |
 | Supreme League (Championship, 89 and 90) | Swiss stage: wins, then surviving heroes in won matches, **then the shortest total battle time in won matches**. Knockout: at a timeout the side with more survivors, then HP share | Rule keys `ChampionshipQualificationR2`, `ChampionshipKnockout`; the engine records survivors and seconds (module1 52316-52338). READ IN CODE and CONFIG | None | The one PvP mode where time counts, as the third key |
 | Union Campaign (MagicTalentTower, 96) | Clear the waves of a stage; guild ranking by progress and highest wave; no time. One borrowed ally hero a day | Rule key `MagicTalentTower`; rank board 110. READ IN CONFIG | `--score win`: (wins, lower battle time of the won seeds, damage) | Time earns nothing. The borrowed hero is not fielded (`shortcut:` in "Union Campaign") |
-| Dream Hunt (BossRace, 94) | Per boss: kill, time (the full limit when not killed), damage share. Rank: bosses killed, then total time, then damage share on the unkilled. The week's best record counts | Rule key `BossRace` items 2 to 4; rank board 108. READ IN CONFIG: this settles the order "Dream Hunt (OPT-47)" marked ASSUMED | `rank` = (kills, lower total time, points), best of N attempts; the climb uses `reach` | The rank key matches. The split search has no placement seeds for the twins (below) |
+| Dream Hunt (BossRace, 94) | Per boss: kill, time (the full limit when not killed), damage share. Rank: bosses killed, then total time, then damage share on the unkilled. The week's best record counts | Rule key `BossRace` items 2 to 4; rank board 108. READ IN CONFIG; kills before time is ASSUMED: rule order 4 names kills, total time, damage share, order 5 ranks by the week's shortest total time. An unkilled boss costs 90 s, so four fast kills can beat five slow ones on time | `rank` = (kills, lower total time, points), best of N attempts; the climb uses `reach` | The rank key matches order 4; that kills come before time is ASSUMED. The split search has no placement seeds for the twins (below) |
 | Dream Realm (DreamBoss, 14 and 28) | Every battle counts as a victory (`RealFail` off). Rank: highest difficulty, then highest damage. A kill on a normal level opens the next level. **The top level of every boss is endless: the boss cannot die** (66 of 66 bosses, MEASURED in config). The record holds damage only, no kill time | Rule key `DreamBoss`; rank boards 4 and 22; module1 51573-51594. READ IN CODE and CONFIG | `--score damage`: damage only, every battle forced to a win. `--search climb` (OPT-53): the same score summed over seeds. Full brief below the table | On the endless level the key is right and no tie on a kill exists. Below it, a kill is a step up in difficulty, not a tie; the faster kill is our own tie-break and is not in the key |
 | Primal Lord (MegaBoss, 36) | Every account of a district (older bosses: of a server) attacks one boss whose HP pool the server keeps. The pool comes in with each battle's data and the engine starts the boss from it (4 of 4 recorded battles, MEASURED). Rank: **the highest damage of one battle** (READ IN CONFIG; the reply's best is a maximum, not a sum, MEASURED). `RealFail` is off, so a wipe or a timeout keeps the damage. Rage: the group's pattern script gives the boss stacks for the damage it has taken in this battle, and the stacks raise its ATK, armour and resistance and divide the damage it takes (READ IN CODE; not measured). 3 free tries a day, none carried over (READ IN CONFIG; MEASURED in 4 panel replies); the server picks the seed (MEASURED 4 of 4). The server also cuts the pool daily (table `MegaBossAutoWeak`, which the client never reads; how it is applied is ASSUMED). Tie-break: none readable (ASSUMED) | Rule keys `MegaBoss` (server bosses) and `WzMegaBoss` (district bosses), item 4; rank boards 18 and 41; counter `MegaBossDailyTicket`; the pattern script; module1 134598-134697. READ IN CODE and CONFIG. | `tools.primal climb` (OPT-59): from a shared lineup or an own battle, one change at a time, keyed on the damage summed over the seeds (a mean), with the boss's pool in the battle input; then a pass over the pet's squares. `back-test` rebuilds the recorded battles from the login, 4 of 4 (MEASURED, 1 run). Details: ["Primal Lord (OPT-59)"](#primal-lord-opt-59) | The climb keys on the mean, the game ranks the best single battle: the report ranks finalists by the expected best of 3 tries on held-out seeds. Bought attempts and the tie-break are not modelled. The engine's parity with the server at high rage stacks is ASSUMED |
 | Titan Reaver (BossRush, 54) | Two bosses in a row, two teams; the damage on both is summed; three phases, ranked by damage per phase and in total | Rule key `BossRush`; module1 51802-51831. READ IN CODE and CONFIG | None | No adapter. Aim: the sum over both teams |
@@ -78,9 +78,9 @@ turns a timeout into a loss unless the mode's category has `RealFail` off or the
 
 Other damage modes read in one line each: Ravaged Realm (difficulty, then damage), Guild Supremacy, Horn Rally, Harvest
 God and Battle Drills (damage). Not determined: every board is sorted by the server, so an order is READ only where a
-rule screen states it (Dream Hunt, Supreme League, Primal Lord, Ravaged Realm) and ASSUMED from the column order
-elsewhere; the Titan Reaver total; attempt counters for the kill-count modes (Stellar Ascent: the client holds none,
-see its row); whether heroes are shared between teams outside Dream Hunt and Treasure Rush. Native code was not needed
+rule screen states it (Supreme League, Primal Lord, Ravaged Realm) and ASSUMED from the column order
+elsewhere (for Dream Hunt two lines of the rule screen differ, see its row); the Titan Reaver total; attempt
+counters for the kill-count modes (Stellar Ascent: the client holds none, see its row); whether heroes are shared between teams outside Dream Hunt and Treasure Rush. Native code was not needed
 for these rows.
 
 #### Dream Realm mode brief (OPT-53)
@@ -100,8 +100,8 @@ Config and rule screens are of the hot-update pack (1 read each).
 
 **Where the files disagree with the stated aims.** (1) Campaign stages, Arena and Union Campaign record no time: the
 fastest win is a preference of ours, not a game rule. (2) Dream Realm teams do not tie on a kill where it matters: the
-top level cannot be killed, and below it a kill moves the player up a level. (3) Dream Hunt is as stated, with the
-damage share as a third key. (4) Kill-count modes exist: two, neither with an adapter.
+top level cannot be killed, and below it a kill moves the player up a level. (3) Dream Hunt has the
+damage share as a third key, and kills before time is ASSUMED. (4) Kill-count modes exist: two, neither with an adapter.
 
 **Campaign searches and speed** (READ IN CODE, `tools/lineup.py`): the key is (wins, lower battle time of the
 won seeds, damage) (`_rank`, OPT-65); under `--score damage` the damage alone decides. `teams_to_place` returns no team under `needed`
@@ -109,6 +109,37 @@ when the best team wins every seed. So a campaign search does not stop at the fi
 but a stage with a sure winner gets no placement search at all. `gamelab/sim/optimize.py` (the older
 `tools.optimize`) has time as its third key, after damage. `tools.nearby run` stops at the first rung with a winner
 and places nothing.
+
+#### Legend Trial mode brief (OPT-63)
+
+Config and Lua are of the hot-update pack (1 read each); the counts are over the 800 floors of the season towers (1 run).
+
+| Field | What the files say | Source and tag |
+|---|---|---|
+| 1. Score and rank | A floor is won or lost, and the next floor opens after it. The board has one column, the floor. No time and no damage is shown or kept in the tower's state. The tie-break is the server's: ASSUMED unknown. One reward per floor | `TowerModel`, hu_game_common2.lua 16505-16552 and 17248 (READ IN CODE); rank board 26, `TowerFloor.Rewards` (READ IN CONFIG) |
+| 2. Time limit | 90 s. A timeout is a loss (`RealFail` on) | `ed.DefaultBattleTimeLimit` and the judge, hu_game_module1.lua 85155 (READ IN CODE); `BattleModeCategory[10]` (READ IN CONFIG) |
+| 3. Teams | One battle, one enemy wave, one team of at most five heroes. Each tower lets in one race (800 of 800 floors, no other limit), so no hero fits two towers and nothing is shared. The floors' attribute rule allows camp pets. A hired hero whose hire expired is refused by the formation code; no rule for this mode was found that refuses an active hire, so that it may play is ASSUMED | `BattleField.PrLimitArray` and `MaxHeroNumber`, `BattleAttrRule` (MEASURED, 1 run); hu_game_common2.lua 213168-213200 (READ IN CODE) |
+| 4. Attempts | No counter found in the model, the messages or the rule screens: unlimited tries is ASSUMED. Each tower is open on three days a week and all four on Sunday; the days are display text, and the server's flag decides. That the day starts at 00:00 UTC is ASSUMED. The client plays the battle; the server gives the seed with the battle's data and can check the result. **Sweep**: on an open day floors can be passed without a battle, see [rules.md](rules.md) "Legend Trial sweep" | rule keys `Tower`, `EpTower`, `Tower.DisplayRule` (READ IN CONFIG); `isOpen` and `openTypes`, hu_game_common2.lua 16049-16200 and 16530; the message schema (READ IN CODE) |
+| 5. Buffs and special rules | None on the field: no field effect, no field NPC, no pattern (800 of 800 floors). Season growth counts and no standard level is set. Floors open in three blocks, one per season phase. The season towers open once all four base towers are finished | `BattleField`, `BattleGroup` (MEASURED, 1 run); `TowerFloor.UnlockCondition`, `TowerSeason`, rule key `EpTower` (READ IN CONFIG) |
+| 6. Which heroes are allowed | Every owned hero of the tower's race. Celestial and Hypogean heroes fit no tower | `BattlePrLimit` (READ IN CONFIG); `tools/modes.py` `team_limits`, `allowed` (READ IN CODE) |
+| 7. Top players | - | - |
+| 8. What our search optimises, and the gap | A win on every search seed. The mode ranks nothing else, so carrying the team of the floor below stops at the first team that wins every seed; a full search also ranks by battle time, which is our own tie-break. The engine reproduces 17 of 17 recorded battles of the mode (MEASURED, `tools.replay_all`). Gap: a team that wins some seeds could still pass a floor by retrying, and the search does not count that as solved | `tools/lineup.py` `_rank` (READ IN CODE) |
+
+#### Dream Hunt mode brief (OPT-47, OPT-63)
+
+Config and Lua are of the hot-update pack (1 read each); the counts are over the 110 fields of the 22 weeks in the config
+(1 run). The command is described in ["Dream Hunt (OPT-47)"](#dream-hunt-opt-47).
+
+| Field | What the files say | Source and tag |
+|---|---|---|
+| 1. Score and rank | A battle records, summed over its five bosses: kills, time (the full limit for a boss that lives) and damage share. The rule screen builds the result from kills, total time and damage share, in that order, and the board shows kills, then total time. Another line of the same screen ranks by the week's shortest total time alone. The two differ when fewer kills take less time; that kills come first is ASSUMED. The server keeps the week's best single battle. The first kill of each boss in a week pays a reward | rule key `BossRace` orders 3 to 5 and 12, rank board 108 (READ IN CONFIG); `GenBossRaceOutputExt`, hu_game_module1.lua 52356-52495 (READ IN CODE); [rules.md](rules.md) "Dream Hunt score" (MEASURED) |
+| 2. Time limit | 90 s per boss. A timeout is not a loss (`RealFail` off): it costs the full limit and keeps the damage share. No challenge starts in the last 30 s before the weekly refresh | `ed.DefaultBattleTimeLimit`, `time_init_limit` (READ IN CODE); `BattleModeCategory[61]`, `BossRace.ChallengeFreezeSeconds` (READ IN CONFIG) |
+| 3. Teams | Five teams of at most five heroes, one artifact each. Heroes and artifacts move between teams and are not shared. The standard level bans camp pets. A hire that expired is left out; an active hire is ASSUMED usable | [rules.md](rules.md) "Dream Hunt score" (READ IN CODE); `BattleField.MaxHeroNumber`, `StdLv` (READ IN CONFIG) |
+| 4. Attempts | 10 free a day, none carried over, and 10 more can be bought. One attempt plays all five bosses | [rules.md](rules.md) "Dream Hunt attempts" (READ IN CODE, MEASURED) |
+| 5. Buffs and special rules | The week's standard level sets every hero to one level, raises lower qualities and never cuts a higher one, and fixes artifact level and charm quality; the rule text of one week says season spirits do not count. One boss leaves and one enters each week; the new one is the last field, the only one with a field effect (22 of 22 weeks). A few fields add an NPC on the player's side (10 of 110). Damage of one own hero to another is cut to 1. The boss: see field 8 and [rules.md](rules.md) "Dream Hunt boss" | rule key `BossRace` orders 7 and 8, `BossRaceSchedule`, `StdLv` (READ IN CONFIG); `BattleField.EffectList`, `NPCList` (MEASURED, 1 run); the script `commonbossraceevent` (READ IN CODE) |
+| 6. Which heroes are allowed | Every owned hero: no field has a race, job or count limit (110 of 110) | `tools.modes` `hunt_fields` (MEASURED, 1 run) |
+| 7. Top players | - | - |
+| 8. What our search optimises, and the gap | `rank`: kills, then lower total time, then points, over the best of N attempts; the climb steps by `reach`, a heuristic. Gaps: the split search has no placement seeds for the twins; the order of kills and time is ASSUMED (field 1). What the boss means for heroes: it is immune to control and to being moved and cannot be healed, and most bosses do not walk, so a hero whose value is a stun or a knock-up loses it here | `tools/modes.py` `HuntScorer` (READ IN CODE); [rules.md](rules.md) "Dream Hunt boss" |
 
 #### Stellar Ascent mode brief (OPT-60)
 
@@ -1464,6 +1495,40 @@ Goal: an adapter must not recommend a team the game refuses. `tools.modes.team_l
 - MEASURED (`python -m tools.modes limits`): 23 of 23 limited recorded teams are inside their limits (race limit: 17 mode-20 teams; job limit: 6 mode-73 teams).
 - READ IN CODE, no recorded team: the `AllowHeroIDs` rule (a listed id passes despite a race or job limit; `IsHeroCanUse`) and the `HeroCnt` count (`Compare`, `CheckFormationSpecialHeroCount`; `less_equal` when `Compare` is missing, a limit of 0 never refuses). No recorded team has either limit, so neither is confirmed against a battle.
 
+## Legend Trial (OPT-63)
+
+`python -m tools.modes legend-trial CAPTURES --acct NAME --date D --tower T --from-floor A --to-floor B --carry [--searches N]`
+finds one team per open floor with few battles. The mode ranks by floor and records no time, so the first team that wins every
+seed is enough. Without `--carry` the command searches every floor in full, as before. Per floor of a tower, in order:
+
+| Step | When | Battles |
+|---|---|---|
+| Saved | The floor's file of this date is of the same login, account state, pack and battle group, and a team wins every seed, on at least the run's `--seeds`: skipped, so a run that died is started again at little cost | 0 |
+| Carry | Else at most two saved teams are played alone (`--pool` with the team, `--place 0`): the one of the floor's own older file (another date, login or pack), then the one of the nearest lower floor. The same team in the same order is played once; another order puts the heroes on other squares and is another try. The first that wins every seed is the floor's result | (`--phase1-seeds` + `--seeds`) per team, 8 a floor with the defaults |
+| Search | Else the full search of the floor, while `--searches N` lasts (over all towers of the run; default 0) | the whole pool; `-- --plan` prints the size |
+
+- **Stops.** With no search left the tower ends with `floor F needs a search` (exit 0). A search with no team that wins every
+  seed is the tower's blocker: `blocker: floor F, closest try w of s`. The run goes on with its next tower. A new start does not repeat a search that failed for
+  the same date, login, pack and seeds with the same team size and a pool that held every hero of this one: after the carries it prints that blocker
+  and stops the tower. The effort is not compared; run the floor without `--carry` to search it harder on the same day.
+- **A carried team** must be owned on `--date` (no expired hire), be inside the floor's race limit and have `--size` heroes; else
+  the next older or lower file is taken. A file without a winner gives its best team too.
+  A team that today's saved search of the floor names as lost is not played on it again. A saved winner counts, for the skip
+  and for `--report`, only when the account has all its heroes on `--date`.
+- **A failed carry leaves no file**: it is played into `NAME.json.carry`, which is moved into place on a win and removed otherwise.
+- **Limit.** A carry plays the heroes on the template's squares with the template's artifact. A team that won only on squares of its
+  own or with another artifact can fail as a carry; the floor then needs a search.
+- With `--carry` only `--plan` and the options for the size of the search (`modes.SIZE_OPTIONS`, those that the second machine
+  allows too), written in full, may follow `--`. Another one changes what is played or for whom: `--score damage`, for
+  example, counts every battle as a win. `-- --plan` prints the most the carries can cost and the plan of one search, of
+  the first floor that is not saved, and plays nothing.
+- **`--report`** plays nothing. Per tower of the season, open today or not, it prints the open floors, those with a saved team that
+  wins every seed (of any login and pack, on at least 3 seeds, the default of `--seeds`), how many of those are of the newest login, and the first floor without one with its
+  closest try. The last line is the total. The floors start after the finished one of the newest tower panel reply: give the
+  folder of the newest fetch with `--state`, else an older reply may count.
+- What-if results, files saved with another `--score` than win, files of another account and files of another battle group (an earlier season) do not count. A file that cannot
+  be read is named and treated as absent.
+
 ## Union Campaign (OPT-47 step 6)
 
 `python -m tools.modes union-campaign CAPTURES --acct NAME` plays the stage the client would open next. Mode 96; the enemy is `MagicTalentTowerBattle.BattleGroupId[stage]` (50 stages, 3 waves, one 90 s budget), the std level `MagicTalentTower.StdLv` row 1, the rule the mode's default (`default_rule`, 19 in the measured case; never `--battle GROUP:0`, which gives no camp pet), the score the win, one team of 5 with no limit. It ends in `lineup --battle GROUP:RULE --battle-kind union-campaign --score win --std-level S`; `--show` prints the choice and stops, `--plan` after `--` prints lineup's plan and plays nothing, `--stage N` plays stage N, `--back-test` plays nothing.
@@ -1519,6 +1584,18 @@ the server ranks the whole battle, so the search is over the split. Nothing is p
   best found outranks by (kills, time). Entries without one team per field are skipped and counted. `--back-test` adds
   `share mapping: starts equal to the recorded start`, which writes each recorded battle's five teams as an entry and
   maps it back (rules.md "Dream Hunt shared lineup fields (OPT-47)").
+- **Twins starts (OPT-63).** The climb moves one unit at a time and has no placement seeds for the twins, so
+  `python -m tools.hunt_starts twins --teams FILE --group G --out-dir DIR --carry-hero H` writes them as `--teams`
+  files, without a battle: the base with one, two and three allies between the twins on their field, `H` always among
+  them, and with `--without A` the base with hero `A` in the twins' place. The twins are one hero of the team, so
+  `--without A,B` needs a team with room for one more. `G` is the group `--show` prints; the base must be in this
+  week's field order. Of the placements with that many allies between, the one that moves the fewest units is taken. A
+  count the field has no line for is skipped by name; the 13-square field has no line with three squares between, so
+  that file is never made there (MEASURED, 110 of 110 fields). `--keep HERO:SQUARE` (repeatable) holds an ally
+  of the twins on a square in every file, for a mirror skill: there an ally next to the caster stands on square 10, the
+  boss's mirror, not the caster ([rules.md](rules.md) "Dream Hunt boss"). It is refused when the square is not free or
+  when a twin or an ally between needs it. The base and every start pass the start check of `dream-hunt`; a hero in two
+  teams or twice in one, or six heroes, ends with exit 2 and nothing written. Score each file with `--budget 0`, then climb from the best.
 - **Bench and spare.** The bench is the roster heroes not in a team, by strength then id, cut to `--bench` (default
   10). The spare list is every owned artifact not in a team, or `--artifacts`. shortcut: the client's own offered list
   (`FairyUtil.MatchBattle`) is unread, so what the client offers is ASSUMED.

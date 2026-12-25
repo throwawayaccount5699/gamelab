@@ -642,17 +642,18 @@ def _account(args, db, account, store):
 
 def _roster_folders(args):
     """The folders the roster command reads login replies from (beside CAPTURES): `--account-from` when given, else the `auto`
-    folders (`tools.lineup.account_folders`) plus every session folder under `<work>/modes/state/` (the live fetches, OPT-30),
-    minus offline-server runs, so a fetch made after the last capture is read without naming it."""
+    folders (`tools.lineup.account_folders`) plus every session folder under `<work>/modes/state/` (the live fetches, OPT-30)
+    and `<work>/snapshot/streams/` (the live sessions of `tools.snapshot`, which the day sheet reads too, SRV-19), minus offline-server runs, so a fetch made after the last capture is read without naming it."""
     from tools import lineup
     if getattr(args, "account_from", None):
         return args.account_from
     out = list(lineup.account_folders(args.captures, "auto"))
-    state = _art_root().parent / "modes" / "state"
+    work = _art_root().parent
     have = {str(Path(p).resolve()) for p in out} | {str(Path(c).resolve()) for c in args.captures}
-    if state.is_dir():
-        out += [p for p in sorted(state.iterdir())
-                if p.is_dir() and str(p.resolve()) not in have and not lineup.is_offline_run(p)]
+    for sub in (work / "modes" / "state", work / "snapshot" / "streams"):
+        if sub.is_dir():
+            out += [p for p in sorted(sub.iterdir())
+                    if p.is_dir() and str(p.resolve()) not in have and not lineup.is_offline_run(p)]
     return out or "none"
 
 
@@ -882,10 +883,12 @@ def cmd_serve(args):
     env = dict(os.environ)
     if _SET_BY_SETUP and env.get("GAMELAB_WORK_DIR") == _SET_BY_SETUP:
         del env["GAMELAB_WORK_DIR"]  # ours, not the user's: the child sets it up the same way itself
-    app.refresher = refresh.Refresher(_art_root().parent, run=functools.partial(refresh.default_run, env=env), site_dir=args.dir)  # a newer login in the saved sessions refreshes the roster by itself
+    app.refresher = refresh.Refresher(_art_root().parent, run=functools.partial(refresh.default_run, env=env), site_dir=args.dir,
+                                      today_root=work / "today")  # a newer login in the saved sessions refreshes the roster by itself
     app.ladder_root = work / "ladder"  # OPT-66: the stage files of `tools.ladder` in the main work folder; the stage page's "Copied teams" panel reads them
     app.push_root = work / "push"  # OPT-68: the plan files of `tools.push`, for the "Push plan" panel of the line and stage pages
     app.upgrades_root = work_dir("upgrades")  # OPT-69: the plans of `tools.upgrades`, in the same work folder that tool writes to
+    app.today_root = work / "today"  # SRV-19: the sheet files of `tools.today sheet`, for `/today`
     app.jobs = jobs.JobRunner(site.history_dir, folder_of, timeout=args.job_timeout, on_done=make_record(app, args.dir),
                               cwd=str(Path(__file__).resolve().parent.parent)).start()
     try:

@@ -535,6 +535,7 @@ class Command(unittest.TestCase):
             return mine(dirs)
 
         with mock.patch.object(info, "load", load), mock.patch.object(today, "read_sightings", read), \
+                mock.patch.object(today, "default_folders", lambda: []), \
                 mock.patch.object(today.modes, "account_dirs", account_dirs), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             try:

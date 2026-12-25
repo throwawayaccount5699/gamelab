@@ -56,6 +56,7 @@ All commands from the repository root. `GAMELAB_WORK_DIR` unset selects the hot-
 | Formation picture (WEB-13) | `tools.redraw_cards.picture` (the one rule, the share cards' own) over the cache's rows, drawn by `tools.share_card` | See "Stage page (WEB-13)" |
 | Camp-pet flag per rule, battle templates of the captures (WEB-13) | `BattleAttrRule.UseCampPet` (`tools.lineup.use_camp_pet`) as `pets_rule` in `card_tables.json`; `tools.redraw_cards`' template reader as `card_templates.json`; both written by `build --part stages` | `tools.web check` compares both files with what the pack and the captures give now |
 | Upgrades (OPT-69) | `tools.upgrades`' plan file, read by `gamelab/web/upgrades.py`; the page computes nothing | See "Upgrades (OPT-69)" |
+| Today (SRV-19) | `tools.today sheet`'s file of targets and counts, joined at the request to the saved results as `/modes` ranks them | See "Today (SRV-19)" |
 | Replay | The hosted engine in a child process (`gamelab/web/replay_child.py`) on the pack folder of the battle's pack | Next section |
 
 Not claimed: that saved winners replay to the stored result. They do not on the current engine; the button shows the new outcome next to the stored one.
@@ -821,3 +822,21 @@ work folder, which `python -m tools.upgrades all --acct NAME` writes after a log
 - **Names** are the game's own, from the language table, written into the plan by the tool. A name with a Chinese character is
   replaced by "an unnamed Phantom", "an unnamed artifact" or "an unnamed item".
 - At 40rem and below the records are one block per row, with nothing to scroll sideways.
+
+## Today (SRV-19)
+
+`/today` says what to play today and with which saved team. It draws `today/<account>-sheet.json` of the main work folder,
+which `python -m tools.today sheet --acct NAME` writes. `tools.web serve` sets `app.today_root`. The site makes the sheet
+again (`gamelab/web/refresh.py`) after a new login and when its first day is not today (UTC).
+
+- **Order.** Play today (a card per open mode, tomorrow in a closed fold), ends soon, upgrade now (the first steps of
+  `/upgrades`, or why there are none), what is left to claim before the reset.
+- **A team is for exactly that battle.** The file holds ids only; the teams are joined at the request, by the same boss or
+  group and standard level, and only when the account can play them on that day. A floor needs one won battle and Dream Hunt
+  one beaten boss; until then the closest try is in Details. In Dream Realm the damage is the score.
+- **Sweeps.** Dura's floors that can be swept are named first and need no team ([sim/rules.md](../sim/rules.md), "Dura's sweep").
+- **What is not known is said.** A count that was not seen since its reset is "up to". A banner tells a login from before the last
+  reset, and one a roster that was not read. A target read before the newest login says when.
+- **Ends soon** leaves out an event whose next round opens at the same moment.
+- **No sheet.** No root, no file, one `check_doc` refuses, or another account's: the page holds only the command, and stderr gets
+  one line with the reason.

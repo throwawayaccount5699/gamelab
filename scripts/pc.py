@@ -6,6 +6,7 @@ by this file; docs/second-machine.md holds the machine's setup and rules.
 
     .venv/bin/python scripts/pc.py init            # make the run folders on the PC; changes nothing that exists
     .venv/bin/python scripts/pc.py check [--link]  # is it there, what is free, which runs; --link times 4 MB each way
+    .venv/bin/python scripts/pc.py threads [N]     # hold all of ours to N processors, live runs too; 0 lifts the cap
     .venv/bin/python scripts/pc.py code [--tree PATH]  # bring the PC the commit of a clean tree (default: this one)
     .venv/bin/python scripts/pc.py inputs [--push [--limit MB]] [--prune]   # the files a run reads, on both sides
     .venv/bin/python scripts/pc.py sweep [--scope gate|sim] [--local] [--root PATH ...]  # is a login token on the PC?
@@ -77,7 +78,8 @@ archive it cannot look into counts too. It only reads.
 
 Config, WORK/pc-sync/pc.json (GAMELAB_PC_CONFIG names another file): `ssh` (the destination), `distro`, `user`,
 `wsl_root` (the run root inside WSL, absolute), and optionally `wsl_python`, `uv` and `tests_root` (the root of `test`,
-default `<wsl_root>-tests`). Other keys are ignored.
+default `<wsl_root>-tests`). Other keys are ignored. With a cap on the processors (`threads`), `wsl_python` is
+`<wsl_root>/staging/capped-python`, which every python of ours on the PC is then started through.
 
 The transport. Every call is `ssh <ssh> wsl.exe -d <distro> -u <user> --cd / -- <command>` with its data on standard
 input, because a command line has a length limit and two shells' quoting: only the config's values, checked against
@@ -157,7 +159,7 @@ SIM_INPUTS = (
     "afk-work/arena", "afk-work/learn/examples", "afk-work/stage_lines.json",
     *(f"{w}/{p}" for w in pc_remote.WORK_FOLDERS
       for p in ("lineup", "hero_names.json", "artifact_names.json", LANG, "keys")),
-    "afk-work/packs/*/keys")
+    "afk-work/packs/*/keys", "afk-work-hotupdate/hotfix", "afk-work/packs/*/hotfix")
 # The reports of tools.frontier are read by the gate's tests; the one row that reads some of them names those itself
 # (`inputs`): a report must not hold a start.
 # test-captures.json tells the tests which recorded captures they play (tests/real_captures.py); without it they skip there.
@@ -216,8 +218,14 @@ MODULES = {
                          "machine": ("inputs/captures", "inputs/cost")},
     "tools.modes dream-realm": {"kind": "search", "pack": "hot", "canary": (), "machine": (), "logs": False,
                                 "adopt": ("afk-work*/modes/**/*.json", "afk-work*/studies/**/*.json")},
+    "tools.modes legend-trial": {
+        "kind": "search", "pack": "hot", "canary": ("spool",), "adopt": ("afk-work*/modes/**/*.json",),
+        "machine": ("inputs/captures", "inputs/cost"), "replace": ("afk-work*/modes/*/legend-trial-*.json",)},
+    "tools.modes dream-hunt": {"kind": "search", "pack": "hot", "canary": (), "machine": (), "logs": False,
+                               "adopt": ("afk-work*/modes/**/*.json",)},
     "tools.score_pool": {"kind": "check", "pack": None, "canary": (), "machine": (), "adopt": (),
-                         "shows": {"tools.modes dream-realm": ("dream-realm", "charms")}}}
+                         "shows": {"tools.modes dream-hunt": ("dream-hunt",),
+                                   "tools.modes dream-realm": ("dream-realm", "charms")}}}
 # Why a subcommand of a module with named rows has none; "" is any other.
 NO_ROW = {"tools.frontier": {
     **dict.fromkeys(("report", "levers", "check"), "plays nothing: run it on this machine"),
@@ -236,7 +244,12 @@ RANK_OPTIONS = (*RANK_NUMBERS, *ACCOUNT, "--when", "--lever", "--baseline", "--h
                 "--plan", "--show", "--json", "--results", "--account-from")  # all that tools.frontier rank takes
 DURA_OPTIONS = (*ACCOUNT, "--state", "--account-from", "--date", "--utc-offset", "--tower", "--from-floor", "--to-floor",
                 "--extra", "--show")  # all that tools.modes dura takes before the `--`
-# What tools.modes dura may pass on to tools.lineup, behind the `--`: how much is searched, never what is played or for whom.
+LEGEND_OPTIONS = (*ACCOUNT, "--state", "--account-from", "--date", "--tower", "--from-floor", "--to-floor", "--extra", "--show",
+                  "--carry", "--searches")  # those of tools.modes legend-trial before the `--`, without --report
+HUNT_OPTIONS = (*ACCOUNT, *(f"--{o}" for o in (
+    "state", "account-from", "date", "show", "teams", "bench", "artifacts", "seeds", "seed", "budget", "attempts", "validate",
+    "climb", "moves", "out", "workers", "back-test")))  # all that tools.modes dream-hunt takes
+# What tools.modes dura and legend-trial may pass on to tools.lineup, behind the `--`: how much is searched, never what is played or for whom.
 SIZE_OPTIONS = ("--workers", "--seeds", "--phase1-seeds", "--top", "--effort", "--fit", "--place-when", "--place",
                 "--place-search", "--place-top", "--place-moves", "--pet-search", "--pet-top")
 DREAM_OPTIONS = (*ACCOUNT, *(f"--{o}" for o in (
@@ -406,11 +419,21 @@ class Ssh:
         if MARK not in result[1] and b"can't open file" in result[1] + result[2]:
             self.install()
             result = self.run(argv, stdin, timeout)
+        if MARK not in result[1] and result[0] in (126, 127) and self.python.endswith(f"/{pc_remote.WRAPPER}"):
+            self.no_wrapper(result)
         reply, download = self.reply(result)
         self.checked(reply)
         if len(download) != reply["bytes"] or hashlib.sha256(download).hexdigest() != reply["sha256"]:
             raise Damaged(f"the download arrived damaged ({len(download)} of {reply['bytes']} bytes, or another sha256)")
         return reply["data"], download
+
+    def no_wrapper(self, result):
+        """Nothing was started through the wrapper of the cap, so `threads` cannot write it again either: say how."""
+        there = self.run(self.argv(["test", "-e", self.python]), b"", CALL_TIMEOUT)[0] != 1
+        raise PcError(f"the wrapper of the cap, {self.python}, "
+                      + ("does not start its python" if there else "is missing on the PC")
+                      + '; set "wsl_python" in the PC config (pc.json) to a python of the PC (python3), run '
+                      "`pc.py threads N`, then set it back", detail=b"\n".join(result[1:]).decode("utf-8", "replace"))
 
     def runner(self, name, attempt):
         if not re.fullmatch(pc_remote.NAME, name):  # it goes on a command line
@@ -449,12 +472,40 @@ def do_init(pc, args, say):
     say(f"init: made {', '.join(made)}" if made else "init: everything was there; nothing changed")
 
 
+def cap_line(d):
+    """What `threads` prints; `d` is what the helper's info() says."""
+    if d["ours"] is None:
+        return f"no cap: processors cannot be capped there; {d['processors']} processors"
+    on, total = d["ours"]
+    return (f"cap {d['cap']} of" if d["cap"] else "no cap;") + f" {d['processors']} processors; {on} of {total} " \
+        "processes of ours on them"
+
+
+def do_threads(pc, args, say):
+    """Exit 1 while something of ours is not on the processors of the cap, or would be started outside of it."""
+    tests, wrapper = tests_root(pc.config), f"{pc.root}/{pc_remote.WRAPPER}"
+    d = pc.call("info", tests=tests)[0] if args.n is None else pc.call("threads", n=args.n, tests=tests)[0]
+    say(cap_line(d))
+    outside = bool(d["cap"]) and pc.config["wsl_python"] != wrapper
+    if outside:
+        say(f'the cap does not hold for what starts now: the PC config (pc.json) needs "wsl_python": "{wrapper}"')
+    return 1 if outside or d["ours"] and d["ours"][0] < d["ours"][1] else 0
+
+
 def do_check(pc, args, say):
-    d = pc.call("info")[0]
+    d = pc.call("info", tests=tests_root(pc.config))[0]
+    cap = ""
+    if d.get("cap") and d["usable"] is not None:
+        on, total = d["ours"]
+        cap = f", ours on {d['usable']} (cap {d['cap']}), {total - on} of {total} processes outside the cap"
+        if d["usable"] > d["cap"]:
+            say(f"pc: reachable; {d['processors']} processors{cap}; the PC config (pc.json) needs "
+                f'"wsl_python": "{pc.root}/{pc_remote.WRAPPER}"')
+            return 2
     memory = "memory free unknown" if d["memory_free"] is None else f"{d['memory_free'] // 10**9} GB memory free"
     runs = "runs: {live} live, {queued} queued, {to_fetch} to fetch".format(**d["runs"])
     inputs = Inputs(pc, SIM_INPUTS)
-    say(f"pc: reachable; {d['processors']} processors; {memory}; {d['disk_free'] // 10**9} GB disk free; "
+    say(f"pc: reachable; {d['processors']} processors{cap}; {memory}; {d['disk_free'] // 10**9} GB disk free; "
         f"{inputs.line().replace('inputs: ', 'inputs ')}; {runs}")
     if args.link:
         link(pc, say)
@@ -888,10 +939,11 @@ def one_day(command, arguments, refuse):
         refuse(f"--date {q.clean(days[0] or '')} is no day YYYY-MM-DD")
 
 
-def dura_rules(arguments, refuse):
-    """R2 for `tools.modes dura`; whether it plays nothing. What follows `--` goes to tools.lineup for every floor."""
+def floor_rules(command, options, arguments, refuse):
+    """R2 for a command of tools.modes that plays the floors of a tower and takes `options`; whether it plays nothing. What
+    follows `--` goes to tools.lineup for every floor."""
     own, more = split_off(arguments)
-    in_full(own, DURA_OPTIONS, refuse)
+    in_full(own, options, refuse)
     if "--" in more:
         refuse("one -- at most: what follows it goes to tools.lineup")
     value = False  # whether the argument may be the value of the option before it
@@ -903,11 +955,48 @@ def dura_rules(arguments, refuse):
                    "as the floor's own result")
         value = name in SIZE_OPTIONS and not eq
     if len(option(own, "--acct")) != 1:
-        refuse("tools.modes dura needs one --acct")
-    one_day("tools.modes dura", own, refuse)
+        refuse(f"{command} needs one --acct")
+    one_day(command, own, refuse)
     if option(more, "--fit") and "--plan" not in more:
         refuse("name --effort: --fit chooses by this machine's speed")
     return "--show" in own or "--plan" in more
+
+
+def dura_rules(arguments, refuse):
+    return floor_rules("tools.modes dura", DURA_OPTIONS, arguments, refuse)
+
+
+def legend_rules(arguments, refuse):
+    """Also one tower for each run: a floor starts from the results of the floors below it."""
+    own = split_off(arguments)[0]
+    if any(a.partition("=")[0] == "--report" for a in own):
+        refuse("tools.modes legend-trial --report plays nothing: run it on this machine")
+    still = floor_rules("tools.modes legend-trial", LEGEND_OPTIONS, arguments, refuse)
+    towers, searches = option(own, "--tower"), option(own, "--searches")
+    if len(towers) != 1 or not re.fullmatch("[0-9]+", towers[0] or ""):
+        refuse("tools.modes legend-trial needs one --tower T: without it the clock and the newest reply choose the towers")
+    if searches and ("--carry" not in own or len(searches) > 1 or not re.fullmatch("[0-9]+", searches[0] or "")):
+        refuse("--searches takes one whole number and goes with --carry")
+    return still
+
+
+def hunt_rules(arguments, refuse):
+    """R2 for `tools.modes dream-hunt`; whether it plays nothing, or recorded battles only."""
+    in_full(arguments, HUNT_OPTIONS, refuse)
+    if "--back-test" in arguments:
+        return True  # it reads no account
+    if len(option(arguments, "--acct")) != 1:
+        refuse("tools.modes dream-hunt needs one --acct")
+    one_day("tools.modes dream-hunt", arguments, refuse)
+    if "--show" in arguments:
+        return True
+    teams = option(arguments, "--teams")
+    if len(teams) > 1 or any(not t or t.startswith(("share:", "-")) for t in teams):
+        refuse("--teams takes one FILE: the shared lineups come from the history store, which the PC does not have")
+    if len(option(arguments, "--out")) != 1:
+        refuse("tools.modes dream-hunt needs one --out FILE, a new name in the work folders: a result never takes the place "
+               "of another")
+    return False
 
 
 def dream_rules(arguments, refuse):
@@ -944,7 +1033,28 @@ def score_rules(arguments, refuse):
     return False
 
 
+def loses_a_win(old, new):
+    """Whether the saved floor `old` stays; both are the bytes of a result of tools.lineup. One with a team that wins every
+    seed stays while `new`, of the same login, account state and pack, is no better evidence: a win on fewer seeds, or a loss
+    on the same seeds or fewer. A `new` that is no such result takes no result's place, an `old` one keeps none."""
+    def read(data):
+        try:
+            doc = json.loads(data)
+            inputs, (stage,) = doc["inputs"], doc["stages"].values()
+            account, seeds = inputs.get("account") or {}, len(inputs["seed_list"])
+            return ((account.get("login_ms"), account.get("state"), inputs.get("pack_hash")), seeds,
+                    seeds > 0 and any(r["wins"] >= seeds for r in stage["ranking"] + stage["placed"]))
+        except (KeyError, TypeError, ValueError, AttributeError):
+            return None
+    was, now = read(old), read(new)
+    if not was or not now:
+        return bool(was)
+    return was[2] and was[0] == now[0] and (now[1] < was[1] if now[2] else now[1] <= was[1])
+
+
+KEEPS = {"tools.modes legend-trial": loses_a_win}  # by row: which file here is better than the one it may `replace`
 RULES = {"tools.frontier rank": rank_rules, "tools.modes dura": dura_rules, "tools.modes dream-realm": dream_rules,
+         "tools.modes legend-trial": legend_rules, "tools.modes dream-hunt": hunt_rules,
          "tools.score_pool": score_rules}  # the rows with a function of their own for R2
 
 
@@ -990,8 +1100,8 @@ def module_kind(module, arguments, canary):
     ruled = () if module == "tools.packdiff" else RULED  # no rule reads its options, and its --a and --out begin like some
     if not rules:
         no_short_form(arguments, ruled, refuse)
-    if module == "tools.replay_all" and arguments:
-        refuse("tools.replay_all takes no arguments here")
+    if module == "tools.replay_all" and arguments not in ([], ["--streams", "records"]):
+        refuse("tools.replay_all takes no arguments here but `--streams records`")
     if module == "tools.packdiff" and arguments[:1] != ["compare"]:
         refuse("of tools.packdiff only `compare` may run: `sample`, `audit`, `control` and `carry` read the history "
                "store, which the PC does not have")
@@ -1345,16 +1455,39 @@ def overlap_file(canary, base):
 
 
 def new_result(row_name, typed, base):
-    """R3 for the `--out` of a climb or a charm study: a new file, where `fetch` places the results of the row."""
+    """R3 for the `--out` of a climb, a Dream Hunt search or a charm study: a new file, where `fetch` places the results of the row."""
     rel = posixpath.relpath(posixpath.abspath(posixpath.join(os.getcwd(), option(typed, "--out")[0] or "")), base)
-    if pc_remote.classify(rel, MODULES[row_name]["adopt"]) != "adopt":
-        raise PcError("--out is a .json file below modes/ or studies/ of a work folder (R3)", 4)
+    adopt = MODULES[row_name]["adopt"]
+    if pc_remote.classify(rel, adopt) != "adopt":
+        places = " or ".join(f"{pattern.split('/')[1]}/" for pattern in adopt)
+        raise PcError(f"--out is a .json file below {places} of a work folder (R3)", 4)
     if option(typed, "--search") == ["charms"] and rel.split("/")[1] != "studies":
         raise PcError("the --out of a charm study lies below studies/ of a work folder: below modes/ it would count as a "
                       "real result (R3)", 4)
     if (base / rel).exists():
         raise PcError("the --out file is there already, and a result never takes the place of another: give it a new "
                       "name (R3)", 4)
+
+
+def floor_to_play(base, arguments):
+    """R13 for a canary of `tools.modes legend-trial --carry`, which skips a floor that is saved: without a battle nothing
+    could be compared."""
+    own = split_off(arguments)[0]
+    if "--carry" not in own:
+        return
+    tower, floor = (int(option(own, name)[0]) for name in ("--tower", "--from-floor"))
+    file = f"modes/{option(own, '--acct')[0]}/legend-trial-{option(own, '--date')[0]}-t{tower}-f{floor}.json"
+    if any((base / work / file).is_file() for work in pc_remote.WORK_FOLDERS):
+        raise PcError(f"floor {floor} of tower {tower} is saved for this day, and --carry may play no battle there, so the "
+                      "canary could not pass: name a floor without a file, or leave --carry out (R13)", 4)
+
+
+def floors_of(arguments):
+    """The files that a run of `tools.modes legend-trial` may write, for the ticket: pc_remote.same_floors()."""
+    own = split_off(arguments)[0]
+    first, last = ([int(v) for v in option(own, name) if re.fullmatch("[0-9]+", v or "")] for name in ("--from-floor", "--to-floor"))
+    return {"file": f"modes/{option(own, '--acct')[0]}/legend-trial-{option(own, '--date')[0]}-t{int(option(own, '--tower')[0])}-f",
+            "from": min(first, default=0), "to": max(last, default=None)}
 
 
 def owner_named(base, row, arguments):
@@ -1408,8 +1541,10 @@ def do_start(pc, args, say):
     for a in args.adopt:
         if not pc_remote.safe(a.replace("*", "x")) or a.split("/")[0] not in pc_remote.WORK_FOLDERS:
             raise PcError("--adopt is a pattern below afk-work/ or afk-work-hotupdate/ (R3)", 4)
-    if row_name == "tools.modes dream-realm" and kind == "search":
+    if row_name in ("tools.modes dream-realm", "tools.modes dream-hunt") and kind == "search":
         new_result(row_name, typed, base)
+    if row_name == "tools.modes legend-trial" and canary:
+        floor_to_play(base, typed)
     active = room(pc, name, args.after)
     if row.get("alone"):
         owner_named(base, row_name, typed)
@@ -1440,6 +1575,8 @@ def do_start(pc, args, say):
               "canary": canary, "pack": pack, "after": args.after, "uv": pc.config["uv"]}
     if kind == "search" and "spool" in row["canary"]:
         ticket["cross"] = REPLAYED
+    if kind == "search" and row_name == "tools.modes legend-trial":
+        ticket["floors"] = floors_of(typed)
     if kind == "search" and canary == "twice":
         ticket.update(twice=SECOND_WORKERS, machine=list(row["machine"]))
     prepare(pc, ticket, inputs)
@@ -1747,7 +1884,7 @@ class Results:
     def adopt(self, m, data, placed=None, before=None):
         """Put a result in its place, never over another one: `adopted`, `same` or `held`. `placed` is the sha256 of
         what `live` put there for this run: while the place still has it, or what replace.json names, it is `replaced` and
-        kept in `replaced/`.
+        kept in `replaced/`, unless KEEPS says that the one here is better.
         `before` gets the file that will be linked to the place, before it is written and again when it is whole."""
         target = self.base / m.name
         folder = paths.ensure_outside_repo(target.parent)
@@ -1769,6 +1906,9 @@ class Results:
                 except FileExistsError:
                     if target.is_file() and target.read_bytes() == data:
                         return "same"
+                better = KEEPS.get(ticket_row(self.ticket))
+                if better and target.is_file() and better(target.read_bytes(), data):
+                    return "held"
                 if not any(self.take_aside(m.name, sha) for sha in (placed, self.replace.get(m.name))):
                     return "held"
                 try:
@@ -2860,6 +3000,10 @@ def whole_number(text):
     return int(text)
 
 
+def number_or_0(text):
+    return 0 if text == "0" else whole_number(text)
+
+
 def main(argv, transport=Ssh, out=None):
     out = out or sys.stdout
     argv, command = argv[1:], None
@@ -2871,6 +3015,9 @@ def main(argv, transport=Ssh, out=None):
     check = verbs.add_parser("check", help="is the PC there, and what is free")
     check.add_argument("--link", action="store_true", help="time 4 MB each way")
     check.set_defaults(do=do_check)
+    threads = verbs.add_parser("threads", help="hold everything of ours to N processors of the PC, live runs too")
+    threads.add_argument("n", nargs="?", metavar="N", type=number_or_0, help="0 lifts the cap; none: print it")
+    threads.set_defaults(do=do_threads)
     code = verbs.add_parser("code", help="bring the PC the commit of a clean tree")
     code.add_argument("--tree", default=ROOT, help="the tree on this machine (default: the one of this script)")
     code.set_defaults(do=do_code)

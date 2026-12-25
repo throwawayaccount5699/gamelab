@@ -31,6 +31,10 @@ client's Lua on a transport that reaches nothing (`gamelab.client.probe`).
   `replies-A.json`: names only, never a value. A path has no index and no map key; `items` differs when the number of
   entries does, `items.amount` when that field does in any entry, by position. `#7` is a field the pack's schemas do
   not know. A FOLDER may start with `WORK/`.
+  `diff A B` also names the server's marks (`login_marks`: the red-dot flags and the reminders of the login) that are gone
+  or new, by type and count, never an id, and the popup flags of `portal.openPanel` when both sessions hold that reply
+  (`popup_marks`; no login has them, and otherwise it says "not compared"). Its last line is the verdict: `changed` when a
+  field path or a mark differs, else `unchanged`. It says that something differs, not that a row did it: time does too.
 
 **One pack.** The pack is the one the client runs, `WORK-hotupdate/igame` (`tools.mode_smoke.use_hotupdate_pack`), for
 the Lua and the schemas alike. `plan` and `run` print its number (the `build` of its manifest, else the
@@ -540,6 +544,41 @@ def diff_logins(a, b, out=print):
     return {"differ": paths, "paths": n}
 
 
+PORTAL = "1099/1"   # portal.openPanel
+
+
+def login_marks(user):
+    """{(name, id)} of the marks the server keeps for the account: `flags` (msg.Flag, what ed.RedDotModel holds and
+    flag.rmFlag takes off) by the name of its type, and the reminders. The ids tell two marks apart and are never shown."""
+    out = set()
+    for f in user.flags:
+        kind = f.key.DESCRIPTOR.fields_by_name["type"].enum_type.values_by_number.get(f.key.type)
+        out.add((kind.name if kind else f"FlagType #{f.key.type}", f.key.id))
+    return out | {("clientRemind", r.id) for r in user.clientRemind.reminds}
+
+
+def popup_marks(replies):
+    """The popup flags set in a session's first `portal.openPanel` reply with the guild war of the day (READ IN CODE,
+    GuildVSModel.RefreshPortalData), or None when it has no such reply."""
+    for dn in replies.get(PORTAL, ()):
+        if dn.portal.openPanel.HasField("guildVS"):
+            return {(f"guildVS.{f.name}", 0) for f, v in dn.portal.openPanel.guildVS.ListFields()
+                    if f.name.startswith("popup") and v}
+    return None
+
+
+def diff_marks(a, b, popups=(None, None), out=print):
+    """Counts by name of the marks of `a` that `b` has not, and the other way round."""
+    read = None not in popups
+    if read:
+        a, b = a | popups[0], b | popups[1]
+    gone, new = (dict(sorted(Counter(name for name, _ in d).items())) for d in (a - b, b - a))
+    for word, found in (("gone", gone), ("new", new)):
+        out(f"marks {word}: {sum(found.values())}" + "".join(f", {k} {n}" for k, n in found.items()))
+    out(f"marks compared: {len(a)} and {len(b)}; popup flags: {'compared' if read else 'not compared'}")
+    return {"gone": gone, "new": new, "marks": [len(a), len(b)], "popups": read}
+
+
 def diff_replies(replies, names, out=print):
     """`names`: {request ID: "module.action"}."""
     twice = {names.get(i, i): r for i, r in replies.items() if len(r) > 1}
@@ -593,6 +632,10 @@ def diff_command(ap, args):
             print("the two folders are logins of different accounts", file=sys.stderr)
             return 2
         found = diff_logins(a, b)
+        marks = diff_marks(login_marks(a.user), login_marks(b.user), [popup_marks(r) for _, r in read])
+        verdict = "changed" if found["differ"] or marks["gone"] or marks["new"] else "unchanged"
+        found |= {"marks": marks, "verdict": verdict}
+        print(f"verdict: {verdict}")
         name = f"diff-{folders[0].name}-{folders[1].name}.json"
     _write_json(target / name, found)
     print(f"written: {name}")

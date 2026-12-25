@@ -23,7 +23,7 @@ import threading
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from gamelab.web import account_pages, art, hero_pages, lore_pages, modes_pages, pages, search_pages, synergy_pages, upgrades
+from gamelab.web import account_pages, art, hero_pages, lore_pages, modes_pages, pages, search_pages, synergy_pages, today, upgrades
 
 PNG = re.compile(r"^[0-9A-Za-z._-]+\.png$")
 CARD_ROUTES = ("/modes-card/", "/stage-card/")  # a picture's name is its content: cached for good, and no lock
@@ -199,6 +199,8 @@ def route(app, path, query):
         return 200, html_type, hero_pages.heroes_page(app, query).encode("utf-8")
     if path == "/account":
         return 200, html_type, account_pages.account_page(app, query).encode("utf-8")
+    if path == "/today":
+        return 200, html_type, today.today_page(app).encode("utf-8")
     if path == "/upgrades":
         return 200, html_type, upgrades.upgrades_page(app).encode("utf-8")
     if path == "/stats":

@@ -260,7 +260,7 @@ def won_stages(scored, n_seeds):
     return {s for s, es in scored.items() if n_seeds > 0 and any(e[2].wins >= n_seeds for e in es)}
 
 
-def merge(ex, play_slots, prog, scored, placed, ranked, rows, tpl, seeds, info, later=0, free=None):
+def merge(ex, play_slots, prog, scored, placed, ranked, rows, tpl, seeds, info, later=0, free=None, fits=None):
     """(placed2, ranked2, info2): the `scored` candidates merged into the placed rows `placed` [(stage, team, order,
     score, placements, slots, battles)] and the ranking `ranked` {stage: [(team, Score)]}.
 
@@ -272,7 +272,8 @@ def merge(ex, play_slots, prog, scored, placed, ranked, rows, tpl, seeds, info, 
     ({stage: squares}) the template's squares are checked against the stage first (`lineup.check_slots`, as
     `search_squares` does): a team whose default squares do not fit (a config subordinate may sit off the stage) plays
     its best candidate's own order and squares instead, and `info[stage]["ranking_own"]` counts those rows (the key
-    exists only when there is one). `info` is `score`'s. Inputs are not changed."""
+    exists only when there is one). `fits` {stage: template} replaces `tpl` for those stages (OPT-70).
+    `info` is `score`'s. Inputs are not changed."""
     n = len(seeds)
     placed2 = list(placed)
     ranked2 = {s: list(r) for s, r in ranked.items()}
@@ -317,10 +318,12 @@ def merge(ex, play_slots, prog, scored, placed, ranked, rows, tpl, seeds, info, 
     play, n_own = {}, {}
     for s, ts in unranked.items():
         for t in ts:
-            sl = lineup.default_slots(tpl, t)
             order = t
-            if free is not None:
+            if free is None:
+                sl = lineup.default_slots((fits or {}).get(s, tpl), t)
+            else:
                 try:
+                    sl = lineup.default_slots((fits or {}).get(s, tpl), t)
                     lineup.check_slots(sl, free[s], len(lineup.team_units(tpl, t)))
                 except ValueError:
                     order, sl = own[(s, t)]

@@ -2,13 +2,14 @@
 
     .venv/bin/python -m tools.today check --acct NAME [FOLDER ...]
     .venv/bin/python -m tools.today list --acct NAME [--at TIME] [--out FILE] [FOLDER ...]
+    .venv/bin/python -m tools.today sheet --acct NAME [--days 2] [--at TIME] [--out FILE] [--verify] [FOLDER ...]
 
 Why: a list of what is left to do today is only worth reading when its numbers are the client's. `check` tests that on
 every counter state on disk; `list` prints the open free counters. Both read the work folder only and send nothing.
 
 How:
 - The counters (`msg.CD`) are read from every reply and push of the account's folders: the capture folders given (else
-  every folder of `WORK/captures/streams`) plus the fetch sessions and mode states beside them
+  every folder of `WORK/captures/streams` and the live sessions of `WORK/snapshot/streams`) plus the fetch sessions and mode states beside them
   (`tools.lineup.account_folders`, `auto`), cut to the account by `tools.modes.account_dirs`.
 - The count, the maximum, the refill and the next refresh are computed by the client's `ed.CdManager` (READ IN CODE,
   `WORK/decompiled/hu_game_common3.lua` 33837-34948) in the hosted runtime of `tools.info.load`.
@@ -50,13 +51,34 @@ What each counts is in `tools.today_rows.check_counts`.
 The login (schedules, account effects) is the newest at or before now. The detail file is `--out`, else
 `<main work>/today/<name>.json`: `tools.today_rows.detail_doc`, every counter seen, listed or not.
 
+`sheet` prints what there is to play and with which saved team, in at most 30 lines, and writes the file that the site's
+`/today` page draws:
+1. the first two lines of `list`
+2. a line per mode and day for `--days` days (1 to 7) from the clock's, resolved by `tools/today_sheet.py` from the newest
+   login at or before the clock and the newest panel replies, joined to the results of `WORK/modes/NAME`
+   (`gamelab/web/today.py`). A target that cannot be read (no panel reply, a date the calendar does not hold, a
+   standard-level row the client does not display) is `not resolved`, with the reason. The panel replies have no time
+   limit: with `--at` in the past a reply may be newer than the time asked for
+3. up to 8 of the events that end within 7 days, and `events closing within 7 days: E`. They come from a child,
+   `tools.almanac list --days 7`, which also writes its own detail file; one that fails is `not read (exit C)`
+4. `battle rows: R of M modes resolved; with a saved team for the day's target: T of R`, over the first day. A mode of
+   floors counts by the next floor, and one at its cap has no target, so it has no team
+5. `detail: <file>`: `--out`, else `<main work>/today/<name>-sheet.json`, or `<name>-sheet-at.json` with `--at`, which the
+   site does not read (`tools.today_sheet.sheet_doc`): ids, listed
+   counters, reset times and events. It names no team, because the page joins them when it is asked for
+`--verify` then runs `tools.modes dream-realm`, `dura` and `dream-hunt` with `--show` for the first day (which plays nothing)
+and prints `targets equal to the mode commands' own: K of M`; both sides use the newest login and 00:00 UTC of that day.
+The battle groups of Dura's floors are not in what `--show` prints, so those are not compared.
+
 Every time printed is UTC.
 
-Exit codes: 0 every count is full, or the list was printed; 1 no login of the account, no counter state (`list`: none
+Exit codes: 0 every count is full, or the list or the sheet was printed; 1 no login of the account, no counter state (`list`: none
 at or before now), no capture folder, no decoded pack, no request key, a runtime that cannot take the account's
 effects, or a machine clock more than 300 s behind the newest state; 2 usage, a FOLDER that is not a directory, an
 `--out` inside the repository, two accounts in the folders and no `--acct`, an unknown account or a bad registry file;
-25 (`check`) a count is short, or the client's code raised on a state.
+25 (`check`) a count is short, or the client's code raised on a state. `sheet --verify` exits 1 when a target differs, a
+command printed no target, or one tried to play a battle, and `sheet` when the events were not read (the file is
+written all the same).
 """
 import argparse
 import contextlib
@@ -73,7 +95,9 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from gamelab import accounts as registry  # noqa: E402
 from gamelab.paths import InsideRepoError, ensure_outside_repo  # noqa: E402
-from tools import accounts, capture_coverage, info, lineup, modes, today_rows  # noqa: E402
+from gamelab.web import modes as saved  # noqa: E402
+from gamelab.web import today as web_today  # noqa: E402
+from tools import accounts, capture_coverage, info, lineup, modes, today_rows, today_sheet  # noqa: E402
 from tools.today_rows import Eval, Sighting  # noqa: E402
 
 EXIT_NONE, EXIT_SHORT = 1, 25
@@ -237,10 +261,27 @@ def _file_name(name):
     return f"{name}.json" if name and registry.NAME_RE.fullmatch(name) else "account.json"
 
 
+def _sheet_name(name, at=None):
+    """The sheet's name. One of another time (`--at`) gets its own, so it never replaces the file the site draws."""
+    return _file_name(name).replace(".json", "-sheet.json" if at is None else "-sheet-at.json")
+
+
 def _shown(path):
     """`path` as `WORK/...` when it is in the main work folder."""
     work = capture_coverage.main_work().resolve()
     return f"WORK/{path.relative_to(work).as_posix()}" if path.is_relative_to(work) else str(path)
+
+
+def _board(got, user, kept, sightings, evaluate, now):
+    """The `Board` at `now` of the sightings `kept` (those up to `now`), with the schedules of the login `user`."""
+    schedules = []
+    if len(user.schedules):
+        with modes.quiet():  # the game's Lua prints to fd 1
+            types = info.schedule_types(got.cfg, got.pool)
+            days = schedule_days(got.cfg)
+        schedules = [today_rows.schedule_at(types.get(s.id, "?"), s, days.get(s.id), now) for s in user.schedules]
+    return today_rows.build_board(kept, evaluate, now, _labels(got.pool), single=today_rows.single_names(sightings),
+                                  schedules=schedules)
 
 
 def cmd_list(args, got, machine, out=print):
@@ -262,14 +303,7 @@ def cmd_list(args, got, machine, out=print):
     except ValueError as e:  # the clock, or a runtime that cannot take the effects
         print(f"today: {e}", file=sys.stderr)
         return EXIT_NONE
-    schedules = []
-    if len(user.schedules):
-        with modes.quiet():  # the game's Lua prints to fd 1
-            types = info.schedule_types(got.cfg, got.pool)
-            days = schedule_days(got.cfg)
-        schedules = [today_rows.schedule_at(types.get(s.id, "?"), s, days.get(s.id), clock.now) for s in user.schedules]
-    board = today_rows.build_board(kept, evaluate, clock.now, _labels(got.pool),
-                                   single=today_rows.single_names(sightings), schedules=schedules)
+    board = _board(got, user, kept, sightings, evaluate, clock.now)
     closing = None
     if len(user.schedules):
         closing = sum(1 for s in user.schedules if info.judge(s, clock.now) == info.OPEN and s.closeTs
@@ -282,6 +316,81 @@ def cmd_list(args, got, machine, out=print):
     for line in today_rows.list_lines(got.name, board, *facts, _shown(path)):
         out(line)
     return 0
+
+
+def _panel_replies(got, user):
+    """{mode: `tools.modes.newest_reply`'s result} of the panels a target is read from, over the folders `tools.modes` reads."""
+    dirs = [str(d) for d in got.folders]
+    dirs += [str(d) for d in modes.default_state(dirs)]
+    with modes.quiet(), contextlib.redirect_stdout(io.StringIO()):  # it prints a line about the folders it leaves out
+        return {"dream-realm": modes.newest_reply(dirs, "dreamBoss", "openPanel", got.pool, got.key,
+                                                  usable=lambda r: len(r.bossCalendars) > 0, uid=user.uid),
+                "dura": modes.newest_reply(dirs, "idolTower", "openPanel", got.pool, got.key, uid=user.uid)}
+
+
+def _targets(*args):
+    with modes.quiet(), contextlib.redirect_stdout(io.StringIO()):  # the game's Lua prints to fd 1
+        return today_sheet.targets(*args)
+
+
+def _saved_teams(name):
+    """(results, roster) of the account's saved teams, not ranked yet, and the roster file the site checks them by."""
+    root = capture_coverage.main_work() / "modes"
+    roster = saved.read_roster(root, name)
+    if roster is None:
+        print("today: no roster file (python -m tools.web roster), so a team is not checked against the account's heroes",
+              file=sys.stderr)
+    return saved.read_all(root, name), roster
+
+
+def cmd_sheet(args, got, machine, out=print):
+    if not got.logins:
+        out(f"{got.name or 'no account'}: 0 logins read")
+        return EXIT_NONE
+    sightings, _folders, _left_out = _account_sightings(got, out)  # none: the sheet has targets and no counters
+    try:
+        path = args.out or ensure_outside_repo(capture_coverage.main_work() / "today" / _sheet_name(got.name, args.at))
+        clock = today_rows.pick_clock(machine, max([got.logins[-1][0], *(s.ms for s in sightings)]) // 1000, args.at)
+        logins = [x for x in got.logins if x[0] // 1000 <= clock.now]
+        if not logins:
+            out(f"{got.name}: no login at or before "
+                f"{datetime.fromtimestamp(clock.now, timezone.utc):%Y-%m-%d %H:%M} UTC")
+            return EXIT_NONE
+        ms, user = logins[-1]
+        replies = _panel_replies(got, user)
+        rows = _targets(got, logins[-1], replies, clock.now, args.days)
+        kept = [s for s in sightings if s.ms // 1000 <= clock.now]
+        board = _board(got, user, kept, sightings, client_evaluator(got.cfg, user, got.pool), clock.now)
+    except ValueError as e:  # the clock, or a runtime that cannot take the effects
+        print(f"today: {e}", file=sys.stderr)
+        return EXIT_NONE
+    facts = (clock, ms // 1000, max((s.ms for s in kept), default=0) // 1000, len(sightings) - len(kept), None)
+    counters = today_rows.detail_doc(got.name, board, *facts)
+    events = today_sheet.read_events(args.folders, args.acct, args.at,
+                                     capture_coverage.main_work() / "almanac" / f"list-{_file_name(got.name)}")
+    doc = today_sheet.sheet_doc(got.name, rows, counters, events, args.days)
+    today_sheet.write(path, doc)
+    joined = web_today.join(doc["rows"], *_saved_teams(got.name), clock.now)
+    head = today_rows.list_lines(got.name, board, *facts, "")[:2]
+    for line in today_sheet.sheet_lines(head, joined, events, _shown(path), clock.now, ms // 1000):
+        out(line)
+    good = events["read"]
+    if args.verify:
+        midnight = clock.now // today_rows.DAY * today_rows.DAY
+        lines, equal = today_sheet.verify(_targets(got, got.logins[-1], replies, midnight, 1), got.folders, args.acct)
+        for line in lines:
+            out(line)
+        good = good and equal
+    return 0 if good else EXIT_NONE
+
+
+def default_folders():
+    """The folders read when none is given: the captures and the live sessions of `tools.snapshot`, which are no default of the
+    readers (`tools.lineup.account_folders`) but hold logins and panels of their own. [] without a capture folder."""
+    captures = info.default_folders()
+    streams = capture_coverage.main_work() / "snapshot" / "streams"
+    live = sorted(p for p in streams.iterdir() if p.is_dir() and not lineup.is_offline_run(p)) if streams.is_dir() else []
+    return captures + live if captures else []
 
 
 def _time_arg(text):
@@ -303,7 +412,8 @@ def build_parser():
         p.set_defaults(run=run)
         accounts.add_argument(p)
         p.add_argument("folders", metavar="FOLDER", nargs="*", type=info._work_arg,
-                       help="capture folders with *_dn.bin streams (default: every folder of WORK/captures/streams)")
+                       help="capture folders with *_dn.bin streams (default: every folder of WORK/captures/streams "
+                            "and WORK/snapshot/streams)")
         return p
 
     command("check", cmd_check, "compare every counter state on disk with the client's own counter rule")
@@ -312,12 +422,21 @@ def build_parser():
                    help="list as of this time, YYYY-MM-DD or YYYY-MM-DDTHH:MM in UTC (default: now)")
     p.add_argument("--out", metavar="FILE", type=info._work_arg,
                    help="the detail file (default: WORK/today/NAME.json)")
+    p = command("sheet", cmd_sheet, "the battles of each day and the best saved team for each")
+    p.add_argument("--days", type=int, default=2, metavar="N", help="how many days, 1 to 7 (default 2)")
+    p.add_argument("--at", metavar="TIME", type=_time_arg, action=accounts._Once,
+                   help="the sheet as of this time, YYYY-MM-DD or YYYY-MM-DDTHH:MM in UTC (default: now)")
+    p.add_argument("--out", metavar="FILE", type=info._work_arg,
+                   help="the sheet file (default: WORK/today/NAME-sheet.json, with --at NAME-sheet-at.json)")
+    p.add_argument("--verify", action="store_true", help="compare the first day's targets with those of tools.modes")
     return ap
 
 
 def main(argv=None, now=None):
     ap = build_parser()
     args = ap.parse_args(argv)
+    if not 1 <= getattr(args, "days", 1) <= 7:
+        ap.error("--days must be 1 to 7")
     for d in args.folders:
         if not d.is_dir():
             ap.error(f"{d} is not a directory")
@@ -328,6 +447,7 @@ def main(argv=None, now=None):
             ap.error("--out must be outside the repository (docs/data-policy.md)")
         if args.out.is_dir():
             ap.error(f"--out {args.out} is a directory")
+    args.folders = args.folders or default_folders()
     try:
         got = info.load(args)
     except info.Stop as e:

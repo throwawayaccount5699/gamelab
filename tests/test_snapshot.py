@@ -284,7 +284,8 @@ def read_only():
 
 REVIEWED = screens.ROWS
 # what the tests of a run send: five of the rows, so that a new review changes no count in them
-RUN_ROWS = tuple(r for r in REVIEWED if r.module in ("dreamBoss", "tower", "idolTower", "gem", "localArena"))
+RUN_ROWS = tuple(r for r in REVIEWED if r.action == "openPanel"
+                 and r.module in ("dreamBoss", "tower", "idolTower", "gem", "localArena"))
 ALL_GATES = frozenset(g for r in RUN_ROWS for g in r.gate)
 
 
@@ -531,6 +532,11 @@ class OnThePack(unittest.TestCase):
     def test_check_finds_no_stale_or_invalid_row(self):
         uni, out = screens.universe(self.pool), []
         self.assertEqual(snapshot.check(REVIEWED, uni, screens.gates(self.pool), self.probe, out=out.append), 0, out)
+
+    def test_every_candidate_is_reviewed(self):
+        uni = screens.universe(self.pool)
+        self.assertEqual(sorted(set(screens.candidates(uni)) - {r.key for r in REVIEWED}), [])
+        self.assertIn("; not reviewed 0; ", screens.summary(REVIEWED, uni, ()))
 
     def test_a_change_in_a_function_a_handler_calls_makes_the_row_stale(self):
         """The storing functions one level below the handlers are in the digest too."""
@@ -857,7 +863,7 @@ class OnThePack(unittest.TestCase):
         code, out, _ = self.diff(f"WORK/snapshot/local/{a.name}", fewer, work=work)
         self.assertRegex(out, r"^user field paths that differ: 1 of \d+\n")
         got = json.loads((work / "snapshot" / f"diff-{a.name}-{fewer.name}.json").read_text(encoding="utf-8"))
-        self.assertEqual(got["differ"], ["unlockedModules"])
+        self.assertEqual((got["differ"], got["verdict"]), (["unlockedModules"], "changed"))
         code, out, err = self.diff(a, other, work=work)
         self.assertEqual((code, out), (2, ""))
         self.assertNotIn("77", err)
@@ -867,6 +873,38 @@ class OnThePack(unittest.TestCase):
         for argv in ((a,), (a, same, fewer), ("--replies", a, same), (a, work / "none")):
             self.assertEqual(self.diff(*argv, work=work)[0], 2, argv)
         self.assertEqual(self.diff("--replies", a, work=work)[0], 1)      # nothing was opened twice
+
+    def test_a_mark_that_disappears_between_two_logins_is_named_and_the_verdict_is_changed(self):
+        work = self.work()
+        both = [("FlagType_Friend_Apply", 0), ("FlagType_Friend_Gift", 987654)]
+        for flags in (both, both, both[1:]):
+            self.assertEqual(self.command("run", "--only", "gem.openPanel", work=work, flags=flags)[0], 0)
+        a, same, fewer = self.sessions(work)
+        code, out, err = self.diff(a, same, work=work)
+        self.assertEqual(code, 0, err)
+        self.assertIn("marks gone: 0\nmarks new: 0\nmarks compared: 2 and 2; popup flags: not compared\nverdict: unchanged\n", out)
+        code, out, _ = self.diff(a, fewer, work=work)
+        self.assertIn("marks gone: 1, FlagType_Friend_Apply 1\nmarks new: 0\n", out)
+        self.assertIn("verdict: changed\n", out)
+        text = (work / "snapshot" / f"diff-{a.name}-{fewer.name}.json").read_text(encoding="utf-8")
+        self.assertEqual(json.loads(text)["marks"]["gone"], {"FlagType_Friend_Apply": 1})
+        self.assertNotIn("987654", out + text)
+
+    def test_marks_are_told_apart_by_id_and_popup_flags_come_from_the_portal(self):
+        from google.protobuf import message_factory
+        cls = message_factory.GetMessageClass(self.pool.FindMessageTypeByName("cs.Dn"))
+        shown, seen, other = cls(), cls(), cls()
+        shown.portal.openPanel.guildVS.popupPioneerResult = True
+        seen.portal.openPanel.guildVS.SetInParent()
+        other.portal.openPanel.tower.SetInParent()
+        popups = [snapshot.popup_marks({"1099/1": [dn]}) for dn in (shown, seen, other)]
+        self.assertEqual(popups, [{("guildVS.popupPioneerResult", 0)}, set(), None])
+        self.assertIsNone(snapshot.popup_marks({}))
+        out = []
+        got = snapshot.diff_marks({("x", 1), ("y", 1)}, {("x", 2), ("y", 1)}, popups[:2], out=out.append)
+        self.assertEqual((got["gone"], got["new"]), ({"guildVS.popupPioneerResult": 1, "x": 1}, {"x": 1}))
+        self.assertIn("popup flags: compared", out[-1])
+        self.assertEqual(snapshot.diff_marks({("y", 1)}, {("y", 1)}, popups[1:], out=out.append)["gone"], {})
 
     def test_diff_replies_of_a_run_with_twice(self):
         work = self.work()
@@ -972,6 +1010,7 @@ def snapshot_server():
     class SnapshotServer(tc.FakeServer):
         """Answers the logins and the rows. Options: `refuse` (IDs) with `error` (the code), `drop` / `control` /
         `silent` (one ID each), `yidun`; `modules` (gate names in the login) and `schedule` (IdolTower's); `uid`;
+        `flags` [(type name, id)]: the login's marks;
         `second` {ID: heroID}: that request's second reply holds one hero (field 1 of the body, its field 1)."""
 
         def answer(self, req):
@@ -1006,6 +1045,10 @@ def snapshot_server():
                 m.user.unlockedModules.append(names[g].number)
             if o.get("schedule", True):
                 m.user.schedules.add(id=idol_schedule(), openTs=1)
+            types = pool.FindEnumTypeByName("enumx.FlagType").values_by_name
+            for kind, i in o.get("flags", ()):
+                key = m.user.flags.add().key
+                key.type, key.id = types[kind].number, i
             self.reply("11/12", m.SerializeToString(), req, tc.ITOKEN)
     return SnapshotServer
 

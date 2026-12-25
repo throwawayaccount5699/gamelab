@@ -6,6 +6,7 @@ login, gives the host's outcome on the server's own input.
 """
 import collections
 import contextlib
+import datetime
 import io
 import json
 import math
@@ -1343,6 +1344,392 @@ class LegendPool(unittest.TestCase):
         self.assertEqual(modes.size_of(["--plan"]), 5)
         self.assertEqual(modes.size_of(["--size", "4"]), 4)
         self.assertEqual(modes.size_of(["--size=3"]), 3)
+
+
+class LegendCarry(unittest.TestCase):
+    """OPT-63: `--carry`, `--searches` and `--report`. `tools.lineup` is a fake that writes the file a real run writes."""
+
+    TEAM, LOW, FULL = [1, 2, 3, 4, 5], [2, 3, 4, 5, 6], "3,1,2,4,5,6"   # FULL: LegendPool's Human pool of a search
+    DATE = "2026-12-07"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.folder = Path(tmp.name) / "modes"
+        self.folder.mkdir()
+        self.wins = {}        # (floor, pool) -> wins of 3; anything else loses
+        self.progress = [(1, 0, True), (3, 0, False)]
+        self.hired = set()
+
+    def doc(self, group, team, wins, state="now", pack="p", login=T0 * 1000, **inputs):
+        return {"inputs": {"seed_list": [1, 2, 3], "pack_hash": pack, "size": 5, "account": {"uid": 5, "state": state, "login_ms": login},
+                           **inputs},
+                "stages": {str(group): {"ranking": [{"team": team, "wins": wins, "damage": 9}], "placed": []}}}
+
+    def name(self, floor, date=DATE, tower=1):
+        return f"legend-trial-{date}-t{tower}-f{floor}.json"
+
+    def save(self, floor, team, wins=3, date="2026-12-01", tower=1, **kw):
+        group = LEG_FLOORS[tower][floor][0] if floor in LEG_FLOORS[tower] else 9109999
+        (self.folder / self.name(floor, date, tower)).write_text(json.dumps(self.doc(group, team, wins, **kw)))
+
+    def lineup_main(self, argv):
+        self.calls.append(argv)
+        if "--plan" in argv:
+            return 0
+        get = lambda o: argv[len(argv) - 1 - argv[::-1].index(o) + 1]  # noqa: E731
+        group, team = int(get("--battle").split(":")[0]), get("--pool")
+        floor = next(f for rows in LEG_FLOORS.values() for f, r in rows.items() if r[0] == group)
+        heroes = [int(x) for x in team.split(",")]
+        Path(get("--json")).write_text(json.dumps(self.doc(group, heroes[:5], self.wins.get((floor, team), 0), pool=team)))
+        return 0
+
+    def play(self, *argv, acct=LegendPool.acc):
+        from tools import modes, phase_buff
+        e = lambda t, lv, o: SimpleNamespace(tower=SimpleNamespace(typ=t, level=lv), isOpen=o)  # noqa: E731
+        reply = (SimpleNamespace(towerEntries=[e(*x) for x in self.progress]), T0 * 1000, "x/panel")
+        out, self.calls = io.StringIO(), []
+        units = {t: r for t, (r, _) in LegendPool.ROSTER.items()}
+        acc = {**acct(LegendPool()), "name": None, "note": "n"}
+
+        def expire(acc, when, cfg=None):
+            acc["user"].heroes = [h for h in acc["user"].heroes if h.tid not in self.hired]
+            return self.hired
+        with mock.patch("gamelab.sim.host.available", return_value=True), mock.patch("gamelab.sim.host.pool", return_value=None), \
+                mock.patch("gamelab.sim.host.new_runtime"), mock.patch("gamelab.sim.host.load"), \
+                mock.patch.object(modes.codec, "request_key", return_value=b""), \
+                mock.patch.object(modes, "newest_reply", return_value=reply), \
+                mock.patch.object(modes, "default_state", return_value=[]), \
+                mock.patch.object(modes, "own_battles", return_value=[]), \
+                mock.patch.object(modes, "results_folder", return_value=self.folder), \
+                mock.patch.object(modes, "read_legend_config", return_value=(108, LEG_FLOORS, LEG_RACES, units)), \
+                mock.patch.object(phase_buff, "load_config", return_value={"phases": LEG_PHASES}), \
+                mock.patch.object(modes.accounts.registry, "load", return_value={}), \
+                mock.patch.object(modes.accounts, "read_account", return_value=acc), \
+                mock.patch.object(modes.accounts, "leave_out_expired_hires", side_effect=expire), \
+                mock.patch.object(modes, "report_hires"), \
+                mock.patch.object(lineup, "play_account", return_value=(None, {})), \
+                mock.patch.object(lineup, "account_state", return_value="now"), \
+                mock.patch.object(lineup, "pack_hash", return_value="p"), \
+                mock.patch.object(lineup, "main", side_effect=self.lineup_main):
+            code = parse("legend-trial", "cap", "--date", self.DATE, *argv, out=out)
+        self.assertEqual([p.name for p in self.folder.iterdir() if p.suffix != ".json"], [])   # no carry file is left
+        return code, out.getvalue()
+
+    def played(self):
+        return [a[a.index("--pool") + 1] for a in self.calls]
+
+    def team(self, heroes):
+        return ",".join(map(str, heroes))
+
+    def saved(self):
+        return sorted(p.name for p in self.folder.glob(f"legend-trial-{self.DATE}-*"))
+
+    def test_without_carry_the_argv_and_the_output_are_as_before(self):
+        self.save(1, self.TEAM, date=self.DATE)
+        self.wins = {(1, self.FULL): 3, (2, self.FULL): 2}
+        code, text = self.play("--tower", "1", "--from-floor", "1", "--to-floor", "2", "--account-from", "none", "--", "--top", "4")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.calls, [
+            ["cap", "--battle", f"{g}:{r}", "--battle-kind", "legend-trial", "--score", "win", "--pool", self.FULL, "--json",
+             str(self.folder / self.name(f)), "--account-from", "none", "--uid", "5", "--top", "4"]
+            for f, g, r in ((1, 9101001, 9), (2, 9101002, 0))])
+        self.assertEqual(text, """\
+unlock conditions: read 6 of 6; season 108 day 20795
+Legend Trial 2026-12-07: season 108 phase 3; progress from tower openPanel reply in panel, PLACE UTC
+  tower 1 (Human): finished floor 0, cap 4
+  floors 1-2
+Legend Trial 2026-12-07: tower 1 (Human) floors 1-2: 1 of 2 floors have a team that wins every seed; first floor without one: 2
+  floor 1: 3 of 3 wins, damage 0.0B: [3, 1, 2, 4, 5]
+  floor 2: 2 of 3 wins, damage 0.0B: [3, 1, 2, 4, 5]
+""".replace("PLACE", datetime.datetime.fromtimestamp(T0, datetime.timezone.utc).strftime("%Y-%m-%d %H:%M")))
+
+    def test_a_first_floor_without_a_saved_file_needs_a_search(self):
+        code, text = self.play("--tower", "1", "--carry")
+        self.assertEqual((code, self.calls), (0, []))
+        self.assertIn("\nfloor 1 needs a search\n", text)
+
+    def test_the_team_of_the_floor_below_is_carried_up(self):
+        self.save(1, self.TEAM)
+        t = self.team(self.TEAM)
+        self.wins = {(f, t): 3 for f in (2, 3, 4)}
+        code, text = self.play("--tower", "1", "--from-floor", "2", "--carry", "--", "--place", "3", "--fit", "9")
+        self.assertEqual((code, self.played()), (0, [t] * 3))
+        self.assertEqual(self.calls[0][-2:], ["--place", "0"])
+        self.assertNotIn("--fit", self.calls[0])
+        self.assertEqual(self.calls[0].count("--place"), 1)
+        self.assertEqual(self.saved(), [self.name(f) for f in (2, 3, 4)])
+        self.assertIn("at most 2 teams a floor, 8 battles a floor, 24 for 3 floors", text)
+        self.assertIn("3 of 3 floors have a team that wins every seed (0 saved before, 3 carried, 0 searched)", text)
+
+    def test_the_own_older_file_comes_first_and_wins(self):
+        self.save(1, self.LOW)
+        self.save(2, self.TEAM)
+        self.wins = {(2, self.team(self.TEAM)): 3}
+        self.play("--tower", "1", "--from-floor", "2", "--to-floor", "2", "--carry")
+        self.assertEqual(self.played(), [self.team(self.TEAM)])
+        self.assertEqual(self.saved(), [self.name(2)])
+
+    def test_the_own_file_fails_and_the_lower_one_wins(self):
+        self.save(1, self.LOW)
+        self.save(2, self.TEAM)
+        self.wins = {(2, self.team(self.LOW)): 3, (2, self.team(self.TEAM)): 2}
+        self.play("--tower", "1", "--from-floor", "2", "--to-floor", "2", "--carry")
+        self.assertEqual(self.played(), [self.team(self.TEAM), self.team(self.LOW)])
+        self.assertEqual(json.loads((self.folder / self.name(2)).read_text())["stages"]["9101002"]["ranking"][0]["team"], self.LOW)
+
+    def test_both_carries_fail(self):
+        self.save(1, self.LOW)
+        self.save(2, self.TEAM)
+        code, text = self.play("--tower", "1", "--from-floor", "2", "--carry", "--searches", "0")
+        self.assertEqual((code, len(self.calls), self.saved()), (0, 2, []))
+        self.assertIn("\nfloor 2 needs a search\n", text)
+
+    def test_both_files_name_the_same_team_and_it_is_played_once(self):
+        self.save(1, self.TEAM)
+        self.save(2, self.TEAM)
+        self.play("--tower", "1", "--from-floor", "2", "--carry")
+        self.assertEqual(self.played(), [self.team(self.TEAM)])
+
+    def test_the_same_heroes_in_another_order_are_another_try(self):
+        self.save(1, self.TEAM[::-1])
+        self.save(2, self.TEAM)
+        self.wins = {(2, self.team(self.TEAM[::-1])): 3}
+        _, text = self.play("--tower", "1", "--from-floor", "2", "--to-floor", "2", "--carry")
+        self.assertEqual(self.played(), [self.team(self.TEAM), self.team(self.TEAM[::-1])])
+        self.assertIn("at most 2 teams a floor, 8 battles a floor", text)
+
+    def test_a_team_that_lost_today_is_not_carried_onto_its_own_floor(self):
+        self.save(2, self.TEAM, wins=1, date=self.DATE)
+        self.save(1, self.TEAM)   # a lower floor's file names it too
+        self.play("--tower", "1", "--from-floor", "2", "--carry")
+        self.assertEqual(self.calls, [])
+
+    def test_a_file_of_another_login_with_the_same_state_is_not_saved(self):
+        self.save(2, self.TEAM, date=self.DATE, login=1)   # the state hash leaves the heroes' gear out
+        self.play("--tower", "1", "--from-floor", "2", "--to-floor", "2", "--carry")
+        self.assertEqual(self.played(), [self.team(self.TEAM)])
+
+    def test_a_winner_on_fewer_seeds_than_the_run_is_not_saved(self):
+        self.save(2, self.TEAM, date=self.DATE)
+        self.play("--tower", "1", "--from-floor", "2", "--to-floor", "2", "--carry", "--", "--seeds", "10")
+        self.assertEqual(self.played(), [self.team(self.TEAM)])
+        self.play("--tower", "1", "--from-floor", "2", "--to-floor", "2", "--carry", "--", "--seeds", "3")
+        self.assertEqual(self.calls, [])
+
+    def test_report_counts_no_winner_on_fewer_seeds_than_the_default(self):
+        self.save(1, self.TEAM, wins=1, seed_list=[1])
+        text = self.play("--tower", "1", "--report")[1]
+        self.assertIn("seed: 0 of 4 (3 seeds or more)", text)
+
+    def test_a_winner_with_an_expired_hire_or_a_hero_not_owned_does_not_count(self):
+        for heroes, hired in (([1, 2, 3, 4, 77], set()), (self.TEAM, {1})):
+            with self.subTest(hired=hired):
+                self.hired = hired
+                self.save(2, heroes, date=self.DATE)
+                text = self.play("--tower", "1", "--from-floor", "2", "--to-floor", "2", "--report")[1]
+                self.assertIn("seed: 0 of 1", text)
+                text = self.play("--tower", "1", "--from-floor", "2", "--to-floor", "2", "--carry")[1]
+                self.assertIn("floor 2 needs a search", text)
+
+    def test_another_owned_winner_of_the_same_file_still_counts(self):
+        doc = self.doc(9101002, [1, 2, 3, 4, 77], 3)
+        doc["stages"]["9101002"]["ranking"].append({"team": self.LOW, "wins": 3, "damage": 1})
+        (self.folder / self.name(2)).write_text(json.dumps(doc))
+        self.assertIn("seed: 1 of 1", self.play("--tower", "1", "--from-floor", "2", "--to-floor", "2", "--report")[1])
+        self.assertIn(f"floor 2: saved, 3 of 3 wins: {self.LOW}",
+                      self.play("--tower", "1", "--from-floor", "2", "--to-floor", "2", "--carry")[1])
+
+    def test_a_search_that_failed_today_is_not_played_again(self):
+        go = lambda *more: self.play("--tower", "1", "--carry", "--searches", "1", *more)  # noqa: E731
+        self.wins = {(1, self.FULL): 2}
+        go()
+        self.assertEqual(self.played(), [self.FULL])
+        known = f"blocker: floor 1, closest try 2 of 3 (searched before: {self.name(1)})"
+        for more in ((), ("--", "--plan")):
+            with self.subTest(more=more):
+                code, text = go(*more)
+                self.assertEqual((code, self.calls), (0, []))
+                self.assertIn(known, text)
+        self.assertIn(known, self.play("--tower", "1", "--carry")[1])   # no search allowed: still the blocker
+        go("--", "--seeds", "4")                                        # other seeds: searched again
+        self.assertEqual(self.played(), [self.FULL])
+
+    def test_a_failed_search_of_another_login_date_size_or_smaller_pool_is_searched_again(self):
+        for date, kw in ((self.DATE, {"login": 1}), ("2026-12-06", {}), (self.DATE, {"pool": "3,1,2,4,5"}),
+                         (self.DATE, {"size": 4})):
+            with self.subTest(date=date, **kw):
+                for p in self.folder.iterdir():
+                    p.unlink()
+                self.save(1, [3, 1, 2, 4, 5], wins=1, date=date, **{"pool": self.FULL, **kw})
+                self.play("--tower", "1", "--carry", "--searches", "1")
+                self.assertEqual(self.played()[-1], self.FULL)
+
+    def test_what_if_and_json_are_refused_before_any_battle(self):
+        for argv in (("--what-if", "1:x"), ("--what-if=1:x",), ("--what", "1:x"), ("--json", "x"), ("--js", "x"), ("--js=x",)):
+            with self.subTest(argv=argv):
+                self.assertEqual(self.play("--tower", "1", "--carry", "--searches", "1", "--", *argv)[0], "bad")
+                self.assertEqual(self.calls, [])
+
+    def test_every_option_that_changes_what_is_played_is_refused_by_name(self):
+        for argv in (("--score", "damage"), ("--score=damage",), ("--sco", "damage"), ("--std-level", "3"), ("--battle-field", "2"),
+                     ("--ults", "auto"), ("--account", "login"), ("--account-from", "none"), ("--uid", "6"), ("--acct", "x"),
+                     ("--team", "1,2,3,4,5"), ("--flip",), ("--size", "4"), ("--extra", "3"), ("--artifacts", "none"),
+                     ("--stage", "1"), ("--see", "3"), ("--pl",), ("-h",), ("--",), ("stray",),
+                     ("--seeds", "3", "stray"), ("--seeds=3", "stray"), ("--top", "4", "--score", "damage")):
+            with self.subTest(argv=argv):
+                err = io.StringIO()
+                with mock.patch.object(contextlib, "redirect_stderr", lambda _: contextlib.redirect_stdout(io.StringIO())), \
+                        mock.patch("sys.stderr", err):
+                    code, _ = self.play("--tower", "1", "--carry", "--searches", "1", "--", *argv)
+                self.assertEqual((code, self.calls), ("bad", []))
+                named = argv[-1] if argv[-1] == "stray" else argv[-2] if len(argv) == 4 else argv[0].split("=")[0]
+                self.assertIn(f"error: {named} after -- does not go with --carry", err.getvalue())
+
+    def test_every_size_option_and_plan_are_accepted(self):
+        from tools import modes
+        for o in modes.SIZE_OPTIONS:
+            self.assertIsNone(modes.not_size([o, "3", f"{o}=3", "--plan"]), o)
+        self.assertIsNone(modes.not_size([]))
+
+    def test_the_size_options_are_those_of_the_second_machine(self):
+        from scripts import pc
+        from tools import modes
+        self.assertEqual(modes.SIZE_OPTIONS, pc.SIZE_OPTIONS)
+
+    def test_a_file_of_another_score_is_no_winner_and_no_source(self):
+        self.save(1, self.TEAM, score="damage")
+        self.save(2, self.TEAM, score="damage", date=self.DATE)
+        go = ("--tower", "1", "--from-floor", "2", "--to-floor", "2")
+        self.assertIn("seed: 0 of 1", self.play(*go, "--report")[1])
+        code, text = self.play(*go, "--carry")
+        self.assertEqual((code, self.calls), (0, []))
+        self.assertIn("floor 2 needs a search", text)
+
+    def test_the_help_says_that_a_lost_files_team_is_carried(self):
+        out = io.StringIO()
+        parse("legend-trial", "--help", out=out)
+        self.assertIn("also when that file has no winner", " ".join(out.getvalue().split()))
+
+    def test_a_source_with_a_hero_not_owned_or_an_expired_hire_is_passed_over(self):
+        self.save(1, self.LOW)
+        for heroes, hired in (([1, 2, 3, 4, 77], set()), (self.TEAM, {1})):
+            with self.subTest(hired=hired):
+                self.hired = hired
+                self.save(2, heroes)
+                self.save(3, heroes)         # the floor's own file is checked the same way
+                self.play("--tower", "1", "--from-floor", "3", "--to-floor", "3", "--carry")
+                self.assertEqual(self.played(), [self.team(self.LOW)])
+
+    def test_a_source_of_another_size_or_race_is_passed_over(self):
+        from tools import modes
+        files = [{"file": "x", "date": "d", "tower": 1, "floor": f, "result": (t, 3, 3)} for f, t in
+                 ((1, self.TEAM), (2, [1, 2, 3, 4]), (3, [1, 2, 3, 4, 30]))]
+        got = modes.carry_source(files, 1, 5, [1, 2, 3, 4, 5, 6])
+        self.assertEqual([e["floor"] for e in got], [1])
+        self.assertEqual(modes.carry_source(files, 2, 5, range(99)), [])   # another tower's teams are not its own
+
+    def test_a_file_of_another_state_or_pack_is_not_saved_but_is_a_source(self):
+        from tools import modes
+        def state(wins, seeds=3, **kw):
+            doc = self.doc(1, self.TEAM, wins, **kw)
+            return modes.floor_state({"doc": doc, "result": modes.floor_result(doc)}, (T0 * 1000, "now", "p"), seeds)
+        for kw in ({"state": "old"}, {"pack": "old"}, {"login": 1}):
+            with self.subTest(**kw):
+                self.assertEqual(state(3, **kw), "other")
+                self.save(2, self.TEAM, date=self.DATE, **kw)
+                self.wins = {(2, self.team(self.TEAM)): 3}
+                _, text = self.play("--tower", "1", "--from-floor", "2", "--to-floor", "2", "--carry")
+                self.assertEqual(self.played(), [self.team(self.TEAM)])
+                _, text = self.play("--tower", "1", "--from-floor", "2", "--to-floor", "2", "--carry")   # now it is today's
+                self.assertEqual(self.calls, [])
+                self.assertIn("floor 2: saved, 3 of 3 wins", text)
+        self.assertEqual(modes.floor_state(None, (1, "now", "p"), 3), "none")
+        self.assertEqual((state(2), state(3), state(3, 4)), ("lost", "won", "few"))
+
+    def test_an_unreadable_file_is_named_and_treated_as_absent(self):
+        for text in ('{"inputs": {"seed', "[]", '{"stages": {}}', '{"stages": {"9101002": null}, "inputs": {}}'):
+            with self.subTest(text=text):
+                (self.folder / self.name(2)).write_text(text)
+                code, out = self.play("--tower", "1", "--from-floor", "2", "--carry")
+                self.assertEqual((code, self.calls), (0, []))
+                self.assertIn(f"unreadable, treated as absent: {self.name(2)}", out)
+                self.assertIn("floor 2 needs a search", out)
+                self.assertIn("0 of 3", self.play("--tower", "1", "--from-floor", "2", "--report")[1])
+
+    def test_searches_are_spent_and_the_third_failing_floor_stops_the_tower(self):
+        self.wins = {(1, self.FULL): 3, (2, self.FULL): 3}   # searched teams win their floor and fail the next as a carry
+        code, text = self.play("--tower", "1", "--carry", "--searches", "2")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.played(), [self.FULL, "3,1,2,4,5", self.FULL, "3,1,2,4,5"])
+        self.assertIn("\nfloor 3 needs a search\n", text)
+        self.assertIn("2 of 4 floors have a team that wins every seed (0 saved before, 0 carried, 2 searched)", text)
+
+    def test_a_search_without_a_winner_is_the_blocker(self):
+        self.wins = {(1, self.FULL): 2}
+        code, text = self.play("--tower", "1", "--carry", "--searches", "5")
+        self.assertEqual((code, len(self.calls), self.saved()), (0, 1, [self.name(1)]))
+        self.assertIn("\nblocker: floor 1, closest try 2 of 3\n", text)
+
+    def test_a_floor_with_too_few_heroes_keeps_its_message(self):
+        code, text = self.play("--tower", "3", "--carry", "--searches", "1")
+        self.assertEqual((code, self.calls), (0, []))
+        self.assertIn("  floor 1: not enough heroes of Orc: 3\n", text)
+        self.assertIn("  floor 2: not enough heroes of Orc: 3\n", text)
+
+    def test_rejected_options(self):
+        for argv in (("--searches", "1"), ("--carry", "--searches", "-1"), ("--report", "--carry"),
+                     ("--report", "--", "--top", "3"), ("--carry", "--", "--pool", "1,2,3,4,5"), ("--carry", "--", "--pool=1"),
+                     ("--carry", "--", "--poo", "1,2,3,4,5")):
+            with self.subTest(argv=argv):
+                self.assertEqual(self.play(*argv)[0], "bad")
+                self.assertEqual(self.calls, [])
+
+    def test_plan_prints_one_search_and_plays_nothing(self):
+        self.save(1, self.TEAM, date=self.DATE)   # saved today: the plan is of the first floor left
+        self.save(2, self.TEAM)
+        code, text = self.play("--tower", "1", "--carry", "--searches", "2", "--", "--plan")
+        self.assertEqual((code, len(self.calls)), (0, 1))
+        self.assertIn("--plan", self.calls[0])
+        self.assertEqual(self.calls[0][self.calls[0].index("--battle") + 1], "9101002:0")
+        self.assertEqual(self.played(), [self.FULL])
+        self.assertIn("at most 2 teams a floor, 8 battles a floor, 32 for 4 floors; full searches left: 2", text)
+        self.assertEqual(self.saved(), [self.name(1)])
+
+    def test_an_exit_code_of_lineup_ends_the_run_and_leaves_no_carry_file(self):
+        self.save(1, self.TEAM)
+        with mock.patch.object(self, "lineup_main", side_effect=lambda a: Path(a[a.index("--json") + 1]).write_text("{") and 3):
+            self.assertEqual(self.play("--tower", "1", "--carry")[0], 3)
+
+    def test_report_counts_floors_of_every_tower_and_plays_nothing(self):
+        self.progress = [(1, 1, True), (3, 2, False)]
+        self.save(1, self.TEAM)                                  # finished: not an open floor
+        self.save(2, self.TEAM, login=1)                         # an older login
+        self.save(2, self.TEAM, wins=1, date="2026-12-02")       # a later loss does not take the winner away
+        self.save(3, self.TEAM, wins=1)
+        self.save(3, self.TEAM, wins=2, date="2026-12-02")
+        self.save(4, self.TEAM)
+        code, text = self.play("--report")
+        self.assertEqual((code, self.calls), (0, []))
+        self.assertEqual(text.splitlines()[-3:], [
+            "  tower 1 (Human): floors 2-4: 2 of 3 with a saved team that wins every seed, 1 of them of the newest login; first "
+            "without one: floor 3, closest try 2 of 3 (legend-trial-2026-12-02-t1-f3.json)",
+            "  tower 3 (Orc): 0 floors open",
+            "open floors with a saved team that wins every seed: 2 of 3 (3 seeds or more)"])
+
+    def test_report_without_a_file(self):
+        code, text = self.play("--report")
+        self.assertEqual(code, 0)
+        self.assertEqual(text.splitlines()[-1], "open floors with a saved team that wins every seed: 0 of 6 (3 seeds or more)")
+        self.assertIn("first without one: floor 1, no saved try", text)
+
+    def test_report_leaves_out_another_season_account_and_what_if(self):
+        self.save(1, self.TEAM, what_if=[{"spec": "x"}])
+        (self.folder / self.name(2)).write_text(json.dumps(self.doc(9109999, self.TEAM, 3)))   # another battle group
+        other = self.doc(9101003, self.TEAM, 3)
+        other["inputs"]["account"]["uid"] = 6
+        (self.folder / self.name(3)).write_text(json.dumps(other))
+        self.assertIn("seed: 0 of 4", self.play("--tower", "1", "--report")[1])
 
 
 class LegendConfigTypes(unittest.TestCase):

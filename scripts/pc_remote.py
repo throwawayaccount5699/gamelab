@@ -45,6 +45,11 @@ while its caller waits: it writes a line break each second, so that a cut connec
 shows, and then ends the tests, those processes too that a test put in a session of their own: they are known by the
 TMPDIR of the call.
 
+The cap (`pc.py threads`). `staging/threads` holds how many processors our processes may use, and
+`staging/capped-python`, which the Mac's config names as `wsl_python`, starts every python of ours on the first so many
+(CPU affinity, which children inherit). So the cap holds whatever pc.py or helper starts a run. threads() moves the
+processes that are there already, and answer() refuses a call that runs on more.
+
 One writer at a time. The verbs marked `alone` hold the lock of `staging/pc.lock` from their first check to their last
 write, so that what one of them found (no run, inputs in step) still holds when it writes.
 
@@ -150,6 +155,17 @@ ARCHIVES = (".tar", ".tgz", ".gz", ".zip", ".7z", ".rar", ".xz", ".txz", ".bz2",
 CAPTURES = re.compile(r"\.pcap|\.cap$")  # in a name in lower case: as recorded, with every login token
 LOCK_WAIT = 30  # seconds that a writer waits for the one before it
 GRACE = 10  # seconds between SIGINT, SIGTERM and SIGKILL
+SET_BACK = 60  # seconds: a stamp that is less than this ahead of the clock was made before the clock was set back
+CAP, WRAPPER = "staging/threads", "staging/capped-python"
+# Its two values: the file of the number, and the python that ran `threads`, which is the one that the Mac's config named
+# before the wrapper. Reads the number at every start; without one (or with 0) python runs on every processor.
+CAPPED = """#!/bin/sh
+n=$(cat %s 2>/dev/null)
+case "$n" in ''|*[!0-9]*|0) exec %s "$@";; esac
+exec taskset -c 0-$((n-1)) %s "$@"
+"""
+PASSES = 20  # of one walk over the processes, each over what the one before could not see
+LATER = 2  # seconds after which threads() looks again: a call that read the old number may still have been starting
 SLOTS = 16  # test processes of all `pc.py test` calls together
 UNUSED = 7 * 86400  # seconds after which the tree of a worktree that tests no more is removed
 TREE_KEY = r"[0-9a-f]{12}"
@@ -257,8 +273,98 @@ def mem_available():
     return None
 
 
+def cap_of(root):
+    """The most processors that our processes may use, as the wrapper reads it, or None without a cap."""
+    with contextlib.suppress(FileNotFoundError):
+        text = (Path(root) / CAP).read_text(encoding="ascii", errors="replace").strip()
+        if re.fullmatch("[0-9]+", text) and int(text):
+            return int(text)
+    return None
+
+
+def usable():
+    """The processors that this process may use, or None where there is no such question (macOS)."""
+    return os.sched_getaffinity(0) if hasattr(os, "sched_getaffinity") else None
+
+
+def ours(roots, proc="/proc"):
+    """The processes of this user that run from one of `roots` (current folder or command line), and all that descend from
+    them, this one left out."""
+    ends = re.compile("|".join(rf"(?<![\w.-]){re.escape(str(r))}(?![\w.-])" for r in roots))
+    parents, found = {}, set()
+    for pid in filter(str.isdecimal, os.listdir(proc)):
+        with contextlib.suppress(OSError):  # it has ended
+            if os.stat(f"{proc}/{pid}").st_uid != os.getuid():
+                continue
+            with open(f"{proc}/{pid}/stat", encoding="utf-8", errors="replace") as f:
+                parents[int(pid)] = int(f.read().rpartition(")")[2].split()[1])
+            with open(f"{proc}/{pid}/cmdline", encoding="utf-8", errors="replace") as f:
+                text = f.read()
+            with contextlib.suppress(OSError):
+                text += "\0" + os.readlink(f"{proc}/{pid}/cwd")
+            if ends.search(text):
+                found.add(int(pid))
+    while more := {pid for pid, parent in parents.items() if parent in found} - found:
+        found |= more
+    return found - {os.getpid()}
+
+
+def affinities(pid):
+    """{thread: its processors} of a process; empty when it has ended."""
+    found = {}
+    with contextlib.suppress(OSError):
+        for thread in map(int, os.listdir(f"/proc/{pid}/task")):
+            with contextlib.suppress(OSError):
+                found[thread] = os.sched_getaffinity(thread)
+    return found
+
+
+def walk(want, processes):
+    """Put every thread of `processes()` on the processors `want`, again until a pass has nothing to change: a child that
+    was forked during a pass has its parent's old processors."""
+    for _ in range(PASSES):
+        moved = False
+        for pid in processes():
+            for thread, have in affinities(pid).items():
+                if have != want:
+                    with contextlib.suppress(OSError):  # it has ended
+                        os.sched_setaffinity(thread, want)
+                        moved = True
+        if not moved:
+            return
+
+
+def census(want, processes):
+    """[processes with no thread on a processor outside `want`, processes]. One on fewer processors counts as on them: a
+    test on the PC that sets a smaller cap of its own is no hole in this one."""
+    found = [threads for pid in processes() if (threads := affinities(pid))]
+    return [sum(all(have <= want for have in threads.values()) for threads in found), len(found)]
+
+
+def cap_facts(root, tests):
+    """The cap, how many processors this call may use, and the census of our processes; each None where unknown. Without a
+    cap they belong on the processors that this call has."""
+    cap, mine = cap_of(root), usable()
+    want = mine if cap is None or mine is None else set(range(min(cap, os.cpu_count())))
+    return {"cap": cap, "usable": mine and len(mine),
+            "ours": None if mine is None else census(want, lambda: ours([root, *([tests] if tests else [])]))}
+
+
+def refuse_uncapped(root):
+    """A call on more processors than the cap was not started by the wrapper, and neither would be the run it starts. One
+    that began just before the cap was lowered is moved by threads(), so it is asked again."""
+    end = time.monotonic() + LATER
+    while (cap := cap_of(root)) is not None and (mine := usable()) is not None and not mine <= set(range(cap)):
+        if time.monotonic() < end:
+            time.sleep(0.2)
+            continue
+        raise Refused(f"the call runs on {len(mine)} processors, over the cap of {cap}: the PC config (pc.json) needs "
+                      f'"wsl_python": "{Path(root) / WRAPPER}"', code=2)
+
+
 def info(root, args, upload):
     return {"python": platform.python_version(), "processors": os.cpu_count(), "memory_free": mem_available(),
+            **cap_facts(root, args.get("tests")),
             "disk_free": shutil.disk_usage(root).free, "load": os.getloadavg()[0], "runs": run_counts(root),
             "tests": slots_used(args.get("tests")), "spool_only": (root / SPOOL_ONLY).is_file()}, b""
 
@@ -361,9 +467,12 @@ def environment(**more):
 
 
 def run_environment(root, ticket):
-    """environment() with what the ticket of a run says: its workers and its pack ("hot", or None for a module that
-    chooses by itself; a ticket from before that rule has no pack)."""
-    more = {"GAMELAB_WORKERS": str(ticket["workers"])} if ticket["workers"] else {}
+    """environment() with what the ticket of a run says: its workers, no more than the cap of now, and its pack
+    ("hot", or None for a module that chooses by itself; a ticket from before that rule has no pack)."""
+    workers = ticket["workers"]
+    if ticket.get("kind") != "gate":  # scripts/pytest_parts.py asks for the processors itself
+        workers = min((n for n in (workers, cap_of(root)) if n), default=None)
+    more = {"GAMELAB_WORKERS": str(workers)} if workers else {}
     if ticket.get("pack") == "hot":
         more["GAMELAB_WORK_DIR"] = str(root / HOT)
     return environment(**more)
@@ -719,6 +828,27 @@ def refuse_a_second_run(active, after, gate=False, beside=False):
     return []
 
 
+def same_floors(a, b):
+    """Whether two runs may write one file; each is the `floors` of a ticket, or None. `to` is None without an end."""
+    return bool(a and b) and a["file"] == b["file"] and all(
+        x["to"] is None or y["from"] <= x["to"] for x, y in ((a, b), (b, a)))
+
+
+def refuse_the_same_floors(root, name, floors):
+    """R5 for the run `name`. The runs share the work folders here: it would write over the result of a floor that another
+    run has written, or may write yet, and nobody has fetched, and that result would be nowhere."""
+    for other in open_runs(root):
+        if other.name == name or not same_floors(floors, ticket_of(other).get("floors")):
+            continue
+        state = run_state(other)
+        active = state in ("queued", "running")
+        if active or changed_files(root, other):
+            raise Refused(f"{other.name} plays the same floors and is {state if active else 'not fetched'}: {name} would "
+                          "write over its results; " + (
+                              f"wait for {other.name} and fetch it, or stop it, then `fetch --partial` (R5)" if active else
+                              f"fetch or drop {other.name} first (R5)"), code=5)
+
+
 def snapshot(root):
     """{relative path: [size, mtime_ns]} of every file of the work folders."""
     found = {}
@@ -732,6 +862,18 @@ def snapshot(root):
                     continue
                 found[os.path.relpath(path, root)] = [s.st_size, s.st_mtime_ns]
     return found
+
+
+def clock(root, files):
+    """The time, but later than every stamp of the runs and of `files`, a snapshot() of now. The clock of WSL can be
+    set back, and what came first must have the earlier stamp: otherwise a file that a run wrote just before its end is
+    not found to be its own."""
+    stamps = [ns / 1e9 for _, ns in files.values()] + [p.stat().st_mtime for p in befores(root)]
+    for path in (root / "runs").glob("*/attempt-*.json"):
+        record = json.loads(path.read_text(encoding="utf-8"))
+        stamps += [record[k] for k in ("began", "ended") if k in record]
+    now = time.time()
+    return max([now, *(s + 0.001 for s in stamps if s < now + SET_BACK)])
 
 
 def read_before(folder):
@@ -851,8 +993,9 @@ def settle(root, folder):
     n, record = last_attempt(folder)
     if state == "died" and record.get("state") != "died":
         set_aside_broken(root, folder)
-        write_json(folder / f"attempt-{n}.json", {**record, "state": "died", "ended": time.time(),
-                                                  "seconds": time.time() - record.get("began", time.time())})
+        ended = clock(root, snapshot(root))
+        write_json(folder / f"attempt-{n}.json", {**record, "state": "died", "ended": ended,
+                                                  "seconds": ended - record.get("began", ended)})
     return state
 
 
@@ -899,6 +1042,7 @@ def prepare(root, args, upload):
         raise Refused(f"the name {name} is used on the PC", code=4)
     gate = ticket.get("kind") == "gate"
     beside = refuse_a_second_run(active_runs(root), ticket["after"], gate, gate and ticket["beside"] is not None)
+    refuse_the_same_floors(root, name, ticket.get("floors"))
     for rel in json.loads(gzip.decompress(upload)).keys():
         named(root, rel, ticket["patterns"])
     now = compare(root, {"patterns": ticket["patterns"], "rehash": False}, upload)[0]
@@ -1140,9 +1284,12 @@ def attempt(root, folder, n):
     del record["state"]
     record["began"] = time.time()
     try:
+        files = snapshot(root)
+        record["began"] = clock(root, files)
         if not (folder / "before.json.gz").exists():
             part = folder / "before.part"
-            part.write_bytes(gzip.compress(json.dumps(snapshot(root)).encode("ascii")))
+            part.write_bytes(gzip.compress(json.dumps(files).encode("ascii")))
+            os.utime(part, (record["began"],) * 2)
             os.replace(part, folder / "before.json.gz")
         if ticket.get("twice"):  # both passes play everything: nothing of an earlier attempt is reused
             set_results_aside(root, folder, ticket, f"earlier-{n}")
@@ -1173,7 +1320,8 @@ def attempt(root, folder, n):
         with open(folder / f"attempt-{n}.log", "a", encoding="utf-8") as log:
             log.write(traceback.format_exc())
         record["exit"] = 125
-    record.update(ended=time.time(), seconds=time.time() - record["began"])
+    ended = clock(root, snapshot(root))
+    record.update(ended=ended, seconds=ended - record["began"])
     if stop_file.exists():
         record["state"] = "stopped"
         record.pop("cross", None)
@@ -1199,7 +1347,7 @@ def look(root, args, upload):
     own = changed_files(root, folder)
     out = {"state": state, "attempt": n, "runner": "pid" in record, "after": ticket["after"],
            "exit": record.get("exit"), "log": [],
-           "seconds": record.get("seconds", time.time() - record.get("began", time.time())),
+           "seconds": record.get("seconds", max(0, time.time() - record.get("began", time.time()))),
            "processes": group_size(record["pid"]) if state in ("queued", "running") and "pid" in record else 0,
            "new_files": len(own)}
     log = folder / f"attempt-{n}.log"
@@ -1496,7 +1644,7 @@ def stop(root, args, upload):
     else:
         raise RuntimeError(f"{group_size(pid)} processes are left after SIGKILL")
     record = last_attempt(folder)[1]
-    record.setdefault("ended", time.time())
+    record.setdefault("ended", clock(root, snapshot(root)))
     if "began" in record:
         record.setdefault("seconds", record["ended"] - record["began"])
     write_json(record_file, {**record, "state": "stopped"})
@@ -1519,10 +1667,39 @@ def resume(root, args, upload):
     if (folder / "fetched").exists():
         raise Refused(f"{folder.name} is fetched: its tree is gone", code=4)
     refuse_a_second_run(active_runs(root), None)
+    refuse_the_same_floors(root, folder.name, ticket_of(folder).get("floors"))
     if (folder / "before.json.gz").is_file():  # it ran before
         fetch_first(root, folder, ran_since(root, folder, float("inf")))
     write_json(folder / f"attempt-{n + 1}.json", {"state": "queued"})
     return {"attempt": n + 1}, b""
+
+
+@alone
+def threads(root, args, upload):
+    """Hold everything of ours to `n` processors, live processes too; 0 lifts the cap. Returns what info() says of it."""
+    n, processors = args["n"], os.cpu_count()
+    if usable() is None:
+        raise Refused(f"processors cannot be capped on {sys.platform}: it takes a Linux helper", code=2)
+    if not 0 <= n <= processors:
+        raise Refused(f"{n} is not from 1 to {processors}, the PC's processors (0 lifts the cap)", code=2)
+    if n and not shutil.which("taskset"):
+        raise Refused("the PC has no `taskset` (package util-linux)", code=2)
+    if not n:
+        (root / CAP).unlink(missing_ok=True)
+    python = shlex.quote(sys.executable)
+    wrapper = CAPPED % (shlex.quote(str(root / CAP)), python, python)
+    for rel, text, mode in ((WRAPPER, wrapper, 0o755), *([(CAP, f"{n}\n", 0o644)] if n else [])):
+        part = root / f"{rel}.{os.getpid()}"
+        with open(part, "w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+        part.chmod(mode)
+        os.replace(part, root / rel)
+    want = set(range(n or processors))
+    os.sched_setaffinity(0, want)  # this call began under the cap before
+    for wait in (0, LATER):
+        time.sleep(wait)
+        walk(want, lambda: ours([root, args["tests"]]))
+    return {"processors": processors, **cap_facts(root, args["tests"])}, b""
 
 
 def sweep(root, args, upload):
@@ -1862,7 +2039,7 @@ VERBS = {"info": info, "init": init, "echo": echo, "blob": blob, "have": have, "
          "untree": untree, "compare": compare, "apply": apply, "prune": prune, "runs": runs, "prepare": prepare,
          "look": look, "cross": cross, "twice": twice, "live": live, "stop": stop, "resume": resume, "pack": pack,
          "chunk": chunk, "shipped": shipped, "drop": drop, "spooled": spooled, "suspect": suspect, "sweep": sweep,
-         "t_have": t_have, "t_receive": t_receive, "t_run": t_run}
+         "threads": threads, "t_have": t_have, "t_receive": t_receive, "t_run": t_run}
 
 
 def answer(root, stdin):
@@ -1871,6 +2048,8 @@ def answer(root, stdin):
     upload = base64.b64decode(stdin.read())
     if len(upload) != request["bytes"] or hashlib.sha256(upload).hexdigest() != request["sha256"]:
         raise ValueError(f"the upload arrived damaged: {len(upload)} of {request['bytes']} bytes, or another sha256")
+    if request["verb"] not in ("info", "threads"):
+        refuse_uncapped(request["args"].get("run_root") or root)
     data, download = VERBS[request["verb"]](root, request["args"], upload)
     return {"ok": True, "data": data, "bytes": len(download),
             "sha256": hashlib.sha256(download).hexdigest()}, download

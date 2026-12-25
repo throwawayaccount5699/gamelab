@@ -311,7 +311,9 @@ The daily list (OPT-67): `tools/today.py` reads every counter of the account's r
 counter manager on them in the hosted runtime of `tools.info`, and prints the free daily and weekly counters of the modes
 that are open (`list`) or tests the counter rule on every state (`check`). `tools/today_rows.py` is the pure part: finding
 the counters, the row states, the tables of roles and entrances. The rule is in [sim/rules.md](sim/rules.md), "Period and
-interval counters". Neither sends a request.
+interval counters". Neither sends a request. The day sheet (SRV-19): `sheet` resolves each day's battle in Dream Realm,
+Dura's Trials and Dream Hunt with the helpers of `tools.modes` (`tools/today_sheet.py`; `--verify` compares the two) and
+names the saved team for exactly that battle (`gamelab/web/today.py`, which also draws the page `/today`).
 
 Game routes (ENV-4 part 3, [emulator.md](emulator.md#routes)): a route is a file of screens and steps,
 `tools/macros/<name>.toml`. `gamelab/macro.py` loads it and holds every stop rule (pure Python, no device);
@@ -356,7 +358,10 @@ is built and counts as missing until its file exists.
 | Boss names | `python -m tools.info bosses --acct NAME` |
 | What is open today | `python -m tools.today list --acct NAME` |
 | Counter rule check | `python -m tools.today check --acct NAME` |
+| Day sheet: today's and tomorrow's targets, the saved team for each, the floors to sweep, what ends soon (writes the file `/today` draws) | `python -m tools.today sheet --acct NAME` |
+| Which heroes of a list have no hero brief yet, before every search (`--out FILE` writes them one a line) | `python -m tools.briefs covered --file FILE` |
 | Re-score a saved lineup | `python -m tools.modes dream-hunt --teams FILE --budget 0` |
+| Dream Hunt starts with one to three allies between the twins, and without the twins (each week, before the climb) | `python -m tools.hunt_starts twins --teams FILE --group G --out-dir DIR --carry-hero H [--without A] [--keep H:SQUARE]` |
 | Record ladder (after a new login) | `python -m tools.ladder run --acct NAME` |
 | The stages ahead with the fewest lineup changes, from our own stored battles: `plan` plays nothing, `run` plays the plan (after a new login), `report` prints it, `extend` carries the lineups into stages without a winner of today's inputs, `played FOLDER` counts what a capture holds of it | `python -m tools.push plan\|run\|report\|extend\|played --acct NAME` |
 | The part of the history store that the push plan and the climbs read, as files that travel to the PC: `sync` writes them, `build` makes a store from them there, `check --acct NAME` compares the readers on both. `history/slice` is in no scope of `scripts/pc.py`, because nothing there runs `build` | `python -m tools.store_slice sync\|build\|check` |
@@ -368,6 +373,7 @@ is built and counts as missing until its file exists.
 | What a new script pack changes in stored battles: `sample` writes stored battles of the pack in use with all their inputs (it plays nothing), `compare` plays them on both packs and writes `report.json` with winner flips, damage and time by line and hero. `compare` runs on the PC through `scripts/pc.py` | `python -m tools.packdiff sample --pack hotupdate --out FILE`, then `python -m tools.packdiff compare --sample FILE --a hotupdate --b FOLDER --out DIR` |
 | What to upgrade (after every login and every PC run) | `python -m tools.upgrades all --acct NAME` |
 | Which upgrade beats a blocker (after a fresh reach): the size and the PC command, then without `--plan` the result, then `all` | `python -m tools.upgrades value --acct NAME --plan` |
+| Legend Trial: how many open floors have a saved team that wins every seed, and where each tower stops (plays nothing; `--carry` fills the floors) | `python -m tools.modes legend-trial CAPTURES --acct NAME --date D --report` |
 | Fetch queue | `python -m tools.fetch_queue plan QUEUE` |
 | Site restart | `scripts/site_restart.py` |
 | Mode play by AdbAutoPlayer | `python -m tools.capture_run` |
@@ -380,6 +386,7 @@ is built and counts as missing until its file exists.
 | Arena advice | `python -m tools.arena advise DIR --acct NAME` |
 | Arena back-test | `python -m tools.arena advise --backtest --acct NAME` |
 | PC status | `scripts/pc.py check` |
+| PC processors that our runs, gates and tests may use, live ones too | `scripts/pc.py threads N` |
 | PC inputs | `scripts/pc.py inputs --push` |
 | Is a login token left in what the PC gets or has (after every push of captures) | `scripts/pc.py sweep` |
 | PC parity | `scripts/pc.py parity` |

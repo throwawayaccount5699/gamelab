@@ -583,5 +583,121 @@ class ClearNpcSquares(unittest.TestCase):
         self.assertEqual(free_all, [s for s in range(1, 14) if s != 6])
 
 
+class FitToField(unittest.TestCase):
+    """OPT-70: `fit_to_field`, a template on a field with fewer squares than its own. Made-up squares. The fake order is
+    the wanted square, then the highest free one (the game: the nearest)."""
+
+    class Lua:
+        def __init__(self):
+            self.asked = []
+
+        def eval(self, code):
+            assert "GetEmptySlotId" in code
+
+            def order(group, field, npc, n):
+                self.asked.append((group, field, npc, n))
+                held = {int(x) for x in npc.split(",") if x}
+                return ";".join(",".join(str(x) for x in [q, *(y for y in range(n, 0, -1) if y != q)] if x not in held)
+                                for q in range(1, n + 1))
+            return order
+
+    @staticmethod
+    def sub(tid, q):
+        return {"slotID": q, "unitKey": {"subordinate": {"tid": tid}}}
+
+    def tpl(self, pet=None, subs=None):
+        return {"hero_slots": [2, 3, 6, 7, 11], "pet_start": pet, "subs": subs or {}}
+
+    def fit(self, t, n, npc=()):
+        lua = self.Lua()
+        return *lineup.fit_to_field(t, lua, 77, {i: (0, 0) for i in range(1, n + 1)}, npc, 2), lua
+
+    def test_a_field_that_has_every_square_returns_the_template_and_asks_nothing(self):
+        import copy
+        for n in (11, 13, 16):
+            t = self.tpl()
+            before = copy.deepcopy(t)
+            got, moves, lua = self.fit(t, n)
+            self.assertIs(got, t)
+            self.assertEqual((moves, t, lua.asked), ([], before, []))
+
+    def test_a_hero_beyond_the_last_square_gets_a_free_one_and_the_template_stays(self):
+        import copy
+        t = self.tpl()
+        before = copy.deepcopy(t)
+        got, moves, lua = self.fit(t, 7)
+        self.assertEqual(moves, [("hero slot", 11, 5)])
+        self.assertEqual(got["hero_slots"], [2, 3, 6, 7, 5])
+        self.assertEqual((t, lua.asked), (before, [(77, 2, "", 7)]))
+
+    def test_pets_move_after_the_heroes_and_keep_off_an_npc(self):
+        got, moves, lua = self.fit(self.tpl((13, 12)), 10, npc={9})
+        self.assertEqual(moves, [("hero slot", 11, 10), ("pet start square", 13, 8), ("pet start square", 12, 5)])
+        self.assertEqual((got["pet_start"], lua.asked), ((8, 5), [(77, 2, "9", 10)]))
+
+    def test_only_the_teams_own_subordinates_take_squares(self):
+        """Heroes 21 (one unit) and 22 (two) are in the pool: a team with one of them has the squares of a pool of one."""
+        both = {21: [self.sub(901, 13)], 22: [self.sub(902, 13), self.sub(903, 4)]}
+        got = self.fit(self.tpl(subs=both), 10)[0]
+        for h in (21, 22):
+            alone = self.fit(self.tpl(subs={h: both[h]}), 10)[0]
+            self.assertEqual(lineup.default_slots(got, (1, h)), lineup.default_slots(alone, (1, h)))
+        self.assertEqual(lineup.default_slots(got, (1, 21)), (2, 3, 9))
+        self.assertEqual(lineup.default_slots(got, (1, 22)), (2, 3, 9, 4))
+        self.assertEqual(lineup.default_slots(got, (21, 22)), (2, 3, 9, 8, 4))
+        self.assertEqual(lineup.default_slots(got, (1, 2)), (2, 3))
+        self.assertEqual(both[21][0]["slotID"], 13)
+
+    def test_a_pool_that_does_not_fit_at_once_fits_team_by_team(self):
+        """8 squares, 5 heroes and 2 pets: one subordinate has a square, a second has none."""
+        got = self.fit(self.tpl((13, 12), {21: [self.sub(901, 13)], 22: [self.sub(902, 13)]}), 8)[0]
+        for h in (21, 22):
+            lineup.check_slots(lineup.default_slots(got, (h,)) + got["pet_start"], range(1, 9), 4)
+        with self.assertRaisesRegex(ValueError, "no free square of 1-8 for the subordinate 902 on square 13"):
+            lineup.default_slots(got, (21, 22))
+
+    def test_too_few_squares_raise(self):
+        with self.assertRaisesRegex(ValueError, "no free square of 1-4 for the hero slot on square 11"):
+            self.fit(self.tpl(), 4)
+
+    def test_the_games_own_function_on_the_dura_fields(self):
+        """Real config, no battle: a template with a square the field lacks gets five squares of the field, the others
+        stay, and the stored order is the one the game's function gives when it is asked unit by unit."""
+        from gamelab.sim import host
+        from tools import modes
+        try:
+            if not host.available():
+                self.skipTest("no decoded pack")
+            lua = host.new_runtime()
+            host.load(lua)
+        except Exception as e:
+            self.skipTest(f"no pack: {e}")
+        ask = lua.eval("""function(group, taken, want)
+          local f = ed.lookupBattleConfig('BattleGroup', 'FieldIDs', group)[1]
+          local md = ed.BattleMapData.Create({battleID = f, battleSceneID = ed.lookupBattleConfig('BattleField', 'BattleSceneID', f)})
+          local used = {}
+          for q in string.gmatch(taken, '%d+') do used[#used + 1] = math.tointeger(tonumber(q)) end
+          return md:GetEmptySlotId(ed.BattleCamp.player, used, want)
+        end""")
+        n = small = 0
+        for rows in modes.read_idol_config(lua)[1].values():
+            group = rows[min(rows)][0]
+            cells = lineup.group_cells(lua, group)
+            t = self.tpl((13, 1))
+            got, moves = lineup.fit_to_field(t, lua, group, cells)
+            n += 1
+            if len(cells) >= 13:
+                self.assertIs(got, t)
+                continue
+            small += 1
+            lineup.check_slots([*got["hero_slots"], *got["pet_start"]], cells, 7)
+            taken = []
+            for old, new in zip([*t["hero_slots"], *t["pet_start"]], [*got["hero_slots"], *got["pet_start"]]):
+                self.assertEqual(ask(group, ",".join(map(str, taken)), old), new)
+                taken.append(new)
+        self.assertGreater(n, 0)
+        self.assertGreater(small, 0)
+
+
 if __name__ == "__main__":
     unittest.main()

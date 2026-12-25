@@ -1,0 +1,15 @@
+/* /today (SRV-19). Colours are site.css variables. A card per mode; what has no team has a dashed edge. */
+section.part { margin: 1.2rem 0; }
+section.part h2 { margin: .6rem 0 .3rem; }
+section.part li { margin: .3rem 0; overflow-wrap: anywhere; }
+section.day { margin: .7rem 0; padding: .2rem 1rem .6rem; background: var(--panel); border: 1px solid var(--line); border-left: 4px solid var(--gold); border-radius: var(--radius); }
+section.day:has(.none) { border-left: 4px dashed var(--muted); }
+section.day h3 { margin: .5rem 0 .3rem; }
+section.day h4 { margin: .6rem 0 0; }
+section.day p { margin: .4rem 0; }
+details.tomorrow { margin: .7rem 0; }
+@media (max-width: 40rem) {
+  section.day { padding: .2rem .7rem .4rem; }
+  section.day .modes-list tr, section.day .modes-list td { display: block; border: 0; padding: .1rem .3rem; }
+  section.day .modes-list th { display: none; }
+}

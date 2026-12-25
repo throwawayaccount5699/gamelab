@@ -1473,14 +1473,16 @@ class RosterFolders(unittest.TestCase):
             cap = work / "captures" / "streams" / "s1"
             fetch = work / "modes" / "state" / "fetch-20260101T000000Z"
             local = work / "modes" / "state" / "fetch-20260102T000000Z"
-            for d in (cap, fetch, local):
+            live = work / "snapshot" / "streams" / "fetch-20260103T000000Z"
+            for d in (cap, fetch, local, live):
                 d.mkdir(parents=True)
+            (live / "000_10.0.0.5.5000-23.1.1.1.10000_dn.bin").write_bytes(b"x")
             (fetch / "000_10.0.0.5.5000-23.1.1.1.10000_dn.bin").write_bytes(b"x")
             (local / "000_127.0.0.1.5000-127.0.0.1.10000_dn.bin").write_bytes(b"x")
             args = argparse.Namespace(captures=[str(cap)], account_from=None)
             with mock.patch.object(web, "_art_root", return_value=work / "art"):
                 got = web._roster_folders(args)
-                self.assertEqual([Path(p) for p in got], [fetch])  # the loopback run is left out
+                self.assertEqual([Path(p) for p in got], [fetch, live])  # the loopback run is left out
                 args.account_from = ["/some/folder"]
                 self.assertEqual(web._roster_folders(args), ["/some/folder"])
 
