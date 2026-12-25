@@ -6,6 +6,7 @@ compared with `bytes([0x20]) + codec.encrypt(key, protobuf)`, so no game key is 
 """
 import unittest
 import zlib
+from unittest import mock
 
 from gamelab import wire
 from gamelab.sim import host
@@ -29,6 +30,15 @@ class FakeTransport:
 
     def is_connected(self):
         return self.up
+
+
+class HotfixTests(unittest.TestCase):
+    def test_the_client_never_runs_the_startup_hotfix_file(self):
+        from gamelab.client.hosted import HostedRpc
+        with mock.patch.object(host, "new_runtime", side_effect=KeyboardInterrupt) as new, \
+                self.assertRaises(KeyboardInterrupt):
+            HostedRpc(FakeTransport(), KEY, SIGN_KEY, lambda: 0.0, pool=object())
+        new.assert_called_once_with(hotfix="off")
 
 
 @unittest.skipUnless(host.available(), "needs WORK/igame (tools.decode_pkg)")

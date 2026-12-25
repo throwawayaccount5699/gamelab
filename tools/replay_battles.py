@@ -26,6 +26,9 @@ Run it with the work folder whose `igame/` is the pack the client ran: on a devi
 `btSvrVersion` (in BtOutput) says which battle-server version produced a result. A battle reproduces on the
 pack of its version: run with that pack's work folder and `--bt-version V` (repeatable; only those versions are
 played and counted; SIM-11). The report counts versions apart.
+When the pack has the client's startup hotfix file (`gamelab.hotfix`), the battles of the file's version label play with
+it and the others without, each kind in a runtime of its own; a line then says in how many battles the engine's version
+label equals the server's (SIM-22).
 `--current-only` counts only the most common version in the capture. `--units` lists, for each battle that differs,
 the units whose end state (hp%, mp%, damage dealt, heal done; BtOutputRound selfDyns / oppoDyns) differs, which
 narrows down where a battle went its own way. `--save` writes each battle (a BtMsg with the
@@ -44,7 +47,7 @@ from pathlib import Path
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from gamelab import packs  # noqa: E402
+from gamelab import hotfix, packs  # noqa: E402
 from gamelab.framing import Framing  # noqa: E402
 from gamelab.paths import work_dir  # noqa: E402
 from gamelab.server import codec  # noqa: E402
@@ -241,6 +244,9 @@ def main(argv=None):
                     help="only the battles gamelab.packs maps to pack NAME; it selects battles and does not choose "
                          "the folder: set GAMELAB_WORK_DIR to that pack's work folder; not with --bt-version, "
                          "--exclude-bt-version or --current-only")
+    ap.add_argument("--main", type=Path, metavar="DIR",
+                    help="with --pack: the main work folder whose packs/ says which pack plays a version (default: the one "
+                         "GAMELAB_WORK_DIR belongs to)")
     ap.add_argument("--units", action="store_true",
                     help="for each battle that differs, list the units whose end state (hp%%, mp%%, damage, heal) "
                          "differs from the server's")
@@ -337,11 +343,12 @@ def main(argv=None):
                      f"versions present: {sorted(versions)}")
         found = [b for b in found if b[-2].btSvrVersion not in args.exclude_bt_version]
     if args.pack:
-        found = [b for b in found if packs.pack_of(b[-2].btSvrVersion) == args.pack]
+        found = [b for b in found if packs.pack_of(b[-2].btSvrVersion, args.main) == args.pack]
     print(f"{len(found)} recorded battles; btSvrVersion counts {dict(versions)}; current {current}")
-    per_version, per_kind, per_mode, lua = defaultdict(Counter), defaultdict(Counter), defaultdict(Counter), None
+    per_version, per_kind, per_mode, luas = defaultdict(Counter), defaultdict(Counter), defaultdict(Counter), {}
     big, devices, t0, errors = 0, [], time.monotonic(), Counter()
-    deep_n = leaf_n = 0
+    deep_n = leaf_n = label_n = 0
+    with_file = hotfix.versions(work_dir())
     for stream, i, path, d, o, n in found:
         msg = battle_msg(bt_msg_cls, d, o)
         if args.save:
@@ -350,21 +357,26 @@ def main(argv=None):
             full = type(msg).FromString(msg.SerializeToString())
             full.output.CopyFrom(o)
             dest.write_bytes(full.SerializeToString())
-        if lua is None:
-            lua = host.new_runtime()
+        mode = with_file.mode(o.btSvrVersion)
+        if mode not in luas:
+            lua = host.new_runtime(hotfix=mode)
             if args.natives == "device":
                 devices.append(native.load_device(lua))
             else:
                 host.load(lua)
+            luas[mode] = lua
+        lua = luas[mode]
         leaves, diffs = 0, None
         try:
             out = host.run(lua, host.lua_shape(msg))
             got = outcome_of_engine(out)
             leaves, diffs = deep_diffs(out, host.lua_shape(o))
             verdict = "match" if got == outcome_of_proto(o) else "differ"
+            label_n += out.get("btSvrVersion", 0) == o.btSvrVersion
         except Exception as e:  # a Lua error leaves the engine mid-battle: start a new runtime
             big += host.astar_big_sorts(lua)  # read it before the runtime is dropped
-            verdict, got, lua = "error", str(e)[:120], None
+            verdict, got = "error", str(e)[:120]
+            del luas[mode]
             errors[got] += 1
         kind = path.split(".")[1] + "." + path.split(".")[2] if path.count(".") >= 2 else path
         per_version[o.btSvrVersion][verdict] += 1
@@ -399,7 +411,9 @@ def main(argv=None):
         left = versions - Counter(v for v, c in per_version.items() for _ in range(sum(c.values())))
         print(f"played {total} of {enumerated_n} enumerated battles; not played {enumerated_n - total}"
               + (f" (btSvrVersion {dict(sorted(left.items()))})" if enumerated_n > total else ""))
-    print(f"open lists of 24 or more nodes: {big + (host.astar_big_sorts(lua) if lua is not None else 0)}")
+    if with_file.label is not None:
+        print(f"hotfix file: plays the battles of btSvrVersion {with_file.label}; version label equal {label_n} of {total}")
+    print(f"open lists of 24 or more nodes: {big + sum(map(host.astar_big_sorts, luas.values()))}")
     if args.natives == "device":
         names = sorted({n for d in devices for n in d.unregistered})
         print(f"unregistered names the Lua read: {len(names)} {names}; wall time {time.monotonic() - t0:.0f} s")
@@ -413,6 +427,7 @@ def main(argv=None):
         for d in devices:
             d.close()
         lua = None
+        luas.clear()
         gc.collect()
         devices.clear()
     return 0

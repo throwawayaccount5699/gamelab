@@ -76,7 +76,7 @@ class Recheck(Base):
         if raw is not None:
             (self.lineup / name).write_text(raw, encoding="utf-8")
             return
-        doc = {"ranking": ranking or [], "placed": placed or [], "artifacts": artifacts or []}
+        doc = {"ranking": ranking or [], "placed": placed or [], "artifacts": artifacts or [], "rule": 4}
         stages = stage if isinstance(stage, dict) else {stage: doc}
         with open(self.lineup / name, "w", encoding="utf-8", newline="\n") as f:
             json.dump({"inputs": {"seed_list": seeds}, "stages": stages}, f)

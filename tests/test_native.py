@@ -1842,6 +1842,18 @@ class RecordsCompare(unittest.TestCase):
         self.assertEqual(res["matrix"]["error"]["exact"], 1)
         self.assertEqual(res["device_exact"], 2)
 
+    def test_a_record_of_the_hotfix_files_version_plays_with_it(self):
+        from gamelab import hotfix
+        from tools import check_native
+        con = self.store([(b"1a", 10, b"1a"), (b"1b", 9, b"1b")], [])
+        got = {"host": [], "device": []}
+
+        def player(name):
+            return lambda msg, *mode: got[name].append((msg, *mode)) or {"result": 2}
+        check_native.records_check(con, None, self.load, player("host"), player("device"), log=lambda *a, **k: None,
+                                   pack=hotfix.Versions(9, "with", "plain"))
+        self.assertEqual(got, dict.fromkeys(("host", "device"), [(b"1a",), (b"1b", "auto")]))
+
     def test_a_device_error_is_counted_and_the_run_goes_on(self):
         rows = [(b"1a", 10, b"1a"), (b"1b", 10, b"1b")]
         con = self.store(rows, [])

@@ -138,11 +138,12 @@ class Trace:
 
 @contextlib.contextmanager
 def recording():
-    """Yields a Trace that every runtime made by `host.new_runtime` inside the block reports to."""
+    """Yields a Trace that every runtime made by `host.new_runtime` inside the block reports to. Those runtimes play the
+    pack alone, without its startup hotfix file: what is recorded describes the pack."""
     trace, real = Trace(), host.new_runtime
 
-    def new_runtime(*args, **kw):
-        lua = real(*args, **kw)
+    def new_runtime(miss_cache=None, hotfix=None):
+        lua = real(miss_cache, hotfix="off")
         trace.install(lua, str(host.igame_dir()))
         return lua
 

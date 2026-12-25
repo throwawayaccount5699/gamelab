@@ -11,8 +11,9 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from gamelab import packs
+from gamelab import hotfix, packs
 from gamelab.sim import host
+from tests.test_hotfix import DATA, adopt, make_pack
 from tools import packfine
 
 try:
@@ -262,6 +263,33 @@ class Schema(unittest.TestCase):
                 packfine.schema_files(bad)
 
 
+class ReadHere(Temp):
+    def test_a_hotfix_folder_changes_no_byte_of_the_reading(self):
+        make_pack(self.work)
+        root = self.work / "igame"
+        for name in packfine.BUNDLES:
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
+            (root / name).write_bytes(compiled(MODULES))
+        modes = []
+
+        def new_runtime(miss_cache=None, hotfix=None):
+            modes.append(hotfix)
+            lua = lua54.LuaRuntime()
+            lua.globals().DECODED = str(root)
+            lua.execute(PACK)
+            lua.execute(CLIENT)
+            return lua
+        read = []
+        with mock.patch.object(host, "new_runtime", new_runtime), mock.patch.object(host, "load"), \
+                mock.patch.object(host, "_files", Schema().files):
+            for _ in range(2):
+                packfine.read_here(packs.manifest_hash(self.work), self.work / "fine.json")
+                read.append((self.work / "fine.json").read_bytes())
+                if len(read) == 1:
+                    adopt(self.work)
+        self.assertEqual((read[0], modes), (read[1], ["off", "off"]))
+
+
 class Report(Temp):
     def reading(self, pack, **parts):
         body = {"pack": pack, "reader": packfine.reader(), "schema": {"s": "1"},
@@ -300,7 +328,7 @@ class Report(Temp):
             "config tables differ: 3; bundle modules differ: 2; schema: differs",
             "blocked by: config tables 3, bundle modules 2, bundle main chunks 1, schema files 1, battle scripts 1, "
             "other files 1",
-            "hotfix file: none in the work folder"])
+            "hotfix file: a none, b none"])
 
     def test_each_module_is_matched_once(self):
         self.assertEqual(packfine.without_twin(["x", "x", "y"], ["x", "z"]), (2, 1))
@@ -310,11 +338,9 @@ class Report(Temp):
                          collections.Counter({"battle scripts": 1}))
 
     def test_the_hotfix_file(self):
-        path = self.work / packfine.HOTFIX
-        path.parent.mkdir()
-        path.write_bytes(b"made up")
-        self.assertEqual(packfine.hotfix_line(self.work), "hotfix file: "
-                         f"{hashlib.sha256(b'made up').hexdigest()[:16]}, not covered by any pack key")
+        a, b = make_pack(self.work / "a"), adopt(make_pack(self.work / "b"))
+        self.assertEqual(packfine.hotfix_line([a, b]), f"hotfix file: a none, b {hotfix.sha256(DATA)[:16]}; "
+                         "not covered by any pack key")
 
     def test_a_reading_of_another_pack_or_reader_is_not_used(self):
         self.reading("aa")

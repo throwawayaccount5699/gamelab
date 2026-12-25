@@ -31,7 +31,7 @@ FILES = {"Src/game_base.luae": "", "Pb/igame.pbe": "", "Config/A.luae": "return 
          "Src/UI/View.luae": "return 9"}
 
 
-def plain_runtime(miss_cache=None):
+def plain_runtime(miss_cache=None, hotfix=None):
     """A runtime with the host's pack searcher and nothing else of the host."""
     lua = lua54.LuaRuntime()
     lua.execute("return function(...) " + SEARCHER + " end")(str(host.igame_dir()))

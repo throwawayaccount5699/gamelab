@@ -49,6 +49,10 @@ class Checked(_ws.Matched):
             (self.art_dir / "u" / f"{t}.png").write_bytes(png_bytes())
             (self.art_dir / "f" / f"{t}.png").write_bytes(png_bytes())
         self.set_art()
+        (self.art_dir.parent / "web").mkdir(exist_ok=True)  # the card tables beside the art folder: which pet a team plays
+        (self.art_dir.parent / "web" / "card_tables.json").write_text(json.dumps({
+            "unit": {str(t): {"camp": int(t < 50), "sub": []} for t in (1, 2, 3, 4, 5, 6, 8, 9001)},
+            "camp_pet": {"1": [9001, 0]}, "pets_num": {"4": 3}}), encoding="utf-8")
         self.set_squares({i: (i % 5 - 2, 3 + i // 5) for i in range(1, 14)})  # invented slot cells, odd and even rows
         self.db.commit()
 
@@ -113,8 +117,11 @@ class Formation(Checked):
         self.tables = card_tables()
         for t in (1, 2, 3, 4, 5, 6, 8, 55, 56, 9001):
             self.tables["unit"][str(t)] = {"icon": f"u/{t}.png", "battle_icon": False, "tag": 1, "sub": []}
-        self.tables["pets_rule"] = {"4": True}
-        self.templates = {"version": 1, "templates": {"h1": {"hero_slots": [7, 8, 1, 9, 10], "pets": [], "artifact": [33, 4]}}}
+        for t, row in self.tables["unit"].items():
+            row["camp"] = int(t not in ("55", "56", "9001"))
+        self.tables.update(camp_pet={"1": [9001, 0]}, pets_num={"4": 3})
+        self.templates = {"version": 1, "templates": {"h1": {"hero_slots": [7, 8, 1, 9, 10], "pets": [[9001, 4]], "pet_start": [5, 6],
+                                                          "artifact": [33, 4]}}}
         self.write("card_tables.json", self.tables)
         self.write("card_templates.json", self.templates)
         roster = {t: card_rec(tid=t) for t in (1, 2, 3, 4, 5, 6, 8)}
@@ -241,9 +248,11 @@ class Formation(Checked):
         other = {"version": 1, "templates": {"h1": dict(self.templates["templates"]["h1"], hero_slots=[8, 7, 1, 9, 10])}}
         self.fails(self.lines(pack=self.pack(templates=other)), "card_templates.json is not the pack's", "(1, 'squares')")
 
-    def test_card_tables_with_another_pets_rule_fail(self):
-        self.fails(self.lines(pack=self.pack(tables=dict(self.tables, pets_rule={"4": False}))),
-                   "card_tables.json is not the pack's")
+    def test_card_tables_with_another_pets_number_fail(self):
+        self.fails(self.lines(pack=self.pack(tables=dict(self.tables, pets_num={"4": 0}))),
+                   "card_tables.json is not the pack's", "(1, 'units, pets')")
+        self.template_team()
+        self.fails(self.lines(pack=self.pack(tables=dict(self.tables, pets_num={"4": 0}))), "(1, 'pets')")
 
     def test_a_page_without_the_live_area_fails(self):
         real = pages.stage_page
@@ -289,17 +298,46 @@ class Formation(Checked):
         self.fails(self.mutated(move), "(1, 'cells')")
 
     def full_template_team(self):
-        """A template team with a second unit (hero 1's, unit 6) and a camp pet of the template."""
+        """A template team with a second unit (hero 1's, unit 6) beside the camp pet of the template."""
         self.tables["unit"]["1"]["sub"] = [6]
-        self.templates["templates"]["h1"]["pets"] = [[9001, 4]]
         self.write("card_tables.json", self.tables)
-        self.write("card_templates.json", self.templates)
         self.template_team()
 
     def test_a_template_team_with_a_second_unit_and_a_pet_passes(self):
         self.full_template_team()
         st = self.rendered()
         self.assertEqual(self.lines(st), ([FORMATION.format(1, 0, 1, 1, 4)], True))
+
+    def test_a_team_searched_with_the_rules_pet_stands_it_on_the_start_square(self):
+        self.template_team()
+        doc = json.loads((self.lineup / "a.json").read_text(encoding="utf-8"))
+        doc["inputs"]["pet_search"] = "none"
+        (self.lineup / "a.json").write_text(json.dumps(doc), encoding="utf-8")
+        self.assertEqual(self.lines(), ([FORMATION.format(1, 0, 1, 1, 4)], True))
+        card, info = stage_cards.card_for(self.app, 1, self.app.site.stage(1)["best"], self.app.site.stage(1)["best"]["match"], "x")
+        self.assertEqual((info["pets"], [u["slot"] for u in card["units"] if u["kind"] == "pet"]), ("rule", [5]))
+
+    def test_a_pet_the_engine_removed_is_not_on_the_picture(self):
+        self.tables["pets_num"] = {"4": 7}  # more than the team has of a camp: the stored request's pet did not fight
+        self.write("card_tables.json", self.tables)
+        self.assertEqual(self.lines(), ([FORMATION.format(1, 0, 1, 1, 4)], True))
+
+    def test_the_board_line_holds_the_board_to_the_pet_that_was_played(self):
+        board_line = lambda: next(t for t in self.checked(None) if t.startswith("board:"))  # noqa: E731
+        self.start()
+        played = board_line()
+        self.assertIn("team row on 1 of 1", played)
+        self.assertIn('data-tid="9001"', pages.stage_page(self.app, 1, dict(check.BOARD_VIEW)))
+        logged = lambda app, cand, match: (match["units"], None)  # noqa: E731
+        for camp_pet, need, known in (({"1": [9001, 0]}, 7, True), ({"1": [6, 0]}, 3, False)):  # removed; not known
+            self.write("card_tables.json", dict(self.tables, camp_pet=camp_pet, pets_num={"4": need}))
+            self.app.mode_cards = None
+            page = pages.stage_page(self.app, 1, dict(check.BOARD_VIEW))
+            self.assertNotIn('data-tid="9001"', page)
+            self.assertEqual(stage_cards.NO_PET in page, not known)
+            self.assertIn("team row on 1 of 1", board_line())
+            with mock.patch.object(stage_cards, "board_units", logged):  # the board as it was: what the battle logged
+                self.assertIn("team row on 0 of 1", board_line())
 
     def test_a_missing_second_unit_fails(self):
         self.full_template_team()
@@ -345,8 +383,8 @@ class Formation(Checked):
         older = lambda lines: [t for t in lines if t.startswith(("board:", "levels:"))]  # noqa: E731
         got = older(self.checked(self.pack()))
         self.assertEqual(len(list((self.web / "share-modes" / "_stage").glob("*.webp"))), 1)
-        self.app.card_tables_path = self.web / "missing.json"
-        self.assertEqual(older(self.checked(None)), got)
+        with mock.patch.object(stage_cards, "_card", side_effect=RuntimeError("no picture")):  # the tables also say which pet fought
+            self.assertEqual(older(self.checked(None)), got)
         self.assertEqual(len(got), 2, got)
 
     def test_the_mode_teams_inventory(self):
@@ -430,6 +468,36 @@ class SecondLine(Formation):
     def test_the_same_team_undated_twice_is_not_counted(self):
         self.second(a=0, slots=None)
         self.assertEqual(self.seconds(), ([second_line(0, 0, 0, 0, 1)], True))
+
+    def unplaced_twice(self, team=(1, 2, 3, 4, 5), placed=False):
+        """`a.json` from before WEB-14 and `c.json` from after it, which names the squares of its ranking row: no placement in
+        either, but in `c.json` with `placed`."""
+        rank, _ = self.win()
+        self.result("a.json", [rank], [])
+        self.second(slots=(10, 9, 1, 8, 7))
+        doc = json.loads((self.lineup / "c.json").read_text(encoding="utf-8"))
+        sdoc = doc["stages"]["1"]
+        sdoc["ranking"][0].update(team=list(team), slots=[7, 8, 1, 9, 10])
+        sdoc.update(start={"artifact": None, "cells": {}}, placed=[dict(sdoc["placed"][0], team=list(team))] if placed else [])
+        (self.lineup / "c.json").write_text(json.dumps(doc), encoding="utf-8")
+
+    def test_an_unplaced_team_in_an_old_and_a_new_file_is_one_card(self):  # WEB-14
+        self.unplaced_twice()
+        self.assertEqual(self.seconds(), ([second_line(0, 0, 0, 0, 1)], True))
+
+    def test_a_really_different_team_in_a_new_file_is_a_second_card(self):
+        for kw in ({"team": (1, 2, 3, 4, 8)}, {"placed": True}):
+            with self.subTest(**kw):
+                self.unplaced_twice(**kw)
+                if getattr(self, "app", None):
+                    self.app.site.invalidate()
+                self.assertEqual(self.seconds(), ([second_line(1, 1, 1, 0, 0)], True))
+
+    def test_the_page_comparing_squares_only_fails(self):
+        self.unplaced_twice()
+        same = lambda a, b: data._key(a["winner"]) == data._key(b["winner"])  # noqa: E731 - the rule before WEB-14
+        with mock.patch.object(data, "_same_search", same):
+            self.fails(self.seconds(), "a second card that is not expected")
 
     def test_the_line_is_printed_after_the_formation_line(self):
         self.second()

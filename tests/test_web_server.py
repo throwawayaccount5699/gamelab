@@ -233,6 +233,8 @@ class CardRoutes(Served):
         self.app.cards_root = root / "share-modes"
         self.app.modes_root = root / "modes"
         (self.app.modes_root / "acct1").mkdir(parents=True)
+        (root / "keys").mkdir()
+        (root / "keys" / "acct1.uid").touch()
         for folder in ("_stage", "acct1"):
             (self.app.cards_root / folder).mkdir(parents=True)
             (self.app.cards_root / folder / f"{self.HEX}.webp").write_bytes(b"RIFF....WEBP")
@@ -559,7 +561,13 @@ class StageCard(Matched):
         self.assertRegex(svg, r'<g class="tok foe" data-tid="55" font-size="[0-9.]+">')
 
     def test_a_sub_and_a_pet(self):
-        html = self.card(self.best([["hero", 1, 7], ["sub", 2, 8], ["pet", 9001, 1]]))
+        units = [["hero", 1, 7], ["sub", 2, 8], ["pet", 9001, 1]]
+        html = self.card(self.best(units))
+        self.assertIn(f'<p class="muted" data-pet="unknown">{stage_cards.NO_PET}</p>', html)  # no card tables: not known
+        self.assertNotIn('data-tid="9001"', html)
+        with mock.patch.object(stage_cards, "board_units", lambda app, cand, match: (units, None)):
+            html = self.card(self.best(units))
+        self.assertNotIn("data-pet", html)
         self.assertIn('class="tok own pet" data-tid="9001" font-size=', html)
         self.assertIn('class="tok own" data-tid="2" font-size=', html)  # a sub is drawn as a hero token
         self.assertIn('<div class="team" data-heroes="1">', html)
@@ -1078,10 +1086,12 @@ class PictureView(Matched):
         self.tables = tables()
         for t in self.STAGE_UNITS:
             self.tables["unit"][str(t)] = {"icon": "u.png", "battle_icon": False, "tag": 1, "sub": []}
-        self.tables["pets_rule"] = {"4": True}
+        for t, row in self.tables["unit"].items():
+            row["camp"] = int(t not in ("55", "56", "9001"))
+        self.tables.update(camp_pet={"1": [9001, 0]}, pets_num={"4": 3})
         self.write("card_tables.json", self.tables)
         self.write("card_templates.json", {"version": 1, "templates": {
-            "h1": {"hero_slots": [7, 8, 1, 9, 10], "pets": [], "artifact": [33, 4]}}})
+            "h1": {"hero_slots": [7, 8, 1, 9, 10], "pets": [[9001, 4]], "artifact": [33, 4]}}})
         self.logins()
         self.squares_ = dict(SQUARES, **{"9": [-5, -10], "10": [-4, -10], "4": [-3, -10], "5": [-2, -10], "12": [-1, -10]})
         store.set_meta(self.db, squares=json.dumps(self.squares_))
@@ -1150,7 +1160,7 @@ class PictureView(Matched):
         self.assertIn('<a class="alt" href="/stage/1?view=board">Board view</a>', body)
         self.assertNotIn("/share/", body)
         self.assertNotIn("saved no squares", body)
-        self.assertIn("Picture: squares from the stored battles; hero records from ", self.about(body))
+        self.assertIn("Picture: squares from the stored battles; camp pet from the stored battles; hero records from ", self.about(body))
         status, h, data = self.get(url)
         self.assertEqual((status, h["Content-Type"], data[8:12]), (200, "image/webp", b"WEBP"))
         self.assertEqual(self.src(self.page()), url)
@@ -1234,7 +1244,7 @@ class PictureView(Matched):
         self.template_file()
         first = self.src(self.page("?file=t.json&rank=1"))
         self.write("card_templates.json", {"version": 1, "templates": {
-            "h1": {"hero_slots": [7, 8, 1, 9, 10], "pets": [], "artifact": [33, 5]}}})
+            "h1": {"hero_slots": [7, 8, 1, 9, 10], "pets": [[9001, 4]], "artifact": [33, 5]}}})
         second = self.src(self.page("?file=t.json&rank=1"))
         self.assertEqual(len({first, second, None}), 3, (first, second))
 

@@ -11,7 +11,10 @@ The shapes (READ IN CODE tools/modes.py `dream_hunt` doc, tools/lineup.py `stage
   (a held-out run, or null), `start`, `final`. A file with only `teams` is a bare team list.
 - A lineup file (`inputs` and `stages`): `inputs.battle.kind` names the mode (`dream-realm`, `dura`, `legend-trial`,
   `union-campaign`), `inputs.account.login_ms` the login whose roster it was played with, and each stage holds `ranking`,
-  `placed` (order, `slots`, `pets`) and `artifacts`. The winning team of a stage is `gamelab.web.data.winners` (a pure
+  `placed` (order, `slots`, `pets`) and `artifacts`. A file saved since WEB-14 has `slots` and `pets` on its `ranking`
+  rows too (the squares the team was played on before any placement) and, per stage, `start`: {`artifact`: [id, level] or
+  null, `cells`: {square: [x, y]}} of the field. For an older file the side file of `tools.starts` holds the same
+  (`derived_start`). The winning team of a stage is `gamelab.web.data.winners` (a pure
   copy of `tools.stage_pngs.winners`), as the stage pages read it.
 - Slots: the first `len(heroes)` entries are the heroes' squares in order; the rest are the extra units of heroes that have
   them (subordinates, in hero order) and the pets (each pet carries its own slot). ASSUMED for the order of subordinates;
@@ -48,7 +51,6 @@ TOWERS = ("dura", "legend-trial", "union-campaign")
 ACCOUNT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$")
 STEM = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,100}$")
 MAX_BYTES = 16 * 1024 * 1024
-SKIP_FOLDERS = ("state",)  # `modes/state/` holds fetched streams, not an account
 
 
 BOUND = 1e30  # a number past this is not a result: it would overflow `float` in the short-number form
@@ -76,13 +78,26 @@ def one_int(v):
     return v if isinstance(v, int) and not isinstance(v, bool) and abs(v) <= 2 ** 31 else None
 
 
+def registered(root):
+    """The names of the account registry, `<name>.uid` in `keys/` beside `root` (gamelab/accounts.py: one file per account), or
+    None without that folder. Names only: no key file is opened."""
+    try:
+        with os.scandir(Path(root).parent / "keys") as it:
+            return {e.name[:-4] for e in it if e.name.endswith(".uid") and e.is_file(follow_symlinks=False)}
+    except (OSError, TypeError):
+        return None
+
+
 def accounts(root):
-    """Sorted account folder names under `root` (a folder with a safe name; `state` is not one). [] when `root` is missing."""
+    """Sorted account folder names under `root`: a folder with a safe name that is a registered account, so the folders of
+    fetched streams (`state`) or of start teams are not listed. [] when `root` or the registry is missing."""
+    names = registered(root)
+    if not names:
+        return []
     try:
         with os.scandir(root) as it:
-            return sorted(e.name for e in it if ACCOUNT.match(e.name) and e.name not in SKIP_FOLDERS
-                          and e.is_dir(follow_symlinks=False))
-    except (OSError, TypeError):
+            return sorted(e.name for e in it if ACCOUNT.match(e.name) and e.name in names and e.is_dir(follow_symlinks=False))
+    except OSError:
         return []
 
 
@@ -97,9 +112,68 @@ def files(root, account):
         return []
 
 
+# ---- what a lineup result was played on (WEB-14)
+STARTS_FILE, STARTS_VERSION = "mode_starts.json", 1  # `tools.starts` writes it to WORK/web (its FILE and VERSION)
+
+
+def field_cells(v):
+    """{square: (x, y)} of a saved `cells`, in square order; None when it is not one."""
+    if not isinstance(v, dict) or not v or not all(isinstance(k, str) and k.isascii() and k.isdigit() and len(k) < 5 for k in v):
+        return None
+    out = {k: ints(c) for k, c in sorted(v.items(), key=lambda kv: int(kv[0]))}
+    return {k: tuple(c) for k, c in out.items()} if all(c and len(c) == 2 for c in out.values()) else None
+
+
+def start_of(doc):
+    """{"cells": `field_cells`, "artifact": (id, level or None), (0, None) for no artifact, or None when `doc` does not say} of
+    a stage's `start` or of an answer of `tools.starts`."""
+    if not isinstance(doc, dict):
+        return {}
+    art = doc.get("artifact", False)
+    if art is None:
+        art = (0, None)
+    else:
+        ok = isinstance(art, list) and len(art) == 2 and one_int(art[0]) is not None
+        art = (art[0], one_int(art[1])) if ok else None
+    return {"cells": field_cells(doc.get("cells")), "artifact": art}
+
+
+def read_starts(path):
+    """The `files` of the side file `tools.starts` writes; {} when it is missing, half-written or of another version."""
+    try:
+        doc = json.loads(Path(path).read_text(encoding="utf-8"))
+        ok = doc["version"] == STARTS_VERSION and isinstance(doc["files"], dict)
+        return doc["files"] if ok else {}
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        return {}
+
+
+def derived_start(files, res, team):
+    """What the side file says of one team of `res`: `start_of`'s keys, `slots` and `pets` when they were derived, `why` when
+    they were not. {} without an answer for the file as it is now (another `mtime_ns` is an answer of an older file)."""
+    f = files.get(f"{res.get('account')}/{res.get('file')}")
+    if not isinstance(f, dict) or f.get("mtime_ns") is None or f["mtime_ns"] != res.get("mtime_ns"):
+        return {}
+    a = (f.get("stages") or {}).get(str(team.get("stage"))) if isinstance(f.get("stages") or {}, dict) else None
+    if not isinstance(a, dict):
+        return {}
+    out = start_of(a)
+    if isinstance(a.get("why"), str):
+        return dict(out, why=a["why"])
+    row = a["teams"].get("-".join(map(str, team["heroes"]))) if isinstance(a.get("teams"), dict) else None
+    if isinstance(row, dict) and ints(row.get("slots")) is not None and isinstance(row.get("pets"), list):
+        out.update(slots=row["slots"], pets=_pet_rows(row["pets"]))
+    return out
+
+
+def _pet_rows(pets):
+    return [(p["tid"], p["slot"]) for p in pets if isinstance(p, dict)
+            and one_int(p.get("tid")) is not None and one_int(p.get("slot")) is not None]
+
+
 def _blank(account, file):
     stem = file[:-5]
-    return {"account": account, "file": file, "name": stem if STEM.match(stem) else None, "mtime": None, "size": None,
+    return {"account": account, "file": file, "name": stem if STEM.match(stem) else None, "mtime": None, "mtime_ns": None, "size": None,
             "error": None, "mode": None, "role": None, "key": None, "score": None, "score_text": "", "login_ms": None,
             "std_level": None, "group": None, "teams": [], "notes": [], "reason": None, "best": False, "variants": [],
             "problems": [], "problem_list": [], "why": None, "tech": [], "uid": None, "state": None, "score_plain": None, "seed_list": []}
@@ -111,7 +185,7 @@ def read(root, account, file):
     path = Path(root) / account / file
     try:
         st = path.stat()
-        res["mtime"], res["size"] = st.st_mtime, st.st_size
+        res["mtime"], res["mtime_ns"], res["size"] = st.st_mtime, st.st_mtime_ns, st.st_size
         if st.st_size > MAX_BYTES:
             res["error"] = f"file too large ({st.st_size} bytes)"
             return res
@@ -226,7 +300,7 @@ def _variant(res, doc, which):
         if not isinstance(t, dict) or ints(t.get("heroes")) is None:
             notes.append(f"Field {f} has no readable team.")
             continue
-        fields.append({"title": f"Field {f}", "field": f, "heroes": ints(t["heroes"]), "slots": ints(t.get("squares")), "pets": [],
+        fields.append({"title": f"Field {f}", "group": res["group"], "field": f, "heroes": ints(t["heroes"]), "slots": ints(t.get("squares")), "pets": [],
                        "artifact": one_int(t.get("artifact")),
                        "artifact_level": None, "template_artifact": False,
                        "result": _field_result(scores[f - 1] if f - 1 < len(scores) else None, idx)})
@@ -270,7 +344,7 @@ def _climb(res, doc):
         fields = []
         for f, t in enumerate(src["teams"], 1):
             if isinstance(t, dict) and ints(t.get("heroes")) is not None:
-                fields.append({"title": f"Boss {boss}", "stage": boss, "heroes": ints(t["heroes"]), "slots": ints(t.get("squares")),
+                fields.append({"title": f"Boss {boss}", "stage": boss, "group": boss, "heroes": ints(t["heroes"]), "slots": ints(t.get("squares")),
                                "pets": [], "artifact": one_int(t.get("artifact")),
                                "artifact_level": None, "template_artifact": False, "result": ""})
         dmg = src.get("damage")
@@ -343,7 +417,7 @@ def _lord(res, doc):
             squares = ints(t.get("squares"))
             pets = [(p[0], p[1]) for p in (t["pets"] if isinstance(t.get("pets"), list) else [])
                     if isinstance(p, list) and len(p) == 2 and one_int(p[0]) is not None and one_int(p[1]) is not None]
-            fields.append({"title": f"Boss {boss}", "stage": boss, "boss_unit": unit, "heroes": ints(t["heroes"]),
+            fields.append({"title": f"Boss {boss}", "stage": boss, "group": one_int(doc.get("group")), "boss_unit": unit, "heroes": ints(t["heroes"]),
                            "slots": squares + [s for _, s in pets] if squares is not None else None, "pets": pets,
                            "artifact": one_int(t.get("artifact")), "artifact_level": None, "template_artifact": False, "result": ""})
         own = _lord_numbers(src, tries)
@@ -394,10 +468,6 @@ def _hunt(res, doc):
 
 
 # ---- lineup files (Dream Realm, the towers)
-def _same(a, b):
-    return sorted(a) == sorted(b)
-
-
 def _lineup(res, doc):
     inputs = doc["inputs"]
     battle = inputs.get("battle") if isinstance(inputs.get("battle"), dict) else {}
@@ -430,11 +500,8 @@ def _lineup(res, doc):
         if kind == "dream-realm":
             cands.sort(key=lambda w: -w["damage"])
         w = cands[0]
-        placed = next((p for p in sdoc.get("placed", []) if isinstance(p, dict) and isinstance(p.get("team"), list)
-                       and _same(p["team"], w["team"])), {})
         heroes, slots = ints(w["order"]), ints(w["slots"]) if w["slots"] is not None else None
-        pets = [(p["tid"], p["slot"]) for p in placed.get("pets") or [] if isinstance(p, dict)
-                and one_int(p.get("tid")) is not None and one_int(p.get("slot")) is not None]
+        pets = _pet_rows(w.get("pets") or [])
         if heroes is None:
             res["tech"].append(f"stage {sid} has no readable hero list")
             continue
@@ -448,7 +515,7 @@ def _lineup(res, doc):
         mean = w["damage"] / w["seeds"]
         stage_teams.append((sid, {"title": title, "heroes": heroes, "slots": slots, "pets": pets, "artifact": w["artifact"],
                                   "artifact_level": w["level"], "template_artifact": w["artifact"] is None,
-                                  "pets_rule": pets_rule and not pets,
+                                  "pets_rule": pets_rule and not pets, "start": start_of(sdoc.get("start")),
                                   "result": f"won {w['wins']:g} of {w['seeds']:g} test battles, {damage_text(mean)} damage on average",
                                   "stage": int(sid) if str(sid).isdigit() and len(str(sid)) < 12 else None,
                                   "group": one_int(sdoc.get("group")), "rule": one_int(sdoc.get("rule")),

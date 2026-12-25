@@ -209,7 +209,7 @@ class Probe:
         transport.allowed_ids = frozenset()
         self.transport = transport
         self.lua = HostedRpc(transport, bytes(16), bytes(16), lambda: 0.0, pool=pool)._lua
-        self.lua.execute(GLUE)
+        host.trusted(self.lua, GLUE)
 
     def _name(self, name):
         cls, _, fn = name.partition(".")

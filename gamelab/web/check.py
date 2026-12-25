@@ -23,7 +23,7 @@ from pathlib import Path
 import hashlib
 
 from gamelab.web import account, account_pages, art, hero_pages, levels, pages, search, stage_cards, store, synergy_pages
-from tools import redraw_cards
+from tools import card_rules, redraw_cards
 from tools.formation_card import display_level
 
 CJK = re.compile("[⺀-鿿豈-﫿぀-ヿ가-퟿ｦ-ﾟ]+")
@@ -1100,7 +1100,8 @@ def board_page(app, b, s, page):
         b["extra"].append(s)
     if s in b["winners"]:
         m = data["best"]["match"]
-        units_ = m["units"]
+        pets_ = _board_pets(app, data["best"])
+        units_ = [u for u in m["units"] if u[0] != "pet"] + (pets_ or [])
         cards = HCARD.findall(page)
         ids = [int(c[1]) for c in cards]
         team = TEAM_ROW.search(page)
@@ -1109,7 +1110,7 @@ def board_page(app, b, s, page):
         for t in own:
             need_files(t[2])
         card_names = [" ".join(re.findall(r'<span class="nm">(.*?)</span>', c[2])) for c in cards]
-        right = (team is not None and len(TEAM_ROW.findall(page)) == 1 and ids == [u[1] for u in units_] and int(team.group(1)) == sum(1 for u in units_ if u[0] == "hero")
+        right = (team is not None and ('data-pet="unknown"' in page) == (pets_ is None) and len(TEAM_ROW.findall(page)) == 1 and ids == [u[1] for u in units_] and int(team.group(1)) == sum(1 for u in units_ if u[0] == "hero")
                  and all(face_ok(c[2], int(c[1]), "unit", "face") and face_ok(c[2], int(c[1]), "faction", "fac") for c in cards)
                  and all(bool(c[0]) == (u[0] != "hero") for c, u in zip(cards, units_))
                  and all(name_ok(int(c[1]), n) for c, n in zip(cards, card_names)))
@@ -1124,8 +1125,8 @@ def board_page(app, b, s, page):
         heroes = [u[2] for u in units_ if u[0] == "hero"]
         if m["verdict"] != "matched" and slots is not None:  # no stored battle: the read model lists the heroes only
             slots_ok = slots[:len(w["order"])] == heroes
-        else:
-            slots_ok = slots is None or slots in ([u[2] for u in units_ if u[0] in ("hero", "sub")], [u[2] for u in units_])
+        else:  # the read model's units, with the pets the battle logged
+            slots_ok = slots is None or slots in ([u[2] for u in m["units"] if u[0] in ("hero", "sub")], [u[2] for u in m["units"]])
         model = [u[1] for u in units_ if u[0] == "hero"] == list(w["order"]) and slots_ok
         if slots is None and m["verdict"] != "matched":  # unsaved: no run gave it squares, so none may have one
             model = model and all(u[2] is None for u in units_)
@@ -1548,7 +1549,7 @@ def levels_lines(app, st, hero_decode=None, use_ep=None):
 
 def _team_view(app, s, i, c, lv, hero_decode, hist, cache, amap, root, squares, base, rule, bad, n, src, pack_use=None):
     m = app.site.match(c["entry"], c["winner"])
-    units = m["units"]
+    units = [u for u in m["units"] if u[0] != "pet"] + (_board_pets(app, dict(c, match=m)) or [])
     order = [t for kind, t, _ in units if kind == "hero"]
     query = dict(BOARD_VIEW) if i == 0 else dict(BOARD_VIEW, file=[c["file"]], rank=[str(c["winner"]["rank"])])
     with _no_pictures():  # this line reads no picture, so none is drawn for it
@@ -1674,22 +1675,55 @@ def _file_problem(app, name):
         return "does not open"
 
 
-def _template_units(order, own, template, tables, rule):
+def _template_units(order, own, template, tables, rule, searched):
     """[[kind, tid, slot]] of a team with no stored battle, from the pack documents alone (the rules of
     `tools.redraw_cards.picture` written out again): the heroes on the winner's own slots, else the template's; each
-    hero's second units (`unit.sub` of the card tables) on the winner's entry after the heroes', else none; the
-    template's pets only when the rule's `pets_rule` flag is true, on the winner's last entries when it holds one each."""
+    hero's second units (`unit.sub` of the card tables) on the winner's entry after the heroes', else none; the pet units
+    the rule gives the team (`card_rules.camp_pets`) on the winner's last entries when it holds one each, else on the
+    template's `pet_start` when the file `searched` with the rule's pets (`inputs.pet_search`), else on the template's own."""
     slots = own if own is not None else template.get("hero_slots") or []
     units = [["hero", t, slots[i] if i < len(slots) else None] for i, t in enumerate(order)]
     for h in order:
         for sub in dict.fromkeys((tables["unit"].get(str(h)) or {}).get("sub") or []):
             k = len(units)
             units.append(["sub", sub, own[k] if own is not None and k < len(own) else None])
-    pets = template.get("pets") or []
-    if pets and (tables.get("pets_rule") or {}).get(str(rule)):
-        at = own[len(units):] if own is not None and len(own) == len(units) + len(pets) else [slot for _tid, slot in pets]
-        units += [["pet", tid, slot] for (tid, _slot), slot in zip(pets, at)]
-    return units
+    want = card_rules.camp_pets(tables, rule, [u[1] for u in units])
+    if own is not None and len(own) == len(units) + len(want):
+        pets = zip(want, own[len(units):])
+    elif searched:
+        pets = zip(want, template.get("pet_start") or [])
+    else:
+        pets = [p for p in template.get("pets") or [] if p[0] in want]
+    return units + [["pet", tid, slot] for tid, slot in pets]
+
+
+def _board_pets(app, best):
+    """[[`pet`, tid, slot]] the board of a saved team must show, from the cache's card documents (the rule of
+    `gamelab.web.stage_cards.board_units` written out again): the stored battle's pets when they are the ones the rule gives,
+    else the file's own; no square where the heroes have none. None when the pet or its square is not known."""
+    m, w, inputs = best["match"], best["winner"], best["entry"]["inputs"]
+    from gamelab.web import mode_cards
+    try:
+        tables = mode_cards._maker(app).tables(mode_cards.tables_path(app), app.art_root)  # the file, parsed once
+        rule = best["entry"]["doc"]["rule"]
+        if m["verdict"] == "matched":
+            want = card_rules.camp_pets(tables, rule, [u[1] for u in m["units"] if u[0] != "pet"])
+            logged = [list(u) for u in m["units"] if u[0] == "pet"]
+            if sorted(u[1] for u in logged) == sorted(want):
+                return logged
+            return None if want or "pet_search" in inputs else []  # an old request's pet, which the engine removed
+        own = None if w["slots"] is None else list(w["slots"])
+        units = _template_units(list(w["order"]), own, stage_cards.templates(app)[inputs["template_hash"]], tables, rule,
+                                "pet_search" in inputs)
+        rest, pets = [u for u in units if u[0] != "pet"], [u for u in units if u[0] == "pet"]
+        want = card_rules.camp_pets(tables, rule, [u[1] for u in rest])
+        moved = (inputs.get("battle") or {}).get("npcs") and not (own and len(own) == len(units))
+        if (moved or sorted(u[1] for u in pets) != sorted(want) or {u[2] for u in pets} & {u[2] for u in rest}
+                or any(str(u[2]) not in app.squares for u in pets)):
+            return None
+        return pets if own is not None else [[k, t, None] for k, t, _s in pets]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, card_rules.CardError, mode_cards.CardUnavailable):
+        return None
 
 
 def _card_problems(app, s, best, default, board_page_, digest_, pack_cards, squares):
@@ -1711,11 +1745,14 @@ def _card_problems(app, s, best, default, board_page_, digest_, pack_cards, squa
                 .get((best["entry"].get("inputs") or {}).get("template_hash"))) or {}
     drawn_units = [[u["kind"], u["tid"], u["slot"]] for u in units]
     if m["verdict"] == "matched":
-        if drawn_units != [list(x) for x in m["units"]]:
+        want = card_rules.camp_pets(pack_cards["tables"], rule, [x[1] for x in m["units"] if x[0] != "pet"])
+        if drawn_units != [list(x) for x in m["units"] if x[0] != "pet" or want]:  # the engine removes a pet no rule gives
             bad.append("units")
+        if sorted(x[1] for x in drawn_units if x[0] == "pet") != sorted(want):
+            bad.append("pets")
     else:
         want_units = _template_units(list(w["order"]), None if w["slots"] is None else list(w["slots"]), template,
-                                     pack_cards["tables"], rule)
+                                     pack_cards["tables"], rule, "pet_search" in best["entry"]["inputs"])
         for kind, label in (("hero", "squares"), ("sub", "second units"), ("pet", "pets")):
             if [x for x in drawn_units if x[0] == kind] != [x for x in want_units if x[0] == kind]:
                 bad.append(label)
@@ -1835,10 +1872,21 @@ def _expected_second(cands, runs, started):
     """(candidate, relation) the page should show under the best; (None, "undated") when another file holds another team
     but neither its search nor the best's is dated; else None: the rule of `gamelab.web.data.other_search`
     written again. `cands` in the read model's order, the first is the best; `runs` each one's run id or None; `started`
-    {run id: `started_at`}. Each other file speaks through its first candidate, unless that is the best team again."""
-    def team(c):
-        w = c["winner"]
-        return list(w["order"]), None if w["slots"] is None else list(w["slots"]), w["artifact"], w["level"]
+    {run id: `started_at`}. Each other file speaks through its first candidate, unless that is the best team again.
+    The rule is written here again, not imported from `data`, so that a mistake there fails the line."""
+    def default_squares(c):  # WEB-14: played on its template's squares; a file names them on a ranking row since then
+        doc, w = c["entry"]["doc"], c["winner"]
+        if w["slots"] is None:
+            return "start" not in doc
+        return sorted(w["team"]) not in [sorted(p["team"]) for p in doc.get("placed") or []]
+
+    def same_team(a, b):  # the squares may differ only when one names none and both are the template's
+        x, y = a["winner"], b["winner"]
+        if [list(x["order"]), x["artifact"], x["level"]] != [list(y["order"]), y["artifact"], y["level"]]:
+            return False
+        if x["slots"] is None or y["slots"] is None:
+            return x["slots"] is y["slots"] or default_squares(a) and default_squares(b)
+        return list(x["slots"]) == list(y["slots"])
 
     def date(i):
         at = started.get(runs[i])
@@ -1850,7 +1898,7 @@ def _expected_second(cands, runs, started):
             continue
         seen.add(c["file"])
         at = date(i)
-        if team(c) == team(cands[0]):
+        if same_team(c, cands[0]):
             continue
         if mine is not None and (at is None or at < mine):
             earlier.append((at is None, -(at or 0), i))  # the newest, a dated one before an undated one

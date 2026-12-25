@@ -14,9 +14,9 @@ Per `share/<stage>/index.json` (`key`, `files`): the result file is `lineup/<sta
   cell the site cache's `squares` row). Otherwise the heroes stand on the winner's own `slots`, else on `hero_slots[i]` of
   the template the result names by `inputs.template_hash` (found in the captures: `lineup.scan_captures`). Second units
   (every unit of a hero's `Unit.SubordinateID`) take the winner's `slots` entry for them when it holds one, else no square: they are
-  drawn beside the board and marked "square not saved" (no file keeps it; no engine is started). The camp pets are the
-  template's own on their template squares when the stage's rule has `UseCampPet` (ASSUMED for the few results written
-  after the rule check began).
+  drawn beside the board and marked "square not saved" (no file keeps it; no engine is started).
+- camp pets: the pet the team played is `tools.card_rules.camp_pets` (WEB-14), and `_pet_rows` finds its squares: the
+  stored battle, the winner's last `slots`, the squares a search starts a pet on, or the template's own pet squares.
 - hero records: `gamelab.web.levels.team` (stored battle, the login the result names, the listed captures, else the
   newest login). The footer says which.
 - enemies: the site cache's `enemies` row. Artifact: the winner's, else the stored run's, else the template's first.
@@ -47,6 +47,7 @@ REASONS = {
     "no_enemies": "no enemies row",
     "no_record": "a hero without a record",
     "what_if": "a non-empty what_if",
+    "pets_unknown": "the camp pet or its square is not known",
     "card_error": "a CardError",
 }
 CHARM_LABELS = (("set", "set"), ("mixed", "mixed"), ("plain", "plain"), ("partial", "fewer than three"), ("none", "no charms"))
@@ -64,9 +65,9 @@ class Skip(Exception):
 
 class Ctx:
     """What a card needs, all plain data: `tables` (tools.card_tables), `squares` {slot str: cell}, `lv` (a
-    `gamelab.web.levels.Levels` or None), `enemies` {stage: [{tid, cell}]}, `stage_rows` {stage: (line, shown, pets)},
-    `templates` {hash: {"hero_slots", "pets": [(tid, slot)], "artifact": (id, level) | None}} (a callable `templates`
-    is called once on first use), `hero_names` {tid str: name} overrides."""
+    `gamelab.web.levels.Levels` or None), `enemies` {stage: [{tid, cell}]}, `stage_rows` {stage: (line, shown)},
+    `templates` {hash: {"hero_slots", "pets": [(tid, slot)], "pet_start": [slot], "artifact": (id, level) | None}} (a
+    callable `templates` is called once on first use), `hero_names` {tid str: name} overrides."""
 
     def __init__(self, tables, squares, lv, enemies, stage_rows, templates):
         self.tables, self.squares, self.lv = tables, squares, lv
@@ -111,9 +112,72 @@ def second_units(order, slots, tables):
     return out
 
 
+def _pets_played(tables, entry, tids):
+    """The camp-pet units the engine played for the units `tids` under the entry's rule. Raises Skip when the tables cannot
+    say (`card_rules.CardError`: a rule or unit they do not hold, or tables from before WEB-14)."""
+    from tools import card_rules
+    try:
+        return card_rules.camp_pets(tables, entry["doc"].get("rule"), tids)
+    except card_rules.CardError as e:
+        raise Skip("pets_unknown", str(e)) from None
+
+
+def _pet_rows(want, inputs, own, n, tpl):
+    """(source, [(tid, slot)]) of the pet units `want` of a team without a stored battle, whose heroes and second units are
+    `n`; raises Skip when no square is known. A file with `inputs.pet_search` (OPT-27) was searched with the rule's own pet
+    on `pet_start`; an older one sent the template's pets."""
+    if not want:
+        return "none", []
+    if own is not None and len(own) == n + len(want):  # `lineup.full_slots`: the pet squares come last
+        return "result", list(zip(want, own[n:]))
+    if (inputs.get("battle") or {}).get("npcs"):  # `lineup.clear_npc_squares` moved the template's units
+        raise Skip("pets_unknown", "the field has units of its own, which move the pet's starting square")
+    if "pet_search" in inputs:
+        if len(tpl.get("pet_start") or ()) < len(want):
+            raise Skip("pets_unknown", "the templates hold no pet start squares: run `tools.web build --part stages`")
+        return "rule", list(zip(want, tpl["pet_start"]))
+    if sorted(t for t, _s in tpl["pets"]) != sorted(want):
+        raise Skip("pets_unknown", "the formation the search started from holds another pet")
+    return "template", list(tpl["pets"])
+
+
+def file_units(order, own, tpl, tables):
+    """[(kind, tid, slot or None)]: the heroes and second units of a team without a stored battle, on the winner's own slots
+    `own`, else the heroes on the template's; raises Skip when there are more heroes than squares."""
+    slots = list(own) if own is not None else list(tpl["hero_slots"])
+    if len(order) > len(slots):
+        raise Skip("too_many_heroes", f"{len(order)} heroes, {len(slots)} squares")
+    return ([("hero", t, slots[i]) for i, t in enumerate(order)]
+            + [("sub", sub, slot) for sub, slot in second_units(order, own, tables)])
+
+
+def played_pets(tables, squares, entry, winner, match, tpl):
+    """(source, [(tid, slot)]): the camp-pet units one saved winner played (WEB-14), the one decision of the picture and of the
+    stage page's board. `tpl`: the entry's template (not needed for a matched team). Raises Skip when the pet or its square
+    is not known. The sources are `picture`'s."""
+    inputs = entry["inputs"]
+    if match["verdict"] == "matched":
+        want = _pets_played(tables, entry, [u[1] for u in match["units"] if u[0] != "pet"])
+        logged = [(u[1], u[2]) for u in match["units"] if u[0] == "pet"]
+        if not want and "pet_search" not in inputs:  # the request held the template's pet and the engine removed it
+            logged = []
+        elif sorted(t for t, _s in logged) != sorted(want):
+            raise Skip("pets_unknown", "the stored battle's pet is not the one the rule gives")
+        return ("battle" if logged else "none"), logged
+    own = winner.get("slots")
+    units = file_units(winner["order"], own, tpl, tables)
+    source, placed = _pet_rows(_pets_played(tables, entry, [u[1] for u in units]), inputs, own, len(units), tpl)
+    if any(str(s) not in squares for _t, s in placed):
+        raise Skip("no_square", "a pet square is not in the squares row")
+    if {s for _t, s in placed} & {u[2] for u in units}:
+        raise Skip("pets_unknown", "another unit stands on the pet's square")
+    return source, placed
+
+
 def picture(ctx, stage, entry, winner, match):
     """(card, info) for one saved winner; raises Skip. `info`: squares source, whether there are second units and how
-    many have no square, pets source, records source, charm kinds."""
+    many have no square, pets source (`battle`, `result`: the winner's own squares, `rule`: the rule's pet on a search's
+    start squares, `template`, `none`), records source, charm kinds."""
     from tools import card_rules
     inputs = entry["inputs"]
     if inputs.get("what_if"):
@@ -126,38 +190,29 @@ def picture(ctx, stage, entry, winner, match):
         raise Skip("no_record", ",".join(str(t) for t in order if t not in team["heroes"]))
     if stage not in ctx.stage_rows:
         raise Skip("card_error", f"stage {stage} is not in the stage config")
-    line, shown, pets_rule = ctx.stage_rows[stage]
+    line, shown = ctx.stage_rows[stage]
     tpl = None
     if match["verdict"] == "matched":
         src, rows = "battle", []
+        pets, placed = played_pets(tables, squares, entry, winner, match, None)
         for kind, tid, slot in match["units"]:
+            if kind == "pet" and not placed:  # logged, but the engine removed it
+                continue
             rows.append((kind, tid, slot, squares.get(str(slot))))
             if str(slot) not in squares:
                 raise Skip("no_square", f"{kind} {tid}: slot {slot} is not in the squares row")
-        pets = "battle" if any(r[0] == "pet" for r in rows) else "none"
     else:
         tpl = ctx.templates.get(inputs.get("template_hash"))
         if tpl is None:
             raise Skip("no_template", str(inputs.get("template_hash")))
         own = winner.get("slots")
-        slots = list(own) if own is not None else list(tpl["hero_slots"])
-        if len(order) > len(slots):
-            raise Skip("too_many_heroes", f"{len(order)} heroes, {len(slots)} squares")
         src = "winner" if own is not None else "template"
-        rows = [("hero", t, slots[i], squares.get(str(slots[i]))) for i, t in enumerate(order)]
-        if any(r[3] is None for r in rows):
+        rows = [(kind, t, slot, squares.get(str(slot)) if slot is not None else None)
+                for kind, t, slot in file_units(order, own, tpl, tables)]
+        if any(r[0] == "hero" and r[3] is None for r in rows):
             raise Skip("no_square", "a hero square is not in the squares row")
-        seconds = second_units(order, own, tables)
-        for sub, slot in seconds:
-            rows.append(("sub", sub, slot, squares.get(str(slot)) if slot is not None else None))
-        pets = "none"
-        if pets_rule and tpl["pets"]:
-            n = len(order) + len(seconds)  # the winner's `slots` end with the pet squares when it holds n + p entries
-            squares_of = own[n:] if own is not None and len(own) == n + len(tpl["pets"]) else [s for _t, s in tpl["pets"]]
-            rows += [("pet", tid, slot, squares.get(str(slot))) for (tid, _s), slot in zip(tpl["pets"], squares_of)]
-            if any(str(s) not in squares for s in squares_of):
-                raise Skip("no_square", "a pet square is not in the squares row")
-            pets = "template"
+        pets, placed = played_pets(tables, squares, entry, winner, match, tpl)
+        rows += [("pet", tid, slot, squares[str(slot)]) for tid, slot in placed]
     foes = ctx.enemies.get(stage)
     if not foes:
         raise Skip("no_enemies")
@@ -282,8 +337,8 @@ def counts(pictures, tables, art_root, frames_present, folders=None):
         f"template {n(src('squares', 'template'))}, none {n(len(skipped))}",
         f"second units: {n(len(sub_pics))} pictures; on a square {n(sum(not p[4]['subs_unsaved'] for p in sub_pics))}, "
         f"square not saved {n(sum(bool(p[4]['subs_unsaved']) for p in sub_pics))}",
-        f"pets: from the stored battle {n(src('pets', 'battle'))}, from the template {n(src('pets', 'template'))}, "
-        f"none {n(src('pets', 'none'))}",
+        f"pets: from the stored battle {n(src('pets', 'battle'))}, winner's own squares {n(src('pets', 'result'))}, by the "
+        f"rule {n(src('pets', 'rule'))}, from the template {n(src('pets', 'template'))}, none {n(src('pets', 'none'))}",
         f"hero records: {n(heroes)} of {n(heroes_all)}; battle {n(src('records', 'battle'))}, captures {n(src('records', 'captures'))}, "
         f"login {n(src('records', 'login'))}, newest {n(src('records', 'newest'))}",
         "charm line: " + ", ".join(f"{label} {n(charm[k])}" for k, label in CHARM_LABELS),
@@ -377,7 +432,8 @@ def verify(pictures_all, site):
 
 
 def _templates_reader(work, captures_dir):
-    """A function that scans the captures once and returns {template hash: {"hero_slots", "pets", "artifact"}}."""
+    """A function that scans the captures once and returns {template hash: {"hero_slots", "pets", "pet_start", "artifact"}}.
+    `pet_start`: the squares a search starts the team's own pet and its second unit on (`lineup.template_team`)."""
     def read():
         from gamelab.server import codec
         from gamelab.sim import host
@@ -396,7 +452,8 @@ def _templates_reader(work, captures_dir):
             pets += [(u["unitKey"]["subordinate"]["tid"], u["slotID"]) for u in units
                      if "subordinate" in u["unitKey"] and "campPet" in u["unitKey"]["subordinate"].get("superior", {})]
             fairy = next(((f.tid, f.level) for f in data.self.players[0].fairies), None)
-            out[h] = {"hero_slots": [u["slotID"] for u in units if "player" in u["unitKey"]], "pets": pets, "artifact": fairy}
+            out[h] = {"hero_slots": [u["slotID"] for u in units if "player" in u["unitKey"]], "pets": pets,
+                      "pet_start": lineup.template_team(tpl, True)["pet_start"], "artifact": fairy}
         return out
     return read
 
@@ -489,12 +546,8 @@ def main(argv=None):
         stages = sorted({p.parent.name for p in share_dir.glob("*/index.json")} if not args.stage else set(map(str, args.stage)),
                         key=_sort_key)
         rows = lineup.stage_rows([int(s) if s.isdigit() else s for s in stages], lua)
-        rule_pets = {}
-        stage_rows = {}
-        for s, (_group, rule, line, shown) in rows.items():
-            if rule not in rule_pets:
-                rule_pets[rule] = lineup.use_camp_pet(lua, rule)
-            stage_rows[s] = (line, shown, rule_pets[rule])
+        tables["pets_num"] = {str(rule): card_tables.pets_num(lua, rule) for rule in {r[1] for r in rows.values()}}
+        stage_rows = {s: (line, shown) for s, (_group, _rule, line, shown) in rows.items()}
         captures = work_dir("captures") / "streams"
         if not captures.is_dir():
             captures = main_checkout().parent / WORK_DIR_NAME / "captures" / "streams"

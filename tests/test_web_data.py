@@ -386,10 +386,12 @@ class Cache(WebData):
         self.assertLessEqual(len([q for q in seen if "FROM replays" in q]), 1)
 
 
-def cand(file, order=(1, 2, 3, 4, 5), slots=None, artifact=None, level=None, wins=2, damage=10):
-    """A candidate as `other_search` reads it."""
-    return {"file": file, "saved_wins": wins, "damage": damage,
-            "winner": {"order": list(order), "slots": slots, "artifact": artifact, "level": level, "wins": wins}}
+def cand(file, order=(1, 2, 3, 4, 5), slots=None, artifact=None, level=None, wins=2, damage=10, placed=True, new=False):
+    """A candidate as `other_search` reads it; `new`: its file was saved since WEB-14."""
+    team = sorted(order)
+    doc = {"placed": [{"team": team}] if placed else [], **({"start": {}} if new else {})}
+    return {"file": file, "saved_wins": wins, "damage": damage, "entry": {"file": file, "doc": doc},
+            "winner": {"team": team, "order": list(order), "slots": slots, "artifact": artifact, "level": level, "wins": wins}}
 
 
 B = (1, 2, 3, 4, 6)  # another team than the default
@@ -411,6 +413,20 @@ class OtherSearch(unittest.TestCase):
     def test_the_same_heroes_on_other_squares_or_another_artifact_or_level_are_another_team(self):
         for kw in ({"slots": [5, 4, 3, 2, 1]}, {"artifact": 30, "level": 4}, {"level": 9}, {"order": (5, 4, 3, 2, 1)}):
             self.assertEqual(self.pick([cand("a"), cand("b", **kw)], {"a": 200, "b": 100}), ("b", "earlier", 100), kw)
+
+    def test_an_unplaced_team_in_an_old_and_a_new_file_is_the_same_team(self):
+        dates, sq = {"a": 200, "b": 100}, [1, 2, 3, 4, 5]
+        old, new = cand("a", placed=False), cand("b", slots=sq, placed=False, new=True)
+        self.assertIsNone(self.pick([old, new], dates))
+        self.assertIsNone(self.pick([new, old], dates))
+        for what, other in (("placed", cand("b", slots=sq, new=True)),
+                            ("another order", cand("b", (5, 4, 3, 2, 1), slots=sq, placed=False, new=True)),
+                            ("another artifact", cand("b", slots=sq, artifact=30, level=4, placed=False, new=True))):
+            self.assertEqual(self.pick([old, other], dates), ("b", "earlier", 100), what)
+        # both name their squares, and a new file's row without squares was played on a record's own
+        for what, one in (("other squares", cand("a", slots=sq[::-1], placed=False, new=True)),
+                          ("a record's squares", cand("a", placed=False, new=True))):
+            self.assertEqual(self.pick([one, new], dates), ("b", "earlier", 100), what)
 
     def test_dated_and_undated(self):
         two = [cand("a"), cand("b", B)]
@@ -548,12 +564,20 @@ class Copies(WebData):
         arts = [{"order": pt["order"], "ranking": [{"artifact": 30, "level": 4, "wins": 2, "damage": 1, "ms": 90000},
                                                    {"artifact": 31, "level": 4, "wins": 2, "damage": 9999, "ms": 99000}]}]
         self.result("t.json", [ru, rt], [pu, pt], arts)
+        # WEB-14: squares and pets on the ranking rows, with and without a placed row
+        rn, _ = self.win(team=(1, 2, 3, 4, 8), wins=2, dmg=50)
+        rp, pp = self.win(team=(1, 2, 3, 4, 9), wins=2, dmg=60)
+        for r in (rn, rp):
+            r.update(slots=[1, 2, 3, 4, 5, 7], pets=[{"tid": 5120, "slot": 7, "row": 2}])
+        self.result("n.json", [rn, rp], [pp])
         self.assertEqual(data.saved_entries(self.lineup), recheck.saved_entries(self.lineup))
         entries, _, _ = recheck.saved_entries(self.lineup)
         self.assertGreaterEqual(len(entries), 4)
         for e in entries:
             for mw in (0, 1, 2):
                 self.assertEqual(data.winners(e["doc"], mw), winners(e["doc"], mw))
+        (new,) = [e for e in entries if e["file"] == "n.json"]
+        self.assertEqual([w["slots"] for w in data.winners(new["doc"]) if w["team"] == rn["team"]], [rn["slots"]])
         (timed,) = [e for e in entries if e["file"] == "t.json"]
         self.assertEqual([(w["rank"], w["team"], w["artifact"], w["damage"], w["ms"]) for w in data.winners(timed["doc"])],
                          [(1, [1, 2, 3, 4, 8], 30, 1, 90000), (2, [1, 2, 3, 4, 9], None, 900, 250000)])

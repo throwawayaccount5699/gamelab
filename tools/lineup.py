@@ -73,6 +73,13 @@ buff on the regular lines 2 and 3, OPT-16: tools.phase_buff) replaces it with th
 `--json PATH` (OPT-15) also saves the run: its inputs (options, the buff, a hash of the template BtData, of the
 captures' roster and of the igame pack) and, per stage, the phase-2 ranking, the placed orders with their scores
 and the artifact ranking of each, so tools.stage_pngs can draw them later without playing them again.
+WEB-14: it says what each team was played on. A ranking row has `slots` (the template's squares for the heroes, their
+subordinates, then the pets) and `pets` ([{tid, slot, row}]), as a placed row has; a team from the records that was
+ranked on its record's own squares has neither (its placed row does). A stage has `start`: `artifact` ([id, level] of
+the template's artifact as played, null for none) and `cells` ({square: [x, y]} of its field).
+OPT-70: a stage has `left_out` when teams of the pool do not fit its field: `teams` counts those with more units (heroes,
+their subordinates and the team's own pets) than the field has squares, none of which was played there, `of` all teams of
+the pool, `reason` names the first.
 `--what-if SPEC` and `--flip` (OPT-20, tools.what_if): play upgraded roster heroes, and rank the single upgrade steps of a
 team.
 Phase 3 (OPT-8) searches the slot order of the `--place` best teams of phase 2 (heroes take the template's hero slots
@@ -150,6 +157,7 @@ from pathlib import Path
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from gamelab import hotfix  # noqa: E402
 from gamelab.framing import Framing  # noqa: E402
 from gamelab.server import codec  # noqa: E402
 from gamelab.sim import search_key  # noqa: E402
@@ -519,10 +527,10 @@ def captures_digest(user, template, deployed):
 
 
 def pack_hash():
-    """Short hash of the igame pack's manifest (the decoded pack the engine runs; tools.decode_pkg writes it), or ''."""
-    from gamelab.sim import host
-    m = host.igame_dir() / "manifest.json"
-    return hashlib.sha256(m.read_bytes()).hexdigest()[:16] if m.is_file() else ""
+    """Short hash of what the engine plays: the decoded pack's manifest (tools.decode_pkg writes it), with the pack's
+    startup hotfix file when it has one (gamelab.hotfix); '' without a manifest."""
+    from gamelab.paths import work_dir
+    return hotfix.pack_hash(work_dir())
 
 
 def hero_pool(deployed, roster_gs, extra, pool=None):
@@ -795,6 +803,56 @@ def nearest_free(near, taken, want, what):
     return new
 
 
+class NoTeamFits(SystemExit):
+    """No team of the pool fits the field of a stage: the run ends before any battle. A command of several floors
+    (tools.modes) catches it and goes on."""
+
+
+class TemplateError(ValueError):
+    """The template of `run_templates` has no square for one of its units. `lines` were made before it, `code` is the
+    exit code `main` ends with."""
+    def __init__(self, text, lines=(), code=1):
+        super().__init__(text)
+        self.lines, self.code = list(lines), code
+
+
+def run_templates(lua, tpl_self, rows, heroes, pets, npc_squares, cells, field=None):
+    """(team, fits, lines): the templates a run plays its teams on (WEB-14; `main` and whoever asks later on which squares
+    a saved run played). `team` is `template_team` of the template's `self` with the subordinates of `heroes` from the
+    config, off the NPCs' squares; `fits` {stage: its own template} holds the stages whose field lacks a square of it
+    (OPT-70, `fit_to_field`); `lines` is what `main` prints about the units it moved. `rows` {stage: (group, ...)}, `pets`
+    whether the rule plays camp pets, `npc_squares` {stage: [square]}, `cells` {stage: `group_cells`}, `field` the
+    `--battle-field` of the run or None. TemplateError when a unit has no square; so a field with fewer than 7 free squares
+    (5 without camp pets) ends the run: the 5 hero slots and 2 pet start squares are placed before any team. No battle."""
+    team, fits, lines = template_team(tpl_self, pets), {}, []
+    if (field or 0) > 1:
+        team["field"] = field  # OPT-47: the field index rides in the template (history replays it)
+    try:
+        add_config_subs(team, lua, heroes)
+        moved = clear_npc_squares(team, set().union(*npc_squares.values()))
+    except ValueError as e:
+        raise TemplateError(str(e), code=2) from None
+    if moved:
+        lines.append("template units moved off an NPC's square: " + "; ".join(f"{w} {a} -> {b}" for w, a, b in moved))
+    for s, r in rows.items():
+        try:
+            fit, moved = fit_to_field(team, lua, r[0], cells[s], npc_squares[s], field or 1)
+        except ValueError as e:
+            raise TemplateError(f"stage {s}: {e}", lines) from None
+        if fit is not team:
+            fits[s] = fit
+            lines.append(f"stage {s}: template units moved to the {len(cells[s])} squares of the field: "
+                         + "; ".join([f"{w} {a} -> {b}" for w, a, b in moved] + ["subordinates per team"]))
+    return team, fits, lines
+
+
+def start_json(tpl, team, pets, cells):
+    """`slots` and `pets` of a ranking row (WEB-14): the squares `_battle` plays a team on when it is given none, and the
+    team's pet units, in the shape of a placed row's."""
+    slots = default_slots(tpl, team, len(pets))
+    return {"slots": full_slots(tpl, team, slots, pets), "pets": pets_json(tpl, cells, team, slots, pets)}
+
+
 def team_units(tpl, heroes):
     """The heroes of a team followed by their subordinate units in the template (team order, each hero's list order):
     a placement has len(heroes) + len(subordinate units) squares (OPT-18, OPT-58)."""
@@ -815,7 +873,7 @@ def split_slots(tpl, heroes, slots, pets):
     start = tuple(tpl["pet_start"] or ())[:p]
     if len(start) < p:
         raise ValueError(f"{p} pets but the template has pet start squares {tpl['pet_start']}")
-    slots = default_slots(tpl, heroes) if slots is None else tuple(slots)
+    slots = default_slots(tpl, heroes, p) if slots is None else tuple(slots)
     if len(slots) == n:
         sq, ps = slots, start
     elif p and len(slots) == n + p:
@@ -850,18 +908,23 @@ def slot_units(tpl, uid, heroes, slots, pets):
     return out
 
 
-def default_slots(tpl, heroes):
+def default_slots(tpl, heroes, n_pets=None):
     """The template's squares for `team_units(tpl, heroes)`: its hero slots in order, each subordinate on its own slot. In
     a template of `fit_to_field` (key `near`) a subordinate takes the nearest square that the hero slots, the pet start
-    squares and the subordinates before it in this team leave free; ValueError when none is left."""
+    squares and the subordinates before it in this team leave free. When none is left, it takes the nearest one that this
+    team does not use: a hero slot beyond its heroes, or a pet start square beyond its `n_pets` pet units (None: not
+    known, both stay reserved). ValueError when there is none either: the team has more units than the field squares."""
     n = len(heroes)
     subs = [u for _, u in sub_units(tpl, heroes)]
     if "near" not in tpl:
         return tuple(tpl["hero_slots"][:n]) + tuple(u["slotID"] for u in subs)
-    taken, out = {*tpl["hero_slots"], *(tpl["pet_start"] or ())}, []
+    pets, out = tuple(tpl["pet_start"] or ()), []
     for u in subs:
-        out.append(nearest_free(tpl["near"], taken, u["slotID"], f"subordinate {u['unitKey']['subordinate']['tid']}"))
-        taken.add(out[-1])
+        want, what = u["slotID"], f"subordinate {u['unitKey']['subordinate']['tid']}"
+        try:
+            out.append(nearest_free(tpl["near"], {*tpl["hero_slots"], *pets, *out}, want, what))
+        except ValueError:
+            out.append(nearest_free(tpl["near"], {*tpl["hero_slots"][:n], *pets[:n_pets], *out}, want, what))
     return tuple(tpl["hero_slots"][:n]) + tuple(out)
 
 
@@ -1385,7 +1448,7 @@ def _battle(task):
     d.seed, d.groupID, d.attrRuleID = seed, group, rule
     uid = d.self.players[0].uid
     self_team = dict(tpl["self"])
-    slots = tuple(slots) if slots else default_slots(tpl, heroes)
+    slots = tuple(slots) if slots else default_slots(tpl, heroes, len(pets))
     self_team["slotUnits"] = slot_units(tpl, uid, heroes, slots, pets)
     k = tpl.get("field") or 1
     npcs = _W.setdefault("npcs", {})
@@ -1593,7 +1656,7 @@ def open_summary(free_of, to_place, pet_stages):
 
 
 def search_squares(ex, to_place, free, tpl, known, seeds, top, budget, cells=None, progress=None, scores_out=None, after=0,
-                   free_of=None, fits=None):
+                   free_of=None, fits=None, pets_of=None):
     """OPT-18 placement of the teams `to_place` ((stage, group, rule, team, _)): the screen over every subset of the free
     squares (one battle each, the first seed), then `local_search` from the `top` best of it and from the template's
     squares (its score in `known` {(stage, team): score}); `free` {stage: front-to-back free squares}; `tpl` the
@@ -1605,14 +1668,17 @@ def search_squares(ex, to_place, free, tpl, known, seeds, top, budget, cells=Non
     winning start's search (played on all `seeds`), for the pet stage to reuse. `after` the battles (at most) still to
     come after this search, for the progress estimate (the pet stage's). `free_of` {(stage, team tuple): squares front to
     back} replaces `free[stage]` for those teams (OPT-29/31, `open_squares`). `fits` {stage: template} replaces `tpl` for
-    those stages (OPT-70, `fit_to_field`)."""
+    those stages (OPT-70, `fit_to_field`), and `pets_of` {(stage, team tuple): its pet units} says which pet start squares
+    a team there leaves to its subordinates (`default_slots`)."""
     progress = progress or run_cost.Progress(interval=0)
     fits = fits or {}
     free_of = free_of or {}
     own = {(s, tuple(t)): free_of.get((s, tuple(t)), free[s]) for s, _, _, t, _ in to_place}
     units = {(s, tuple(t)): len(team_units(tpl, t)) for s, _, _, t, _ in to_place}
-    for s, _, _, t, _ in to_place:  # before any battle: the template's squares are free squares
-        check_slots(default_slots(fits.get(s, tpl), t), own[(s, tuple(t))], units[(s, tuple(t))])
+    start = {(s, tuple(t)): default_slots(fits.get(s, tpl), t, None if pets_of is None else len(pets_of[(s, tuple(t))]))
+             for s, _, _, t, _ in to_place}
+    for k, sl in start.items():  # before any battle: the template's squares are free squares
+        check_slots(sl, own[k], units[k])
     screen = [(s, g, r, t, sl, seeds[0]) for s, g, r, t, _ in to_place
               for sl in screen_placements(own[(s, tuple(t))], units[(s, tuple(t))])]
     n_twin = {}
@@ -1633,7 +1699,7 @@ def search_squares(ex, to_place, free, tpl, known, seeds, top, budget, cells=Non
         shot[(s, t, sl)] = Score().add(res, dmg, ms)
     starts = []
     for s, g, r, t, _ in to_place:
-        tpl_slots = default_slots(fits.get(s, tpl), t)
+        tpl_slots = start[(s, tuple(t))]
         best = sorted((k for k in shot if k[:2] == (s, tuple(t))), key=lambda k: shot[k], reverse=True)
         # sorted is stable: ties keep the subset order
         slots = [tpl_slots] + [k[2] for k in best[:top] if k[2] != tpl_slots]
@@ -2544,28 +2610,18 @@ def _main(argv, on_plan, stack):
     if gone and pool_tids is not None and len(heroes) < args.size:
         print(f"--pool: {len(heroes)} heroes after dropping {gone}, fewer than --size {args.size}", file=sys.stderr)
         sys.exit(2)
-    team = template_team(tpl_self, pets)
-    if (args.battle_field or 0) > 1:
-        team["field"] = args.battle_field  # OPT-47 step 9: the field index rides in the template (history replays it)
-    add_config_subs(team, lua, heroes)
+    cells_all = {s_: cells_of(lua, s_) for s_ in rows}
     try:
-        moved = clear_npc_squares(team, set().union(*npc_sq.values()))
-    except ValueError as e:
+        team, fits, lines_ = run_templates(lua, tpl_self, rows, heroes, pets, npc_sq, cells_all, args.battle_field)
+    except TemplateError as e:
+        for line_ in e.lines:
+            print(line_)
+        if e.code == 1:
+            sys.exit(str(e))
         print(e, file=sys.stderr)
-        sys.exit(2)
-    if moved:
-        print("template units moved off an NPC's square: " + "; ".join(f"{w} {a} -> {b}" for w, a, b in moved))
-    fits = {}  # OPT-70: {stage: its own template} for the stages whose field lacks a square of the template
-    for s_, r_ in rows.items():
-        cells_ = cells_of(lua, s_)
-        try:
-            fit, moved = fit_to_field(team, lua, r_[0], cells_, npc_sq[s_], args.battle_field or 1)
-        except ValueError as e:
-            sys.exit(f"stage {s_}: {e}")
-        if fit is not team:
-            fits[s_] = fit
-            print(f"stage {s_}: template units moved to the {len(cells_)} squares of the field: "
-                  + "; ".join([f"{w} {a} -> {b}" for w, a, b in moved] + ["subordinates per team"]))
+        sys.exit(e.code)
+    for line_ in lines_:
+        print(line_)
     rules = ctx = None
     applied = []
     if specs or args.flip:
@@ -2653,7 +2709,6 @@ def _main(argv, on_plan, stack):
     if team["pet_start"] and not args.team:
         fewest = fewest_pets(lua, list(itertools.combinations(heroes, size)), rows, team) if plan_all else None
         pet_stages = {s_ for s_, r_ in rows.items() if use_camp_pet(lua, r_[1])}
-    del lua
     if args.artifacts == "none":
         arts = []
     else:
@@ -2675,7 +2730,10 @@ def _main(argv, on_plan, stack):
     for s_, fit in ({} if args.slots else fits).items():  # before any battle
         for t in ([tuple(what_if.parse_ints(args.team, "--team"))] if args.team else teams):
             try:
-                default_slots(fit, t)
+                try:
+                    default_slots(fit, t)
+                except ValueError:  # not beside two pet units: ask how many the team has
+                    default_slots(fit, t, len(team_pets(lua, t, rows[s_][1], sub_tids(fit, t))) if fit["pet_start"] else 0)
             except ValueError as e:
                 if args.team:
                     sys.exit(f"stage {s_}, team {list(t)}: {e}")
@@ -2683,10 +2741,14 @@ def _main(argv, on_plan, stack):
         if s_ in left:
             out_, why = left[s_]
             if len(out_) == len(teams):
-                sys.exit(f"stage {s_}: none of the {len(teams)} teams fits the field; {why}")
+                raise NoTeamFits(f"stage {s_}: none of the {len(teams)} teams fits the field; {why}")
             print(f"stage {s_}: {len(out_)} of {len(teams)} teams left out, no square for a subordinate; first: {why}")
+    del lua
     print(f"pool {len(heroes)} heroes ({len(deployed)} in stage records, {args.extra} extra): {heroes}")
-    print(f"{len(teams)} teams x {len(rows)} stages; {args.workers} workers; ults {args.ults}")
+    n_left = sum(len(out_) for out_, _ in left.values())
+    print(f"{len(teams)} teams x {len(rows)} stages"
+          + (f", {len(teams) * len(rows) - n_left} of {len(teams) * len(rows)} played" if left else "")
+          + f"; {args.workers} workers; ults {args.ults}")
     init = (str(work_dir()), data.SerializeToString(), team,
             {t: h.SerializeToString() for t, h in roster.items()}, args.ults)
     played = phase_buff.played(mode, buff, tpl_daily)  # (buff id, level, mode) as tools.stage_pngs keys it
@@ -2802,7 +2864,7 @@ def _main(argv, on_plan, stack):
                     prog.tick(r_[4] * len(seeds))
             else:
                 hero_scores = {}
-                free_of = None
+                free_of = pre = None
                 if team["pet_start"] and to_place:  # OPT-29: a team with no camp pet searches every square
                     pre = dict(zip([(s, tuple(t)) for s, _, _, t, _ in to_place],
                                    ex.map(_pets_of, [(r, t) for _, _, r, t, _ in to_place])))
@@ -2815,7 +2877,7 @@ def _main(argv, on_plan, stack):
                     n_one = open_summary({k: v for k, v in free_of.items() if pre[k]}, to_place, pet_stages)[0]
                 placed = search_squares(ex, to_place, free, team, {(s, t): sc for s in rows for t, sc in ranked2[s]},
                                         seeds, args.place_top, args.place_moves, grid, prog, hero_scores,
-                                        pet_later(plan["counts"]), free_of, fits)
+                                        pet_later(plan["counts"]), free_of, fits, pre)
             pet_info, pets_of = {}, {}
             if team["pet_start"] and placed:  # the team's pet tids per placed team (JSON, twin link, pet search)
                 keys = [(p[0], p[2]) for p in placed]
@@ -2840,8 +2902,13 @@ def _main(argv, on_plan, stack):
                     for s, cs in cands.items():
                         for c in cs:
                             pets_of.setdefault((s, c.order), c.pets)
+            own_ranked = {(s, t) for s, i in rec_info.items() for t in i.pop("own_teams", ())}  # not in `records`
+            if team["pet_start"]:  # WEB-14: the pets of the ranking rows too; asked of the engine, no battle
+                keys = [(s, t) for s in rows for t, _ in ranked2[s] if (s, t) not in pets_of]
+                pets_of.update(zip(keys, ex.map(_pets_of, [(rows[s][1], t) for s, t in keys])))
             if args.place_search != "squares":  # the template's squares, one per hero of the order
-                placed = [(s, t, o, sc, n, default_slots(fits.get(s, team), o), n * len(seeds))
+                placed = [(s, t, o, sc, n, default_slots(fits.get(s, team), o, len(pets_of.get((s, o), ()))),
+                           n * len(seeds))
                           for s, t, o, sc, n in placed]
             place_time = time.monotonic() - t0
             t0 = time.monotonic()
@@ -2894,7 +2961,11 @@ def _main(argv, on_plan, stack):
         tpl_ = fits.get(s, team)
         saved[s] = {"line": line, "name": name, "group": group, "rule": rule, "place_skipped": skipped[s],
                     "phase1": {"battles": len(p1), "wins": wins1, "host_errors": sum(r[3] is None for r in p1)},
-                    "ranking": [{"team": list(t), **search_key.row(sc, len(seeds), timed)}
+                    "start": {"artifact": [tpl_art[0], tpl_level.get(tpl_art[0])] if tpl_art and tpl_art[0] else None,
+                              "cells": {str(q): list(xy) for q, xy in cells_all[s].items()}},
+                    "ranking": [{"team": list(t), **search_key.row(sc, len(seeds), timed),
+                                 **({} if (s, t) in own_ranked else
+                                    start_json(tpl_, t, pets_of.get((s, t), ()), cells_all[s]))}
                                 for t, sc in ranked2[s]],
                     "placed": [{"team": list(t), "order": list(order), **search_key.row(sc, len(seeds), timed),
                                 "orders": n, "battles": b,
@@ -2912,7 +2983,7 @@ def _main(argv, on_plan, stack):
                                                 **search_key.row(sc, len(seeds), timed), "host_errors": err}
                                                for (a, lv), sc, err in by_art[(s, order)]]}
                                   for ps, _, order, _, _, _, _ in placed if ps == s and (s, order) in by_art]}
-        if s in left:  # the ranking does not cover these teams (a record can still add one on its own squares)
+        if s in left:  # the ranking does not cover these teams
             saved[s]["left_out"] = {"teams": len(left[s][0]), "of": len(teams), "reason": left[s][1]}
         if s in rec_info:
             saved[s]["records"] = rec_info[s]

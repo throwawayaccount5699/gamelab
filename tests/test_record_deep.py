@@ -12,7 +12,7 @@ from unittest import mock
 from gamelab import packs
 from gamelab.sim import host
 from tests.test_records import POOL, Base, cls, dn_own, dn_query, record, up_query
-from tools import history, lineup, record_deep, records
+from tools import history, record_deep, records
 
 
 def shape(o):
@@ -81,7 +81,7 @@ class Deep(Base):
                 mock.patch.object(host, "new_runtime", return_value=object()), mock.patch.object(host, "load"), \
                 mock.patch.object(host, "run", side_effect=lambda lua, m: shape_play(m)), \
                 mock.patch.object(history, "engine_digest", return_value="d"), \
-                mock.patch.object(lineup, "pack_hash", return_value="p"), \
+                mock.patch.object(records.hotfix, "versions", return_value=records.of_pack("p")), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             try:
                 rc = record_deep.main(list(argv))
@@ -183,6 +183,23 @@ class Check(Deep):
         self.assertEqual({k: v[0] for k, v in self.checks().items()},
                          {k: records.verdict_of(got[k], want, k != "unverifiable") for k in got})
         self.assertEqual(record_deep.refresh_labels(self.store.db, "d", "p", 100), 0)
+
+    def test_the_hotfix_files_records_have_rows_of_their_own(self):
+        self.load(record("a"), record("b", version=90))
+        pack, modes = records.hotfix.Versions(90, "with", "plain"), []
+
+        def play(m, *mode):
+            modes.append(mode)
+            return self.play_as()(m)
+        self.go(play, pack="plain")
+        self.assertEqual((self.go(play, pack=pack)["played"], modes), (1, [(), (), ("auto",)]))
+        for table in ("record_checks", "record_deep"):
+            rows = self.store.db.execute(f"SELECT record_id, pack_hash FROM {table} ORDER BY 1, 2").fetchall()
+            self.assertEqual([tuple(r) for r in rows], [("a", "plain"), ("b", "plain"), ("b", "with")])
+        self.assertEqual(self.go(play, pack=pack)["played"], 0)
+        s = self.summary(pack=pack)
+        self.assertEqual((s["equal"], s["not_compared"]), (2, 0))
+        self.assertEqual(record_deep.refresh_labels(self.store.db, "d", pack, 200), 2)
 
     def test_11_summary(self):
         self.six()

@@ -1527,7 +1527,8 @@ def own_ranking(docs):
 def near_winners(stage, row, docs_by_stage, near=NEAR_STAGES, per=NEAR_WINNERS):
     """The best `per` saved winners of each of the `near` stages of the line nearest to `stage` that have one, the lower
     stage first on a tie: [{"order", "slots", "artifact"}]. A winner is `saved_winners(doc)` of the stage's documents, best
-    (wins, damage) first, one per distinct (order, squares)."""
+    (wins, damage) first, one per distinct (order, squares). A winner that was not placed has `slots` None, as `own_ranking`
+    gives it: the squares its ranking row names since WEB-14 are that run's default squares, no choice of a search."""
     cands = []
     for s in sorted(docs_by_stage):
         if s == stage or not row["first"] <= s <= row["last"]:
@@ -1535,7 +1536,8 @@ def near_winners(stage, row, docs_by_stage, near=NEAR_STAGES, per=NEAR_WINNERS):
         ws = []
         for doc in docs_by_stage[s]:
             try:
-                ws += saved_winners(doc)
+                ranking = [{k: v for k, v in r.items() if k != "slots"} for r in doc["ranking"]]
+                ws += saved_winners({**doc, "ranking": ranking})
             except (KeyError, TypeError, AttributeError):
                 continue
         if ws:

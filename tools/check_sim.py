@@ -50,7 +50,7 @@ def runtime():
     for code in (check_cooldowns.RECORDER, check_mana.RECORDER, check_targets.RECORDER, check_ai.RECORDER,
                  check_heal.RECORDER, check_lifesteal.RECORDER, check_stagger.RECORDER, check_dodge.RECORDER,
                  check_shield_gain.RECORDER, check_power.RECORDER, check_path.RECORDER, check_resistance.PROBE, check_turn_order.PROBE):
-        lua.execute(code)
+        host.trusted(lua, code)
     return lua
 
 

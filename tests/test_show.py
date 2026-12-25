@@ -20,7 +20,7 @@ ARTIFACT, GROUP, REALM_BOSS, REALM_BOSS_2, FLOOR = 9401, 12, 9500, 9501, 9605
 MODE_NAMES = {"version": 1, "hunt": {str(GROUP): sorted(BOSSES)},
               "realm": {str(REALM_BOSS): {"unit": 9301, "endless": True}, str(REALM_BOSS_2): {"unit": 9302, "endless": True}},
               "towers": [{"kind": "dura", "lo": 9600, "hi": 9699, "name": "Paper Tower", "floor0": 1}]}
-SQUARES_NOTE = "note: Squares not saved: this result was played on your own saved formation"
+SQUARES_NOTE = "note: The squares and the artifact of this result are not known yet"
 
 
 def make_cache(folder, mode_names=True):
@@ -215,7 +215,7 @@ class OtherShapes(ShowCase):
         self.assertEqual((code, err), (0, ""))
         self.assertEqual(lines[0], "Dura's Trials: Paper Tower, floor 6")
         self.assertEqual(lines[1], "Paper Tower, floor 6 | Hero C [Paper Clan] sq ?, Hero D [Ink Clan] sq ? | "
-                                   "your own saved artifact | won 3 of 3 test battles, 5 billion damage on average")
+                                   "artifact not known yet | won 3 of 3 test battles, 5 billion damage on average")
         self.assertEqual(lines[2], "won 3 of 3 test battles, 5 billion damage on average")
         self.assertTrue(lines[3].startswith(SQUARES_NOTE), lines[3])
         self.assertEqual(len(lines), 4, lines)

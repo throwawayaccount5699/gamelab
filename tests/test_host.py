@@ -1,6 +1,12 @@
+import contextlib
+import os
+import tempfile
 import unittest
+from pathlib import Path
+from unittest import mock
 
 from google.protobuf import descriptor_pb2
+from lupa import lua54
 
 from gamelab.sim import host
 from gamelab.sim.rng import EdRand
@@ -87,6 +93,102 @@ class UnsignedSixtyFour(unittest.TestCase):
         self.assertEqual(lua.eval("function(t) return t.ru[1], t.kv[math.mininteger] end")(t), (-2**63, -1))
 
 
+class Sandbox(unittest.TestCase):
+    """Synthetic (SIM-22): what Lua in a runtime of new_runtime reaches, on a hand-made pack without game files."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.top = Path(tmp.name).resolve()
+        self.pack = self.top / "real" / "igame"
+        (self.pack / "Src").mkdir(parents=True)
+        (self.pack / "Src" / "a.lua").write_text("inside", encoding="utf-8")
+        (self.top / "secret").write_text("outside", encoding="utf-8")
+        (self.pack / "out").symlink_to(self.top / "secret")
+        (self.top / "work").mkdir()
+        (self.top / "work" / "igame").symlink_to(self.pack)  # as the work folder of the hot update has it
+        for patch in (mock.patch.dict(os.environ, {"GAMELAB_WORK_DIR": str(self.top / "work")}),
+                      mock.patch.object(host, "_enums", dict)):
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.lua = host.new_runtime()
+
+    def test_no_shell_no_environment_no_library(self):
+        for name in ("os.execute", "os.remove", "os.rename", "os.exit", "os.tmpname", "os.getenv", "os.setlocale", "io.popen",
+                     "io.tmpfile", "io.lines", "io.input", "io.output", "io.write", "io.read", "io.stdout", "io.stderr",
+                     "io.stdin", "package.loadlib", "package.searchpath", "loadfile", "dofile", "debug.getupvalue",
+                     "debug.setupvalue", "debug.upvaluejoin", "debug.getregistry", "debug.getlocal", "debug.sethook",
+                     "debug.getuservalue", "package.loaded.os.execute", "package.loaded.io.popen",
+                     "package.loaded.debug.getupvalue", "keep"):
+            self.assertIsNone(self.lua.eval(name), name)
+        self.assertEqual(self.lua.eval("#package.searchers"), 2)  # the preload table and the pack's
+
+    def test_what_the_engine_uses_is_there(self):
+        self.assertTrue(self.lua.eval("os.time() > 0 and os.clock() >= 0 and #os.date() > 0 and os.difftime(2, 1) == 1"))
+        self.assertIn("stack traceback", self.lua.eval("debug.traceback('x')"))
+        self.assertTrue(self.lua.eval("debug.getinfo(1, 'S') ~= nil"))
+        self.assertEqual(self.lua.eval("load('return ...')(7)"), 7)
+        self.assertEqual(self.lua.eval("load('return x', 'n', 't', {x = 8})()"), 8)
+        self.assertEqual(self.lua.eval("io.type(io.open(DECODED .. '/Src/a.lua'))"), "file")
+
+    def test_a_file_of_the_pack_is_read_and_not_written(self):
+        got = self.lua.execute("local f = io.open(DECODED .. '/Src/a.lua', 'rb'); local s = f:read('a'); io.close(f); return s")
+        self.assertEqual(got, "inside")
+        for mode in ("w", "a", "r+", "w+b", "a+", "rb+"):
+            self.assertEqual(self.lua.execute(f"local f, e, n = io.open(DECODED .. '/Src/a.lua', '{mode}'); return f == nil and n"), 2)
+            self.assertIsNone(self.lua.eval(f"(io.open(DECODED .. '/Src/new', '{mode}'))"), mode)
+        self.assertEqual((self.pack / "Src" / "a.lua").read_text(encoding="utf-8"), "inside")
+        self.assertFalse((self.pack / "Src" / "new").exists())
+
+    def test_no_file_outside_the_pack_is_opened(self):
+        opened = self.lua.eval("function(p) return (io.open(p)) end")
+        with contextlib.chdir(self.pack):
+            self.assertIsNotNone(opened("Src/a.lua"))
+            self.assertIsNone(opened("../../secret"))
+        for path in (str(self.top / "secret"), "/etc/hosts", os.path.relpath(self.top / "secret"), str(self.pack / "out"),
+                     str(self.pack / ".." / ".." / "secret"), str(self.pack / "Src" / ".." / "Src" / "a.lua"),
+                     str(self.pack) + "x", str(self.pack / "Src" / "a.lua") + "\0", "5"):
+            self.assertIsNone(opened(path), path)
+        self.assertIsNone(self.lua.eval("(io.open(5))"))
+        self.assertIsNone(self.lua.eval("(io.open('\\255'))"))
+        self.lua.execute("DECODED = '/etc'; string.find = function() return 1 end; string.gsub = function(s) return s end")
+        self.assertIsNone(opened("/etc/hosts"))
+
+    def test_the_game_loads_no_bytecode(self):
+        self.lua.execute("code = string.dump(function() return 1 end)")
+        for call in ("(load(code))", "(load(code, 'n', 'b'))", "(load(function() local c = code; code = nil; return c end))"):
+            self.assertIsNone(self.lua.eval(call), call)
+        run = host.bundle_runner(self.lua)
+        self.assertIsNone(self.lua.eval("run_chunk"))
+        raw = lua54.LuaRuntime(encoding=None)
+        self.assertEqual(run(bytes(raw.eval("string.dump")(raw.eval("load")(b"return 7"))), "n"), 7)
+
+    def test_require_runs_bytecode_of_the_pack_only(self):
+        raw = lua54.LuaRuntime(encoding=None)
+        code = bytes(raw.eval("string.dump")(raw.eval("load")(b"return 7")))
+        (self.pack / "Src" / "m.luae").write_bytes(code)
+        (self.top / "n.luae").write_bytes(code)
+        self.assertEqual(self.lua.eval("(require('Src.m'))"), 7)
+        for name in ("Src.none", "/n", str(self.top / "n")):
+            self.assertFalse(self.lua.globals().pcall(self.lua.globals().require, name)[0], name)
+        # a replaced io.open does not smuggle bytecode in
+        self.lua.execute("local f = {close = function() end, read = function() return string.dump(function() end) end}; "
+                         "io.open = function() return f end")
+        self.assertFalse(self.lua.globals().pcall(self.lua.globals().require, "Src.forged")[0])
+
+    def test_underscore_attributes_are_refused(self):
+        self.lua.globals().call = lambda: None
+        self.assertFalse(self.lua.eval("(pcall(function() return call.__globals__ end))"))
+        self.assertFalse(self.lua.eval("(pcall(function() return call.__class__ end))"))
+
+    def test_our_own_code_has_the_whole_debug_library(self):
+        got = host.trusted(self.lua, "local x = 5; local function f() return x end; return function() "
+                                     "return (select(2, debug.getupvalue(f, 1))) end")
+        self.assertEqual(got(), 5)
+        self.assertIsNone(self.lua.eval("debug.getupvalue"))
+        self.assertEqual(host.trusted(lua54.LuaRuntime(), "return type(debug.getupvalue)"), "function")  # a bare runtime
+
+
 class EngineHandled(unittest.TestCase):
     """Synthetic (SIM-9): which logged lines run() lets through. A stand-in `ed` appends the lines in LINES."""
 
@@ -128,6 +230,20 @@ class EngineHandled(unittest.TestCase):
         with self.assertRaises(RuntimeError) as c:
             self.out(["E castdisplay"], error_info="bad info")
         self.assertIn("bad info", str(c.exception))
+
+    def skin(self, skill, display="ultb", text="Original puppet has trajectory but skin has not"):
+        return f"E [battleBug]  {text}. PuppetName = p  SkillName = {skill} TrajectoryDisplayName = {display}"
+
+    def test_a_skin_without_trajectory_is_handled_for_lichs_second_ultimate(self):
+        self.assertEqual(self.out([self.skin("lich_ultb"), self.skin("lich_ultb")]), {"result": 1})
+
+    def test_a_skin_without_trajectory_fails_for_every_other_skill(self):
+        for line in (self.skin("faye_atk", "atk"), self.skin("kid_atk", "atk"), self.skin("kid_ultb"),
+                     self.skin("old_lich_ultb"), self.skin("lich_ultb", "ultb2"), self.skin("lich_ultb") + " more",
+                     self.skin("lich_ultb", text="SkillDatas is nil"),
+                     self.skin("lich_ultb", text="Skin has different trajectory number with original puppet")):
+            with self.assertRaisesRegex(RuntimeError, "SkillName", msg=line):
+                self.out([line, self.skin("lich_ultb")])
 
     def test_c_line_with_key_has_no_effect(self):
         self.assertEqual(self.out(["C castdisplay", "C anything else"]), {"result": 1})
@@ -432,11 +548,11 @@ class HostedEngine(unittest.TestCase):
             if rawequal(v, new) then n = n + 1 end; i = i + 1 end
           return n end"""
         new = self.lua.eval("ed.BattleHexgonUtil.ConvertCoordinateCubeToOddR")
-        self.assertEqual(self.lua.execute(count)(self.lua.eval("ed.edcCubeToHex"), new), 1)
+        self.assertEqual(host.trusted(self.lua, count)(self.lua.eval("ed.edcCubeToHex"), new), 1)
         plain = host.new_runtime()
         host.load(plain, native_hex=False, native_path=False)
         pnew = plain.eval("ed.BattleHexgonUtil.ConvertCoordinateCubeToOddR")
-        self.assertEqual(plain.execute(count)(plain.eval("ed.edcCubeToHex"), pnew), 1)  # still the original's capture
+        self.assertEqual(host.trusted(plain, count)(plain.eval("ed.edcCubeToHex"), pnew), 1)  # still the original's capture
         self.assertEqual(plain.eval("(ed.BattleHexgonUtil.OddRToBattlePosition(1, 0, 1.0))"), 1.7320508075688772)  # native_hex=False installs neither
 
     def test_smooth_path_is_the_games_cpp_wrapper_on_the_standin(self):

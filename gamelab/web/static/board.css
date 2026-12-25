@@ -79,4 +79,7 @@ svg.field .tok.ring-pink .rg { stroke: #ff7ab8; }
   .modes-list tr[data-group] { display: block; }
   .modes-list tr[data-group] td { display: block; border: 0; padding: .2rem .5rem; }
   .modes-list:has(tr[data-group]) tr:first-child { display: none; }  /* the column names mean nothing once the cells stack */
+  .modes-list tr:has(.mini-team) { display: block; }  /* any other row with portraits (WEB-14) */
+  .modes-list tr:has(.mini-team) td { display: block; border: 0; padding: .2rem .5rem; }
+  .modes-list:has(.mini-team) tr:first-child:not(:has(td)) { display: none; }
 }

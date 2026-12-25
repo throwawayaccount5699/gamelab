@@ -52,8 +52,8 @@ from urllib.parse import quote
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from gamelab import packs  # noqa: E402
-from gamelab.paths import InsideRepoError, ensure_outside_repo, hotupdate_work_dir  # noqa: E402
+from gamelab import hotfix, packs  # noqa: E402
+from gamelab.paths import InsideRepoError, ensure_outside_repo, hotupdate_work_dir, work_dir  # noqa: E402
 from tools import capture_coverage, history, records, replay_all  # noqa: E402
 from tools import replay_battles as rb  # noqa: E402
 
@@ -92,8 +92,9 @@ def refresh_labels(db, digest, pack, top):
     return db.execute(
         "UPDATE record_checks SET max_version = ?1, same_version = (bt_version IS ?1), verdict = CASE"
         " WHEN verdict NOT IN ('no', 'unverifiable') THEN verdict WHEN bt_version IS ?1 THEN 'no'"
-        " ELSE 'unverifiable' END WHERE engine_digest = ?2 AND pack_hash = ?3 AND max_version IS NOT ?1",
-        (top, digest, pack)).rowcount
+        " ELSE 'unverifiable' END WHERE engine_digest = ?2"
+        " AND pack_hash = CASE bt_version WHEN ?3 THEN ?4 ELSE ?5 END AND max_version IS NOT ?1",
+        (top, digest, *records.of_pack(pack))).rowcount
 
 
 def _in_versions(versions):
@@ -106,13 +107,14 @@ def select(db, digest, pack, rerun=False, versions=None):
     """The records to play, by record_id: (record_id, bt_version, blob, mode, backstage, teams, units, artifact_id).
     `blob` is the key into `blobs`, so a long run does not hold every record's bytes."""
     vf, vs = _in_versions(versions)
+    pack = records.of_pack(pack)
     return db.execute(
         "SELECT r.record_id, r.bt_version, r.blob, r.mode, r.backstage, r.teams, r.units, r.artifact_id"
         " FROM records r JOIN blobs b ON b.sha256 = r.blob"
-        " LEFT JOIN record_checks c ON c.record_id = r.record_id AND c.engine_digest = ? AND c.pack_hash = ?"
-        " LEFT JOIN record_deep d ON d.record_id = r.record_id AND d.engine_digest = ? AND d.pack_hash = ?"
+        f" LEFT JOIN record_checks c ON c.record_id = r.record_id AND c.engine_digest = ? AND c.pack_hash = {records.PACK_OF}"
+        f" LEFT JOIN record_deep d ON d.record_id = r.record_id AND d.engine_digest = ? AND d.pack_hash = {records.PACK_OF}"
         f" WHERE {vf}" + ("" if rerun else " AND (c.record_id IS NULL OR (c.verdict <> 'error' AND d.record_id IS NULL))")
-        + " ORDER BY r.record_id", (digest, pack, digest, pack, *vs)).fetchall()
+        + " ORDER BY r.record_id", (digest, *pack, digest, *pack, *vs)).fetchall()
 
 
 def _id_hash(record_id):
@@ -173,7 +175,7 @@ def check(store, record_cls, msg_cls, play, shape, digest, pack, rerun=False, ve
     `versions` and `shard` ((i, n), i from 1) set the scope. With `order` "cover" or `cover_only` the cover is computed
     over the whole scope, played or not. Returns {"records": in scope, "played", "already": in scope and not selected,
     "cover": records in the cover, "things": what they cover} (the last two None in id order)."""
-    db = store.db
+    db, pack = store.db, records.of_pack(pack)
     top = today_version(db)
     refresh_labels(db, digest, pack, top)
     vf, vs = _in_versions(versions)
@@ -192,7 +194,7 @@ def check(store, record_cls, msg_cls, play, shape, digest, pack, rerun=False, ve
         rec = record_cls.FromString(db.execute("SELECT data FROM blobs WHERE sha256 = ?", (blob,)).fetchone()[0])
         want = rb.outcome_of_proto(rec.output)
         try:
-            out = play(rb.battle_msg(msg_cls, rec.data, rec.output))
+            out = records.play_of(play, rb.battle_msg(msg_cls, rec.data, rec.output), pack.mode(ver))
             got, err = rb.outcome_of_engine(out), None
             leaves, diffs = rb.deep_diffs(out, shape(rec.output))
             deep = (leaves, len(diffs),
@@ -201,7 +203,7 @@ def check(store, record_cls, msg_cls, play, shape, digest, pack, rerun=False, ve
             out = got = deep = None
             err = (f"{type(e).__name__}: {e}")[:500]
         same = int(ver == top)
-        _write(db, deep, (rid, digest, pack, records.verdict_of(got, want, bool(same)), ver, top, same,
+        _write(db, deep, (rid, digest, pack.of(ver), records.verdict_of(got, want, bool(same)), ver, top, same,
                           out.get("btSvrVersion", 0) if out else None, *(got[:3] if got else (None,) * 3), err))
         cnt["played"] += 1
     return cnt
@@ -212,12 +214,12 @@ def _tally(store, digest, pack, versions=None):
     vf, vs = _in_versions(versions)
     s = {"records": 0, "verdicts": dict.fromkeys(records.VERDICTS, 0), "equal": 0, "differ": 0, "differ_exact": 0,
          "not_compared": 0, "by_mode": {}, "by_version": {}, "paths": Counter(), "label": [0, 0]}
-    engines = set()
+    engines, pack = set(), records.of_pack(pack)
     for mode, ver, verdict, engine, differ, diffs in store.db.execute(
             "SELECT r.mode, r.bt_version, c.verdict, c.engine_version, d.differ, d.diffs FROM records r"
-            " LEFT JOIN record_checks c ON c.record_id = r.record_id AND c.engine_digest = ? AND c.pack_hash = ?"
-            " LEFT JOIN record_deep d ON d.record_id = r.record_id AND d.engine_digest = ? AND d.pack_hash = ?"
-            f" WHERE {vf}", (digest, pack, digest, pack, *vs)):
+            f" LEFT JOIN record_checks c ON c.record_id = r.record_id AND c.engine_digest = ? AND c.pack_hash = {records.PACK_OF}"
+            f" LEFT JOIN record_deep d ON d.record_id = r.record_id AND d.engine_digest = ? AND d.pack_hash = {records.PACK_OF}"
+            f" WHERE {vf}", (digest, *pack, digest, *pack, *vs)):
         s["records"] += 1
         if verdict is not None:
             s["verdicts"][verdict] += 1
@@ -275,17 +277,19 @@ def lines(s):
 
 
 def _player(host):
-    """`play` for `check` on one hosted runtime, a new one after a play raised (as `records.run_check`)."""
+    """`play` for `check` on one hosted runtime for each hotfix mode, a new one after a play raised (as
+    `records.run_check`)."""
     box = {}
 
-    def play(m):
-        if "lua" not in box:
-            box["lua"] = host.new_runtime()
-            host.load(box["lua"])
+    def play(m, mode="off"):
+        if mode not in box:
+            lua = host.new_runtime(hotfix=mode)
+            host.load(lua)
+            box[mode] = lua
         try:
-            return host.run(box["lua"], host.lua_shape(m))
+            return host.run(box[mode], host.lua_shape(m))
         except Exception:  # a Lua error leaves the engine mid-battle
-            box.pop("lua", None)
+            box.pop(mode, None)
             raise
     return play
 
@@ -317,7 +321,7 @@ def run_check(args):
             absent = sorted(set(args.bt_version) - set(have))
             if absent:
                 sys.exit(f"no stored record of bt_version {absent}; stored: {have}")
-        digest, pack = history.engine_digest(), records.lineup.pack_hash()
+        digest, pack = history.engine_digest(), hotfix.versions(work_dir())
         cnt = check(store, get("msg.BtRecord"), get("msg.BtMsg"), _player(host), host.lua_shape, digest, pack,
                     args.rerun, args.bt_version, args.order or "id", args.cover_only, args.shard)
         _print_counts(cnt)
@@ -327,11 +331,11 @@ def run_check(args):
     return 0
 
 
-def packs_of(db):
-    """{pack name: sorted bt_versions} of the stored records."""
+def packs_of(db, work):
+    """{pack name: sorted bt_versions} of the stored records, on the packs of the main work folder `work`."""
     out = {}
     for (v,) in db.execute("SELECT DISTINCT bt_version FROM records ORDER BY 1"):
-        out.setdefault(packs.pack_of(v), []).append(v)
+        out.setdefault(packs.pack_of(v, work), []).append(v)
     return out
 
 
@@ -370,16 +374,16 @@ def _open_read_only(hist):
 
 def total_lines(store, work):
     """The totals over the whole store, each record counted on the rows of its own pack."""
-    digest, by_pack = history.engine_digest(), packs_of(store.db)
+    digest, by_pack = history.engine_digest(), packs_of(store.db, work)
     out, m, exact, equal, differ, differ_exact, checked = [f"engine {digest}"], 0, 0, 0, 0, 0, 0
     label, modes, versions, paths = [0, 0], Counter(), Counter(), Counter()
-    for name in packs.names():
+    for name in packs.names(work):
         if name not in by_pack:
             continue
-        pack = packs.manifest_hash(packs.folder(name, work))
+        pack = hotfix.versions(packs.folder(name, work))
         s = _tally(store, digest, pack, by_pack[name])
         done = sum(s["verdicts"].values())
-        out.append(f"pack {name} {pack or 'no-manifest'}: exact {s['verdicts']['exact']} of {s['records']}; every number "
+        out.append(f"pack {name} {pack.plain or 'no-manifest'}: exact {s['verdicts']['exact']} of {s['records']}; every number "
                    f"{s['equal']} of {s['records']}; not checked {s['records'] - done}")
         m += s["records"]
         exact += s["verdicts"]["exact"]
@@ -413,11 +417,11 @@ def run_store(args):
     if args.cmd == "all":
         store = _open_read_only(hist)
         try:
-            by_pack = packs_of(store.db)
-            count = Counter(packs.pack_of(v) for (v,) in store.db.execute("SELECT bt_version FROM records"))
+            by_pack = packs_of(store.db, work)
+            count = Counter(packs.pack_of(v, work) for (v,) in store.db.execute("SELECT bt_version FROM records"))
         finally:
             store.close()  # not held during the run
-        for name in packs.names():
+        for name in packs.names(work):
             if name not in by_pack:
                 continue
             folder, k = packs.folder(name, work), count[name]

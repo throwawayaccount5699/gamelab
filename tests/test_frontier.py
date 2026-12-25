@@ -1670,6 +1670,36 @@ class Formations(unittest.TestCase):
         fs, _ = self.build({300: [sdoc([([1, 0], 3, 5)])]})
         self.assertEqual(fs, [])
 
+    @staticmethod
+    def with_squares(d, squares=(1, 3, 5, 8, 9, 7)):
+        """`d` as a run saves it since WEB-14: every ranking row names the squares its team was played on."""
+        return {**d, "ranking": [{**r, "slots": list(squares), "pets": []} for r in d["ranking"]], "start": {}}
+
+    def test_a_ranking_rows_squares_change_no_formation(self):
+        """20 own rows and 6 near stages with 2 unplaced winners each of the same teams: 20 teams with files saved before
+        WEB-14, after it, or some of each."""
+        near = (127, 128, 129, 131, 132, 133)
+        old = {130: [sdoc([([i, 50], 0, 100 - i) for i in range(20)])],
+               **{s: [sdoc([([2 * n, 50], 3, 9), ([2 * n + 1, 50], 3, 5)])] for n, s in enumerate(near)}}
+        want = self.build(old, stage=130)
+        self.assertEqual((len(want[0]), len({tuple(f["order"]) for f in want[0]}), want[1]["dropped: over the cap"]), (20, 20, 0))
+        new = {s: [self.with_squares(d) for d in ds] for s, ds in old.items()}
+        for what, docs in (("new", new), ("own old", {**new, 130: old[130]}), ("own new", {**old, 130: new[130]}),
+                           ("both of each", {s: [*new[s], *old[s]] for s in old})):
+            with self.subTest(what):
+                fs, c = self.build(docs, stage=130)
+                self.assertEqual(fs, want[0])
+                self.assertEqual(c["dropped: over the cap"], 0)
+
+    def test_an_old_and_a_new_file_of_a_near_stage_give_two_teams_and_a_placed_one_keeps_its_squares(self):
+        old = sdoc([([1, 0], 3, 9), ([2, 0], 3, 5)])
+        for docs in ([old, self.with_squares(old)], [self.with_squares(old), self.with_squares(old, (2, 4, 6))]):
+            fs, _ = self.build({129: docs}, stage=130)
+            self.assertEqual([(f["order"], f["slots"]) for f in fs], [([1, 0], None), ([2, 0], None)])
+        placed = self.with_squares(sdoc([([1, 2], 1, 5)], placed=[([2, 1], (3, 4), 3, 9)]))
+        fs, _ = self.build({129: [placed]}, stage=130)
+        self.assertEqual([(f["order"], f["slots"]) for f in fs], [([2, 1], (3, 4))])
+
     def test_duplicates_across_sources_are_counted_and_the_first_source_wins(self):
         docs = {110: [sdoc([([1, 2], 0, 5)], placed=[([1, 2], None, 0, 9)])], 111: [sdoc([([2, 1], 3, 5)])]}
         # placed [1,2] on default squares; the neighbour's winner [2,1] differs in order; ranking [1,2] repeats the placed

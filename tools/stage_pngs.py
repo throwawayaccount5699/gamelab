@@ -137,9 +137,16 @@ def _take(w, row, **more):
     w.update(more, wins=row["wins"], damage=row["damage"], **({"ms": row["ms"]} if "ms" in row else {}))
 
 
+def _pets(row):
+    """{"pets": [{tid, slot, row}]} of a saved row that has them (WEB-14), else {}."""
+    return {"pets": row["pets"]} if "pets" in row else {}
+
+
 def winners(stage_doc, min_wins=1):
     """Winning teams of one stage of a tools.lineup `--json` file, best first, as dicts of rank, team (pool order),
-    order (the slot order drawn), slots (its squares, OPT-18; None = the template's), artifact (id, or None for the template's), level, wins, seeds, damage,
+    order (the slot order drawn), slots (its squares, OPT-18: the placed row's, else the ranking row's; None = the
+    template's, in a file saved before WEB-14), pets (the same row's [{tid, slot, row}], only when it has the key),
+    artifact (id, or None for the template's), level, wins, seeds, damage,
     and `ms` (the milliseconds of the won seeds) when the row drawn has it (OPT-65). Each team
     is drawn in its placed order when the search placed it, else in pool order, with the best of the template's own
     placed score and the artifact phase's ranking (the template's on a tie), so a losing artifact is not drawn. The
@@ -148,12 +155,13 @@ def winners(stage_doc, min_wins=1):
     wins, then damage, as it always did."""
     out = []
     for r in stage_doc["ranking"]:
-        w = {"team": r["team"], "order": r["team"], "slots": None, "artifact": None, "level": None, "wins": r["wins"],
-             "seeds": r["seeds"], "damage": r["damage"]}
+        w = {"team": r["team"], "order": r["team"], "slots": r.get("slots"), "artifact": None, "level": None,
+             "wins": r["wins"], "seeds": r["seeds"], "damage": r["damage"], **_pets(r)}
         _take(w, r)
         p = next((p for p in stage_doc.get("placed", []) if _same_team(p["team"], r["team"])), None)
         if p:
-            _take(w, p, order=p["order"], slots=p.get("slots"))
+            w.pop("pets", None)
+            _take(w, p, order=p["order"], slots=p.get("slots"), **_pets(p))
             a = next((a for a in stage_doc.get("artifacts", []) if a["order"] == p["order"]), None)
             for c in (a["ranking"] if a else []):
                 if search_key.row_key(c) > search_key.row_key(w):

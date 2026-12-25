@@ -12,7 +12,7 @@ saved team to its stored battles, OPT-41), the recheck reports `tools.recheck --
 Rules (ours):
 - Candidates of a stage: every (entry, winner) of `winners(doc, 1)` over every file that holds the stage.
 - The other search shown under the best (`other_search`, WEB-13): another file's first team, when it is a different
-  team (order, slots, artifact, level) and its file is dated before or after the best one's. A file's date is
+  team (order, slots, artifact, level; `_same_search`) and its file is dated before or after the best one's. A file's date is
   `runs.started_at` of its run (`Site.searched_at`); wins and damage play no part.
 - "Now" wins: from the newest recheck report whose engine and pack are the current ones, for the same file, stage, order,
   slots, artifact and level with a verdict kept, fewer, lost or more; else from `replays` when every battle key of the
@@ -65,16 +65,22 @@ def _take(w, row, **more):
     w.update(more, wins=row["wins"], damage=row["damage"], **({"ms": row["ms"]} if "ms" in row else {}))
 
 
+def _pets(row):
+    """{"pets": [{tid, slot, row}]} of a saved row that has them (WEB-14), else {}."""
+    return {"pets": row["pets"]} if "pets" in row else {}
+
+
 def winners(stage_doc, min_wins=1):
     """Copy of tools.stage_pngs.winners: the stage document's winning teams, best first."""
     out = []
     for r in stage_doc["ranking"]:
-        w = {"team": r["team"], "order": r["team"], "slots": None, "artifact": None, "level": None, "wins": r["wins"],
-             "seeds": r["seeds"], "damage": r["damage"]}
+        w = {"team": r["team"], "order": r["team"], "slots": r.get("slots"), "artifact": None, "level": None,
+             "wins": r["wins"], "seeds": r["seeds"], "damage": r["damage"], **_pets(r)}
         _take(w, r)
         p = next((p for p in stage_doc.get("placed", []) if _same_team(p["team"], r["team"])), None)
         if p:
-            _take(w, p, order=p["order"], slots=p.get("slots"))
+            w.pop("pets", None)
+            _take(w, p, order=p["order"], slots=p.get("slots"), **_pets(p))
             a = next((a for a in stage_doc.get("artifacts", []) if a["order"] == p["order"]), None)
             for c in (a["ranking"] if a else []):
                 if search_key.row_key(c) > search_key.row_key(w):
@@ -198,19 +204,37 @@ def _key(w):
     return (tuple(w["order"]), None if w["slots"] is None else tuple(w["slots"]), w["artifact"], w["level"])
 
 
+def _default_squares(c):
+    """Whether a candidate stands on its template's squares: a team that was not placed, or in a file saved before WEB-14
+    (no `start`) one without squares. A later file's row without squares was played on a record's own (`tools.lineup`)."""
+    doc, w = c["entry"]["doc"], c["winner"]
+    if w["slots"] is None:
+        return "start" not in doc
+    return not any(_same_team(p["team"], w["team"]) for p in doc.get("placed", []))
+
+
+def _same_search(a, b):
+    """Whether two candidates are the same team for `other_search`: the same `_key`, or the same but for the squares, which
+    one of them does not name, both on their template's (WEB-14: a file saved before it names none)."""
+    (*one, art, lvl), (*two, art2, lvl2) = _key(a["winner"]), _key(b["winner"])
+    if (one[0], art, lvl) != (two[0], art2, lvl2):
+        return False
+    return one[1] == two[1] or (None in (one[1], two[1]) and _default_squares(a) and _default_squares(b))
+
+
 def other_search(cands, top, searched):
     """The other search's team to show under `top`: {"cand", "relation": `earlier` or `later`, "at"} or None. `cands` are a
     stage's candidates in the read model's order, `searched` {file: seconds or None}. Each other file is represented by its
     first candidate, unless that is the same team as `top`'s. A dated file is later than an undated one; two undated or two
     equal times give neither. The newest earlier one (a dated one first), else the oldest later one; ties: the better-ranked."""
-    mine, team = searched.get(top["file"]), _key(top["winner"])
+    mine = searched.get(top["file"])
     seen, earlier, later = {top["file"]}, [], []
     for c in cands:
         if c["file"] in seen:
             continue
         seen.add(c["file"])
         at = searched.get(c["file"])
-        if _key(c["winner"]) == team or at == mine:
+        if at == mine or _same_search(c, top):
             continue
         older = at is None or (mine is not None and at < mine)
         (earlier if older else later).append({"cand": c, "relation": "earlier" if older else "later", "at": at})

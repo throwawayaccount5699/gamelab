@@ -211,14 +211,13 @@ class Page(Fx):
         self.assertNotIn("Best saved team", html_)
         self.assertIn("no team with a kill yet (closest try: 0 of 5 bosses beaten", html_)
 
-    def test_the_next_floor_shows_its_heroes_when_it_stands_alone(self):
+    def test_the_next_floor_shows_its_heroes_once_alone_or_in_a_run(self):
         self.put(ACCT, "a.json", lineup("dura", 4132, 8e9))
         html_, _ = self.page(sheet([tower(floors=((33, 4132), (34, 4133)))]))
-        self.assertIn("<h4>Floor 33</h4>", html_)
+        self.assertIn("Test Treasure, floor 33", visible(html_))
         self.assertEqual(html_.count('<div class="mini-team">'), 1)
         self.put(ACCT, "b.json", lineup("dura", 4133, 8e9))  # a run of floors has them in its row
         html_, _ = self.page()
-        self.assertNotIn("<h4>Floor 33</h4>", html_)
         self.assertEqual(html_.count('<div class="mini-team">'), 1)
 
     def test_a_hire_that_ends_today_is_no_team_for_tomorrow(self):

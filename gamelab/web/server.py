@@ -49,6 +49,7 @@ class App:
         raw = meta.get("squares")
         self.squares = json.loads(raw) if raw else None
         self.squares_key = "squares" in meta  # False: a build before the board saved its squares; "" is the build saying none
+        self.stage_fields = json.loads(meta.get("stage_fields") or "null")  # None: a build before WEB-14 (`build.read_stage_fields`)
         self.banners = []
         for key, now in (("pack_hash", site.pack), ("engine_digest", site.engine)):
             if meta.get(key) != str(now):

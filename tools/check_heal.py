@@ -100,7 +100,7 @@ end
 def runtime():
     lua = host.new_runtime()
     host.load(lua)
-    lua.execute(RECORDER)
+    host.trusted(lua, RECORDER)
     return lua
 
 

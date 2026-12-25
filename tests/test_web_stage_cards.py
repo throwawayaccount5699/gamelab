@@ -19,15 +19,17 @@ from tools import redraw_cards
 
 SQUARES = {"1": [-8, -11], "7": [-7, -10], "8": [-6, -10], "9": [-5, -10]}
 FOES = [{"tid": 55, "cell": [3, 4]}, {"tid": 56, "cell": [4, 4]}]
-TEMPLATE = {"hero_slots": [8, 9], "pets": [[12, 1]], "artifact": [900, 4]}
+TEMPLATE = {"hero_slots": [8, 9], "pets": [[12, 1]], "pet_start": [7, 1], "artifact": [900, 4]}
 MATCHED = {"verdict": "matched", "units": [["hero", 1, 7], ["hero", 2, 8], ["pet", 12, 1]], "template": (900, 3),
            "hero_blobs": None}
-NO_RUN = {"verdict": "no run", "units": None, "template": None, "hero_blobs": None}
+AGREE = "board and picture agree on the pets, which one shared rule decides: {} of 1 saved teams"
+NO_RUN = {"verdict": "no run", "units": [["hero", 1, None], ["hero", 2, None]], "template": None, "hero_blobs": None}
 TITLE = "Some Stage"
 
 
 def cand(slots=None, artifact=None, level=None, wins=2, damage=10, rank=1, inputs=None, now=None):
-    return {"entry": {"inputs": {"template_hash": "h1", **(inputs or {})}},
+    return {"entry": {"inputs": {"template_hash": "h1", **(inputs or {})}, "doc": {"rule": 4}, "file": "a.json"},
+            "file": "a.json",
             "winner": {"order": [1, 2], "slots": slots, "artifact": artifact, "level": level, "wins": wins, "seeds": 2,
                        "damage": damage, "rank": rank}, "now": now}
 
@@ -44,7 +46,9 @@ class Cards(unittest.TestCase):
         t = tables()
         for tid in (1, 2, 55, 56):
             t["unit"][str(tid)] = {"icon": "u.png", "battle_icon": False, "tag": 1, "sub": []}
-        t["pets_rule"] = {"4": True}
+        for tid, row in t["unit"].items():
+            row["camp"] = int(tid in ("1", "2"))
+        t.update(camp_pet={"1": [12, 0]}, pets_num={"4": 2})
         self.tables = t
         self.write("card_tables.json", t)
         self.write("card_templates.json", {"version": 1, "templates": {"h1": TEMPLATE}})
@@ -88,7 +92,7 @@ class Cards(unittest.TestCase):
         self.assertEqual(self.rows(card), [("hero", 1, 8, [-6, -10]), ("hero", 2, 9, [-5, -10]), ("pet", 12, 1, [-8, -11])])
         self.assertEqual((info["squares"], info["pets"]), ("template", "template"))
         self.assertEqual((card["artifact"]["id"], card["artifact"]["level"]), (900, 4))
-        self.write("card_tables.json", dict(self.tables, pets_rule={"4": False}))
+        self.write("card_tables.json", dict(self.tables, pets_num={"4": 3}))
         self.app.mode_cards = None
         card, info = self.card()
         self.assertEqual(([u["kind"] for u in card["units"]], info["pets"]), (["hero", "hero"], "none"))
@@ -105,9 +109,11 @@ class Cards(unittest.TestCase):
         self.write("card_templates.json", {"version": 1, "templates": {}})
         self.assertEqual(self.reason(), str(redraw_cards.Skip("no_template", "h1")))
         self.write("card_templates.json", {"version": 1, "templates": {"h1": TEMPLATE}})
-        self.write("card_tables.json", dict(self.tables, pets_rule={}))
-        self.app.mode_cards = None
-        self.assertEqual(self.reason(), stage_cards.BUILD)
+        for lost in ("pets_num", "camp_pet"):  # tables from before WEB-14: no picture, matched or not
+            self.write("card_tables.json", {k: v for k, v in self.tables.items() if k != lost})
+            self.app.mode_cards = None
+            for match in (NO_RUN, MATCHED):
+                self.assertIn("run `tools.web build --part stages`", self.reason(match=match))
 
     def test_what_cannot_be_built_is_unavailable(self):
         self.assertEqual(self.reason(cand(inputs={"what_if": {"a": 1}})), str(redraw_cards.Skip("what_if")))
@@ -154,7 +160,7 @@ class Cards(unittest.TestCase):
         card, info = self.card(match=MATCHED)
         ctx = redraw_cards.Ctx(mode_cards._maker(self.app).tables(self.app.card_tables_path, self.app.art_root),
                                {k: tuple(v) for k, v in SQUARES.items()}, levels.load(self.db), {101: FOES},
-                               {101: (3, 2, True)}, {"h1": TEMPLATE})
+                               {101: (3, 2)}, {"h1": TEMPLATE})
         theirs, their_info = redraw_cards.picture(ctx, 101, cand()["entry"], cand()["winner"], MATCHED)
         theirs = copy.deepcopy(theirs)
         theirs.update(title=TITLE, result=None)
@@ -204,9 +210,84 @@ print([m for m in ("lupa", "gamelab.sim.host", "google.protobuf", "PIL") if m in
         self.assertEqual(lines[0], "stage cards: 1 of 1 best teams and 1 of 2 saved teams build a design A card from the cache "
                                    "files; best teams' squares: stored battle 0, the result's own 0, the search's starting "
                                    "formation 1")
+        self.assertEqual(lines[2], "pets drawn as played: 1 of 2 saved teams (stored battle against the files alone 0 of 0, "
+                                   "the result's own pets 0 of 0, by the rule with nothing to compare 1, stored battle's pet removed by "
+                                   "the rule and not compared 0)")
         self.assertIn("1 x ", lines[1])
         self.app.site.stage = lambda s: {"candidates": [bad]}
         self.assertFalse(stage_cards.count(self.app)[1])
+
+    def counted(self, c, match=NO_RUN):
+        self.app.site = SimpleNamespace(stages_saved=lambda: [101], match=lambda entry, w: match,
+                                        stage=lambda s: {"candidates": [c]})
+        return stage_cards.count(self.app)
+
+    def test_count_holds_the_pets_against_the_stored_battle_and_the_files_own(self):
+        lines, ok = self.counted(cand(), MATCHED)  # the files alone give pet 12 on the template's square 1, as the battle
+        self.assertEqual((ok, len(lines)), (True, 3))
+        self.assertIn("pets drawn as played: 1 of 1 saved teams (stored battle against the files alone 1 of 1,", lines[1])
+        lines, ok = self.counted(cand(inputs={"pet_search": "none"}), MATCHED)  # the start square is 7, the battle's 1
+        self.assertFalse(ok)
+        self.assertIn("pets drawn as played: 0 of 1 saved teams (stored battle against the files alone 0 of 1,", lines[1])
+        self.assertIn("failed: 1 teams", lines[2])
+        for slot, good in ((7, True), (1, False)):
+            c = cand(slots=[8, 9, 7], inputs={"pet_search": "none"})
+            c["winner"]["pets"] = [{"tid": 12, "slot": slot, "row": 1}]
+            lines, ok = self.counted(c)
+            self.assertEqual((ok, f"the result's own pets {int(good)} of 1" in lines[1]), (good, True))
+
+    def test_a_logged_pet_the_rule_removes_is_not_counted_as_compared(self):
+        self.write("card_tables.json", dict(self.tables, pets_num={"4": 3}))  # two of the camp are too few
+        lines, ok = self.counted(cand(), MATCHED)
+        self.assertTrue(ok)
+        self.assertIn("(stored battle against the files alone 0 of 0,", lines[1])
+        self.assertIn("nothing to compare 0, stored battle's pet removed by the rule and not compared 1)", lines[1])
+
+    def board(self, c=None, match=NO_RUN):
+        units, note = stage_cards.board_units(self.app, c or cand(), match)
+        return [(t, s) for kind, t, s in units if kind == "pet"], note
+
+    def test_the_board_has_the_pets_of_the_picture(self):  # WEB-14, one case per kind of source
+        new = {"pet_search": "none"}
+        self.assertEqual(self.board(match=MATCHED), ([(12, 1)], None))
+        self.assertEqual(self.board(cand(slots=[8, 9, 7])), ([(12, 7)], None))  # the result's own square
+        self.assertEqual(self.board(cand(slots=[8, 9], inputs=new)), ([(12, 7)], None))  # the start square
+        self.assertEqual(self.board(cand(slots=[8, 9])), ([(12, 1)], None))  # the template's
+        for c in (cand(), cand(inputs=new)):  # no saved squares: the heroes stand on none, so the pet does not either
+            self.assertEqual(self.board(c), ([(12, None)], None))
+        lines, ok = self.counted(cand(), MATCHED)
+        self.assertEqual((ok, lines[-1]), (True, AGREE.format(1)))
+        with mock.patch.object(stage_cards, "board_units", lambda app, c, m: (m["units"][:2], None)):
+            lines, ok = self.counted(cand(), MATCHED)
+        self.assertEqual((ok, lines[-2]), (False, AGREE.format(0)))
+
+    def test_the_board_shows_no_removed_pet_and_says_when_the_pet_is_not_known(self):
+        self.write("card_tables.json", dict(self.tables, pets_num={"4": 3}))  # two of the camp are too few
+        for match in (MATCHED, NO_RUN):
+            self.assertEqual(self.board(match=match), ([], None))
+        self.assertEqual(self.board(cand(inputs={"pet_search": "none"}), MATCHED), ([], stage_cards.NO_PET))
+        self.write("card_tables.json", dict(self.tables, camp_pet={"1": [11, 0]}))
+        self.app.mode_cards = None
+        for match in (MATCHED, NO_RUN):
+            self.assertEqual(self.board(match=match), ([], stage_cards.NO_PET))
+            lines, _ok = self.counted(cand(), match)  # no picture and no pet on the board agree
+            self.assertEqual(lines[-1], AGREE.format(1))
+        (self.base / "web" / "card_tables.json").unlink()
+        self.app.mode_cards = None
+        self.assertEqual(self.board(match=MATCHED), ([], stage_cards.NO_PET))
+
+    def test_the_digest_changes_exactly_when_the_pets_do(self):
+        def digest(c, need, pet=(12, 0)):
+            self.write("card_tables.json", dict(self.tables, pets_num={"4": need}, camp_pet={"1": list(pet)}))
+            self.app.mode_cards = None
+            card, info = self.card(c)
+            return mode_cards.digest(card), info["pets"]
+        new = cand(inputs={"pet_search": "none"})
+        self.assertEqual(digest(new, 2), digest(new, 1))  # the same pet by another threshold
+        none = digest(new, 3)
+        self.assertEqual(none[0], digest(cand(), 3)[0])  # no pet: an old file and a new one are the same card
+        self.assertEqual([x[1] for x in (digest(new, 2), none, digest(cand(), 2))], ["rule", "none", "template"])
+        self.assertEqual(len({digest(new, 2)[0], none[0], digest(cand(), 2)[0], digest(new, 2, (11, 0))[0]}), 4)
 
 
 if __name__ == "__main__":

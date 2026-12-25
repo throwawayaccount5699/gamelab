@@ -7,7 +7,8 @@
     .venv/bin/python -m tools.packdiff control --a hotupdate --b v125010 --tid T --sample 5
     .venv/bin/python -m tools.packdiff sample --pack hotupdate --out FILE [--per 20] [--again]
     .venv/bin/python -m tools.packdiff compare --sample FILE --a PACK --b PACK --out DIR [--workers N] [--heroes T1,T2]
-        [--same]
+        [--same] [--hotfix-a auto] [--hotfix-b auto]
+        [--control T --control-group G]
 
 Why: every stored battle names the pack that played it, so a new pack sets all of them aside, also when it changed
 view code only. `gamelab.packscope` gives a pack one key over every entry a battle may read; this command prints it,
@@ -58,6 +59,13 @@ would not show the read. Nothing is logged to the store.
   files that changed, a battle without both answers: the run is unfinished, `finished: false` in the report, with one
   line for each reason. Two packs with one hash are refused, except with `--same`, the control run: it plays one
   pack twice, and every battle should be equal.
+  `--hotfix-a auto` and `--hotfix-b auto` play that side with the pack's startup hotfix file (`gamelab.hotfix`; refused
+  when it has none), under the hash of pack and file; the default `off` plays the pack alone. So the same pack as a and
+  b, with the file on one side, measures what the file changes. `--control T` is a check of that measurement: a fight of
+  a team with hero T, which the difference is about, and of the team without, 3 seeds each, on both sides, against the
+  monsters of the single-field battle group of `--control-group`. Take one where the fight lasts half a minute: a fight
+  of a few seconds ends before a difference shows. It holds when
+  every fight with T differs and every other one is equal in every number; when it does not, the exit code is 1.
 
 `report --names` prints entry names and `compare` hero numbers; everything else prints counts
 (docs/data-policy.md).
@@ -86,13 +94,25 @@ import tempfile
 import threading
 from pathlib import Path
 from types import SimpleNamespace
+from typing import NamedTuple
 
-from gamelab import packs, packscope
+from gamelab import hotfix, packs, packscope
 from gamelab.paths import REPO_ROOT, WORK_DIR_ENV, InsideRepoError, ensure_outside_repo, work_dir
 from gamelab.sim import host
-from tools import compare_pkg, history, history_replay, lineup, packtrace, run_cost
+from tools import compare_pkg, history, history_replay, lineup, packtrace, replay_battles, run_cost
+
+# The team of `compare --control`: level and quality of the heroes, the hero's mates, and who takes its place.
+CONTROL_LEVEL, CONTROL_QUALITY = 210, 8
+CONTROL_MATES, CONTROL_OTHER, CONTROL_SEEDS = (5, 12, 31, 44), 7, (1, 2, 3)
 
 AREAS = ("bundles and schema", "start-up files", "battle scripts", "config", "other")
+
+
+class Side(NamedTuple):
+    """One side of `compare`: a pack folder, its hotfix mode and the hash of what it plays."""
+    folder: Path
+    mode: str
+    pack: str
 
 
 class NoPack(Exception):
@@ -283,7 +303,7 @@ def replay_on(folder, store, keys):
         ask, answer = Path(tmp) / "ask.json", Path(tmp) / "answer.json"
         ask.write_text(json.dumps({"store": str(store), "keys": keys}), encoding="utf-8")
         subprocess.run([sys.executable, "-m", "tools.packdiff", "here", str(ask), str(answer)], check=True,
-                       cwd=REPO_ROOT, env={**os.environ, "GAMELAB_WORK_DIR": str(folder)})
+                       cwd=REPO_ROOT, env={**os.environ, WORK_DIR_ENV: str(folder), hotfix.ENV: "off"})
         return json.loads(answer.read_text(encoding="utf-8"))
 
 
@@ -509,9 +529,30 @@ def play_here(rows, blobs):
         db.close()
 
 
+def control_here(tid, group):
+    """The child of `compare --control`: {"pack", "fights": [[output for each seed] of the team with hero `tid`, the same
+    without]}; an output is None when the fight raised."""
+    lua, fights = None, []
+    for first in (tid, CONTROL_OTHER):
+        fights.append([])
+        heroes = [{"tid": t, "level": CONTROL_LEVEL, "quality": CONTROL_QUALITY} for t in (first, *CONTROL_MATES)]
+        for seed in CONTROL_SEEDS:
+            try:
+                if lua is None:
+                    lua = host.new_runtime()
+                    host.load(lua)
+                out = host.run(lua, host.stage(lua, group, heroes, seed=seed), ults="auto")
+            except Exception as e:  # the engine is left mid-battle: the next fight gets a new runtime
+                print(f"a control fight raised {type(e).__name__}", file=sys.stderr)
+                lua = out = None
+            fights[-1].append(out)
+    return {"pack": lineup.pack_hash(), "fights": fights}
+
+
 def cmd_play(args):
     ask = json.loads(Path(args.ask).read_text(encoding="utf-8"))
-    Path(args.answer).write_text(json.dumps(play_here(ask["rows"], ask["blobs"])), encoding="utf-8")
+    got = control_here(*ask["control"]) if "control" in ask else play_here(ask["rows"], ask["blobs"])
+    Path(args.answer).write_text(json.dumps(got), encoding="utf-8")
     return 0
 
 
@@ -541,19 +582,39 @@ class Children:
                 child.kill()
 
 
-def play_on(folder, rows, blobs, children):
-    """`play_here` in a child on the pack of `folder`; None when the child gave no answer."""
-    env = {**os.environ, WORK_DIR_ENV: str(folder)}
+def ask_child(side, question, children, what):
+    """The answer of a `play` child on `side` to `question`; None when it gave none. `what` is what is lost then."""
+    env = {**os.environ, WORK_DIR_ENV: str(side.folder), hotfix.ENV: side.mode}
     env.pop(history.HISTORY_ENV, None)
     with tempfile.TemporaryDirectory() as tmp:
         ask, answer = Path(tmp) / "ask.json", Path(tmp) / "answer.json"
-        ask.write_text(json.dumps({"rows": rows, "blobs": blobs}), encoding="utf-8")
+        ask.write_text(json.dumps(question), encoding="utf-8")
         code = children.run([sys.executable, "-m", "tools.packdiff", "play", str(ask), str(answer)], env)
         if code == 0:
             return json.loads(answer.read_text(encoding="utf-8"))
         if code is not None and not children.stopped:
-            print(f"a child ended with code {code}: {len(rows)} battles have no answer", file=sys.stderr)
+            print(f"a child ended with code {code}: {what} have no answer", file=sys.stderr)
         return None
+
+
+def play_on(side, rows, blobs, children):
+    """`play_here` in a child on `side`; None when the child gave no answer."""
+    return ask_child(side, {"rows": rows, "blobs": blobs}, children, f"{len(rows)} battles")
+
+
+def control(sides, tid, group):
+    """({"with": [verdict for each seed], "without": ...}, whether the control holds) of the fights of `control_here` on
+    both sides. A verdict is "equal" or "differs" in any number, or "error" without an answer from both."""
+    children = Children()
+    try:
+        answers = [ask_child(s, {"control": [tid, group]}, children, "the control fights") for s in sides]
+    finally:
+        children.stop()
+    none = [[None] * len(CONTROL_SEEDS)] * 2
+    a, b = (x["fights"] if x and x["pack"] == s.pack else none for x, s in zip(answers, sides))
+    got = {name: ["error" if x is None or y is None else "differs" if replay_battles.deep_diffs(x, y)[1] else "equal"
+                  for x, y in zip(*fights)] for name, *fights in zip(("with", "without"), a, b)}
+    return got, set(got["with"]) == {"differs"} and set(got["without"]) == {"equal"}
 
 
 @contextlib.contextmanager
@@ -573,25 +634,25 @@ def _signals():
             signal.signal(s, handler)
 
 
-def play_both(folders, hashes, rows, blobs, workers):
-    """({key: outcome} on a, the same on b, [why the run is not finished]). What a child played on another pack than the
-    one of `hashes` is left out."""
+def play_both(sides, rows, blobs, workers):
+    """({key: outcome} on a, the same on b, [why the run is not finished]). What a child played on another pack than its
+    side's is left out."""
     same = collections.defaultdict(list)
     for r in sorted(rows, key=lambda r: r["battle_key"]):
         same[r["data_blob"], r["team_blob"], r["ults"]].append(r)
     chunks = [group[i:i + CHUNK] for _, group in sorted(same.items()) for i in range(0, len(group), CHUNK)]
-    children, sides, faults, wrong = Children(), ({}, {}), [], collections.Counter()
+    children, outcomes, faults, wrong = Children(), ({}, {}), [], collections.Counter()
     pool = concurrent.futures.ThreadPoolExecutor(workers)
     try:
         jobs = {}
         for chunk in chunks:
             need = {sha: blobs[sha] for r in chunk for sha in _blob_names(r)}
-            for side, folder, pack in zip(sides, folders, hashes):
-                jobs[pool.submit(play_on, folder, chunk, need, children)] = side, pack
+            for side, out in zip(sides, outcomes):
+                jobs[pool.submit(play_on, side, chunk, need, children)] = out, side.pack
         for job in concurrent.futures.as_completed(jobs):
-            (side, pack), answer = jobs[job], job.result()
+            (out, pack), answer = jobs[job], job.result()
             if answer and answer["pack"] == pack:
-                side.update(answer["battles"])
+                out.update(answer["battles"])
             elif answer:
                 wrong[pack, answer["pack"] or "(none)"] += 1
     except KeyboardInterrupt:
@@ -600,19 +661,20 @@ def play_both(folders, hashes, rows, blobs, workers):
         children.stop()
         pool.shutdown(cancel_futures=True)
     faults += [f"{n} children for pack {pack} played on pack {got}" for (pack, got), n in sorted(wrong.items())]
-    return *sides, faults
+    return *outcomes, faults
 
 
-def pack_faults(folders, hashes):
-    """[what is wrong with the files of the packs], [] when they are what the manifests with `hashes` say."""
+def pack_faults(sides):
+    """[what is wrong with the files of the packs], [] when they are what the manifests of `sides` say."""
     faults = []
-    for folder, pack in dict(zip(folders, hashes)).items():
+    for folder, mode, pack in dict.fromkeys(sides):
         try:
             got = verify(folder, entries_of(folder))
-        except NoPack as e:
+            now = hotfix.pack_hash(folder, mode)
+        except (NoPack, hotfix.HotfixError) as e:
             faults.append(str(e))
             continue
-        if packs.manifest_hash(folder) != pack:
+        if now != pack:
             faults.append(f"the manifest of pack {pack} is another one now")
         if got["differ"] or got["missing"] or got["unlisted"]:
             faults.append(f"the files of pack {pack} are not those of its manifest: differ {got['differ']}, "
@@ -665,7 +727,7 @@ def _short(row):
             f"{row['damage differs']}, time only {row['time only']}, largest {row['largest damage difference']:.1%}")
 
 
-def make_report(head, hashes, rows, a, b, faults):
+def make_report(head, sides, rows, a, b, faults):
     battles = []
     for r in sorted(rows, key=lambda r: r["battle_key"]):
         key = r["battle_key"]
@@ -685,7 +747,8 @@ def make_report(head, hashes, rows, a, b, faults):
         store[name] = {"played": len(part), "equal": sum(1 for x in part if x["a"]["verdict"] == "same")}
     if len(battles) < len(rows):
         faults = [*faults, f"{len(battles)} of {len(rows)} battles have both answers"]
-    return {"finished": not faults, "unfinished_because": faults, "pack_a": hashes[0], "pack_b": hashes[1],
+    return {"finished": not faults, "unfinished_because": faults, "pack_a": sides[0].pack, "pack_b": sides[1].pack,
+            "hotfix_a": sides[0].mode, "hotfix_b": sides[1].mode,
             "engine": engine, "a_against_the_store": store, "sample": head, "asked": len(rows), "total": tally(battles),
             "lines": [{"line": k, **tally(lines[k])} for k in sorted(lines, key=_line_order)],
             "heroes": [{"hero": k, **tally(heroes[k])} for k in sorted(heroes)], "battles": battles}
@@ -697,28 +760,42 @@ def cmd_compare(args):
     for folder in folders:
         if not packtrace.decoded(folder):
             raise NoPack(f"no decoded pack in {folder / 'igame'}")
-    hashes = [packs.manifest_hash(f) for f in folders]
+    sides = []
+    for name, folder, mode in zip("ab", folders, (args.hotfix_a, args.hotfix_b)):
+        if mode == "auto" and hotfix.selected(folder, mode) is None:
+            raise NotPlayed(f"nothing played: pack {name} has no hotfix file")
+        sides.append(Side(folder, mode, hotfix.pack_hash(folder, mode)))
+    hashes = [s.pack for s in sides]
+    if (args.control is None) != (args.control_group is None):
+        raise NotPlayed("nothing played: --control and --control-group go together")
+    if args.control is not None and (args.same or hashes[0] == hashes[1]):
+        raise NotPlayed("nothing played: --control needs two sides that differ")
     head, rows, blobs = read_sample(args.sample)
-    if head["pack"] != hashes[0]:
-        raise BadSample(f"nothing played: the sample is of pack {head['pack']}, pack a is {hashes[0]}")
+    sampled = packs.manifest_hash(folders[0])  # what `sample` took: battles of the pack alone
+    if head["pack"] != sampled:
+        raise BadSample(f"nothing played: the sample is of pack {head['pack']}, pack a is {sampled}")
     if (hashes[0] == hashes[1]) != args.same:
         raise NotPlayed(f"nothing played: --same is for one pack twice, a is {hashes[0]} and b is {hashes[1]}" if args.same
                         else f"nothing played: a and b are the same pack, {hashes[0]} (--same plays it twice, as a control)")
-    faults = pack_faults(folders, hashes)
+    faults = pack_faults(sides)
     if faults:
         raise NotPlayed("\n".join(f"unfinished, nothing played: {x}" for x in faults))
     with _signals():  # also while it prints: the log is all that a PC run brings back
-        a, b, faults = play_both(folders, hashes, rows, blobs, args.workers or run_cost.workers_why()[0])
+        a, b, faults = play_both(sides, rows, blobs, args.workers or run_cost.workers_why()[0])
+        checked = None
         if INTERRUPTED not in faults:  # then it is unfinished anyway, and the PC gives it seconds to end
             try:
-                faults += pack_faults(folders, hashes)
+                checked = control(sides, args.control, args.control_group) if args.control is not None else None
+                faults += pack_faults(sides)
             except KeyboardInterrupt:
                 faults.append(INTERRUPTED)
-        report = make_report(head, hashes, rows, a, b, faults)
+        report = make_report(head, sides, rows, a, b, faults)
+        if checked:
+            report["control"] = {"hero": args.control, "holds": checked[1], **checked[0]}
         _write(out, (json.dumps(report, indent=1, sort_keys=True) + "\n").encode("utf-8"))
         say_report(args, report)
         sys.stdout.flush()
-    if not report["finished"]:
+    if not report["finished"] or (checked and not checked[1]):
         return 1
     total = report["total"]
     return 4 if total["errors b only"] else 5 if total["errors both"] else 0
@@ -741,6 +818,11 @@ def say_report(args, report):
           f"largest damage difference {t['largest damage difference']:.1%}")
     for why in report["unfinished_because"]:
         print(f"unfinished: {why}")
+    if "control" in report:
+        c = report["control"]
+        print(f"control, hero {c['hero']}: {c['with'].count('differs')} of {len(c['with'])} fights with it differ, "
+              f"{c['without'].count('equal')} of {len(c['without'])} without it are equal; errors "
+              f"{(c['with'] + c['without']).count('error')}: " + ("holds" if c["holds"] else "does NOT hold"))
     if t["errors b only"]:
         print(f"warning: {t['errors b only']} battles fail on the new pack and not on the old one: "
               "they are no evidence that nothing changed")
@@ -753,7 +835,16 @@ def say_report(args, report):
           + (f"{lost} battles could not be compared (both packs {t['errors both']}, old only "
              f"{t['errors a'] - t['errors both']}, new only {t['errors b only']}); " if lost else "")
           + f"old pack {report['pack_a']}, new pack {report['pack_b']}"
+          + "".join(f"; {name} pack with its hotfix file" for name, k in (("old", "hotfix_a"), ("new", "hotfix_b"))
+                    if report[k] == "auto")
           + (": the same pack twice, a control run" if args.same else ""))
+
+
+def _control(text):
+    tid = int(text)
+    if tid in (*CONTROL_MATES, CONTROL_OTHER):
+        raise argparse.ArgumentTypeError(f"hero {tid} is in the team of the control fight anyway")
+    return tid
 
 
 def _hero_list(text):
@@ -807,6 +898,12 @@ def main(argv=None):
                    help="children at a time (default: tools.run_cost's)")
     p.add_argument("--heroes", type=_hero_list, default=[], metavar="T1,T2", help="also print one line for each hero")
     p.add_argument("--same", action="store_true", help="a control run: a and b are the same pack")
+    for side in "ab":
+        p.add_argument(f"--hotfix-{side}", choices=hotfix.MODES, default="off",
+                       help=f"play pack {side} with its startup hotfix file (auto) or alone (default)")
+    p.add_argument("--control", type=_control, metavar="T",
+                   help="also play 3 fights with hero T and 3 without on both sides: only those with T must differ")
+    p.add_argument("--control-group", type=int, metavar="G", help="the battle group of those fights")
     p.set_defaults(run=cmd_compare)
     p = sub.add_parser("play", help="the child of compare: the pack of GAMELAB_WORK_DIR")
     p.add_argument("ask")
@@ -825,7 +922,7 @@ def main(argv=None):
     except (NoStore, Refused, InsideRepoError, run_cost.WorkersError) as e:
         print(e, file=sys.stderr)
         return 2
-    except (packscope.PackKeyError, BadSample, NotPlayed) as e:
+    except (packscope.PackKeyError, BadSample, NotPlayed, hotfix.HotfixError) as e:
         print(e, file=sys.stderr)
         return 1
 

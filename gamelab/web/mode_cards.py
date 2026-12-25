@@ -143,15 +143,38 @@ def tier_detail(app, std, newest=False):
             "what the battle used." if newest else "This mode does not change hero tiers or charms, so the picture shows yours.")
 
 
-def build_card(app, account, team, units, title, note, boss=None, std=False):
+def rule_pets(app, rule, units, std=0):
+    """The camp-pet units attribute rule `rule` and standard level `std` (0: real levels) give the heroes and second units of
+    `units` (`modes_pages._units` rows; WEB-14): none when the level bans pets (`build.read_std_rules`). None when the card
+    tables cannot say (no tables, a rule, level or unit they do not hold, tables from before the rule)."""
+    from tools import card_rules
+    try:
+        tables = _maker(app).tables(tables_path(app), app.art_root)
+        if std and tables["std_rules"][str(std)]["no_pet"]:
+            return ()
+        return None if rule is None else card_rules.camp_pets(tables, rule, [t for kind, t, _s, _p in units if kind in ("hero", "sub")])
+    except Exception:  # noqa: BLE001 - not judged: a page never breaks for it
+        return None
+
+
+def pets_fit(app, rule, units, std=0):
+    """Whether the pets of `units` are the ones attribute rule `rule` gives this team at standard level `std` (WEB-14); None
+    when the card tables cannot say (`rule_pets`). A battle requested before OPT-27 logs the pet of the starting formation, which the game takes
+    out of a team without enough heroes of one camp."""
+    want = rule_pets(app, rule, units, std)
+    return None if want is None else sorted(want) == sorted(t for kind, t, _s, _p in units if kind == "pet")
+
+
+def build_card(app, account, team, units, title, note, boss=None, std=False, cells=None):
     """(card dict, records source) for one team, or raises CardUnavailable. `units`: `modes_pages._units` rows
-    (kind, tid, slot, parent); `std`: the battle's standard-level id, 0 for real levels (an id draws no level). Reads the cache's `squares` row and the account's login list; no battle."""
+    (kind, tid, slot, parent); `std`: the battle's standard-level id, 0 for real levels (an id draws no level); `cells`:
+    {square: cell} of the field it stood on (`modes_pages._field_squares`; None: not known, no card). Reads the account's login list; no battle."""
     from gamelab.web import levels
     from tools import card_rules
     tables = _maker(app).tables(tables_path(app), app.art_root)
-    squares = {str(k): tuple(v) for k, v in (app.squares or {}).items()} if app.squares else None
+    squares = cells
     if not squares:
-        raise CardUnavailable("this cache has no squares row")
+        raise CardUnavailable("this cache has no squares row" if not app.squares else "the squares of this field are not known")
     try:
         meta = dict(app.db.execute("SELECT key, value FROM meta WHERE key IN ('account_name')"))
     except Exception:  # noqa: BLE001 - a cache without a meta table

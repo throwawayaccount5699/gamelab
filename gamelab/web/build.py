@@ -368,12 +368,51 @@ def store_mode_names(db, raw, text):
     return True
 
 
+MEGA_BOSS_LUA = """function()
+  local T, out = ed.getDataTable('MegaBoss'), {}
+  if type(T) == 'table' then for _, r in pairs(T) do out[#out + 1] = r.BossGroupID end end
+  return out
+end"""
+
+
+def read_stage_fields(lua, raw, squares):
+    """{battle group: [its fields (1-based) whose player squares are `squares`, the one set of the stages]} for the modes whose
+    result files may hold no cells (WEB-14), or None without `squares` or the `read_mode_names` rows `raw`. The groups are the
+    ones the config tables name: `DreamBoss`, `BossRaceSchedule`, `TowerFloor`, `MagicTalentTowerBattle` and `MegaBoss`.
+    Asked per field, because one mode can have both kinds: Dream Realm has bosses on a field of 10 squares. A field with
+    other squares, or one the pack cannot build, is left out. Dura's Trials are left out whole: `tools.starts` gives the
+    cells of its files."""
+    if not raw or not squares:
+        return None
+    from tools import lineup, modes
+    fields = [(r["boss"], 1) for r in raw["realm"]]
+    fields += [(h["group"], f) for h in raw["hunt"] for f in range(1, len(h["units"]) + 1)]
+    fields += [(g, 1) for t in raw["towers"] if t["kind"] == "legend-trial" for g in range(t["lo"], t["hi"] + 1)]
+    for what, groups in (("Union Campaign", lambda: modes.read_union_config(lua)[2]),
+                         ("Primal Lord", lambda: _rows(lua.eval(MEGA_BOSS_LUA)()))):
+        try:
+            fields += [(int(g), 1) for g in groups() if g]
+        except Exception as ex:  # noqa: BLE001 - a runtime without the table: those results draw no board without cells
+            print(f"stage fields: the {what} table did not load ({type(ex).__name__}: {ex})")
+    want, out = {int(k): tuple(v) for k, v in squares.items()}, {}
+    for group, field in sorted(set(fields)):
+        try:
+            same = lineup.group_cells(lua, group, field) == want
+        except Exception:  # noqa: BLE001 - a Lua error: the pack does not hold this field
+            same = False
+        if same:
+            out.setdefault(str(group), []).append(field)
+    print(f"stage fields: {sum(map(len, out.values()))} of {len(set(fields))} mode fields have the squares of a stage")
+    return out
+
+
 STD_RULES_LUA = """function()
   local T, out = ed.getDataTable('StdLv'), {}
   if type(T) == 'table' then
     for id, r in pairs(T) do
       local th = r.StdQualityThreshold or {}
-      out[#out + 1] = {id, r.StdQuality or 0, th[1] or 0, th[2] or 0, r.StdForceAttackingGemQuality or 0, r.IsBanGem and 1 or 0}
+      out[#out + 1] = {id, r.StdQuality or 0, th[1] or 0, th[2] or 0, r.StdForceAttackingGemQuality or 0, r.IsBanGem and 1 or 0,
+                       r.IsBanCampPet and 1 or 0}
     end
   end
   return out
@@ -382,24 +421,28 @@ end"""
 
 def read_std_rules(lua):
     """What each standard-level row (config table `StdLv`) does to the account's own tiers and charms, as {row id: {quality,
-    low, high, gem, ban}} read from the fields `StdQuality`, `StdQualityThreshold` (low, high) and `StdForceAttackingGemQuality`.
+    low, high, gem, ban, no_pet}} read from the fields `StdQuality`, `StdQualityThreshold` (low, high) and `StdForceAttackingGemQuality`.
     READ IN CODE: `ed.CalculateStdHeroQuality` (hu_game_module1.lua ~42722-42788) raises a hero whose quality is in
     [low, high] to `quality` and never lowers it (quality 0: no change). READ IN CODE: `ed.CalculateStdGemIDs` (hu_game_module1.lua ~47103-47150)
     drops the charms when `IsBanGem` is set and, when the gem quality is above 0, replaces them with the hero's own set of that
-    quality (`GemHero` row, `BuildByQuality<q>`); at 0 they stay. Empty when the table does not load."""
+    quality (`GemHero` row, `BuildByQuality<q>`); at 0 they stay.
+    `no_pet` (`IsBanCampPet`): the client takes the camp pet out of every team whatever the attribute rule says (READ IN CODE
+    `ed.fixCampPetData`, hu_game_base.lua 49850-49886; `ed.CanUseCampPet`, hu_game_module1.lua 35762-35787). Empty when the table does not load."""
     try:
         rows = _rows(lua.eval(STD_RULES_LUA)())
     except Exception as ex:  # noqa: BLE001 - a runtime without the table: no rules, the pictures say so
         print(f"std rules: the table did not load ({type(ex).__name__}: {ex})")
         return {}
-    return {str(int(r[0])): {"quality": int(r[1]), "low": int(r[2]), "high": int(r[3]), "gem": int(r[4]), "ban": int(r[5])}
+    return {str(int(r[0])): {"quality": int(r[1]), "low": int(r[2]), "high": int(r[3]), "gem": int(r[4]), "ban": int(r[5]),
+                              "no_pet": int(r[6])}
             for r in map(_rows, rows)}
 
 
 def card_tables_doc(lua, text, work, rules=()):
     """The card tables (`tools.card_tables.read`, names through `text`, the hero and artifact name files of `work`), the
     standard-level rules, and `pets_rule`: BattleAttrRule.UseCampPet (`tools.lineup.use_camp_pet`) of each rule of `rules`,
-    which a result without its own squares needs (WEB-13). A rule whose lookup raises is left out."""
+    which a result without its own squares needs (WEB-13), and `pets_num`: the units of one camp that bring its pet, 0
+    without `UseCampPet` (`tools.card_rules.camp_pets`, WEB-14). A rule whose lookup raises is left out."""
     from tools import card_tables, lineup
     tables = card_tables.read(lua, text)
     for fname, key in (("hero_names.json", "unit"), ("artifact_names.json", "artifact")):
@@ -408,10 +451,11 @@ def card_tables_doc(lua, text, work, rules=()):
             names = json.loads(f.read_text(encoding="utf-8"))
             tables["names"][key].update({k: v for k, v in names.items() if k in tables["names"][key] or key == "artifact"})
     tables["std_rules"] = read_std_rules(lua)
-    tables["pets_rule"] = {}
+    tables["pets_rule"], tables["pets_num"] = {}, {}
     for rule in rules:
         try:
             tables["pets_rule"][str(rule)] = lineup.use_camp_pet(lua, rule)
+            tables["pets_num"][str(rule)] = card_tables.pets_num(lua, rule)
         except Exception:  # noqa: BLE001 - no entry: the reader of the file reports the rule as unknown
             pass
     return tables
@@ -449,13 +493,15 @@ def _capture_folders(captures_dir):
 
 def card_templates_doc(work, captures_dir):
     """The battle templates of the captures, as `tools.redraw_cards` reads them: a result that names a template and saved
-    no squares of its own stands on the template's (WEB-13). Raises when there is no capture folder or the reader fails."""
+    no squares of its own stands on the template's (WEB-13), its camp pet on `pet_start` (WEB-14). Raises when
+    there is no capture folder or the reader fails."""
     from tools import redraw_cards
     if not _capture_folders(captures_dir):
         raise FileNotFoundError(f"no capture folder in {captures_dir}")
     templates = redraw_cards._templates_reader(work, captures_dir)()
     return {"version": 1, "templates": {
         h: {"hero_slots": list(t["hero_slots"]), "pets": [list(p) for p in t["pets"]],
+            "pet_start": list(t["pet_start"]),
             "artifact": None if t["artifact"] is None else list(t["artifact"])} for h, t in templates.items()}}
 
 

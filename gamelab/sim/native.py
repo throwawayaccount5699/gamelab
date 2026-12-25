@@ -1846,7 +1846,7 @@ _IMAGE = None
 def load_device(lua, machine=None, compare=False):
     """Load the battle bundles as the device does: the six globals defined by the binary's own
     `luaopen_*`, `SwitchInjectCppMath` left at its default (on), none of the host's stand-ins. Same order as
-    `host.load`: Tolua require, bundles, config prewarm, CLIENT_CALL, AUTO_ULT, miss cache, STUB_PHASE.
+    `host.load`: Tolua require, bundles, config prewarm, CLIENT_CALL, AUTO_ULT, miss cache, stub phase.
     Returns the `Device`.
 
     compare=True: the device still leads, so every value the game sees is the native's, and beside each
@@ -1869,6 +1869,7 @@ def load_device(lua, machine=None, compare=False):
                           "UnityFramework is modified (see docs/design.md, 'SIM-10 device natives')")
     dev = install(lua, machine)
     dev.compare = compare
+    run_chunk = host.bundle_runner(lua)
     if compare:
         lua.execute(COMPARE_CORE)
         lua.execute("NATIVE_V3 = Vector3Util")
@@ -1884,7 +1885,7 @@ def load_device(lua, machine=None, compare=False):
         lua.execute("CMP.wrap_existing(); CMP.install_inject()")
     src = host.igame_dir() / "Src"
     for b in host.BUNDLES:
-        lua.globals().run_chunk((src / f"{b}.luae").read_bytes(), f"Src/{b}.luae")
+        run_chunk((src / f"{b}.luae").read_bytes(), f"Src/{b}.luae")
         if compare and b == "game_base":  # where the game injects the hex natives, as host.load installs HEX_NATIVE
             lua.eval("CMP.hex_ready")(host.HEX_NATIVE)
         if compare and b == "game_module1":  # the host's map natives, as host.load installs MAP_NATIVE
@@ -1896,6 +1897,6 @@ def load_device(lua, machine=None, compare=False):
         lua.execute(host.ASTAR_NATIVE)  # the Lua twins' open list, as in host mode; the device's searcher is native
         lua.execute("CMP.install_astar()")
     if lua.globals().HOST_MISS_MODE != "off":
-        lua.execute(host.MISS_CACHE)(lua.eval("ed.Unit"), lua.globals().HOST_MISS_MODE)
-    lua.globals().STUB_PHASE = "battle"
+        host.trusted(lua, host.MISS_CACHE)(lua.eval("ed.Unit"), lua.globals().HOST_MISS_MODE)
+    lua.keep.stubs.phase = "battle"
     return dev

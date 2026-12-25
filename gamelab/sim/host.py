@@ -14,10 +14,11 @@ Inputs are a `msg.BtMsg` (the battle message the server sends and checks with th
 game's descriptor (Pb/igame.pbe) by build(). The engine reads its config tables itself.
 
 Caveats:
-- The engine needs some things C# and native code normally provide. PRELUDE (the other group's code, unchanged)
+- The engine needs some things C# and native code normally provide. PRELUDE (the other group's code)
   supplies real Lua for the few it needs (tolua storage, file probes, logging, a mini lua-protobuf for enums) and
-  stubs for the rest; every stub access is counted per phase, and none happens during a battle (measured by them
-  and in tests/test_host.py).
+  stubs for the rest; every stub access is counted per phase (`lua.keep.stubs`, not a global), and none
+  happens during a battle (measured by them and in tests/test_host.py). The count finds a gap in the host. It is no
+  safety check: code that wants to can use a stub without being counted.
 - Parity: on the device the C++ helpers (hex maths, map data, A*, SmoothPath, SIM-4) run in C++; here
   `SwitchInjectCppMath(false)`, the game's own switch, runs their shipped Lua originals. Device behaviour now
   reproduced: the three hex helpers (HEX_NATIVE, SIM-7), the A* open list in the native sort order and no path cache
@@ -32,35 +33,173 @@ Caveats:
   as in the game's logic-only path. MEASURED (`tools.check_hits --every 20`): 61 of 1,164 battles log such errors,
   and view code inside clientCall made 0 `ed.rand` draws, so skipping it cannot move a battle's RNG.
 - shortcut: one runtime per battle stream. After a Lua error, start a new runtime (the engine is left mid-battle).
+- The client's startup hotfix file (SIM-22): when one lies in the pack's `hotfix/` folder, whoever put it there,
+  `new_runtime` arranges that it runs at the client's three points while `load` loads the bundles (`gamelab.hotfix`), and
+  `load` raises when it fails.
+  `GAMELAB_HOTFIX=off` (or `new_runtime(hotfix="off")`) plays the pack alone, under the pack's own hash.
+- Limits on the game's Lua (SANDBOX): it is not given Python's `eval` or builtins, underscore attributes of Python
+  objects, or the library functions for a shell, the environment and files outside the pack, because no battle needs
+  them. They stop accidents and code that was not written for this host. They are no security boundary: bytecode is run
+  unchecked, and our own Lua shares the state with the game's. What runs is decided by the bytes of the pack
+  and of its `hotfix/` folder, and it runs with the rights of this user. Our own Lua that needs a taken or narrowed
+  `debug` function runs through `trusted`.
 - Speed (SIM-5): a miss cache on the class system's `__index` (MISS_CACHE below, with its correctness argument),
   on by default; `GAMELAB_HOST_MISS_CACHE=0` (or `new_runtime(miss_cache="off")`) runs the game's lookup unchanged,
   `=verify` re-checks every cached answer against it. Battle results are the same with it on or off (SIM-5).
 """
+import gc
 import os
 import struct
 from functools import lru_cache
 
+from gamelab import hotfix as startup_file
 from gamelab.paths import work_dir
 
 # App.luae load order: Framework/Init, then the merged bundles
 BUNDLES = ["Framework/Init", "App", "game_base", "game_common1", "game_common2", "game_common3", "game_map",
            *[f"game_module{i}" for i in range(1, 12)], "game_flat_schema"]
-# shortcut: grown one name at a time from load errors (the other group); battle code touching one shows in STUB_HITS
+# shortcut: grown one name at a time from load errors (the other group); battle code touching one shows in battle_stub_hits
 NATIVE_ROOTS = ["UnityEngine", "IGame", "tolua", "CS", "igame", "CommonUtils", "LuaAddressables", "TMPro",
                 "ConfigToolNative", "System", "uint64", "int64"]
 NATIVE_MODULES = ["lpeg", "lua_libs", "lua_extend", "cjson", "socket", "mobdebug"]
 VENDORED = "third/github.com/gogo/protobuf/protobuf/"  # gogo's copies of google/protobuf/*.proto
 
+# SIM-22. What this takes away from the game's Lua: the library functions for a shell, the environment and files outside the
+# pack's `igame/`. It is hygiene for accidents and for code that was not written for this host, and no security boundary:
+# bytecode is run unchecked, and our own Lua shares the state. What runs is decided by the bytes of the pack and of
+# its `hotfix/` folder, not here. This runs before any code of the pack, and `keep` has the originals that this module
+# needs; it goes to Python (`new_runtime`), not to a global.
+# - `os`, `io` and `debug` keep only the names listed. READ IN CODE (every bytecode file of the pack by its string constants,
+#   the decompiled bundles by call site): the bundles call os.execute, io.popen, os.getenv and dofile only in editor and
+#   debug branches, and of `debug` only traceback and getinfo. getmetatable and setmetatable stay for WATCH, MISS_CACHE
+#   and tools.packfine.
+# - `debug.getinfo` leaves out `func`, which would give an original that is on the stack. READ IN CODE: the bundles read
+#   short_src, currentline, namewhat and name only (hu_game_base.lua 83606, 208547, 212614; hu_game_module1.lua 59211,
+#   207965). The wrapper is one more frame, so a level counts from one further up. The originals also get checked arguments
+#   only, and `load` gets text, never a reader.
+# - `debug.setmetatable` refuses a userdata, and the metatable of lupa's Python objects is not shown. lupa and the io library
+#   trust the metatable to say what the memory holds, so an exchange crashes the process. `inside` is called as a C function
+#   for the same reason.
+# - lupa's `python` table is taken away: nothing here uses it after this chunk.
+# - Every library function used here or in WATCH is a local, because the game can replace a global.
+# - `io.open` reads files below `igame/`, by real path (`_inside`); anything else is a missing file.
+# - `load` takes text only. The pack's own bytecode goes through `keep`.
+# - `require` has no file searchers of its own (C libraries among them); PRELUDE adds the pack's.
+SANDBOX = r"""
+local inside = ...
+local keep = {load = load, debug = {}}
+local open, load, type, pcall, tostring, select = io.open, load, type, pcall, tostring, select
+local error, concat, find, gsub, iotype = error, table.concat, string.find, string.gsub, io.type
+local tonumber, tointeger, running, getmetatable = tonumber, math.tointeger, coroutine.running, getmetatable
+local getinfo, getmt, setmt = debug.getinfo, debug.getmetatable, debug.setmetatable
+local file = getmetatable(io.stdout).__index
+local fread, fclose = file.read, file.close
+getmetatable(inside).__metatable = false
+inside = python.as_function(inside)
+python, package.loaded.python = nil, nil
+for k, v in pairs(debug) do keep.debug[k] = v end
+local function only(lib, names)
+  for k in pairs(lib) do if not names[k] then lib[k] = nil end end
+end
+only(os, {clock = true, date = true, difftime = true, time = true})
+only(io, {open = true, close = true, type = true})
+only(debug, {traceback = true, getinfo = true, getmetatable = true, setmetatable = true})
+package.loadlib, package.searchpath, loadfile, dofile = nil, nil, nil, nil
+for i = #package.searchers, 2, -1 do package.searchers[i] = nil end
+local function bad(n, name, want, got)
+  error("bad argument #" .. n .. " to '" .. name .. "' (" .. want .. ' expected, got ' .. type(got) .. ')', 3)
+end
+debug.getinfo = function(a, b, c)
+  local co
+  if type(a) == 'thread' then
+    if a ~= running() then co = a end
+    a, b = b, c
+  end
+  if b == nil then b = 'nSlrutL' end
+  if type(b) ~= 'string' then bad(2, 'getinfo', 'string', b) end
+  if not find(b, '^[SlnrutLf]*$') then error("bad argument #2 to 'getinfo' (invalid option)", 2) end
+  b = gsub(b, 'f', '')
+  if type(a) ~= 'function' then
+    local level = (type(a) == 'number' or type(a) == 'string') and tointeger(tonumber(a))
+    if not level then bad(1, 'getinfo', 'integer', a) end
+    if level < 0 or level > 1000000 then return nil end  -- Lua's stack ends there
+    a = co and level or level + 1
+  end
+  local info
+  if co then info = getinfo(co, a, b) else info = getinfo(a, b) end
+  return info  -- no tail call: this frame is counted
+end
+debug.getmetatable = function(v)
+  if type(v) == 'userdata' then return getmetatable(v) end
+  return getmt(v)
+end
+debug.setmetatable = function(...)
+  local v, mt = ...
+  if type(v) == 'userdata' then error('no metatable is set on a userdata here', 2) end
+  if select('#', ...) < 2 or mt ~= nil and type(mt) ~= 'table' then bad(2, 'setmetatable', 'nil or table', mt) end
+  return setmt(v, mt)
+end
+local function allowed(p)
+  if type(p) ~= 'string' then return false end
+  local ok, yes = pcall(inside, p)
+  return ok and yes == true
+end
+io.open = function(p, mode)
+  if type(p) == 'number' then p = tostring(p) end
+  if type(p) ~= 'string' then bad(1, 'open', 'string', p) end
+  if (mode == nil or mode == 'r' or mode == 'rb') and allowed(p) then return open(p, mode) end
+  return nil, p .. ': not a file of the script pack', 2
+end
+io.close = function(f)
+  if iotype(f) ~= 'file' then error("bad argument #1 to 'close' (open file expected)", 2) end
+  return fclose(f)
+end
+-- The whole text of a reader function, or nil and the error, as `load` gives it.
+local function text(reader)
+  local parts, n = {}, 0
+  while true do
+    local ok, s = pcall(reader)
+    if not ok then return nil, s end
+    if s == nil or s == '' then return concat(parts) end
+    if type(s) ~= 'string' and type(s) ~= 'number' then return nil, 'reader function must return a string' end
+    n = n + 1
+    parts[n] = s
+  end
+end
+_G.load = function(chunk, name, _, ...)
+  if name ~= nil and type(name) ~= 'string' and type(name) ~= 'number' then bad(2, 'load', 'string', name) end
+  if type(chunk) == 'function' then
+    local s, e = text(chunk)
+    if not s then return nil, e end
+    chunk, name = s, name or '=(load)'
+  elseif type(chunk) == 'number' then chunk = tostring(chunk)
+  elseif type(chunk) ~= 'string' then bad(1, 'load', 'function', chunk) end
+  return load(chunk, name, 't', ...)
+end
+function keep.read(p)
+  local f = allowed(p) and open(p, 'rb')
+  if not f then return nil end
+  local s = fread(f, 'a')
+  fclose(f)
+  return s
+end
+return keep
+"""
+
 PRELUDE = r"""
-LOGS, MODULE_ERRORS, STUB_HITS, STUB_PHASE = {}, {}, {}, 'load'
+local keep = ...
+local load, getinfo, text = keep.load, keep.debug.getinfo, tostring
+LOGS, MODULE_ERRORS = {}, {}
+local stubs = {hits = {}, phase = 'load'}
+keep.stubs = stubs
 
 -- Native roots the C# side would inject. Every access is counted per phase so the report can say what battle code touched.
-local function hit(p) local k = STUB_PHASE .. ' ' .. p; STUB_HITS[k] = (STUB_HITS[k] or 0) + 1 end
+local function hit(p) local k = stubs.phase .. ' ' .. p; stubs.hits[k] = (stubs.hits[k] or 0) + 1 end
 function mkstub(path)
   local cache = {}
   return setmetatable({}, {
     __index = function(_, k)
-      local p = path .. '.' .. tostring(k); hit(p)
+      local p = path .. '.' .. text(k); hit(p)
       cache[k] = cache[k] or mkstub(p); return cache[k]
     end,
     __call = function() hit(path .. '()'); return nil end,
@@ -141,8 +280,9 @@ end})
 -- require "A.B.C" -> igame_decoded/A/B/C.luae (tolua's own Lua runtime and Src modules ship as .luae).
 table.insert(package.searchers, 2, function(name)
   local path = DECODED .. '/' .. name:gsub('%.', '/') .. '.luae'
-  local f = io.open(path, 'rb'); if not f then return nil end
-  local fn, err = load(f:read('a'), '@' .. path, 'b'); f:close()
+  local f = io.open(path, 'rb'); if not f then return nil end  -- the global: tools.packtrace records there
+  f:close()
+  local fn, err = load(keep.read(path) or '', '@' .. path, 'b')
   if not fn then error(err) end
   if name:find('^Tolua%.') then  -- tolua.lua requires its pieces in sequence; one Unity-only piece must not stop the rest
     local raw = fn
@@ -170,7 +310,7 @@ function named_traceback(msg)
   end
   local out = {tostring(msg)}
   for lv = 2, 40 do
-    local info = debug.getinfo(lv, 'Slnf'); if not info then break end
+    local info = getinfo(lv, 'Slnf'); if not info then break end
     out[#out + 1] = string.format('  %s:%d %s', info.short_src, info.linedefined, fnames[info.func] or info.name or '?')
   end
   return table.concat(out, '\n')
@@ -247,13 +387,65 @@ def miss_cache_mode(mode=None):
     return mode
 
 
-def new_runtime(miss_cache=None):
+def _inside(root):
+    """The test for a file below `root`: by real path, so neither `..` nor a link leads out."""
+    top = os.path.join(os.path.realpath(root), "")
+
+    def inside(path):
+        return "\0" not in path and ".." not in path.replace("\\", "/").split("/") and \
+            os.path.realpath(path).startswith(top)
+    return inside
+
+
+def _no_private(obj, name, setting):
+    """lupa's attribute filter: Lua gets no underscore name of a Python object. A function's `__globals__` is all of
+    Python."""
+    if isinstance(name, str) and name.startswith("_"):
+        raise AttributeError("not available to Lua")
+    return name
+
+
+@lru_cache(maxsize=None)
+def _runtime_class():
     from lupa import lua54
-    lua = lua54.LuaRuntime()
+
+    class Runtime(lua54.LuaRuntime):
+        """A Lua runtime with room for `keep`, what SANDBOX took from the game."""
+        keep = None
+    return Runtime
+
+
+def sandboxed(root, before=""):
+    """A runtime with the limits of SANDBOX: its `io.open` reads files below `root` only. No security boundary (see there).
+    `before` is our own Lua that must run before SANDBOX."""
+    gc.collect()  # `keep` and its runtime refer to each other, so a dropped runtime is freed here and not at once
+    lua = _runtime_class()(register_eval=False, register_builtins=False, attribute_filter=_no_private)
+    lua.execute(before)
+    lua.keep = lua.execute(SANDBOX, _inside(root))
+    return lua
+
+
+def trusted(lua, code):
+    """Run our own Lua with the whole `debug` library, which SANDBOX narrows for the rest. The name says whose code it is;
+    it is no protection."""
+    keep = getattr(lua, "keep", None)
+    return lua.execute("local debug = ... " + code, keep.debug if keep else lua.globals().debug)
+
+
+def bundle_runner(lua):
+    """The function that runs a bundle's bytecode. It is taken out of the globals, so that a bundle does not call it by
+    accident (SANDBOX: no security boundary)."""
+    run, lua.globals().run_chunk = lua.globals().run_chunk, None
+    return run
+
+
+def new_runtime(miss_cache=None, hotfix=None):
+    """`hotfix`: "auto" (the pack's startup hotfix file, when it has one) or "off"; None reads GAMELAB_HOTFIX."""
+    file, miss = startup_file.selected(work_dir(), hotfix), miss_cache_mode(miss_cache)
+    # WATCH before SANDBOX, PRELUDE and the bundles, so every captured rawset/setmetatable is the watched one
+    lua = sandboxed(igame_dir(), WATCH if miss != "off" else "")
     g = lua.globals()
-    g.HOST_MISS_MODE = miss_cache_mode(miss_cache)
-    if g.HOST_MISS_MODE != "off":
-        lua.execute(WATCH)  # before PRELUDE and the bundles, so every captured rawset/setmetatable is the watched one
+    g.HOST_MISS_MODE = miss
     g.NATIVE_ROOTS = lua.table_from(NATIVE_ROOTS)
     g.NATIVE_MODULES = lua.table_from(NATIVE_MODULES)
     g.DECODED = str(igame_dir())
@@ -266,7 +458,9 @@ def new_runtime(miss_cache=None):
                 by[v] = n
         pe[t] = lua.table_from({"list": lua.table_from([lua.table_from(f) for f in fields]), "by": by, "idx": idx})
     g.PB_ENUMS = pe
-    lua.execute(PRELUDE)
+    lua.execute(PRELUDE, lua.keep)
+    if file:
+        startup_file.install(lua, file.chunk, file.facts["version"])
     return lua
 
 
@@ -274,6 +468,7 @@ def load(lua, native_hex=True, native_path=True):
     """Load the battle bundles in the game's order. Modules that need Unity fail and are recorded, not fatal.
     native_hex=False keeps the Lua originals of the three hex helpers (tools.round_parity's baseline).
     native_path=False keeps the Lua original A* open list (the heap), for tools.check_path."""
+    run_chunk = bundle_runner(lua)
     lua.execute(FMA)
     lua.execute(VECTOR3_NATIVE)  # before the require: Tolua/UnityEngine/Vector3 registers the natives when it loads
     lua.execute(SMOOTH_NATIVE)  # the global SmoothPath: game_module1 builds ed.SmoothPathCpp on it at load (SIM-10)
@@ -283,11 +478,11 @@ def load(lua, native_hex=True, native_path=True):
     lua.execute(VECTOR3_INJECT)
     src = igame_dir() / "Src"
     for b in BUNDLES:
-        lua.globals().run_chunk((src / f"{b}.luae").read_bytes(), f"Src/{b}.luae")
+        run_chunk((src / f"{b}.luae").read_bytes(), f"Src/{b}.luae")
         if native_hex and b == "game_base":  # where the game injects its natives: game_module1's BattleMapMgr captures them at load
             orig = lua.eval("ed.BattleHexgonUtil.ConvertCoordinateCubeToOddR")
             lua.execute(HEX_NATIVE)
-            lua.execute(HEX_CAPTURE)(orig)
+            trusted(lua, HEX_CAPTURE)(orig)
         if b == "game_module1":  # the map natives, once the class exists (not under native_hex)
             lua.execute(MAP_NATIVE)(lua.eval("ed.BattleMapMgr.class"))
     if lua.eval("ed.SmoothPathCpp") is None:
@@ -303,8 +498,8 @@ def load(lua, native_hex=True, native_path=True):
         lua.execute(ASTAR_NATIVE)
         lua.execute(PATH_CACHE_OFF)
     if lua.globals().HOST_MISS_MODE != "off":
-        lua.execute(MISS_CACHE)(lua.eval("ed.Unit"), lua.globals().HOST_MISS_MODE)
-    lua.globals().STUB_PHASE = "battle"
+        trusted(lua, MISS_CACHE)(lua.eval("ed.Unit"), lua.globals().HOST_MISS_MODE)
+    lua.keep.stubs.phase = "battle"
 
 
 # SIM-5: a miss cache for the class system's `__index`. Nearly all of its
@@ -347,6 +542,7 @@ WATCH = r"""
 HOST_WATCH = {}
 do
   local W, select, getmt, rawget, rawequal, type = HOST_WATCH, select, debug.getmetatable, rawget, rawequal, type
+  local pcall, error, getinfo = pcall, error, debug.getinfo
   W.setmetatable, W.raw_rawset = setmetatable, rawset
   local function watched(t)
     return type(t) == 'table' and (rawequal(getmt(t), W.mt) or rawequal(t, W.base) or rawequal(t, W.base_mt))
@@ -361,7 +557,7 @@ do
   -- is called through a local of its own name (so an error names it), and an error is raised again at the
   -- wrapper's caller, where the original would have put it (or with no position, if it had none).
   local function reraise(e)
-    local here = debug.getinfo(1, 'S').short_src .. ':'
+    local here = getinfo(1, 'S').short_src .. ':'
     if type(e) == 'string' and e:sub(1, #here) == here then error((e:gsub('^[^:]*:%d+: ', '', 1)), 3) end
     error(e, 0)
   end
@@ -1250,7 +1446,22 @@ ENGINE_HANDLED = {
         "Unit:OnActionFinished on a unit already Dead logs and does nothing else (READ IN CODE, same file "
         "139909-139960). MEASURED: 1 server record logs it 107 times; with this rule the host equals the "
         "server exactly (result, damage, seconds, rounds).",
+    "Original puppet has trajectory but skin has not":
+        "Skill:_InitTrajectoryData: the skin's character data has no trajectory for the skill; it logs and goes on, and "
+        "the skill's projectile display stays nil (READ IN CODE, decompiled hot-update game_module1 117736-117919). Only "
+        "for lich_ultb (HANDLED_ENDS): all six launches of lich.lua set UseNewDisplay to false in the row first, and "
+        "CreateProjectiles then never reads the display (123675-123812), so nothing is lost. A skill that launches with the "
+        "display would lose its projectile without a word, so any other skill still fails.",
 }
+# An entry that holds only for lines with exactly this end.
+HANDLED_ENDS = {
+    "Original puppet has trajectory but skin has not": "  SkillName = lich_ultb TrajectoryDisplayName = ultb",
+}
+
+
+def engine_handled(line):
+    """True when the logged `line` is one the engine handles itself."""
+    return any(k in line and line.endswith(HANDLED_ENDS.get(k, "")) for k in ENGINE_HANDLED)
 
 
 def client_errors(lua):
@@ -1271,7 +1482,7 @@ def module_errors(lua):
 
 def battle_stub_hits(lua):
     """Native stubs touched after load(), other than config file probes: empty for a battle that uses none."""
-    return sorted(k for k in lua.globals().STUB_HITS.keys()
+    return sorted(k for k in lua.keep.stubs.hits.keys()
                   if k.startswith("battle ") and "File" not in k and "isPackage" not in k)
 
 
@@ -1398,7 +1609,7 @@ def run(lua, msg, ults=None):
     except lua54.LuaError as e:
         raise RuntimeError(f"Lua: {str(e).splitlines()[0]}") from e
     errors = [logs[i] for i in range(before + 1, len(logs) + 1)
-              if logs[i][0] in "EA" and not any(k in logs[i] for k in ENGINE_HANDLED)]
+              if logs[i][0] in "EA" and not engine_handled(logs[i])]
     if errors or (ext is not None and ext["errorInfo"]):
         raise RuntimeError("; ".join(errors) or ext["errorInfo"])
     return to_py(out)

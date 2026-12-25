@@ -773,9 +773,9 @@ BUFF_STAGES = ("GetSupportCoef", "MakeDamageMulti", "MakeHpLossMulti", "OnDamage
 
 
 def install(lua):
-    lua.execute(RECORDER)
-    lua.execute(BUFF_RECORDER)
-    lua.execute(TD_RECORDER)
+    host.trusted(lua, RECORDER)
+    host.trusted(lua, BUFF_RECORDER)
+    host.trusted(lua, TD_RECORDER)
 
 
 def take(lua):

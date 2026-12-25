@@ -2,7 +2,7 @@
 
     .venv/bin/python -m tools.web build [--dir DIR] [--rebuild] [--part stages|heroes|skills|synergy|lore|search|all] [--stage S ...] [--limit N] [--hero ID ...]
     .venv/bin/python -m tools.web check [--dir DIR] [--replay N]
-    .venv/bin/python -m tools.web cards [--dir DIR]                 # the saved teams whose formation card builds (WEB-13)
+    .venv/bin/python -m tools.web cards [--dir DIR]                 # what the stage and mode pages can show (WEB-13, WEB-14)
     .venv/bin/python -m tools.web account CAPTURES... [--dir DIR] [--uid N] [--account-from ...] [--rule R]
     .venv/bin/python -m tools.web serve [--dir DIR] [--port N] [--build]     # 127.0.0.1 only; GET, HEAD and the replay POST
 
@@ -459,7 +459,11 @@ def _stages_part(args, db, want):
     zones_ok = build.store_zone_groups(db, zones, text if table is not None else None)
     season_rows, main_season = build.read_seasons(lua)
     seasons_ok = build.store_seasons(db, season_rows, main_season, text if table is not None else None)
-    build.store_mode_names(db, build.read_mode_names(lua), text if table is not None else None)  # WEB-12: failure keeps the old key
+    mode_rows = build.read_mode_names(lua)
+    build.store_mode_names(db, mode_rows, text if table is not None else None)  # WEB-12: failure keeps the old key
+    stage_fields = build.read_stage_fields(lua, mode_rows, pack["squares"])
+    if stage_fields is not None:  # as the mode names
+        store.set_meta(db, stage_fields=json.dumps(stage_fields, sort_keys=True))
     got = _card_inputs(lua, stages, table)  # WEB-12: the config tables of the card pictures, for a server that loads no lupa
     build.store_card_tables(store.site_dir(args.dir) / "card_tables.json", lua, got["text"], got["work"], rules=got["rules"])
     build.store_card_templates(store.site_dir(args.dir) / "card_templates.json", got["work"], got["captures"])
@@ -802,14 +806,17 @@ def cmd_check(args):
 
 
 def cmd_cards(args):
-    from gamelab.web import stage_cards
+    from gamelab.web import battle_facts, mode_cards, modes_pages, stage_cards
     app, db = _open_app(args)
     if db is None:
         return app
     try:
         lines, ok = stage_cards.count(app)
-        print("\n".join(lines))
-        return 0 if ok else 1
+        # the stored battles' answers as `serve` left them: with no store to ask, nothing is looked up or written
+        app.facts = battle_facts.Facts(mode_cards.tables_path(app).parent / battle_facts.FILE, os.devnull)
+        rows, rows_ok = modes_pages.count_rows(app)
+        print("\n".join(lines + modes_pages.count_played(app) + rows))
+        return 0 if ok and rows_ok else 1
     finally:
         app.site.close()
         db.close()
@@ -938,7 +945,7 @@ def main(argv=None):
     c.add_argument("--dir", help="folder of site.db (default: web/ beside the history store)")
     c.add_argument("--replay", type=int, default=0, metavar="N", help="replay N stages' best teams and compare (default 0)")
     c.add_argument("--job-timeout", type=int, default=300, metavar="S")
-    k = sub.add_parser("cards", help="count the saved teams whose design A card builds from the cache files; draws nothing")
+    k = sub.add_parser("cards", help="count the saved teams whose design A card builds from the cache files, and the mode results shown as played; draws nothing")
     k.add_argument("--dir", help="folder of site.db (default: web/ beside the history store)")
     r = sub.add_parser("roster", help="write the account's roster and hires for /modes (WEB-12)")
     r.add_argument("captures", nargs="+", help="capture folders holding a login reply of the account")

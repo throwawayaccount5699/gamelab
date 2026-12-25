@@ -136,6 +136,20 @@ class Winners(unittest.TestCase):
                "placed": [{"team": [1, 2], "order": [1, 2], "slots": [9, 13], "wins": 3, "seeds": 3, "damage": 40}]}
         self.assertEqual([x["slots"] for x in sp.winners(doc)], [[9, 13], None])  # unplaced: the template's
 
+    def test_an_unplaced_team_has_the_squares_and_pets_of_its_ranking_row(self):  # WEB-14
+        pet, other = [{"tid": 5120, "slot": 7, "row": 2}], [{"tid": 5120, "slot": 3, "row": 1}]
+        row = {"wins": 3, "seeds": 3, "damage": 30}
+        doc = {"ranking": [{"team": [1, 2], **row, "slots": [8, 10, 7], "pets": pet},
+                           {"team": [3, 4], **row, "slots": [8, 10], "pets": []},
+                           {"team": [5, 6], **row, "slots": [8, 10, 7], "pets": pet},
+                           {"team": [7, 8], **row}],  # ranked on its record's squares, and no placed row
+               "placed": [{"team": [5, 6], "order": [6, 5], **row, "slots": [9, 13, 3], "pets": other}]}
+        self.assertEqual([(x["order"], x["slots"], x.get("pets", "no key")) for x in sp.winners(doc)],
+                         [([1, 2], [8, 10, 7], pet), ([3, 4], [8, 10], []), ([6, 5], [9, 13, 3], other),
+                          ([7, 8], None, "no key")])
+        del doc["placed"][0]["slots"], doc["placed"][0]["pets"]  # the placed row decides, whatever it lacks
+        self.assertEqual([(x["slots"], "pets" in x) for x in sp.winners(doc) if x["order"] == [6, 5]], [(None, False)])
+
     def test_long_slots_with_the_pets_pass_through_unchanged(self):  # OPT-27
         long = [9, 13, 7, 5]  # two heroes, then the pet and its subordinate
         doc = {"ranking": [{"team": [1, 2], "wins": 3, "seeds": 3, "damage": 30}],

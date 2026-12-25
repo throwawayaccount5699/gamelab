@@ -16,26 +16,33 @@ Where it reads (READ IN CODE; `C1` = WORK/decompiled/hu_game_common1.lua):
 - The charm icons are the upvalues of `ed.HeroIconGem.SetData` (C1 375541-375576): a table of integer thresholds to
   `.png` strings, and one `.png` string for the full set. Where that shape is not found, `charm_sprites` is `{}` and
   `tables["notes"]` says so.
+- `Unit.GsCalcType`, `UnitTag.ActiveCampTalent` and `CampPet` (Camp, CampPetUnitID, CampPetSubUnitID): the camp a unit
+  counts for and the pet of a camp, as `ed.getCampTalentActive` and `ed.getUnitIDByCampPetID` read them
+  (WORK/decompiled/hu_game_base.lua 49369-49498, 49596-49613; WEB-14).
 
 Shape of what `read` returns (plain JSON values, every dict key a string):
-  unit {tid: {icon, battle_icon (false when none), tag, sub: [tid]}}, tag_icon {tag: path}, skin {id: {unit, icon}},
+  unit {tid: {icon, battle_icon (false when none), tag, camp (0: the unit counts for no camp), sub: [tid]}},
+  camp_pet {camp: [pet unit, its second unit or 0]}, tag_icon {tag: path}, skin {id: {unit, icon}},
   gem {id: [quality, series]}, gem_icon {id: path or ""}, series_name {series: name}, series_logo {series: path of the
   first charm of that series with a logo}, gem_tier {quality: the FULL GemQuality.IdolTowerShow name; the last word is
   taken by `card_rules.tier_word`}, gem_suit_min {hero: lowest GemSuit key}, exclusive [hero], star {level: [count,
   sprite]}, fairy_icon {id: path}, knight_max, icon {bg, strip, plus: {quality: ...}}, charm_sprites {"4", "6", "8",
   "10", "series": path} or {}, frame_sprites {} until `attach_frames` fills it from `frames(art_root)`,
   names {unit, artifact, quality: {id: text}}, notes [text].
+`pets_num` {rule: how many units of one camp it takes, 0 for a rule without camp pets} is not in it: the caller names the
+rules and fills it from `pets_num` (`gamelab.web.build.card_tables_doc`, `pet_parity`).
 `text` None: names are the config text as it is. `text` a `gamelab.names.Text`: every name goes through `text.tr`.
 """
 import argparse
 import json
 import sys
+from collections import Counter
 from pathlib import Path
 
-from tools.card_rules import CardError, charm_set, suit_quality, tier_word
+from tools.card_rules import CardError, camp_pets, charm_set, suit_quality, tier_word
 
 _NAMES = ("Unit", "UnitTag", "HeroSkin", "Gem", "GemSeriesTeam", "GemQuality", "GemSuit", "Exclusive",
-          "ExclusiveCommonLevel", "Fairy", "Param", "UnitQualityLevel")
+          "ExclusiveCommonLevel", "Fairy", "Param", "UnitQualityLevel", "CampPet")
 
 # One Lua function: loads the tables, returns every row as plain Lua data, and the names of tables that did not load.
 _CONFIG = """function()
@@ -53,15 +60,19 @@ _CONFIG = """function()
   if #bad > 0 then return {bad = bad} end
   pcall(require, 'Src.UI.Common.Icon.HeroIconConfig')
   local o = {unit = {}, tag_icon = {}, skin = {}, gem = {}, gem_icon = {}, series_name = {}, gem_tier = {},
-             gem_suit_min = {}, exclusive = {}, star = {}, fairy_icon = {}, raw_names = {unit = {}, artifact = {}, quality = {}},
+             gem_suit_min = {}, exclusive = {}, star = {}, fairy_icon = {}, camp_pet = {}, raw_names = {unit = {}, artifact = {}, quality = {}},
              icon = {bg = {}, strip = {}, plus = {}}, notes = {}, charm_sprites = {}}
   local function each(n, f) for id, r in pairs(T(n)) do if type(r) == 'table' then f(id, r) end end end
+  local tags = T('UnitTag')
   each('Unit', function(id, r)
     local s = {}
     for _, x in pairs(r.SubordinateID or {}) do s[#s + 1] = x end
-    o.unit[tostring(id)] = {icon = r.IconSquare or false, battle_icon = r.IconInBattle or false, tag = r.HeroTagID or 0, sub = s}
+    local tag = tags[r.HeroTagID or 0]
+    o.unit[tostring(id)] = {icon = r.IconSquare or false, battle_icon = r.IconInBattle or false, tag = r.HeroTagID or 0, sub = s,
+                            camp = r.GsCalcType ~= 1 and type(tag) == 'table' and tag.ActiveCampTalent or 0}
     o.raw_names.unit[tostring(id)] = r.DisplayName or ''
   end)
+  each('CampPet', function(_, r) o.camp_pet[tostring(r.Camp)] = {r.CampPetUnitID, r.CampPetSubUnitID or 0} end)
   each('UnitTag', function(id, r) o.tag_icon[tostring(id)] = r.Icon or false end)
   each('HeroSkin', function(id, r) o.skin[tostring(id)] = {unit = r.UnitID, icon = r.HeroSkinListIcon or false} end)
   each('Gem', function(id, r)
@@ -137,7 +148,8 @@ def lua_to_py(v):
 def read(lua, text=None):
     """The tables dict (module docstring) from a hosted runtime. A config table that does not load raises CardError
     naming it. `text`: a `gamelab.names.Text` or None."""
-    got = lua_to_py(lua.eval(_CONFIG)())
+    from gamelab.sim import host
+    got = lua_to_py(host.trusted(lua, "return " + _CONFIG)())
     if "bad" in got:
         bad = got["bad"] if isinstance(got["bad"], list) else list(got["bad"].values())
         raise CardError("config table did not load: " + ", ".join(bad))
@@ -161,6 +173,12 @@ def read(lua, text=None):
     got["names"] = names
     got["frame_sprites"] = {}
     return got
+
+
+def pets_num(lua, rule):
+    """How many units of one camp bring its pet under attribute rule `rule`; 0 when the rule has no `UseCampPet`."""
+    from tools import lineup
+    return int(lua.eval("function(r) return ed.getCampPetActiveNum(r) end")(rule)) if lineup.use_camp_pet(lua, rule) else 0
 
 
 def frames(art_root):
@@ -241,20 +259,60 @@ def parity(lua, tables, heroes=3, per_hero=1000):
     return set_ok, suit_ok, total, true_cases, per
 
 
+def pet_teams(tables, rules, n, seed=14):
+    """`n` deterministic (rule, unit ids) of 1 to 7 units. The units of a team come from two unit tags, so camps reach the
+    threshold and tie often, and units that count for no camp are among them; every tag and rule is drawn."""
+    pools = {}
+    for tid in sorted(tables["unit"], key=int):
+        pools.setdefault(tables["unit"][tid]["tag"], []).append(int(tid))
+    tags, rules, rnd, out = sorted(pools), sorted(rules), _lcg(seed), []
+    for _ in range(n):
+        rule, pair = rules[next(rnd) % len(rules)], [tags[next(rnd) % len(tags)] for _ in range(2)]
+        team = []
+        for _ in range(1 + next(rnd) % 7):
+            ids = pools[pair[next(rnd) % 2]]
+            team.append(ids[next(rnd) % len(ids)])
+        out.append((rule, team))
+    return out
+
+
+def pet_parity(lua, tables, n=3000):
+    """(matches, total, Counter of the client's answers by number of pet units): `card_rules.camp_pets` against
+    `tools.lineup.team_pets`, which asks the client's `ed.getCampPetActive`, over every BattleAttrRule row."""
+    from tools import lineup
+    rules = lua_to_py(lua.eval("""function()
+      pcall(function() ed.ConfigMgr:LoadConfigFile('BattleAttrRule') end)
+      local o = {}
+      for id, r in pairs(ed.getDataTable('BattleAttrRule')) do if type(r) == 'table' then o[#o + 1] = id end end
+      return o
+    end""")())
+    tables = dict(tables, pets_num={str(r): pets_num(lua, r) for r in rules})
+    ok, sizes = 0, Counter()
+    for rule, team in pet_teams(tables, rules, n):
+        want = lineup.team_pets(lua, team, rule)
+        ok += camp_pets(tables, rule, team) == want
+        sizes[len(want)] += 1
+    return ok, sum(sizes.values()), sizes
+
+
 def check(lua, tables):
-    """(lines, ok): the three lines of `--check` and whether every count is complete."""
+    """(lines, ok): the four lines of `--check` and whether every count is complete."""
     series = tables["series_name"]
     sets = [s for s in series if series[s] and tables["series_logo"].get(s)]
     tiers = [q for q in tables["gem_tier"] if tier_word(tables["gem_tier"][q])]
     icons = len(tables["charm_sprites"])
     set_ok, suit_ok, total, true_cases, per = parity(lua, tables)
+    pet_ok, pet_total, sizes = pet_parity(lua, tables)
     lines = [
         f"sets: {len(sets)} of {len(series)} with a name and a logo path ({len(set(tables['series_logo'].values()))}"
         f" distinct logos); charm icons {icons} of 5 from the client's table; tier words {len(tiers)} of {len(tables['gem_tier'])}",
         f"set rule equals the client's function: {set_ok:,} of {total:,} (true cases {true_cases:,})",
-        f"suit quality equals the client's function: {suit_ok:,} of {total:,}"]
+        f"suit quality equals the client's function: {suit_ok:,} of {total:,}",
+        f"pet rule equals the client's function: {pet_ok:,} of {pet_total:,}"
+        f" (one-unit pet {sizes[1]:,}, two-unit pet {sizes[2]:,}, none {sizes[0]:,})"]
     ok = (len(sets) == len(series) and icons == 5 and len(tiers) == len(tables["gem_tier"]) and total == 3000
-          and set_ok == total and suit_ok == total and all(n >= 100 for n in per))
+          and set_ok == total and suit_ok == total and all(n >= 100 for n in per)
+          and pet_ok == pet_total == 3000 and all(sizes[k] >= 100 for k in (0, 1, 2)))
     return lines, ok
 
 

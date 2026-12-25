@@ -218,8 +218,14 @@ def norm_out(text):
 
 
 def norm_doc(doc):
-    """The document without the measured wall-clock seconds of the cost sites (the only field that differs per run)."""
+    """The document without the measured wall-clock seconds of the cost sites (the only field that differs per run) and
+    without what WEB-14 added (it must be there): the pins are of documents without it."""
     doc = json.loads(json.dumps(doc))
+    for st in doc["stages"].values():
+        del st["start"]
+        for row in st["ranking"]:
+            assert ("slots" in row) == ("pets" in row)
+            row.pop("slots", None), row.pop("pets", None)
     for site in doc["inputs"]["cost"]["sites"].values():
         site.pop("seconds", None)
     return doc
@@ -593,10 +599,12 @@ class MainOpenSquares(unittest.TestCase):
                 def spy(task):
                     calls.append(task)
                     return lineup._team_pets(task[1], task[0])
-                rc, text, _ = run(["--place-when", "always", "--place-search", mode],
-                                  patches=[(lineup, "_pets_of", spy)])
-                # the one existing call after placement asks the placed teams only: 2 teams, no earlier batch
-                self.assertEqual(len(calls), 2)
+                rc, text, doc = run(["--place-when", "always", "--place-search", mode],
+                                    patches=[(lineup, "_pets_of", spy)])
+                # no batch before the placement: one after it for the 2 placed teams, one for the ranking rows (WEB-14)
+                ranked = len(doc["stages"]["1"]["ranking"])
+                again = sum(p["order"] == p["team"] for p in doc["stages"]["1"]["placed"])  # asked once
+                self.assertEqual((len(calls), ranked), (2 + ranked - again, 6))
                 self.assertNotIn(LINE, text)
 
     def test_needed_skipped_stage_no_call_no_line(self):
@@ -605,7 +613,7 @@ class MainOpenSquares(unittest.TestCase):
         win = lambda lua, msg, ults=None: {"result": 1, "damage": 1, "battleSecs": 1}
         rc, text, doc = run(["--place-when", "needed"], patches=[(host, "run", win), (lineup, "_pets_of", lambda t: calls.append(t) or real(t))])
         self.assertTrue(doc["stages"]["1"]["place_skipped"])
-        self.assertEqual(calls, [])
+        self.assertEqual(calls, [(2, tuple(r["team"])) for r in doc["stages"]["1"]["ranking"]])  # WEB-14: the rows' pets
         self.assertNotIn(LINE, text)
 
     def test_two_runs_equal(self):
@@ -789,9 +797,12 @@ class SmallField(unittest.TestCase):
         def close(self):
             pass
 
-    def play(self, stages, *argv, patches=()):
-        """(rc, text, document, the battle rows) of a run over `stages`; the rows so far stay in `self.rows`."""
+    def play(self, stages, *argv, patches=(), fairies=None):
+        """(rc, text, document, the battle rows) of a run over `stages`; the rows so far stay in `self.rows`. `fairies`
+        replaces the template's artifacts."""
         acc = make_acc()
+        if fairies is not None:
+            acc["up"].fields[0].self["fairies"] = fairies
         units = [{"slotID": q, "unitKey": {"player": {"uid": UID, "hid": h}}} for q, h in zip((2, 3, 6, 7, 11), range(1, 6))]
         acc["up"].fields[0].self["slotUnits"] = units + [{"slotID": 1, "unitKey": {"campPet": {"tid": 9001}}}]
         spool = type("Spool", (self.Spool,), {"rows": [], "blobs": {}})
@@ -830,16 +841,16 @@ class SmallField(unittest.TestCase):
         self.assertTrue(all(p["slots"] and max(p["slots"]) <= 10 for p in doc["stages"]["2"]["placed"]))
 
     # A team of the pool with a subordinate that has no square. Heroes 1 and 2 have one each, the pool is heroes 1-6 and
-    # the small field has `n` squares, 7 of them the heroes' and the two pet start squares: with 8, the 4 teams
+    # the small field has `n` squares. Every team has five heroes and a pet of one unit: with 7 squares, the 4 teams
     # with both do not fit.
     POOL = ("--extra", "0", "--place-when", "always")
     BOTH = [t for t in itertools.combinations(range(1, 7), 5) if {1, 2} <= set(t)]
     LINE = ("stage 2: 4 of 6 teams left out, no square for a subordinate; first: team [1, 2, 3, 4, 5]: no free square of"
-            " 1-8 for the subordinate 102 on square ")
+            " 1-7 for the subordinate 102 on square ")
 
-    def with_subs(self, n, stages, *argv, patches=()):
+    def with_subs(self, n, stages, *argv, patches=(), subs=None):
         self.SMALL = {q: xy for q, xy in CELLS.items() if q <= n}
-        with mock.patch.dict(SUBS, {1: 101, 2: 102}):
+        with mock.patch.dict(SUBS, subs or {1: 101, 2: 102}):
             return self.play(stages, *self.POOL, *argv, patches=patches)
 
     @staticmethod
@@ -856,7 +867,7 @@ class SmallField(unittest.TestCase):
     def test_a_team_that_does_not_fit_is_left_out_and_the_run_goes_on(self):
         for search in ("squares", "all", "swap"):
             with self.subTest(search=search):
-                rc, text, doc, rows = self.with_subs(8, (2,), "--place-search", search)
+                rc, text, doc, rows = self.with_subs(7, (2,), "--place-search", search)
                 self.assertEqual(rc, 0)
                 self.assertEqual([x[:len(self.LINE)] for x in text.splitlines() if "left out" in x], [self.LINE])
                 st = doc["stages"]["2"]
@@ -870,13 +881,38 @@ class SmallField(unittest.TestCase):
                 n = 2 * inp["phase1_seeds"] + 2 * inp["seeds"]  # the plan counts the teams that are played
                 self.assertEqual(cost_battles(doc, "team"), n)
                 self.assertRegex(text, rf"team +{n}\b")
+                self.assertRegex(text, r"(?m)^6 teams x 1 stages, 2 of 6 played; ")
+
+    def test_a_team_leaves_the_squares_it_does_not_use_to_its_subordinates(self):
+        """8 squares, heroes 1 and 2 with a subordinate each: 8 units with a pet of one, 7 without a pet, 9 with two."""
+        pets = lambda *tids: [(lineup, "team_pets", lambda lua, heroes, rule, subs=(): tids)]
+        for what, n, argv, patches, left, of in (
+                ("a one-unit pet", 8, (), pets(9001), 0, 6), ("no pet", 7, (), pets(), 0, 6),
+                ("a two-unit pet", 8, (), pets(9001, 9002), 4, 6), ("a rule without pets", 7, (),
+                                                                    [(lineup, "use_camp_pet", lambda lua, rule: False)], 0, 6),
+                ("three heroes", 8, ("--size", "3"), pets(9001, 9002), 0, 20),
+                ("three heroes, a one-unit pet", 7, ("--size", "3"), pets(9001), 0, 20)):
+            for search in ("squares", "all", "swap"):
+                with self.subTest(what=what, search=search):
+                    rc, text, doc, rows = self.with_subs(n, (2,), "--top", "20", "--place-search", search, *argv,
+                                                         patches=patches)
+                    st = doc["stages"]["2"]
+                    self.assertEqual((rc, st.get("left_out", {}).get("teams", 0)), (0, left))
+                    self.assertEqual(len(st["ranking"]), of - left)
+                    self.assertEqual("left out" in text, bool(left))
+                    self.check_starts(doc, rows, {2: 9})
+                    for b in rows:
+                        squares = [u[2] for u in b["units"]]
+                        self.assertEqual(len(set(squares)), len(squares))
+                        self.assertLessEqual(set(squares), set(range(1, n + 1)))
+                        self.assertIsNone(b["error"])
 
     def test_no_team_fits_ends_before_any_battle(self):
         for stages in ((2,), (1, 2)):
-            with self.subTest(stages=stages), self.assertRaises(SystemExit) as e:
-                self.with_subs(7, stages)
+            with self.subTest(stages=stages), self.assertRaises(lineup.NoTeamFits) as e:
+                self.with_subs(7, stages, subs={h: 100 + h for h in range(1, 7)})
             self.assertRegex(str(e.exception.code), r"^stage 2: none of the 6 teams fits the field; team \[1, 2, 3, 4, 5\]:"
-                                                    r" no free square of 1-7 for the subordinate 101 on square \d+$")
+                                                    r" no free square of 1-7 for the subordinate 102 on square \d+$")
             self.assertEqual(self.rows, [])
 
     def test_the_only_team_asked_for_does_not_fit(self):
@@ -884,16 +920,17 @@ class SmallField(unittest.TestCase):
         patches = [(what_if, "load_rules", lambda lua, t: {}),
                    (what_if, "account_context", lambda u: mock.Mock(floor=0, knight_ep=0, balances={}))]
         with self.assertRaises(SystemExit) as e:
-            self.with_subs(8, (2,), "--flip", "--team", "1,2,3,4,5", patches=patches)
-        self.assertRegex(str(e.exception.code), r"^stage 2, team \[1, 2, 3, 4, 5\]: no free square of 1-8 for the"
+            self.with_subs(7, (2,), "--flip", "--team", "1,2,3,4,5", patches=patches)
+        self.assertRegex(str(e.exception.code), r"^stage 2, team \[1, 2, 3, 4, 5\]: no free square of 1-7 for the"
                                                 r" subordinate 102 on square \d+$")
         self.assertEqual(self.rows, [])
 
     def test_a_team_that_fits_on_one_stage_only_is_ranked_there(self):
-        _, text, doc, rows = self.with_subs(8, (1, 2))
+        _, text, doc, rows = self.with_subs(7, (1, 2))
         self.assertEqual([x[:len(self.LINE)] for x in text.splitlines() if "left out" in x], [self.LINE])
         one, two = doc["stages"]["1"], doc["stages"]["2"]
         self.assertNotIn("left_out", one)
+        self.assertRegex(text, r"(?m)^6 teams x 2 stages, 8 of 12 played; ")
         self.assertEqual(two["left_out"]["teams"], 4)
         self.assertEqual({tuple(x["team"]) for x in one["ranking"]}, set(itertools.combinations(range(1, 7), 5)))
         self.assertFalse({tuple(x["team"]) for x in two["ranking"]} & set(self.BOTH))
@@ -901,9 +938,96 @@ class SmallField(unittest.TestCase):
         self.assertEqual(cost_battles(doc, "team"), n)
         self.assertRegex(text, rf"team +{n}\b")
         for stage, group in ((1, 1), (2, 9)):  # each stage is the stage of a run of its own
-            _, _, alone, own = self.with_subs(8, (stage,))
+            _, _, alone, own = self.with_subs(7, (stage,))
             self.assertEqual(alone["stages"][str(stage)], doc["stages"][str(stage)])
             self.assertEqual(self.keys(own, group), self.keys(rows, group))
+
+    # ---- a ranking row says on which squares and with which pets its team was played
+    def check_starts(self, doc, rows, groups):
+        """Every ranking row of `doc` equals the units of its team's battles of the first phases (site `team`)."""
+        n = 0
+        for stage, group in groups.items():
+            st = doc["stages"][str(stage)]
+            for r in st["ranking"]:
+                played = {json.dumps(b["units"]) for b in rows if b["group"] == group and b["site"] == "team"
+                          and b["heroes"] == r["team"]}
+                self.assertEqual(len(played), 1)
+                units = json.loads(played.pop())
+                self.assertEqual(r["slots"], [q for _, _, q in units])
+                self.assertEqual([(p["tid"], p["slot"]) for p in r["pets"]], [(t, q) for k, t, q in units if k == "pet"])
+                self.assertEqual([p["row"] for p in r["pets"]],
+                                 [lineup.row_of({int(q): xy for q, xy in st["start"]["cells"].items()}, p["slot"])
+                                  for p in r["pets"]])
+                n += 1
+        self.assertTrue(n)
+        return n
+
+    def test_a_ranking_row_has_the_squares_and_pets_its_team_was_played_with(self):
+        pets = lambda *tids: (lineup, "team_pets", lambda lua, heroes, rule, subs=(): tids)
+        for what, subs, patches, n_pets in (
+                ("no pet", {}, [pets()], 0), ("a one-unit pet", {}, [pets(9001)], 1),
+                ("a two-unit pet", {}, [pets(9001, 9002)], 2),
+                ("a rule without pets", {}, [(lineup, "use_camp_pet", lambda lua, rule: False)], 0),
+                ("a hero with two second units", {3: "103,104"}, [pets(9001)], 1)):
+            for argv in ((), ("--place", "0"), ("--place-search", "all"), ("--place-when", "needed")):
+                with self.subTest(what=what, argv=argv), mock.patch.dict(SUBS, subs):
+                    _, _, doc, rows = self.play((1, 2), "--place-when", "always", *argv, patches=patches)
+                    self.check_starts(doc, rows, {1: 1, 2: 9})  # stage 2 has a template of its own
+                    for st in doc["stages"].values():
+                        for r in st["ranking"]:
+                            self.assertEqual(len(r["pets"]), n_pets)
+                            self.assertEqual(len(r["slots"]), 5 + 2 * (3 in r["team"]) * bool(subs) + n_pets)
+
+    def test_a_stage_has_the_artifact_and_the_cells_of_its_start(self):
+        _, _, doc, _ = self.play((1, 2), "--place", "0")
+        one, two = (doc["stages"][s_]["start"] for s_ in "12")
+        self.assertEqual({int(q): tuple(xy) for q, xy in one["cells"].items()}, dict(CELLS))
+        self.assertEqual({int(q): tuple(xy) for q, xy in two["cells"].items()}, self.SMALL)
+        level = {f.tid: f.level for f in make_data().self.players[0].fairies}.get(30)
+        self.assertEqual((one["artifact"], two["artifact"]), ([30, level], [30, level]))
+        for none in ([], [{"uid": UID, "fairyID": 0}]):
+            with self.subTest(none=none):
+                _, _, doc, rows = self.play((1,), "--place", "0", fairies=none)
+                self.assertIsNone(doc["stages"]["1"]["start"]["artifact"])
+                self.check_starts(doc, rows, {1: 1})
+
+    def test_a_team_ranked_on_its_records_squares_gets_no_squares_and_the_list_is_not_saved(self):
+        real, own = lineup_seeds.merge, []
+
+        def merge(*a):
+            free = {s_: [q for q in sq if q != 11] for s_, sq in a[11].items()}  # the template's square 11 is off the stage
+            out = real(*a[:11], free, *a[12:])
+            own.extend(t for i in out[2].values() for t in i.get("own_teams", ()))
+            return out
+        units = [["hero", 6, 1, None], ["hero", 7, 8, None], ["hero", 1, 10, None], ["hero", 2, 4, None],
+                 ["hero", 3, 5, None], ["pet", 9001, 7, None]]
+        for patches, want in (((), []), (((lineup_seeds, "merge", merge),), [(1, 2, 3, 6, 7)])):
+            own.clear()
+            _, _, doc = run(["--place-when", "always", *SEED], setup=store(("a", units)), patches=patches and [
+                (lineup_seeds, "merge", merge), (lineup, "read_account", lambda *a, **k: self.on_eleven())])
+            st = doc["stages"]["1"]
+            self.assertEqual(own, want)
+            without = [tuple(r["team"]) for r in st["ranking"] if "slots" not in r]
+            self.assertEqual(without, want)
+            self.assertEqual([tuple(r["team"]) for r in st["ranking"] if "pets" not in r], want)
+            self.assertNotIn("own_teams", st["records"])
+            self.assertEqual(st["records"].get("ranking_own"), 1 if want else None)
+            self.assertIn((1, 2, 3, 6, 7), {tuple(r["team"]) for r in st["ranking"]})
+            self.assertEqual(len(placed_by_team(doc)[(1, 2, 3, 6, 7)]["slots"]), 6)
+
+    @staticmethod
+    def on_eleven():
+        acc = make_acc()
+        acc["up"].fields[0].self["slotUnits"] = [
+            {"slotID": q, "unitKey": {"player": {"uid": UID, "hid": h}}} for q, h in zip((2, 3, 6, 9, 11), range(1, 6))]
+        return acc
+
+    def test_a_template_without_room_ends_the_run_as_before(self):
+        self.SMALL = {q: xy for q, xy in CELLS.items() if q <= 6}  # five heroes and two pet start squares
+        with self.assertRaises(SystemExit) as e:
+            self.play((1, 2))
+        self.assertRegex(str(e.exception.code), r"^stage 2: no free square of 1-6 for the pet start square on square \d+$")
+        self.assertEqual(self.rows, [])
 
 
 if __name__ == "__main__":

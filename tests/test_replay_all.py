@@ -8,8 +8,9 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from gamelab import packs
+from gamelab import hotfix, packs
 from scripts import pr_gate
+from tests.test_hotfix import adopt
 from tools import replay_all
 
 HEADER = ("captures: 2 folders, 3 connections: gate 1, own server 0, aoi 0, tls 0, http 0, other 0 (ports {}), empty 0\n"
@@ -96,6 +97,37 @@ class T(unittest.TestCase):
             "played 3 of 3 enumerated battles; not played 0"])
         self.assertEqual(rc, 0)
         self.assertEqual(pr_gate.replay_counts("\n".join(out)), "3 of 3 exact, deep 3 of 3 (current 6: 2 of 2)")
+
+    def test_the_line_of_a_pack_with_a_hotfix_file(self):
+        d = self.make("hotupdate")
+        self.make("v6")
+        (d / "igame" / "manifest.json").write_text('{"build": "hotupdate-1234"}', encoding="utf-8")
+        adopt(d)
+        outs = self.two()
+        line = "hotfix file: plays the battles of btSvrVersion 1; version label equal 1 of 1"
+        outs["hotupdate"] = (0, outs["hotupdate"][1] + line + "\n", "")
+        rc, out = self.run_all(outs)
+        i = next(k for k, x in enumerate(out) if x.startswith("pack hotupdate"))
+        self.assertEqual((rc, out[i + 1]), (0, f"  {hotfix.pack_hash(d)} with its {line}"))
+        self.assertIn(packs.manifest_hash(d), out[i])
+        self.assertEqual(sum("hotfix" in x for x in out), 1)
+        self.assertEqual(pr_gate.replay_counts("\n".join(out)), "3 of 3 exact, deep 3 of 3 (current 6: 2 of 2)")
+
+    def test_the_streams_of_the_record_fetches(self):
+        self.make("hotupdate"), self.make("v6")
+        roots = []
+
+        def fake(jobs):
+            roots.extend(j[2] for j in jobs)
+            return [self.two()[j[0]] for j in jobs]
+        with mock.patch.object(replay_all, "run_children", fake), contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(SystemExit) as e:
+                replay_all.main(["--work", str(self.work), "--streams", "records"])
+            self.assertEqual(str(e.exception), "replay_all: the work folder has no sessions folder under records")
+            (self.work / "records" / "sessions").mkdir(parents=True)
+            for argv in (["--streams", "records"], ["--streams", "captures"], []):
+                self.assertEqual(replay_all.main(["--work", str(self.work), *argv]), 0)
+        self.assertEqual(roots, [self.work / "records" / "sessions"] * 2 + [self.work / "captures" / "streams"] * 4)
 
     A_ROWS, B_ROWS = ["  1: 1 of 1 reproduce exactly"], ["  6: 2 of 2 reproduce exactly"]
 
@@ -333,12 +365,25 @@ class T(unittest.TestCase):
         root = self.work / "captures" / "streams"
         with mock.patch.object(replay_all, "CHILD", [sys.executable, str(script)]), \
                 mock.patch.dict(os.environ, {"GAMELAB_WORK_DIR": "/elsewhere"}):
-            rc, so, _ = replay_all.run_child("v6", packs.folder("v6", self.work), root)
+            rc, so, _ = replay_all.run_child("v6", packs.folder("v6", self.work), root, self.work)
         self.assertEqual(rc, 0)
-        self.assertEqual(so.splitlines(), [f"--captures --root {root} --pack v6", str(packs.folder("v6", self.work))])
+        self.assertEqual(so.splitlines(), [f"--captures --root {root} --pack v6 --main {self.work}",
+                                           str(packs.folder("v6", self.work))])
+
+    def test_the_children_are_told_the_main_work_folder(self):
+        self.make("hotupdate"), self.make("v6")
+        told = []
+
+        def fake(jobs):
+            told.extend(j[3] for j in jobs)
+            return [self.two()[j[0]] for j in jobs]
+        with mock.patch.object(replay_all, "run_children", fake), contextlib.redirect_stdout(io.StringIO()):
+            replay_all.main(["--work", str(self.work)])
+        self.assertEqual(told, [self.work] * 2)
 
     def test_registry(self):
-        with mock.patch.object(packs, "BY_BT_VERSION", {125010: "v125010"}):
+        with mock.patch.object(packs, "BY_BT_VERSION", {125010: "v125010"}), \
+                mock.patch.dict(os.environ, {"GAMELAB_WORK_DIR": str(self.work)}):
             self.assertEqual(packs.names(), ["hotupdate", "v125010"])
 
 

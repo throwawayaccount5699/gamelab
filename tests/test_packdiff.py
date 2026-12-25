@@ -14,8 +14,9 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from gamelab import packs, packscope, paths
+from gamelab import hotfix, packs, packscope, paths
 from gamelab.sim import host
+from tests.test_hotfix import adopt
 from tools import history, history_replay, packdiff, packtrace
 
 FILES = {"Src/game_base.luae": "base", "Pb/igame.pbe": "schema", "Config/A.luae": "a", "Config/B.luae": "b",
@@ -181,6 +182,13 @@ class Key(Case):
                 self.assertEqual(code, 1, name)
                 self.assertIn(said, out)
             self.assertFalse(self.hist.exists())
+
+    def test_a_hotfix_folder_changes_no_line(self):
+        a = self.pack("a", build="hotupdate-1234")
+        before = self.run_main("key", "--pack", a, "--verify")
+        self.assertEqual(before[0], 0)
+        adopt(Path(a))
+        self.assertEqual(self.run_main("key", "--pack", a, "--verify"), before)
 
     def test_verify_finds_what_the_manifest_does_not_say(self):
         a = self.pack("a")
@@ -620,16 +628,18 @@ class Compare(Stored):
         self.battle("k2", [7], result=2)
         self.battle("k4", [7], seen=False)
         self.sample()
-        self.new, self.old, self.calls, self.packs = {}, {}, [], {}
+        self.new, self.old, self.calls, self.packs, self.modes = {}, {}, [], {}, []
         patch = mock.patch.object(packdiff, "play_on", self.play)
         patch.start()
         self.addCleanup(patch.stop)
 
-    def play(self, folder, rows, blobs, children):
+    def play(self, side, rows, blobs, children):
+        folder = side.folder
+        self.modes.append(side.mode)
         self.calls.append((str(folder), [r["battle_key"] for r in rows]))
         self.assertEqual({sha for r in rows for sha in packdiff._blob_names(r)}, set(blobs))
         other = self.new if str(folder) == self.b else self.old
-        return {"pack": self.packs.get(str(folder), self.hash(folder)), "battles": {
+        return {"pack": self.packs.get(str(folder), side.pack), "battles": {
             r["battle_key"]: {**{k: r[k] for k in ("result", "damage", "battle_secs", "error")}, "verdict": "same",
                               **other.get(r["battle_key"], {})} for r in rows}}
 
@@ -760,9 +770,9 @@ class Compare(Stored):
             path = Path(self.b) / "igame" / name
             whole = path.read_bytes()
 
-            def change(folder, *rest):
-                answer = play(folder, *rest)
-                if str(folder) == self.b:
+            def change(side, *rest):
+                answer = play(side, *rest)
+                if str(side.folder) == self.b:
                     path.write_bytes(whole + b" ")
                 return answer
             with mock.patch.object(packdiff, "play_on", change):
@@ -775,8 +785,8 @@ class Compare(Stored):
     def test_compare_ends_its_children_when_it_is_interrupted(self):
         ended, started = [], threading.Event()
 
-        def play(folder, rows, blobs, children):
-            if str(folder) == self.a:
+        def play(side, rows, blobs, children):
+            if str(side.folder) == self.a:
                 self.assertTrue(started.wait(10))
                 raise KeyboardInterrupt
             started.set()
@@ -850,7 +860,7 @@ class Compare(Stored):
     def test_compare_a_child_that_dies(self):
         play = self.play
         with mock.patch.object(packdiff, "play_on",
-                               lambda folder, *rest: play(folder, *rest) if str(folder) == self.a else None):
+                               lambda side, *rest: play(side, *rest) if str(side.folder) == self.a else None):
             code, text, _ = self.compare()
         self.assertEqual((code, self.report()["finished"]), (1, False))
         self.assertIn("unfinished: 0 of 4", text)
@@ -880,6 +890,88 @@ class Compare(Stored):
         self.assertEqual(len(self.calls), 2 + 8)
         self.assertEqual((self.top / "work/out/report.json").read_bytes(), first)
 
+    def adopted(self):
+        """Pack a with a startup hotfix file, and the sample of it."""
+        self.a = self.pack("a", build="hotupdate-1234")
+        self.battle("h1", [1])
+        self.battle("h2", [7], result=2)
+        self.sample("--again")
+        adopt(Path(self.a))
+
+    def test_the_file_on_one_side_of_the_same_pack(self):
+        self.adopted()
+        code, text, err = self.compare("--hotfix-b", "auto", b=self.a)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(sorted(set(self.modes)), ["auto", "off"])
+        plain, both = self.hash(self.a), hotfix.pack_hash(self.a, "auto")
+        self.assertTrue(text.endswith(f"old pack {plain}, new pack {both}; new pack with its hotfix file\n"), text)
+        r = self.report()
+        self.assertEqual((r["pack_a"], r["pack_b"], r["hotfix_a"], r["hotfix_b"]), (plain, both, "off", "auto"))
+
+    def test_the_default_is_the_pack_alone(self):
+        self.adopted()
+        code, _, err = self.compare(b=self.a)
+        self.assertEqual((code, self.calls), (1, []))
+        self.assertIn("are the same pack", err)
+
+    def test_a_pack_without_a_file(self):
+        code, _, err = self.compare("--hotfix-b", "auto")
+        self.assertEqual((code, self.calls), (1, []))
+        self.assertIn("pack b has no hotfix file", err)
+
+    def test_a_file_that_changes_during_the_run(self):
+        self.adopted()
+        play = self.play
+
+        def change(side, *rest):
+            answer = play(side, *rest)
+            (Path(self.a) / "hotfix" / hotfix.FILE).write_bytes(b"other")
+            return answer
+        with mock.patch.object(packdiff, "play_on", change):
+            code, text, _ = self.compare("--hotfix-b", "auto", "--workers", "1", b=self.a)
+        self.assertEqual((code, self.report()["finished"]), (1, False))
+        self.assertIn("unfinished: the hotfix file in", text)
+
+    def fights(self, change_with, change_without):
+        """`compare --control 143` where side b's damage is moved by these amounts in the fights with and without it."""
+        asked = []
+
+        def ask(side, question, children, what):
+            asked.append(question)
+            on_b = str(side.folder) == self.b
+            return {"pack": side.pack, "fights": [
+                [{"damage": 5 + on_b * change, "btSvrVersion": on_b}] * 3 for change in (change_with, change_without)]}
+        with mock.patch.object(packdiff, "ask_child", ask):
+            code, text, _ = self.compare("--control", "143", "--control-group", "9")
+        self.assertEqual(asked, [{"control": [143, 9]}] * 2)
+        return code, next(x for x in text.splitlines() if x.startswith("control"))
+
+    def test_the_control_holds(self):
+        self.assertEqual(self.fights(1, 0), (0, "control, hero 143: 3 of 3 fights with it differ, 3 of 3 without it are "
+                                                "equal; errors 0: holds"))
+        self.assertTrue(self.report()["control"]["holds"])
+
+    def test_the_control_does_not_hold(self):
+        for change in ((0, 0), (1, 1)):
+            code, line = self.fights(*change)
+            self.assertEqual(code, 1)
+            self.assertIn("does NOT hold", line)
+
+    def test_a_control_without_answers(self):
+        with mock.patch.object(packdiff, "ask_child", lambda *a: None):
+            code, text, _ = self.compare("--control", "143", "--control-group", "9")
+        self.assertEqual(code, 1)
+        self.assertIn("errors 6: does NOT hold", text)
+
+    def test_a_control_of_one_pack_or_of_a_mate(self):
+        self.assertEqual(self.compare("--same", "--control", "143", "--control-group", "9", b=self.a)[0], 1)
+        self.assertIn("go together", self.compare("--control", "143")[2])
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            self.compare("--control", "7", "--control-group", "9")
+        self.assertEqual(self.calls, [])
+
+
+
 
 class ComparePlay(Stored):
     """What the child does, up to the engine: `history_replay.replay` is made up."""
@@ -905,9 +997,30 @@ class ComparePlay(Stored):
             "k1": {"result": 1, "damage": 5, "battle_secs": 9, "error": None, "verdict": "differ"},
             "k2": {"result": None, "damage": None, "battle_secs": None, "error": "Error: x", "verdict": "not logged"}})
 
+    def test_the_control_fights(self):
+        made, fought = [], []
+
+        def stage(lua, group, heroes, seed):
+            return [h["tid"] for h in heroes], seed
+
+        def run(lua, msg, ults):
+            fought.append((lua, *msg))
+            if msg == ([143, 5, 12, 31, 44], 2):
+                raise RuntimeError("made up")
+            return {"damage": msg[1]}
+        with mock.patch.object(host, "new_runtime", lambda: made.append(1) or len(made)), \
+                mock.patch.object(host, "load"), mock.patch.object(host, "stage", stage), \
+                mock.patch.object(host, "run", run), mock.patch.dict(os.environ, {"GAMELAB_WORK_DIR": self.b}), \
+                contextlib.redirect_stderr(io.StringIO()):
+            got = packdiff.control_here(143, 9)
+        self.assertEqual(got, {"pack": self.hash(self.b), "fights": [
+            [{"damage": 1}, None, {"damage": 3}], [{"damage": 1}, {"damage": 2}, {"damage": 3}]]})
+        self.assertEqual([x[0] for x in fought], [1, 1, 2, 2, 2, 2])
+        self.assertEqual({tuple(x[1]) for x in fought}, {(143, 5, 12, 31, 44), (7, 5, 12, 31, 44)})
+
     def test_compare_a_real_child_says_which_pack_it_is_on(self):
         for folder in (self.a, self.b):  # no battle, so no engine
-            self.assertEqual(packdiff.play_on(Path(folder), [], {}, packdiff.Children()),
+            self.assertEqual(packdiff.play_on(packdiff.Side(Path(folder), "off", ""), [], {}, packdiff.Children()),
                              {"pack": self.hash(folder), "battles": {}})
 
     def test_compare_starts_the_child_on_the_pack_without_the_history(self):
@@ -920,13 +1033,15 @@ class ComparePlay(Stored):
                 seen.update(cmd=cmd, env=env, ask=json.loads(Path(cmd[-2]).read_text(encoding="utf-8")))
                 Path(cmd[-1]).write_text('{"k1": 1}', encoding="utf-8")
                 return self.code
-        self.assertEqual(packdiff.play_on(Path(self.b), ["row"], {"s": "00"}, Children()), {"k1": 1})
+        side = packdiff.Side(Path(self.b), "auto", "")
+        self.assertEqual(packdiff.play_on(side, ["row"], {"s": "00"}, Children()), {"k1": 1})
         self.assertEqual((seen["env"]["GAMELAB_WORK_DIR"], seen["ask"]), (self.b, {"rows": ["row"], "blobs": {"s": "00"}}))
         self.assertNotIn("GAMELAB_HISTORY_DIR", seen["env"])
+        self.assertEqual(seen["env"]["GAMELAB_HOTFIX"], "auto")
         Children.code = 3
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
-            self.assertEqual(packdiff.play_on(Path(self.b), ["row"], {}, Children()), None)
+            self.assertEqual(packdiff.play_on(side, ["row"], {}, Children()), None)
         self.assertIn("code 3: 1 battles", err.getvalue())
 
     def test_compare_stop_ends_the_running_child_and_starts_no_other(self):

@@ -31,13 +31,18 @@ Where each rule comes from (READ IN CODE; `C1` = WORK/decompiled/hu_game_common1
 - Stars: `ExclusiveCommonLevel[level]`, only when the exclusive is activated and the hero has an `Exclusive` row
   (C1 378596-378700, 382997-383016).
 - Cells: the inverse of `gamelab.web.board.world` (odd-r lattice, `HEX_R`).
+- Camp pet: the camp most units count for, at least the rule's number, ties to the lower camp, brings its pet and the
+  pet's second unit (`ed.getCampPetActiveNum`, `ed.getCampPetActive`, `ed.getCampTalentActive`,
+  WORK/decompiled/hu_game_base.lua 49324-49498; WEB-14). `tools.lineup.team_pets` asks the client itself; this copy is for
+  the site server. Not copied: the Draft mode's own rule, and a standard level that bans pets.
 shortcut: "in a season" (the level shown, the charms counted) is `epLevel > 0`, as `tools.formation_card.display_level`.
 
 A charm icon the table does not hold (`charm_sprites` empty: the client's icon table was not found) is drawn as no icon
 (`look["charm_sprite"]` None; `tools.card_parts` lists "charm icon <key>" as missing).
 
 `tables` is a dict of plain JSON values (`tools.card_tables.read` builds it):
-  unit {tid: {icon, battle_icon, tag, sub: [tid]}}, skin {id: {unit, icon}}, tag_icon {tag: path},
+  unit {tid: {icon, battle_icon, tag, camp, sub: [tid]}}, camp_pet {camp: [pet, second unit or 0]},
+  pets_num {rule: units of one camp needed, 0: no pets} (filled by the caller), skin {id: {unit, icon}}, tag_icon {tag: path},
   gem {id: [quality, series]}, gem_icon {id: path}, series_name {series: name}, gem_tier {quality: tier name},
   gem_suit_min {hero: lowest GemSuit key}, exclusive [hero ids], star {level: [count, sprite]},
   icon {bg, strip, plus}, frame_sprites {"12".."17"|"wing": path}, charm_sprites {"4", "6", "8", "10", "series": path},
@@ -132,6 +137,28 @@ def stars(rec, tables):
     rows = tables["star"]
     lv = min(max(rec.get("exclusiveLevel") or 0, 0), max(int(k) for k in rows))
     return rows[str(lv)][0], rows[str(lv)][1]
+
+
+# ---- the camp pet
+
+def camp_pets(tables, rule, tids):
+    """The camp-pet units a team plays under attribute rule `rule`: (), (pet,) or (pet, its second unit). `tids` are the
+    team's unit ids, heroes and their second units. Raises CardError for a rule or unit the tables do not hold, and for
+    tables written before WEB-14."""
+    if any(k not in tables for k in ("pets_num", "camp_pet")):
+        raise CardError("the card tables hold no camp-pet rule: run `tools.web build --part stages`")
+    need = _row(tables["pets_num"], rule, "rule")
+    camps = [_row(tables["unit"], t, "unit").get("camp") for t in tids]
+    if None in camps:
+        raise CardError(f"unit {tids[camps.index(None)]} has no camp in the tables")
+    camps = [c for c in camps if c]
+    if not need or not camps:
+        return ()
+    camp = min(set(camps), key=lambda c: (-camps.count(c), c))
+    if camps.count(camp) < need or str(camp) not in tables["camp_pet"]:
+        return ()
+    pet, second = tables["camp_pet"][str(camp)]
+    return (pet, second) if second else (pet,)
 
 
 # ---- the hero icon

@@ -39,6 +39,12 @@ SWEEP = {}  # {schedule day: the last floor that can be swept}
 OPENED = DAY0 - 9 * DAY  # day 10 of Dura's Trials on DAY0: tower 1
 
 
+def register(work, name):
+    """The key file that makes `<work>/modes/<name>` an account (gamelab.web.modes.registered). Empty: only its name is read."""
+    (work / "keys").mkdir()
+    (work / "keys" / f"{name}.uid").touch()
+
+
 def schedule(sid, opens, closes=0):
     return NS(id=sid, openTs=opens, closeTs=closes, modifiedActiveTs=0, modifiedDebriefTs=0, spanID=0)
 
@@ -216,8 +222,9 @@ class Join(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)
-        (self.root / "one").mkdir()
+        self.root = Path(tmp.name) / "modes"
+        (self.root / "one").mkdir(parents=True)
+        register(self.root.parent, "one")
 
     def put(self, name, doc):
         text = doc if isinstance(doc, str) else json.dumps(doc)
@@ -352,6 +359,7 @@ class Command(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.work = Path(tmp.name).resolve() / "work"
         (self.work / "modes" / "one").mkdir(parents=True)
+        register(self.work, "one")
         roster_file(self.work / "modes", "one", [HERO_A, HERO_B])
         self.children = []
         self.events, self.events_exit = [an_event("closes", DAY0 + 2 * DAY, "closes: Raid (id 9)")], 0

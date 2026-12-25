@@ -484,19 +484,19 @@ class CardFiles(unittest.TestCase):
 
     def test_templates_round_trip_with_sorted_keys(self):
         ok, out, path = self.templates({
-            "hb": {"hero_slots": [1, 2], "pets": [(901, 1)], "artifact": (77, 3)},
-            "ha": {"hero_slots": [3], "pets": [], "artifact": None}})
+            "hb": {"hero_slots": [1, 2], "pets": [(901, 1)], "pet_start": (1, 13), "artifact": (77, 3)},
+            "ha": {"hero_slots": [3], "pets": [], "pet_start": [13, 12], "artifact": None}})
         self.assertTrue(ok)
         self.assertEqual(out, "card templates: 2 templates from 1 capture folders\n")
         text = path.read_text(encoding="utf-8")
         doc = json.loads(text)
         self.assertEqual(doc, {"version": 1, "templates": {
-            "ha": {"hero_slots": [3], "pets": [], "artifact": None},
-            "hb": {"hero_slots": [1, 2], "pets": [[901, 1]], "artifact": [77, 3]}}})
+            "ha": {"hero_slots": [3], "pets": [], "pet_start": [13, 12], "artifact": None},
+            "hb": {"hero_slots": [1, 2], "pets": [[901, 1]], "pet_start": [1, 13], "artifact": [77, 3]}}})
         self.assertEqual(text, json.dumps(doc, sort_keys=True))
 
     def test_templates_failure_keeps_the_good_file(self):
-        self.templates({"ha": {"hero_slots": [3], "pets": [], "artifact": None}})
+        self.templates({"ha": {"hero_slots": [3], "pets": [], "pet_start": [13, 12], "artifact": None}})
         good = (self.dir / "card_templates.json").read_bytes()
         for kw in ({"error": ValueError("bad frame")}, {"result": {}, "captures": self.dir / "missing"}):
             ok, out, path = self.templates(**kw)
@@ -513,19 +513,21 @@ class CardFiles(unittest.TestCase):
         path = self.dir / "card_tables.json"
         out = io.StringIO()
         with mock.patch("tools.card_tables.read", return_value=base), mock.patch.object(build, "read_std_rules", return_value={}), \
-                mock.patch("tools.lineup.use_camp_pet", camp), contextlib.redirect_stdout(out):
+                mock.patch("tools.lineup.use_camp_pet", camp), \
+                mock.patch("tools.card_tables.pets_num", lambda lua, rule: 3 if camp(lua, rule) else 0), contextlib.redirect_stdout(out):
             self.assertTrue(build.store_card_tables(path, None, None, self.dir, **kw))
             doc = build.card_tables_doc(None, None, self.dir, **kw)
         return doc, json.loads(path.read_text(encoding="utf-8")), out.getvalue()
 
     def test_no_rules_writes_an_empty_pets_rule(self):
         doc, stored, out = self.tables()
-        self.assertEqual(stored["pets_rule"], {})
+        self.assertEqual((stored["pets_rule"], stored["pets_num"]), ({}, {}))
         self.assertIn("pets rule: 0 rules, 0 with camp pets", out)
 
     def test_a_rule_whose_lookup_raises_is_left_out(self):
         doc, stored, out = self.tables(rules=[4, 8, 9])
         self.assertEqual(stored["pets_rule"], {"4": False, "9": True})
+        self.assertEqual(stored["pets_num"], {"4": 0, "9": 3})
         self.assertIn("pets rule: 2 rules, 1 with camp pets", out)
 
     def test_the_document_equals_the_stored_file(self):

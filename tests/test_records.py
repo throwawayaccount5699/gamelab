@@ -1020,6 +1020,23 @@ class Check(Base):
         row = self.store.db.execute("SELECT engine_version, result, damage, battle_secs FROM record_checks").fetchone()
         self.assertEqual(tuple(row), (7, 1, 5, 30))
 
+    def test_a_record_of_the_hotfix_files_version_plays_with_it_under_its_own_hash(self):
+        self.load(record("a", version=100), record("b", version=90), record("c", version=100))
+        pack, modes = records.hotfix.Versions(90, "with", "plain"), []
+
+        def play(m, *mode):
+            modes.append(mode)
+            return self.play_as()(m)
+        self.go(play, pack="plain")  # before the file was adopted
+        self.assertEqual(modes, [()] * 3)
+        c = self.go(play, pack=pack)
+        self.assertEqual((c["checked"], c["already"], modes[3:]), (1, 2, [("auto",)]))
+        rows = self.store.db.execute("SELECT record_id, pack_hash FROM record_checks ORDER BY 1, 2").fetchall()
+        self.assertEqual([tuple(r) for r in rows], [("a", "plain"), ("b", "plain"), ("b", "with"), ("c", "plain")])
+        self.assertEqual(self.go(play, pack=pack)["checked"], 0)
+        self.assertEqual(records.check_summary(self.store, "d", pack)["verdicts"]["exact"], 3)
+        self.assertEqual(records.by_mode(self.store, "d", pack)[17]["checked"], 3)
+
     def test_message_is_the_records_battle(self):
         self.load(record("a"))
         log = []
@@ -1164,7 +1181,7 @@ class Check(Base):
                 mock.patch.object(host, "lua_shape", side_effect=lambda m: m), \
                 mock.patch.object(host, "run", side_effect=lambda lua, m: self.play_as()(m)), \
                 mock.patch.object(history, "engine_digest", return_value="d"), \
-                mock.patch.object(lineup, "pack_hash", return_value="p"):
+                mock.patch.object(records.hotfix, "versions", return_value=records.of_pack("p")):
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
                 self.assertEqual(records.main(["--dir", str(self.root / "history"), "check"]), 0)
@@ -1241,7 +1258,7 @@ class Check(Base):
                 mock.patch.object(host, "lua_shape", side_effect=lambda m: m), \
                 mock.patch.object(host, "run", side_effect=lambda lua, m: self.play_as()(m)), \
                 mock.patch.object(history, "engine_digest", return_value="d"), \
-                mock.patch.object(lineup, "pack_hash", return_value="p"):
+                mock.patch.object(records.hotfix, "versions", return_value=records.of_pack("p")):
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
                 records.main(["--dir", d, "check", "--bt-version", "100", "--bt-version", "90", "--bt-version", "100"])

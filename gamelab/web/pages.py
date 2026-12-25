@@ -279,6 +279,9 @@ LEVELS_RUN = "run `.venv/bin/python -m tools.web account CAPTURES...`"
 PICTURE_WAIT = 1.5  # seconds a page waits for its picture (MEASURED: a drawing takes 0.21 s median)
 SQUARES_FROM = {"battle": "the stored battles", "winner": "the result's own squares",
                 "template": "the formation the search started from"}
+PETS_FROM = {"battle": "from the stored battles", "result": "on the result's own squares",
+             "rule": "by the stage's rule, on the square a search starts it on",
+             "template": "from the formation the search started from", "none": "none fought"}
 
 
 def _levels_text(got):
@@ -353,19 +356,22 @@ def stage_card(app, stage, number, line_text, lineup, data, best, nm, rule=None,
     """The `<section class="stagecard">` of the stage page (WEB-9 step 5): the stage pill, a subline, the hex board with
     the enemy lineup and, where its squares are saved, the best team, then the artifact tab and the team row. The enemy
     stands on its stored cell, the team on its slot's cell from the `squares` meta key (a pet too: MEASURED 1 run, 50 of
-    50 pet units of 25 winning battles stand on their slot's cell at the first tick). A tile shows the name only."""
+    50 pet units of 25 winning battles stand on their slot's cell at the first tick). A tile shows the name only.
+    The pets are the ones the picture draws (`stage_cards.board_units`, WEB-14); where they are not known the card says so."""
     squares = {str(k): tuple(v) for k, v in app.squares.items()} if app.squares else None
     amap, root = getattr(app, "art", None), getattr(app, "art_root", None)
     heroes = {r[0] for r in app.db.execute("SELECT id FROM heroes")}
     foes = [_tile(app, nm, u["tid"], u["cell"], heroes) for u in (lineup["units"] if lineup else [])]
-    team, cards, artifact, notes = [], [], None, []
+    team, cards, artifact, notes, pet_note = [], [], None, [], None
     if best:
+        from gamelab.web import stage_cards  # it imports this module
         m, w = best["match"], best["winner"]
-        names = names_of(app.db, "unit", [u[1] for u in m["units"]])
+        units, pet_note = stage_cards.board_units(app, best, m)
+        names = names_of(app.db, "unit", [u[1] for u in units])
         missing = 0
         info = info or team_levels(app, best, rule)
         own = (info or {}).get("heroes", {})
-        for kind_, tid, slot in m["units"]:
+        for kind_, tid, slot in units:
             lvl, frame = own.get(tid, (None, None)) if kind_ == "hero" else (None, None)
             extra = {"level": lvl, "frame": frame}
             cards.append(_tile(app, names, tid, None, heroes, pet=kind_ != "hero", **extra))
@@ -377,7 +383,7 @@ def stage_card(app, stage, number, line_text, lineup, data, best, nm, rule=None,
             notes.append("This cache has no squares row, so the team is not drawn on the board: run `.venv/bin/python -m "
                          "tools.web build --part stages` to save it.")
         elif missing:
-            notes.append(f"Squares not saved for {missing} of {len(m['units'])} units of this team: they are not drawn on the board.")
+            notes.append(f"Squares not saved for {missing} of {len(units)} units of this team: they are not drawn on the board.")
         artifact = artifact_of(app, best)
         artifact["icon"] = art.url(amap, root, "fairy", artifact["id"]) if amap and artifact["state"] == "known" else None
         artifact["name"] = {"known": artifact["name"], "none": "No artifact", "unknown": "Artifact not recorded"}[artifact["state"]]
@@ -393,6 +399,7 @@ def stage_card(app, stage, number, line_text, lineup, data, best, nm, rule=None,
     return (opening + tag + '<link rel="stylesheet" href="/static/board.css">'
             + (f'<div class="pill">Stage {shown}</div>' if pill else "") + f'<p class="sub">{sub}</p>'
             + board.field_svg(foes, squares, team) + (board.team_html(cards, artifact) if best else "")
+            + (f'<p class="muted" data-pet="unknown">{e(pet_note)}</p>' if pet_note else "")
             + "".join(extra) + "</section>")
 
 
@@ -751,7 +758,8 @@ def stage_page(app, stage, query=None):
                 other_note = f'<p class="muted">No picture of the other formation: {e(other_pic["why"].rstrip("."))}.</p>'
     if pic:
         card_notes.append(f'<p class="muted">No picture: {e(pic["why"].rstrip("."))}.</p>' if pic["state"] == "none" else
-                          f'<p class="muted">Picture: squares from {e(SQUARES_FROM[pic["info"]["squares"]])}; hero records '
+                          f'<p class="muted">Picture: squares from {e(SQUARES_FROM[pic["info"]["squares"]])}; camp pet '
+                          f'{e(PETS_FROM[pic["info"]["pets"]])}; hero records '
                           f'from {e(pic["info"]["records"])}.</p>')
     card_notes.append(other_note)
     teams = saved_teams(app, stage, data, best)

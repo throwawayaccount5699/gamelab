@@ -19,6 +19,9 @@ from tools import stage_pngs
 from tools import share_card
 
 T = tables()
+for _t, _row in T["unit"].items():  # heroes 1 to 3 and their second units are of camp 1; 12 and 22 are its pet units
+    _row["camp"] = int(_t not in ("12", "22"))
+T.update(camp_pet={"1": [12, 0]}, pets_num={"4": 0})
 SQUARES = {str(i): [i % 4, 2 + i // 4] for i in range(1, 14)}
 TEAM = {"source": "battle", "login_ms": None, "logins": 0, "why": "", "what_if": False,
         "heroes": {1: rec(tid=1, gemIDs=[5, 6, 7]), 2: rec(tid=2), 3: rec(tid=3)}}
@@ -30,12 +33,15 @@ def winner(order=(1,), slots=None, artifact=None, level=None, rank=1, wins=3, se
 
 
 def doc_of(*order):
-    return {"ranking": [{"team": list(order), "wins": 3, "seeds": 3, "damage": 9e12}]}
+    return {"rule": 4, "ranking": [{"team": list(order), "wins": 3, "seeds": 3, "damage": 9e12}]}
 
 
-def ctx(enemies=True, templates=None, pets=False):
-    return rc.Ctx(T, SQUARES, object(), {5: [{"tid": 2, "cell": [3, 1]}]} if enemies else {}, {5: (3, "3-1", pets)},
-                  templates if templates is not None else {"h": {"hero_slots": [4, 5, 6], "pets": [(12, 9)], "artifact": (900, 7)}})
+def ctx(enemies=True, templates=None, pets=(), need=1):
+    """`pets`: the pet units the rule gives a team with `need` units of camp 1; () a rule without camp pets."""
+    t = dict(T, camp_pet={"1": [*pets, 0][:2]}, pets_num={"4": need}) if pets else T
+    return rc.Ctx(t, SQUARES, object(), {5: [{"tid": 2, "cell": [3, 1]}]} if enemies else {}, {5: (3, "3-1")},
+                  templates if templates is not None else {"h": {"hero_slots": [4, 5, 6], "pets": [(12, 9)],
+                                                                 "pet_start": [13, 12], "artifact": (900, 7)}})
 
 
 def entry(**inputs):
@@ -51,9 +57,28 @@ def pic(c, w=None, m=None, e=None, team=TEAM):
         return rc.picture(c, 5, e or entry(), w or winner(), m or match(units=[["hero", 1, 4], ["sub", 11, 5]]))
 
 
+class TemplatesReader(unittest.TestCase):
+    def read(self, units):
+        data = mock.MagicMock()
+        data.self.players = [mock.MagicMock(fairies=[])]
+        with tempfile.TemporaryDirectory() as d, mock.patch("gamelab.server.codec.request_key"), \
+                mock.patch("gamelab.sim.host.pool"), mock.patch("gamelab.sim.host.lua_shape", return_value={"slotUnits": units}), \
+                mock.patch("tools.lineup.template_hash", return_value="h"), \
+                mock.patch("tools.lineup.scan_captures", return_value=([], [(0, 0, d, 0, mock.MagicMock(), data)], None)):
+            return rc._templates_reader(d, d)()["h"]
+
+    def test_pet_start_is_the_templates_own_squares_else_the_highest_free(self):
+        hero = {"slotID": 13, "unitKey": {"player": {"uid": 1, "hid": 1}}}
+        pet = {"slotID": 9, "unitKey": {"campPet": {"tid": 12}}}
+        second = {"slotID": 4, "unitKey": {"subordinate": {"tid": 22, "superior": {"campPet": {"tid": 12}}}}}
+        self.assertEqual([self.read(u)["pet_start"] for u in ([hero, pet, second], [hero, pet], [hero])],
+                         [(9, 4), (9, 12), (12, 11)])
+        self.assertEqual((self.read([hero])["pets"], self.read([hero, pet, second])["pets"]), ([], [(12, 9), (22, 4)]))
+
+
 class Picture(unittest.TestCase):
     def test_matched_uses_stored_units_and_squares(self):
-        card, info = pic(ctx(), m=match(units=[["hero", 1, 4], ["sub", 11, 5], ["pet", 12, 9]]))
+        card, info = pic(ctx(pets=(12,)), m=match(units=[["hero", 1, 4], ["sub", 11, 5], ["pet", 12, 9]]))
         self.assertEqual([(u["kind"], u["cell"]) for u in card["units"]],
                          [("hero", SQUARES["4"]), ("sub", SQUARES["5"]), ("pet", SQUARES["9"])])
         self.assertEqual((info["squares"], info["pets"], info["records"], info["subs"], info["subs_unsaved"]),
@@ -73,7 +98,7 @@ class Picture(unittest.TestCase):
         self.assertEqual((info["squares"], info["subs"], info["subs_unsaved"], info["pets"]), ("template", 1, 1, "none"))
 
     def test_template_pets_only_when_the_rule_has_camp_pets(self):
-        card, info = pic(ctx(pets=True), m=match("no run"))
+        card, info = pic(ctx(pets=(12,)), m=match("no run"))
         self.assertEqual([(u["kind"], u["tid"], u["slot"]) for u in card["units"] if u["kind"] == "pet"], [("pet", 12, 9)])
         self.assertEqual(info["pets"], "template")
 
@@ -100,7 +125,8 @@ class Picture(unittest.TestCase):
             "no_template": lambda: pic(ctx(templates={}), m=match("no run")),
             "too_many_heroes": lambda: pic(ctx(), w=winner(order=(1, 2, 3, 3)), m=match("no run"),
                                            team={**TEAM, "heroes": {**TEAM["heroes"]}}),
-            "card_error": lambda: pic(ctx(), m=match(units=[["hero", 1, 4], ["sub", 999, 5]])),
+            "card_error": lambda: pic(ctx(), team={**TEAM, "heroes": {1: rec(tid=1, gemIDs=[999, 6, 7])}}),
+            "pets_unknown": lambda: pic(ctx(), m=match(units=[["hero", 1, 4], ["sub", 999, 5]])),
         }
         for reason, fn in cases.items():
             with self.subTest(reason), self.assertRaises(rc.Skip) as cm:
@@ -110,14 +136,14 @@ class Picture(unittest.TestCase):
     def test_slot_missing_from_the_squares_row_is_a_skip_for_every_kind(self):
         for units in ([["hero", 1, 99]], [["hero", 1, 4], ["sub", 11, 99]], [["hero", 1, 4], ["pet", 12, 99]]):
             with self.subTest(units=units), self.assertRaises(rc.Skip) as cm:
-                pic(ctx(), m=match(units=units))
+                pic(ctx(pets=(12,) if units[-1][0] == "pet" else ()), m=match(units=units))
             self.assertEqual(cm.exception.reason, "no_square")
         with self.assertRaises(rc.Skip) as cm:  # a template hero square
             pic(ctx(templates={"h": {"hero_slots": [99], "pets": [], "artifact": None}}), m=match("no run"))
         self.assertEqual(cm.exception.reason, "no_square")
 
     def test_winner_slots_follow_full_slots_heroes_subs_then_pet_squares(self):
-        c = ctx(pets=True, templates={"h": {"hero_slots": [4], "pets": [(12, 9), (22, 10)], "artifact": None}})
+        c = ctx(pets=(12, 22), templates={"h": {"hero_slots": [4], "pets": [(12, 9), (22, 10)], "artifact": None}})
         # hero 1 (one second unit in its config): heroes, subordinates, then the pet and its subordinate
         card, info = pic(c, w=winner(slots=[4, 6, 2, 3]), m=match("no run"))
         got = [(u["kind"], u["tid"], u["slot"]) for u in card["units"]]
@@ -141,7 +167,7 @@ class Picture(unittest.TestCase):
 
     def test_hero_with_two_units_before_a_one_unit_hero_and_the_pets(self):  # OPT-58 review
         # winner order (3, 1, 2): units 21, 22 of hero 3, then 11 of hero 1; slots = heroes, units, pet, pet subordinate
-        c = ctx(pets=True, templates={"h": {"hero_slots": [4], "pets": [(12, 9), (22, 10)], "artifact": None}})
+        c = ctx(pets=(12, 22), templates={"h": {"hero_slots": [4], "pets": [(12, 9), (22, 10)], "artifact": None}})
         recs = {**TEAM, "heroes": {3: rec(tid=3), 1: rec(tid=1), 2: rec(tid=2)}}
         card, _ = pic(c, w=winner(order=(3, 1, 2), slots=[4, 5, 3, 6, 7, 8, 2, 1]), m=match("no run"), team=recs)
         got = [(u["kind"], u["tid"], u["slot"]) for u in card["units"]]
@@ -149,10 +175,78 @@ class Picture(unittest.TestCase):
         self.assertEqual([(t, s) for k, t, s in got if k == "pet"], [(12, 2), (22, 1)])  # the winner's pet squares
 
     def test_a_template_pet_square_missing_from_the_squares_row_is_a_skip(self):
-        c = ctx(pets=True, templates={"h": {"hero_slots": [4], "pets": [(12, 99)], "artifact": None}})
+        c = ctx(pets=(12,), templates={"h": {"hero_slots": [4], "pets": [(12, 99)], "artifact": None}})
         with self.assertRaises(rc.Skip) as cm:
             pic(c, m=match("no run"))
         self.assertEqual(cm.exception.reason, "no_square")
+
+    # WEB-14: the pet the rule gives the team, on the squares it was played on
+    NEW = {"pet_search": "none"}
+
+    def pets_of(self, c, **kw):
+        card, info = pic(c, **kw)
+        return info["pets"], [(u["tid"], u["slot"], u["cell"]) for u in card["units"] if u["kind"] == "pet"]
+
+    def unknown(self, c, says, **kw):
+        with self.assertRaises(rc.Skip) as cm:
+            pic(c, **kw)
+        self.assertEqual(cm.exception.reason, "pets_unknown")
+        self.assertIn(says, str(cm.exception))
+
+    def test_a_new_file_plays_the_rules_pet_on_the_start_squares(self):
+        no_pet = {"h": {"hero_slots": [4, 5, 6], "pets": [], "pet_start": [13, 12], "artifact": None}}  # unplaced, a template without pets
+        kw = {"m": match("no run"), "e": entry(**self.NEW)}
+        self.assertEqual(self.pets_of(ctx(templates=no_pet, pets=(12, 22)), **kw),
+                         ("rule", [(12, 13, SQUARES["13"]), (22, 12, SQUARES["12"])]))
+        self.assertEqual(self.pets_of(ctx(templates=no_pet, pets=(12,)), **kw), ("rule", [(12, 13, SQUARES["13"])]))
+        self.assertEqual(self.pets_of(ctx(templates=no_pet, pets=(12, 22)), w=winner(slots=[4, 6, 2, 3]), **kw),
+                         ("result", [(12, 2, SQUARES["2"]), (22, 3, SQUARES["3"])]))
+        # the template's own pet is not what a new file played
+        self.assertEqual(self.pets_of(ctx(pets=(22,)), **kw), ("rule", [(22, 13, SQUARES["13"])]))
+
+    def test_too_few_units_of_a_camp_play_no_pet(self):  # hero 1 and its second unit are two
+        for m in (match("no run"), match(units=[["hero", 1, 4], ["sub", 11, 5], ["pet", 12, 9]])):
+            self.assertEqual(self.pets_of(ctx(pets=(12,), need=3), m=m), ("none", []))
+            self.assertEqual(self.pets_of(ctx(pets=(12,), need=2), m=m)[1], [(12, 9, SQUARES["9"])])
+
+    def test_an_old_file_whose_template_holds_another_pet_is_a_skip(self):
+        self.unknown(ctx(pets=(22,)), "holds another pet", m=match("no run"))
+        self.unknown(ctx(pets=(12, 22)), "holds another pet", m=match("no run"))
+        self.assertEqual(self.pets_of(ctx(pets=(22,)), m=match("no run"), w=winner(slots=[4, 6, 2]))[0], "result")
+
+    def test_a_stored_battle_with_another_pet_than_the_rules_is_a_skip(self):
+        units = [["hero", 1, 4], ["sub", 11, 5]]
+        self.unknown(ctx(pets=(22,)), "stored battle", m=match(units=[*units, ["pet", 12, 9]]))
+        self.unknown(ctx(pets=(12,)), "stored battle", m=match(units=units))
+        # a pet the rule does not give: an old request held the template's; a new one never sends it
+        self.assertEqual(self.pets_of(ctx(), m=match(units=[*units, ["pet", 12, 9]])), ("none", []))
+        self.unknown(ctx(), "stored battle", m=match(units=[*units, ["pet", 12, 9]]), e=entry(**self.NEW))
+        # the log may hold the pet's second unit first
+        self.assertEqual(self.pets_of(ctx(pets=(12, 22)), m=match(units=[*units, ["pet", 22, 8], ["pet", 12, 9]]))[0], "battle")
+
+    def test_a_pet_square_another_unit_stands_on_is_a_skip(self):
+        for slots in ([13, 6], [4, 13]):  # the hero, then its second unit
+            self.unknown(ctx(pets=(12,)), "another unit", m=match("no run"), e=entry(**self.NEW), w=winner(slots=slots))
+        self.unknown(ctx(pets=(12,)), "another unit", m=match("no run"), w=winner(slots=[9, 6]))
+
+    def test_a_field_with_units_of_its_own_is_a_skip_unless_the_pets_squares_are_saved(self):
+        kw = {"m": match("no run"), "e": entry(battle={"npcs": {"7": [[1, 2, 13]]}}, **self.NEW)}
+        self.unknown(ctx(pets=(12,)), "units of its own", **kw)
+        self.assertEqual(self.pets_of(ctx(pets=(12,)), w=winner(slots=[4, 6, 2]), **kw)[0], "result")
+        self.assertEqual(self.pets_of(ctx(), **kw), ("none", []))
+
+    def test_tables_or_templates_from_before_the_rule_name_the_build(self):
+        build = "tools.web build --part stages"
+        for m in (match("no run"), match()):
+            m["units"] = [["hero", 1, 4]]
+            c = ctx()
+            c.tables = {k: v for k, v in T.items() if k != "pets_num"}
+            self.unknown(c, build, m=m)
+        old = {"h": {"hero_slots": [4], "pets": [], "artifact": None}}
+        self.unknown(ctx(pets=(12,), templates=old), build, m=match("no run"), e=entry(**self.NEW))
+        c = ctx()
+        c.tables = dict(T, pets_num={"5": 0})
+        self.unknown(c, "rule 4 is not in the tables", m=match("no run"))
 
     def test_unknown_stage_is_a_skip(self):
         c = ctx()
@@ -249,7 +343,7 @@ class Run(unittest.TestCase):
         name2 = stage_pngs.png_name(winner(order=(1, 2), rank=2))
         Image.new("RGB", (4, 4)).save(self.share / "5" / name2)
         (self.share / "5" / "index.json").write_text(json.dumps({"key": "abc", "files": [self.name, name2]}), encoding="utf-8")
-        site = FakeSite([{**entry(), "doc": {"ranking": [{"team": [1], "wins": 3, "seeds": 3, "damage": 9e12},
+        site = FakeSite([{**entry(), "doc": {"rule": 4, "ranking": [{"team": [1], "wins": 3, "seeds": 3, "damage": 9e12},
                                                          {"team": [1, 2], "wins": 3, "seeds": 3, "damage": 9e12}]}}])
         with mock.patch("gamelab.web.levels.team", return_value={**TEAM, "heroes": {1: TEAM["heroes"][1]}}):
             pics = rc.plan(ctx(), site, self.share)

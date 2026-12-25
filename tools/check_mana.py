@@ -136,7 +136,7 @@ def runtime():
     lua = host.new_runtime()
     host.load(lua)
     lua.execute("BUFF_PAUSE = false")
-    lua.execute(RECORDER)
+    host.trusted(lua, RECORDER)
     return lua
 
 

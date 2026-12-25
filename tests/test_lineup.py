@@ -234,6 +234,14 @@ class SubordinateShape(unittest.TestCase):
         t = template_team({"slotUnits": []}, False)
         self.assertEqual(add_config_subs(t, self.Lua(), (self.H,)), [])
 
+    def test_run_templates_without_a_square_for_a_subordinate_is_a_template_error(self):
+        units = [{"slotID": q, "unitKey": {"player": {"uid": 1, "hid": 200 + q}}} for q in range(1, 14)]
+        with self.assertRaises(lineup.TemplateError) as cm:
+            lineup.run_templates(self.Lua(), {"slotUnits": units}, {1: (1, 2)}, (self.H,), False, {1: []},
+                                 {1: dict.fromkeys(range(1, 14))})
+        self.assertEqual((cm.exception.code, cm.exception.lines), (2, []))
+        self.assertIn(f"of hero {self.H}", str(cm.exception))
+
     def full(self):
         t = self.tpl()
         add_config_subs(t, self.Lua(), (self.H, self.G))

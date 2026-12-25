@@ -1190,7 +1190,7 @@ def dura(args, lineup_args, out=print):
                 f"{len(pool_of(lims[fls[0]]))} allowed owned heroes: {pool_of(lims[fls[0]])}")
         return 0
     folder = results_folder(args)
-    results = []
+    results, unfit = [], []
     for fl in range(a, b + 1):
         group = rows[fl][0]
         if floor_mode[fl] == 75:
@@ -1208,19 +1208,24 @@ def dura(args, lineup_args, out=print):
         for x in args.account_from or ():
             argv += ["--account-from", x]
         argv += ["--uid", str(args.uid)]
-        code = lineup.main(argv + list(lineup_args))
+        try:
+            code = lineup.main(argv + list(lineup_args))
+        except lineup.NoTeamFits as e:
+            out(f"  floor {fl}: not played, {e}")
+            unfit.append(fl)
+            continue
         if code:
             return code
         if "--plan" in lineup_args:
             continue  # a plan only (nothing is written)
         doc = json.loads(path.read_text(encoding="utf-8"))
         results.append((fl, doc["inputs"]["seed_list"], best_team(doc["stages"][str(group)])))
-    if not results:
+    if "--plan" in lineup_args or not (results or unfit):
         return 0
     won = [r for r in results if r[2][1] == len(r[1])]
     first = next((r[0] for r in results if r[2][1] < len(r[1])), None)
     out(f"Dura's Trials {date}: tower {tower} floors {a}-{b}: {len(won)} of {len(results)} floors have a team that wins "
-        f"every seed; first floor without one: {first if first is not None else 'none'}")
+        f"every seed; first floor without one: {first if first is not None else 'none'}{unfit_text(unfit)}")
     for fl, seeds, (team, w, d) in results:
         out(f"  floor {fl}: {w} of {len(seeds)} wins, damage {d / max(len(seeds), 1) / 1e9:,.1f}B: {team}")
     return 0
@@ -1428,6 +1433,11 @@ def floor_team(lim, units, pool, size, user=None, where="the floor"):
     if len(pool) < size:
         return None, f"not enough allowed heroes: {len(pool)} of {size}"
     return pool, None
+
+
+def unfit_text(floors):
+    """The end of a summary line for the `floors` that were not played because no team fits their field ("" for none)."""
+    return f"; not played, no team fits: {len(floors)} (floor {floor_ranges(floors)})" if floors else ""
 
 
 def floor_ranges(floors):
@@ -1835,6 +1845,9 @@ def legend_carry(run, tower, a, b, lineup_args, out=print):
                 new = keep(tmp, fl)
                 if wins_all(new["result"], run.seeds):
                     os.replace(tmp, path)
+            except lineup.NoTeamFits as e:
+                out(f"  floor {fl}: the carried team is not played, {e}")
+                continue
             finally:
                 tmp.unlink(missing_ok=True)
             out(f"  floor {fl}: the carried team wins {new['result'][1]} of {new['result'][2]}")
@@ -1850,9 +1863,14 @@ def legend_carry(run, tower, a, b, lineup_args, out=print):
                 out(f"floor {fl} needs a search")
                 stop = fl
                 break
-            run.searches -= 1
             how = "searched"
-            code = lineup.main(run.argv(fl, heroes, path) + list(lineup_args))
+            try:
+                code = lineup.main(run.argv(fl, heroes, path) + list(lineup_args))
+            except lineup.NoTeamFits as e:   # no battle, so no search is used up
+                out(f"blocker: floor {fl}, {e}")
+                stop = fl
+                break
+            run.searches -= 1
             if code:
                 return code
             new = keep(path, fl)
@@ -1962,7 +1980,7 @@ def legend_trial(args, lineup_args, out=print):
         if args.show:
             continue
         folder = results_folder(args)
-        results = []
+        results, unfit = [], []
 
         def heroes_of(fl, rows=rows):   # the floor's pool, or None after the message that it is too small
             allowed = tuple(races.get(rows[fl][0], []))
@@ -2000,19 +2018,25 @@ def legend_trial(args, lineup_args, out=print):
                 continue
             path = folder / f"legend-trial-{date}-t{tower}-f{fl}.json"
             argv = argv_of(fl, heroes, path)
-            code = lineup.main(argv + list(lineup_args))
+            try:
+                code = lineup.main(argv + list(lineup_args))
+            except lineup.NoTeamFits as e:
+                out(f"  floor {fl}: not played, {e}")
+                unfit.append(fl)
+                continue
             if code:
                 return code
             if "--plan" in lineup_args:
                 continue
             doc = json.loads(path.read_text(encoding="utf-8"))
             results.append((fl, doc["inputs"]["seed_list"], best_team(doc["stages"][str(group)])))
-        if not results:
+        if "--plan" in lineup_args or not (results or unfit):
             continue
         won = [r for r in results if r[2][1] == len(r[1])]
         first = next((r[0] for r in results if r[2][1] < len(r[1])), None)
         out(f"Legend Trial {date}: tower {tower} ({label}) floors {a}-{b}: {len(won)} of {len(results)} floors have a "
-            f"team that wins every seed; first floor without one: {first if first is not None else 'none'}")
+            f"team that wins every seed; first floor without one: {first if first is not None else 'none'}"
+            f"{unfit_text(unfit)}")
         for fl, seeds, (team, w, d) in results:
             out(f"  floor {fl}: {w} of {len(seeds)} wins, damage {d / max(len(seeds), 1) / 1e9:,.1f}B: {team}")
     if args.report:

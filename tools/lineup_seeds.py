@@ -271,8 +271,9 @@ def merge(ex, play_slots, prog, scored, placed, ranked, rows, tpl, seeds, info, 
     `record-team`, phase `record-team`) and joins the ranking: sorted, the existing rows first on ties. With `free`
     ({stage: squares}) the template's squares are checked against the stage first (`lineup.check_slots`, as
     `search_squares` does): a team whose default squares do not fit (a config subordinate may sit off the stage) plays
-    its best candidate's own order and squares instead, and `info[stage]["ranking_own"]` counts those rows (the key
-    exists only when there is one). `fits` {stage: template} replaces `tpl` for those stages (OPT-70).
+    its best candidate's own order and squares instead, and `info[stage]["ranking_own"]` counts those rows and
+    `["own_teams"]` lists their teams (the keys exist only when there is one; `lineup.main` takes the list out before it
+    saves `info`). `fits` {stage: template} replaces `tpl` for those stages (OPT-70).
     `info` is `score`'s. Inputs are not changed."""
     n = len(seeds)
     placed2 = list(placed)
@@ -305,7 +306,7 @@ def merge(ex, play_slots, prog, scored, placed, ranked, rows, tpl, seeds, info, 
                 if team not in known:
                     known.add(team)
                     unranked.setdefault(stage, []).append(team)
-                    own[(stage, team)] = (cand.order, slots)
+                    own[(stage, team)] = (cand.order, slots, len(cand.pets))
                 continue
             _, _, order, score_, cnt, sl, battles = placed2[j]
             if sc > score_:
@@ -315,19 +316,19 @@ def merge(ex, play_slots, prog, scored, placed, ranked, rows, tpl, seeds, info, 
             else:
                 inf["kept"] += 1
             placed2[j] = (stage, team, order, score_, cnt + count, sl, battles + bat)
-    play, n_own = {}, {}
+    play, own_rows = {}, {}
     for s, ts in unranked.items():
         for t in ts:
-            order = t
+            order, (own_order, own_slots, n_pets) = t, own[(s, t)]
             if free is None:
-                sl = lineup.default_slots((fits or {}).get(s, tpl), t)
+                sl = lineup.default_slots((fits or {}).get(s, tpl), t, n_pets)
             else:
                 try:
-                    sl = lineup.default_slots((fits or {}).get(s, tpl), t)
+                    sl = lineup.default_slots((fits or {}).get(s, tpl), t, n_pets)
                     lineup.check_slots(sl, free[s], len(lineup.team_units(tpl, t)))
                 except ValueError:
-                    order, sl = own[(s, t)]
-                    n_own[s] = n_own.get(s, 0) + 1
+                    order, sl = own_order, own_slots
+                    own_rows.setdefault(s, []).append(t)
             play[(s, t)] = (order, sl)
     tasks = [(s, rows[s][0], rows[s][1], *play[(s, t)], seed, "record-team")
              for s, ts in unranked.items() for t in ts for seed in seeds]
@@ -343,8 +344,8 @@ def merge(ex, play_slots, prog, scored, placed, ranked, rows, tpl, seeds, info, 
                 new.append(lineup._rank((r[0], t, r[3], r[4], r[5], r[6]) for r in part)[0])
             ranked2[s] = sorted(ranked2.get(s, []) + new, key=lambda x: x[1], reverse=True)
             info2[s]["ranking_rows"] = len(new)
-            if n_own.get(s):
-                info2[s]["ranking_own"] = n_own[s]
+            if s in own_rows:
+                info2[s]["ranking_own"], info2[s]["own_teams"] = len(own_rows[s]), own_rows[s]
             info2[s]["battles"] += len(ts) * n
     return placed2, ranked2, info2
 

@@ -27,8 +27,8 @@ reads anew). A pack is known by its manifest: `tools.packdiff key --verify` is t
 - **Schema**: the files that `msg.BtMsg` imports, directly or not, and the enum files `host._enums` reads.
 
 `blocked by` lists what differs outside the left-out classes, with the files no part above reads (by bytes). The last
-line is about the client's startup hotfix file, which patches battle data and lies outside every pack: the hash of its
-stored bytes, nothing is decoded.
+line names the client's startup hotfix file that each pack has (`gamelab.hotfix`). Such a file patches battle code and
+data and lies outside every pack: both packs are read without it, and nothing of it is compared.
 
 Names of tables and files stay in fine.json; the terminal gets counts (docs/data-policy.md).
 
@@ -44,7 +44,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from gamelab import packs, packscope
+from gamelab import hotfix, packs, packscope
 from gamelab.paths import REPO_ROOT, ensure_outside_repo, work_dir
 from gamelab.sim import host
 from tools import compare_pkg, packtrace
@@ -52,7 +52,6 @@ from tools.modes import quiet
 
 ARRAY = "Config/Array.luae"
 BUNDLES = [f"Src/{b}.luae" for b in host.BUNDLES]
-HOTFIX = Path("mystical") / "mystical.codee"
 # The parts of a Lua 5.4 bytecode header this walker is written for: signature, version, format, check bytes, and the
 # sizes of an instruction, an integer and a float. Two test numbers (16 bytes) and the main chunk's upvalue count follow.
 LUA_HEADER = b"\x1bLua\x54\x00\x19\x93\r\n\x1a\n\x04\x08\x08"
@@ -354,7 +353,7 @@ def read_here(pack, out):
         bundles[name] = {"main": main, "modules": modules}
     schema = schema_files(host._files())
     with quiet():
-        lua = host.new_runtime()
+        lua = host.new_runtime(hotfix="off")
         host.load(lua)
         lua.execute("collectgarbage('generational')")  # the rows are garbage at once
         config = config_tables(lua, folder, entries)
@@ -437,13 +436,11 @@ def report(a, b, others=()):
     return lines
 
 
-def hotfix_line(work):
-    """The line about the client's startup hotfix file in the main work folder. Only its stored bytes are hashed."""
-    try:
-        data = (Path(work) / HOTFIX).read_bytes()
-    except FileNotFoundError:
-        return "hotfix file: none in the work folder"
-    return f"hotfix file: {hashlib.sha256(data).hexdigest()[:16]}, not covered by any pack key"
+def hotfix_line(folders):
+    """The line about the startup hotfix files of packs a and b, by the start of their sha256."""
+    files = [hotfix.selected(f, "auto") for f in folders]
+    return ("hotfix file: " + ", ".join(f"{side} {f.sha256[:16] if f else 'none'}" for side, f in zip("ab", files))
+            + ("; not covered by any pack key" if any(files) else ""))
 
 
 def cmd_fine(args):
@@ -455,7 +452,7 @@ def cmd_fine(args):
     a, b = readings(folders, args.again)
     others = unread(*(compare_pkg.load(f / "igame" / "manifest.json") for f in folders))
     print("\n".join(report(a, b, others)))
-    print(hotfix_line(work_dir()))
+    print(hotfix_line(folders))
     return 0
 
 
@@ -475,7 +472,7 @@ def main(argv=None):
     args = ap.parse_args(argv)
     try:
         return args.run(args)
-    except Unreadable as e:
+    except (Unreadable, hotfix.HotfixError) as e:
         print(e, file=sys.stderr)
         return 1
 

@@ -23,6 +23,7 @@ import html
 import json
 import re
 import time
+from collections import Counter
 from urllib.parse import quote
 
 from gamelab.web import art, board, extra_units, mode_cards, modes, pages
@@ -308,7 +309,8 @@ def _entry_row(app, doc, entry, other, newest=None):
         note.append("Made before your last level-up.")
     if len(entry["sources"]) > 1:
         note.append(f"The same team is in {len(entry['sources']) - 1} other saved result(s).")
-    return (f'<tr data-result="{e(file[:-5])}"><td><a href="{e(_hunt_href(entry))}">{e(_entry_heading(app, doc, entry))}</a></td>'
+    return (f'<tr data-result="{e(file[:-5])}"><td><a href="{e(_hunt_href(entry))}">{e(_entry_heading(app, doc, entry))}</a>'
+            f'{_portraits(app, entry["variant"]["teams"])}</td>'
             f'<td>{e(entry["score_text"] or "no score")}</td><td>{e(" ".join(n for n in note if n))}</td>'
             f'<td>{e(_when(entry["res"]["mtime"]))}</td></tr>')
 
@@ -322,7 +324,7 @@ def _row(app, doc, res, newest, other):
         note.append("Made before your last level-up.")
     if other:
         note.append(_why_text(app, res))
-    return (f'<tr data-result="{e(res["name"] or "")}"><td><a href="{e(_link(res))}">{e(heading(app, doc, res))}</a></td>'
+    return (f'<tr data-result="{e(res["name"] or "")}"><td><a href="{e(_link(res))}">{e(heading(app, doc, res))}</a>{_portraits(app, res["teams"])}</td>'
             f'<td>{e(result_words(app, res) or res["score_text"] or "no score")}</td><td>{e(" ".join(n for n in note if n))}</td>'
             f'<td>{e(_when(res["mtime"]))}</td></tr>')
 
@@ -358,9 +360,120 @@ def recovered(app, res, team):
     subs = [u[2] for u in g["arr"] if u[0] == "sub"]
     pets = [(u[1], u[2]) for u in g["arr"] if u[0] == "pet"]
     new = dict(team, slots=[by[h] for h in team["heroes"]] + subs, pets=pets, pets_rule=False)
-    if team.get("artifact") is None and g["art"][0]:
-        new.update(artifact=g["art"][0], artifact_level=g["art"][1], template_artifact=False)
+    if team.get("artifact") is None:  # an id of 0 or null: the battles were played without one
+        new.update(artifact=g["art"][0] or 0, artifact_level=g["art"][1], template_artifact=False)
     return new, f"Squares, pet and artifact are from the {g['n']} stored winning battles of this team on this floor, which all agree."
+
+
+STARTS_COMMAND = ".venv/bin/python -m tools.starts"
+FIELDS_COMMAND = ".venv/bin/python -m tools.web build --part stages"
+
+
+def _starts(app):
+    """The side file of `tools.starts` beside the modes folder (`WORK/web`), read again when it changes."""
+    root = _root(app)
+    path = root.parent / "web" / modes.STARTS_FILE if root else None
+    try:
+        stamp = (str(path), path.stat().st_mtime_ns)
+    except (OSError, AttributeError):
+        return {}
+    got = getattr(app, "mode_starts", None)
+    if got is None or got[0] != stamp:
+        got = app.mode_starts = (stamp, modes.read_starts(path))
+    return got[1]
+
+
+def played(app, res, team):
+    """(team, sentence): the team with what it was played on (WEB-14): `slots`, `pets`, `artifact` and `cells` (the field's own
+    squares) from the first source that has them: the file, its stored battles (`recovered`; they hold no cells), the side
+    file of `tools.starts`. `source` is `file`, `battles`, `starts` or None (squares not known), `why` the reason that
+    something is not known, and the sentence says where they are from."""
+    start = team.get("start") or {}
+    own = team.get("slots") is not None
+    new, sentence = recovered(app, res, team)
+    side = modes.derived_start(_starts(app), res, team)
+    new = dict(new, cells=start.get("cells") or side.get("cells"), why=side.get("why"),
+               source="file" if own else "battles" if sentence else None)
+    if new["source"] is None and "slots" in side:
+        new.update(slots=side["slots"], pets=side["pets"], pets_rule=False, source="starts")
+    worked_out = "worked out from the formation this result started from"
+    art = new["source"]
+    if new.get("artifact") is None and new.get("template_artifact"):
+        got, art = (start["artifact"], "file") if start.get("artifact") else (side.get("artifact"), "starts")
+        if got:
+            new.update(artifact=got[0], artifact_level=got[1])
+        else:
+            art = None
+    if new["why"] is None and start and new["slots"] is None:
+        new["why"] = "the team was played on the squares of a record, and the file does not say which"
+    if new["why"] is None:
+        new["why"] = "no answer for this file as it is now"
+    what = "squares and pet" if new["pets"] else "squares"
+    if new["source"] in ("file", "starts"):
+        how = {"file": "as saved in this result", "starts": worked_out}
+        if art == new["source"]:
+            what = "squares, pet and artifact" if new["pets"] else "squares and artifact"
+        sentence = f"The {what} are {how[new['source']]}" + (
+            f"; the artifact is {how[art]}." if art not in (None, new["source"]) else ".")
+    return new, sentence
+
+
+def _field_squares(app, team):
+    """{square: cell} the team stood on: the result's own field, else the cache's stage set when the cache says that this field
+    has it (`build.read_stage_fields`, from the pack's config). A mode does not settle it: Dream Realm has bosses on a smaller
+    field. None: not known."""
+    if team.get("cells"):
+        return team["cells"]
+    same = (getattr(app, "stage_fields", None) or {}).get(str(team.get("group"))) or ()
+    if not app.squares or (team.get("field") or 1) not in same:
+        return None
+    return {str(k): tuple(v) for k, v in app.squares.items()}
+
+
+def lacks(app, res, team, subs_of):
+    """What the page of a `played` team cannot show, in order: `squares`, `board`, `units`, `pet`, `artifact`."""
+    if team["slots"] is None:
+        return ["squares"]
+    units, _notes, _tech = _units(app, team, subs_of)
+    squares = _field_squares(app, team)
+    out = []
+    if squares is None or any(str(s) not in squares for _k, _t, s, _p in units if s is not None):
+        out.append("board")
+    if any(k == "extra" or s is None for k, _t, s, _p in units):
+        out.append("units")
+    if mode_cards.pets_fit(app, team.get("rule"), units, res["std_level"]) is False:
+        out.append("pet")
+    if team["artifact"] is None:
+        out.append("artifact")
+    return out
+
+
+def count_played(app):
+    """The `mode results:` lines of `tools.web cards` (WEB-14): of the results with a best team, those whose page has
+    every part (the pet is held against the rule, the rest only has to be there), and those whose squares no source gives.
+    Draws nothing."""
+    root, subs_of = _root(app), _subs(app)
+    full, total, source, why = 0, 0, Counter(), Counter()
+    for account in modes.accounts(root) if root else []:
+        results = modes.read_all(root, account)
+        roster, _, _ = _roster(app, account)
+        entries = modes.classify(results, roster, _now(app))
+        best = [(r, r["teams"]) for r in results if r["best"]] + [(x["res"], x["variant"]["teams"]) for x in entries if x["best"]]
+        for res, teams in best:
+            total += 1
+            teams = [played(app, res, t)[0] for t in teams]
+            missing = [(what, t) for t in teams for what in lacks(app, res, t, subs_of)]
+            full += not missing
+            unknown = next((t for what, t in missing if what == "squares"), None)
+            source[None if unknown else next((s for s in ("starts", "battles") if s in [t["source"] for t in teams]), "file")] += 1
+            if unknown:
+                why[f"not known: {{}} x {unknown['why']}"] += 1
+            elif missing:
+                why["shown without the " + ", ".join(dict.fromkeys(what for what, _ in missing)) + ": {}"] += 1
+    return [f"mode results: {full} of {total} results with a best team have every part on the page: squares, board, extra units, "
+            f"artifact, and no pet the rule contradicts; not known {source[None]}",
+            f"  squares from the file itself {source['file']}, stored battles {source['battles']}, tools.starts {source['starts']}",
+            *(f"  {text.format(n)}" for text, n in sorted(why.items()))]
 
 
 def result_words(app, res, team=None):
@@ -392,9 +505,13 @@ def same_team_note(app, doc, res, results, roster):
             continue
 
         def known(r):
-            t, _ = recovered(app, r, r["teams"][0])
-            sq = (tuple(t["slots"]), tuple(map(tuple, t.get("pets") or ()))) if t.get("slots") is not None else None
-            return sq, ((t.get("artifact"), t.get("artifact_level")) if t.get("artifact") else None)
+            t, _ = played(app, r, r["teams"][0])
+            sq = None
+            if t.get("slots") is not None:  # the sources differ in whether the pets' squares are in `slots` too
+                pets, slots = [tuple(p) for p in t.get("pets") or ()], list(t["slots"])
+                rest = [s for s in slots[len(t["heroes"]):] if s not in [q for _tid, q in pets]]
+                sq = (*slots[:len(t["heroes"])], *rest), tuple(pets)
+            return sq, ((t["artifact"], t.get("artifact_level")) if t.get("artifact") is not None else None)
         first, last = payload[0][1], payload[-1][1]
         text = f"The same team won floors {first} to {last} of {payload[0][0]}."
         facts = [(x[1], *known(x[2])) for x in payload]
@@ -469,7 +586,7 @@ def _group_floors(app, doc, mode, rows, roster):
 
 
 def _mini_team(app, heroes):
-    """The heroes of a grouped row as small portraits (48 px, CSS `mini-team`) side by side, the name under each."""
+    """The heroes of a row as small portraits (48 px, CSS `mini-team`) side by side, the name under each."""
     names = pages.names_of(app.db, "unit", list(heroes))
     root, amap = getattr(app, "art_root", None), getattr(app, "art", None)
     out = []
@@ -479,6 +596,51 @@ def _mini_team(app, heroes):
         img = f'<img src="{e(src)}" alt="" width="48" height="48" loading="lazy">' if src else '<span class="mini-blank"></span>'
         out.append(f'<span class="mini" data-tid="{int(t)}" title="{e(nm)}">{img}<span class="mini-nm">{e(nm)}</span></span>')
     return f'<div class="mini-team">{"".join(out)}</div>'
+
+
+def _hero_lists(teams):
+    """The distinct hero lists of `teams` in order: the same heroes in another order are one list, an unreadable team is none."""
+    out = {}
+    for t in teams:
+        if t.get("heroes"):
+            out.setdefault(tuple(sorted(t["heroes"])), t["heroes"])
+    return list(out.values())
+
+
+def _portraits(app, teams):
+    """The portraits of a listed row (WEB-14): one line per distinct hero list of its teams."""
+    return "".join(_mini_team(app, heroes) for heroes in _hero_lists(teams))
+
+
+def _not_simulated(doc, best, rest):
+    """A line per tower of Dura's Trials with no row among the `best` results (the passed floors are among them): one with a
+    result in `rest` was simulated and has none that can be played now."""
+    seen, other = ({at[0] for r in rows for t in r["teams"] if (at := tower_floor(doc, "dura", t.get("stage")))}
+                   for rows in (best, rest))
+    names = dict.fromkeys(t["name"] for t in doc.get("towers") or [] if t.get("kind") == "dura" and t.get("name"))
+    return "".join(f'<p class="muted" data-tower="none">{e(n)}: '
+                   f'{"no saved result that can be played now; see Other results" if n in other else "not simulated yet"}</p>'
+                   for n in names if n not in seen)
+
+
+def count_rows(app):
+    """([line], all of them?) for `tools.web cards` (WEB-14): the rows of the `/modes` page whose result has a readable team, and
+    those that show the portraits of exactly that team (of a result with several, of one of its variants)."""
+    root, page = _root(app), modes_page(app)
+    shown = total = 0
+    for account in modes.accounts(root) if root else []:
+        results = {r["name"]: r for r in modes.read_all(root, account)}
+        section = page.split(f'<section class="modes-account" data-account="{e(account)}">')[1].split("</section>")[0]
+        for name, row in re.findall(r'<tr[^>]* data-result="([^"]*)">(.*?)</tr>', section, re.S):
+            res = results.get(html.unescape(name))
+            want = [sorted(map(sorted, _hero_lists(teams))) for teams in
+                    [res["teams"], *(v["teams"] for v in res["variants"])]] if res else []
+            if not any(want):
+                continue
+            total += 1
+            got = sorted(sorted(map(int, re.findall(r'data-tid="(\d+)"', line))) for line in row.split('<div class="mini-team">')[1:])
+            shown += got in want
+    return [f"mode rows: {shown} of {total} result rows with a team show its portraits"], shown == total
 
 
 def _group_row(app, doc, run, newest):
@@ -546,6 +708,8 @@ def modes_page(app, query=None):
     accts = modes.accounts(root) if root else []
     if root is None:
         out.append("<p>No modes folder is set for this server.</p>")
+    elif modes.registered(root) is None:
+        out.append("<p>No account is set up on this computer: the folder with the account files is missing.</p>")
     elif not accts:
         out.append("<p>No account folder with saved results yet.</p>")
     tech = []
@@ -577,6 +741,8 @@ def modes_page(app, query=None):
                 out.append(_tower_table(app, doc, key, account, best, roster, newest))
             else:
                 out.append(_table(app, doc, best, newest, False) if best else '<p class="muted">No result that can be played yet.</p>')
+            if key == "dura":
+                out.append(_not_simulated(doc, best, rest))
             if rest:
                 out.append(f'<details data-key="{e(account)}-{e(key)}-other"><summary>Other results ({len(rest)})</summary>'
                            f'{_table(app, doc, rest, newest, True)}</details>')
@@ -591,15 +757,24 @@ def modes_page(app, query=None):
 
 
 # ---- one result
-def _units(app, team, subs_of):
+def _pet_note(app, pets, std=0):
+    """The sentence about the camp pet of a team without squares whose rule adds one (WEB-14): which pet fought, that none did
+    (`pets` empty), or that one may have (None: neither the file nor the card tables can say)."""
+    if pets is None:
+        return "A camp pet (and its extra unit) may have fought too, on a square not saved; the file does not say."
+    if not pets:
+        return "No camp pet fought." if std else "No camp pet fought: the team has too few units of one faction."
+    names = pages.names_of(app.db, "unit", list(pets))
+    return f"The camp pet also fought, on a square not saved: {' and '.join(pages.plain_name(names, t) for t in pets)}."
+
+
+def _units(app, team, subs_of, std=0):
     """([(kind, tid, slot, parent)], notes, tech) of one team: heroes, then the extra units, then pets.
 
     With saved squares: the first are the heroes', then each subordinate in hero order, the pets on their own squares. A
-    subordinate with no square left is still listed (no square) and named in a note. Without saved squares (the result
-    was not placed): the file holds neither the squares nor the pet, because the team was played on the account's saved
-    formation (the template's squares, `tools.lineup.default_slots`) and the pets of its rule (`tools.lineup.team_pets`),
-    which come from a capture and the engine, not from the file or the cache; so the heroes and the subordinates the
-    cache knows are listed with no square, and a rule that adds pets says one fought."""
+    subordinate with no square left is still listed (no square) and named in a note. Without squares (`played` found no
+    source for them) the heroes and the subordinates the cache knows are listed with no square, and a rule that adds pets
+    has the sentence of `_pet_note` (`std`: the battle's standard level, 0 for real levels)."""
     heroes, slots, notes, tech = team["heroes"], team["slots"], [], []
     subs = [(sub, h) for h in heroes for sub in subs_of.get(h, [])]
     who = _who(app, [t for t, _ in subs] + list(heroes))
@@ -610,14 +785,18 @@ def _units(app, team, subs_of):
     def sub_text(t, h):
         return f"{label(t, h)}"
     if slots is None:
-        units = ([("hero", t, None, None) for t in heroes] + [("sub", t, None, h) for t, h in subs]
-                 + [("pet", t, s, None) for t, s in team["pets"]])
-        notes.append("Squares not saved: this result was played on your own saved formation, which the file does not hold, so "
-                     "the board is not drawn.")
+        units = [("hero", t, None, None) for t in heroes] + [("sub", t, None, h) for t, h in subs]
+        pets = mode_cards.rule_pets(app, team.get("rule"), units, std)  # None: the file's own pets stand
+        if pets is None and team["pets"]:
+            pets = [t for t, _s in team["pets"]]
+        units += [("pet", t, None, None) for t in pets or ()] if team["pets"] else []
+        unknown = "squares and the artifact" if team["artifact"] is None else "squares"
+        notes.append(f"The {unknown} of this result are not known yet, so the board is not drawn.")
+        tech.append("No picture: the squares are not known.")
         if subs:
             notes.append("Also fielded, on squares not saved: " + "; ".join(sub_text(t, h) for t, h in subs) + ".")
         if team.get("pets_rule") or team["pets"]:
-            notes.append("A camp pet (and its extra unit) also fought, on a square not saved; the file does not say which pet.")
+            notes.append(_pet_note(app, pets, std))
         return units, notes, tech
     units = [("hero", t, slots[i] if i < len(slots) else None, None) for i, t in enumerate(heroes)]
     if len(slots) < len(heroes):
@@ -647,13 +826,25 @@ def _artifact(app, team):
     if aid is None and not team["template_artifact"]:
         return None
     if aid is None:
-        return {"name": "your own saved artifact", "level": None, "icon": None, "template": False}
+        return {"name": "artifact not known yet", "level": None, "icon": None, "template": False}
     if aid == 0:
         return {"name": "no artifact", "level": None, "icon": None, "template": False}
     row = pages.names_of(app.db, "artifact", [aid]).get(aid)
     amap, root = getattr(app, "art", None), getattr(app, "art_root", None)
     return {"name": row[0] if row and row[1] == "en" and row[0] else "an artifact (name not known yet)", "level": team["artifact_level"],
             "template": False, "icon": art.url(amap, root, "fairy", aid) if amap else None}
+
+
+def _artifact_note(app, team):
+    """The artifact by name and level, for the page's text (the picture's tab has no room to say what is not known)."""
+    art = _artifact(app, team)
+    if art is None:
+        return None
+    if team["artifact"] is None:  # without squares the first note of `_units` says it
+        return "The artifact of this result is not known yet." if team["slots"] is not None else None
+    if not team["artifact"]:
+        return "No artifact was used."
+    return f"Artifact: {art['name']}, " + ("level not saved." if art["level"] is None else f"level {art['level']}.")
 
 
 def _position_word(a, b):
@@ -682,9 +873,11 @@ def _card_section(app, doc, res, team, units, notes, tech, index):
     if team["slots"] is None or any(k == "extra" for k, _t, _s, _p in units):
         return None
     title = _team_title(app, doc, res, team)
+    cells = _field_squares(app, team)
     try:
         card, _src = mode_cards.build_card(app, res["account"], dict(team, login_ms=res["login_ms"]), units, title,
-                                           (team.get("plain") if res["mode"] in modes.TOWERS and team.get("plain") else team["result"]) or "", _boss_unit(doc, res, team), std=int(res["std_level"] or 0))
+                                           (team.get("plain") if res["mode"] in modes.TOWERS and team.get("plain") else team["result"]) or "", _boss_unit(doc, res, team), std=int(res["std_level"] or 0),
+                                           cells=cells)
         state, url = mode_cards.picture(app, res["account"], card, f"{res['file']}|{team.get('variant') or ''}|{index}")  # the time is not in the picture
         line = mode_cards.tier_detail(app, int(res["std_level"] or 0), _src == "newest")
         if line:
@@ -707,10 +900,26 @@ def _card_section(app, doc, res, team, units, notes, tech, index):
 
 
 def _team_section(app, doc, res, team, index, subs_of, hero_ids):
-    units, notes, tech = _units(app, team, subs_of)
+    units, notes, tech = _units(app, team, subs_of, int(res["std_level"] or 0))
+    wrong_pet = mode_cards.pets_fit(app, team.get("rule"), units, res["std_level"]) is False if team["slots"] is not None else False
+    if wrong_pet:  # what was logged is not what fought: neither a picture nor a board may show it
+        units = [u for u in units if u[0] != "pet"]
+        notes.append("The camp pet saved with this result is not the one the game gives this team, so no pet is shown.")
+        tech.append(f"No picture: the saved camp pets {[t for t, _s in team['pets']]} are not the ones rule {team['rule']} gives this team"
+                    + (f" at standard level {res['std_level']}." if res["std_level"] else "."))
     names = pages.names_of(app.db, "unit", [t for _, t, _, _ in units if t])
     hero_name = {t: (pages.tile_name(names, t) or "a hero") for t in team["heroes"]}
-    squares = {str(k): tuple(v) for k, v in app.squares.items()} if app.squares else None
+    squares = _field_squares(app, team)
+    unknown_field = squares is None and bool(app.squares)
+    said_art = _artifact_note(app, team)
+    if said_art:
+        notes.append(said_art)
+    if team["slots"] is None or team["artifact"] is None and team["template_artifact"] or unknown_field and "start" in team:
+        tech.append(f"Not known: {team.get('why')}. After new results or a new game version run `{STARTS_COMMAND}`.")
+    elif unknown_field:  # a climb's file: `tools.starts` does not read it
+        tech.append("Not known: the file does not hold the squares of its field, and "
+                    + ("the pack does not give this field the squares of a stage." if getattr(app, "stage_fields", None) else
+                       f"the site cache does not say which fields have the squares of a stage: run `{FIELDS_COMMAND}`."))
     tiles, cards, lines, cells = [], [], [], {}
     for kind, tid, slot, parent in units:
         info = extra_units.describe(tid, hero_name.get(parent), kind == "sub") if tid else {"name": None, "half": None, "ring": None}
@@ -738,10 +947,13 @@ def _team_section(app, doc, res, team, index, subs_of, hero_ids):
         notes.append(f"Zanie's two turrets: on the picture Turret 1 is {first} and Turret 2 is {second}.")
     elif {5021, 5027} <= {u[1] for u in units}:
         notes.append("Zanie's two turrets are Turret 1 and Turret 2; no squares are saved for them.")
-    if squares is None:
+    if unknown_field:
+        if team["slots"] is not None:
+            notes.append("The squares of this field are not known yet, so the board is not drawn.")
+    elif squares is None:
         tech.append("This cache has no squares row, so the board is not drawn.")
     drawing = False
-    carded = _card_section(app, doc, res, team, units, notes, tech, index)
+    carded = None if wrong_pet else _card_section(app, doc, res, team, units, notes, tech, index)
     if carded is not None:
         section, drawing = carded
         tech_html = (f'<h4>{e(team["title"])}</h4><ol class="slots">{"".join(lines)}</ol>'
@@ -842,7 +1054,7 @@ def result_page(app, account, name, query=None, loaded=None):
     if getattr(app, "facts", None) is not None and res["mode"] in modes.TOWERS:
         app.facts.ensure([res])  # this floor's stored battles, filled in the background
     for i, t in enumerate(teams, 1):
-        t, found = recovered(app, res, t)
+        t, found = played(app, res, t)
         if found:
             notes_html_extra.append(found)
         section, tech_html, busy = _team_section(app, doc, res, dict(t, variant=var["which"] if var else ""), i, subs_of, heroes)

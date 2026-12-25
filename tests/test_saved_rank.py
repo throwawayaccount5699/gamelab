@@ -3,7 +3,8 @@
 `reference` is `tools.stage_pngs.winners` as it was before OPT-65: it compares an artifact row and
 sorts by (wins, damage). The readers now use `gamelab.sim.search_key.row_key`, which is (wins, damage) for a row
 without `ms`, so for every document saved without the time both must give the same teams, in the same order, with the
-same fields.
+same value in every field the reference has. WEB-14 added what the row itself says: `pets`, and the squares of a ranking
+row that names them. `added` holds those to the row, so they cannot contradict the reference.
 
 Synthetic: hand-made documents (ties, placed rows, artifact rows), and one timed document on which the reference and
 the reader differ, so the comparison is not empty.
@@ -50,6 +51,33 @@ def outcome(fn, doc, min_wins=0):
         return fn(doc, min_wins)
     except Exception as e:  # noqa: BLE001 - the kind of failure is the thing compared
         return type(e).__name__
+
+
+def added(doc, want, got):
+    """What `got` has beyond `want` (WEB-14), or None when it is not exactly what the winner's own row says: `pets` of the
+    placed row (else the ranking row) if it has them, and the squares of a ranking row whose team was not placed. The
+    squares of a placed row are the reference's own. A pet stands on one of the squares of its row."""
+    out = {}
+    for w, g in zip(want, got, strict=True):
+        placed = next((p for p in doc.get("placed", []) if _same_team(p["team"], w["team"])), None)
+        source = placed or next(r for r in doc["ranking"] if r["team"] == w["team"])
+        new = {k: source[k] for k in ("pets",) if k in source}
+        if not placed and source.get("slots") is not None:
+            new["slots"] = source["slots"]
+        slots = source.get("slots")
+        if g != {**w, **new} or (slots and any(p["slot"] not in slots for p in new.get("pets", ()))):
+            return None
+        for k in new:
+            out[k] = out.get(k, 0) + 1
+    return out
+
+
+def as_before(fn, doc, min_wins=0):
+    """Whether `fn` gives what the reference gives, but for the fields of `added`."""
+    want, got = outcome(reference, doc, min_wins), outcome(fn, doc, min_wins)
+    if isinstance(want, str) or isinstance(got, str):
+        return got == want
+    return len(got) == len(want) and added(doc, want, got) is not None
 
 
 def row(team, wins, damage, seeds=3, **more):
@@ -101,6 +129,28 @@ class Synthetic(unittest.TestCase):
         for fn in readers():
             self.assertEqual([w["team"] for w in fn(timed)], [[3, 4], [1, 2]])
 
+    def test_only_what_the_row_says_may_be_added(self):
+        pets = [{"tid": 71, "slot": 13, "row": 1}]
+        doc = {"ranking": [row([1, 2], 3, 30, slots=[1, 2], pets=[]), row([3, 4], 2, 20, slots=[5, 6], pets=[]),
+                           row([5, 6], 1, 10)],
+               "placed": [row([1, 2], 3, 40, order=[2, 1], slots=[9, 13], pets=pets)]}
+        want = reference(doc, 0)
+        for fn in readers():
+            got = fn(doc, 0)
+            self.assertTrue(as_before(fn, doc))
+            self.assertEqual(added(doc, want, got), {"pets": 2, "slots": 1})
+            self.assertEqual([(w["slots"], w.get("pets")) for w in got], [([9, 13], pets), ([5, 6], []), (None, None)])
+            for i, change in ((0, {"slots": [13, 9]}), (0, {"slots": [1, 2]}), (0, {"order": [1, 2]}), (0, {"pets": []}),
+                              (0, {"damage": 30}), (1, {"slots": [6, 5]}), (1, {"slots": None}), (1, {"wins": 3}),
+                              (2, {"slots": [7, 8]}), (2, {"pets": []}), (2, {"other": 1})):
+                wrong = [{**w, **change} if n == i else w for n, w in enumerate(got)]
+                self.assertFalse(as_before(lambda *_a, wrong=wrong: wrong, doc), (i, change))
+            for wrong in (got[::-1], got[:2], [*got, got[2]], "KeyError"):
+                self.assertFalse(as_before(lambda *_a, wrong=wrong: wrong, doc))
+            self.assertFalse(as_before(lambda *_a: [{k: v for k, v in w.items() if k != "pets"} for w in got], doc))
+        outside = {**doc, "placed": [{**doc["placed"][0], "pets": [{"tid": 71, "slot": 4, "row": 1}]}]}
+        self.assertFalse(as_before(readers()[0], outside))
+
 
 class Saved(unittest.TestCase):
     def test_every_saved_stage_document_ranks_as_before(self):
@@ -118,8 +168,7 @@ class Saved(unittest.TestCase):
                     timed += 1
                     continue
                 total += 1
-                want = outcome(reference, e["doc"])
-                if all(outcome(fn, e["doc"]) == want for fn in readers()):
+                if all(as_before(fn, e["doc"]) for fn in readers()):
                     same += 1
                 elif len(differ) < 5:
                     differ.append(f"{folder.name}/{e['file']} stage {e['stage']}")

@@ -506,6 +506,7 @@ def battles_check(streams, current_only=False, limit=None):
     from collections import Counter
     from pathlib import Path
     from google.protobuf import message_factory
+    from gamelab import hotfix
     from gamelab.paths import ensure_outside_repo, work_dir
     from gamelab.server import codec
     from tools import replay_battles as rb
@@ -522,15 +523,17 @@ def battles_check(streams, current_only=False, limit=None):
     if limit:
         found = found[:limit]
     print(f"{len(found)} recorded battles; btSvrVersion counts {dict(versions)}; current {current}; natives: device, compare")
-    lua = dev = None
+    playing, with_file = {}, hotfix.versions(work_dir())  # one (runtime, device) for each hotfix mode
     devices, reports, equal, errors, labels = [], [], 0, [], []
     for stream, i, path, d, o in found:
         label = f"#{i} {stream.parent.name}"
         labels.append(label)
-        if lua is None:
-            lua = host.new_runtime()
-            dev = native.load_device(lua, compare=True)
-            devices.append(dev)
+        mode = with_file.mode(o.btSvrVersion)
+        if mode not in playing:
+            lua = host.new_runtime(hotfix=mode)
+            playing[mode] = lua, native.load_device(lua, compare=True)
+            devices.append(playing[mode][1])
+        lua, dev = playing[mode]
         dev.set_label(label)
         try:
             out = host.run(lua, host.lua_shape(rb.battle_msg(bt_msg_cls, d, o)))
@@ -541,9 +544,8 @@ def battles_check(streams, current_only=False, limit=None):
             errors.append((label, str(e)[:120]))
             print(f"  {label} mode {d.mode} v{o.btSvrVersion}: error ({str(e)[:120]})", flush=True)
             reports.append(dev.compare_report())
-            lua = dev = None
-    if dev is not None:
-        reports.append(dev.compare_report())
+            del playing[mode]
+    reports += [dev.compare_report() for _, dev in playing.values()]
     stats, per, samples, counts = merge_reports(reports)
     unregistered = sorted({n for x in devices for n in x.unregistered})
     nohost = Counter()
@@ -553,6 +555,7 @@ def battles_check(streams, current_only=False, limit=None):
     for x in devices:  # release the Lua runtimes before the machines: their finalisers must not reach a freed emulator
         x.close()
     lua = dev = None
+    playing.clear()
     gc.collect()
     devices.clear()
 
@@ -592,13 +595,15 @@ def battles_check(streams, current_only=False, limit=None):
     return stats
 
 
-def records_check(con, digest, load, play_host, play_device, limit=None, log=print):
+def records_check(con, digest, load, play_host, play_device, limit=None, log=print, pack=None):
     """Plan step 6 on an open (read-only) store connection `con`. `load(blob) -> (msg, want_outcome)`;
-    `play_host(msg)` and `play_device(msg)` return the engine's output dict or raise. Returns a dict with candidates,
+    `play_host(msg)` and `play_device(msg)` return the engine's output dict or raise; `pack` (`hotfix.Versions`) says which
+    records play with the pack's hotfix file, "auto" is then their second argument. Returns a dict with candidates,
     host (verdict counts), matrix {host verdict: {device verdict: n}}, device_exact and non_exact.
     Verdicts come from tools.records.verdict_of; nothing is written."""
     from tools import records
     from tools import replay_battles as rb
+    pack = records.of_pack(pack)
     row = con.execute("SELECT value FROM record_meta WHERE key='max_bt_version'").fetchone()
     top = int(row[0]) if row is not None else (con.execute("SELECT MAX(bt_version) FROM records").fetchone()[0] or 0)
     where, args = "", ()
@@ -612,20 +617,20 @@ def records_check(con, digest, load, play_host, play_device, limit=None, log=pri
     res = {"candidates": len(rows), "host": dict.fromkeys(records.VERDICTS, 0), "matrix": {}, "device_exact": 0,
            "non_exact": 0}
 
-    def verdict(play, msg, want, same):
+    def verdict(play, msg, want, same, mode):
         try:
-            return records.verdict_of(rb.outcome_of_engine(play(msg)), want, same)
+            return records.verdict_of(rb.outcome_of_engine(records.play_of(play, msg, mode)), want, same)
         except Exception:  # play drops its runtime itself: the next record starts a new one
             return "error"
 
     for n, (rid, ver, blob) in enumerate(rows, 1):
         msg, want = load(blob)
         same = ver == top
-        hv = verdict(play_host, msg, want, same)
+        hv = verdict(play_host, msg, want, same, pack.mode(ver))
         res["host"][hv] += 1
         if hv != "exact":
             res["non_exact"] += 1
-            dv = verdict(play_device, msg, want, same)
+            dv = verdict(play_device, msg, want, same, pack.mode(ver))
             res["matrix"].setdefault(hv, dict.fromkeys(records.VERDICTS, 0))[dv] += 1
             res["device_exact"] += dv == "exact"
         if n % 25 == 0:
@@ -652,7 +657,8 @@ def records_main(dirpath, digest, limit=None):
     import time
     from urllib.parse import quote
     from google.protobuf import message_factory
-    from gamelab.paths import InsideRepoError
+    from gamelab import hotfix
+    from gamelab.paths import InsideRepoError, work_dir
     from tools import history
     from tools import replay_battles as rb
     if not host.available():
@@ -688,19 +694,20 @@ def records_main(dirpath, digest, limit=None):
         box, devices, by_kind = {}, [], {}
 
         def player(kind):
-            def play(m):
-                if kind not in box:
-                    box[kind] = host.new_runtime()
+            def play(m, mode="off"):
+                at = kind, mode
+                if at not in box:
+                    box[at] = host.new_runtime(hotfix=mode)
                     if kind == "device":
-                        by_kind[kind] = native.load_device(box[kind])
-                        devices.append(by_kind[kind])
+                        by_kind[at] = native.load_device(box[at])
+                        devices.append(by_kind[at])
                     else:
-                        host.load(box[kind])
+                        host.load(box[at])
                 try:
-                    return host.run(box[kind], host.lua_shape(m))
+                    return host.run(box[at], host.lua_shape(m))
                 except Exception:  # a Lua error leaves the engine mid-battle
-                    box.pop(kind, None)
-                    dev = by_kind.pop(kind, None)
+                    box.pop(at, None)
+                    dev = by_kind.pop(at, None)
                     if dev is not None:  # release the failed machine now; the next battle builds a new one
                         gc.collect()
                         dev.close()
@@ -709,7 +716,8 @@ def records_main(dirpath, digest, limit=None):
             return play
 
         t0 = time.monotonic()
-        res = records_check(con, digest, load, player("host"), player("device"), limit)
+        res = records_check(con, digest, load, player("host"), player("device"), limit,
+                            pack=hotfix.versions(work_dir()))
         print_records(res)
         print(f"wall time {time.monotonic() - t0:.0f} s")
         box.clear()  # release the Lua runtimes before the machines

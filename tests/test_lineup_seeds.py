@@ -589,6 +589,7 @@ class Scoring(Base):
         self.assertEqual(self.ex.calls[-1][1], [(1, 1, 2, B, lineup.default_slots(tpl, B), s, "record-team")
                                                 for s in SEEDS])
         self.assertNotIn("ranking_own", info[1])
+        self.assertNotIn("own_teams", info[1])
         self.assertNotIn("record squares", ls.summary_lines(info, 3, 0)[0])
 
     def test_ranking_row_on_the_record_squares_when_default_squares_are_off_the_stage(self):
@@ -600,7 +601,7 @@ class Scoring(Base):
         order = (6, 1, 2, 3, 4)  # the record's own unit order differs from the pool-ordered team B
         p2, r2, info = self.both({1: [cand(B, own, order=order)]}, mfree=free)
         self.assertEqual(self.ex.calls[-1][1], [(1, 1, 2, order, own, s, "record-team") for s in SEEDS])
-        self.assertEqual(info[1]["ranking_own"], 1)
+        self.assertEqual((info[1]["ranking_own"], info[1]["own_teams"]), (1, [B]))
         self.assertEqual((info[1]["ranking_rows"], info[1]["battles"]), (1, 6))
         self.assertEqual([t for t, _ in r2[1]], [B])
         self.assertIn("1 ranking rows, 1 on the record squares;", ls.summary_lines(info, 3, 0)[0])

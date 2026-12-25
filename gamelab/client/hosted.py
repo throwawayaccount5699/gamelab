@@ -274,7 +274,7 @@ class HostedRpc:
         self._pending = {}     # send key -> on_reply
         self._login_cb = None  # the pending sdk_login / game_login callback
         self._log_seen = 0
-        self._lua = host.new_runtime()
+        self._lua = host.new_runtime(hotfix="off")  # the startup hotfix file rewrites the gate hosts
         lua = self._lua
         g = lua.globals()
         py = lua.table_from({

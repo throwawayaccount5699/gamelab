@@ -77,6 +77,7 @@ from pathlib import Path
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from gamelab import hotfix  # noqa: E402
 from gamelab.framing import FrameError, Framing  # noqa: E402
 from gamelab.paths import WORK_DIR_NAME, InsideRepoError, main_checkout, work_dir  # noqa: E402
 from gamelab.accounts import AccountError  # noqa: E402
@@ -680,6 +681,21 @@ def harvest(store, dirs, pool, key):
     return cnt
 
 
+# The pack hash of a record's `record_checks` row: a record of the version of the pack's startup hotfix file plays with
+# the file, under another hash than the rest (`gamelab.hotfix.Versions`). Three parameters: `of_pack(pack)`.
+PACK_OF = "CASE r.bt_version WHEN ? THEN ? ELSE ? END"
+
+
+def of_pack(pack):
+    """`pack` as `hotfix.Versions`: a plain hash is a pack without a file."""
+    return pack if isinstance(pack, hotfix.Versions) else hotfix.Versions(None, pack, pack)
+
+
+def play_of(play, msg, mode):
+    """`play(msg)`, or `play(msg, "auto")` for a battle that plays with the hotfix file."""
+    return play(msg) if mode == "off" else play(msg, mode)
+
+
 def by_mode(store, digest=None, pack=None, versions=None):
     """{mode: {"n": stored records, <verdict>: rows of (digest, pack), "checked": rows, "not_checked": n - checked}}
     over the stored records (SIM-17), only those of `versions` (`bt_version`s) when given; with no digest every record
@@ -691,8 +707,8 @@ def by_mode(store, digest=None, pack=None, versions=None):
            for m, n in q("SELECT r.mode, COUNT(*) FROM records r" + vf + " GROUP BY 1 ORDER BY 1", vs)}
     if digest is not None:
         for m, v, n in q("SELECT r.mode, c.verdict, COUNT(*) FROM records r JOIN record_checks c USING (record_id) "
-                         "WHERE c.engine_digest=? AND c.pack_hash=?" + vf.replace(" WHERE", " AND") + " GROUP BY 1, 2",
-                         (digest, pack, *vs)):
+                         f"WHERE c.engine_digest=? AND c.pack_hash={PACK_OF}" + vf.replace(" WHERE", " AND") + " GROUP BY 1, 2",
+                         (digest, *of_pack(pack), *vs)):
             row = out[int(m)]
             row[v] = n
             row["checked"] += n
@@ -768,10 +784,10 @@ def verdict_of(got, want, same_version):
     """error (no outcome: the host raised), exact (equal tuples), winner (equal result codes), else `no` when the
     record is on today's version, `unverifiable` on an older one. Today's version is the highest `btSvrVersion` of the
     account's own battle replies in the captures (`max_bt_version`; the btrecord replies are other players' and do not
-    count), ASSUMED to be the version the hosted pack plays: the engine's own `btSvrVersion` (`engine_version` in
-    `record_checks`, 126004 here) is a different number and is not comparable. `engine_version` is the pack's
-    `ed.battleCheckVersion`; the client compares only its thousands with the record's (READ IN CODE,
-    `hu_game_common2.lua` 264100-264170)."""
+    count), ASSUMED to be the version the hosted pack plays. The engine's own `btSvrVersion` (`engine_version` in
+    `record_checks`) is the same counter, `ed.battleCheckVersion`: the pack sets it, and a startup hotfix file sets a higher
+    one, so a pack played without its file gives a lower number (docs/sim/rules.md, "Scripts by battle-server version").
+    The client compares only its thousands with the record's (READ IN CODE, `hu_game_common2.lua` 264100-264170)."""
     if got is None:
         return "error"
     if got == want:
@@ -789,9 +805,10 @@ def check(store, record_cls, msg_cls, play, digest, pack, rerun=False, versions=
     another `max_version` than today's (`stale`: a later harvest raised it, so same_version may have changed), or every
     record with `rerun`, through `play(BtMsg) -> BtOutput dict` (raises on a host error) and store the verdict.
     Returns the counts (`checked` includes `stale`, `already` is the rows still current). With `versions` (a set of
-    `bt_version`), only those records are selected, played and counted (`records` is the number selected)."""
+    `bt_version`), only those records are selected, played and counted (`records` is the number selected). `pack` is a
+    pack hash or `hotfix.Versions`; `play` gets a second argument for a record that plays with the hotfix file."""
     from tools import replay_battles as rb
-    db = store.db
+    db, pack = store.db, of_pack(pack)
     row = db.execute("SELECT value FROM record_meta WHERE key='max_bt_version'").fetchone()
     if row is not None:
         top = int(row[0])
@@ -802,13 +819,13 @@ def check(store, record_cls, msg_cls, play, digest, pack, rerun=False, versions=
     total = db.execute("SELECT COUNT(*) FROM records r" + (" WHERE" + vf if vs else ""), vs or ()).fetchone()[0]
     todo = db.execute(
         "SELECT r.record_id, r.bt_version, b.data, EXISTS (SELECT 1 FROM record_checks c WHERE c.record_id = r.record_id"
-        " AND c.engine_digest = ? AND c.pack_hash = ?) FROM records r JOIN blobs b ON b.sha256 = r.blob"
+        f" AND c.engine_digest = ? AND c.pack_hash = {PACK_OF}) FROM records r JOIN blobs b ON b.sha256 = r.blob"
         + ("" if rerun and not vs else " WHERE")
         + vf + (" AND" if vs and not rerun else "")
         + ("" if rerun else " NOT EXISTS (SELECT 1 FROM record_checks c WHERE c.record_id = r.record_id"
-                            " AND c.engine_digest = ? AND c.pack_hash = ? AND c.max_version = ?)")
+                            f" AND c.engine_digest = ? AND c.pack_hash = {PACK_OF} AND c.max_version = ?)")
         + " ORDER BY r.record_id",
-        (digest, pack) + tuple(vs or ()) + (() if rerun else (digest, pack, top))).fetchall()
+        (digest, *pack) + tuple(vs or ()) + (() if rerun else (digest, *pack, top))).fetchall()
     cnt = {"records": total, "checked": 0, "already": 0 if rerun else total - len(todo),
            "stale": 0 if rerun else sum(t[3] for t in todo)}
     for rid, ver, blob, _ in todo:
@@ -816,14 +833,14 @@ def check(store, record_cls, msg_cls, play, digest, pack, rerun=False, versions=
         want = rb.outcome_of_proto(rec.output)
         got = out = err = None
         try:
-            out = play(rb.battle_msg(msg_cls, rec.data, rec.output))
+            out = play_of(play, rb.battle_msg(msg_cls, rec.data, rec.output), pack.mode(ver))
             got = rb.outcome_of_engine(out)
         except Exception as e:
             err = (f"{type(e).__name__}: {e}")[:500]
         same = int(ver == top)
         v = verdict_of(got, want, bool(same))
         db.execute("INSERT OR REPLACE INTO record_checks VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                   (rid, digest, pack, v, ver, top, same, out.get("btSvrVersion", 0) if out else None,
+                   (rid, digest, pack.of(ver), v, ver, top, same, out.get("btSvrVersion", 0) if out else None,
                     got[0] if got else None, got[1] if got else None, got[2] if got else None, err))
         db.commit()
         cnt["checked"] += 1
@@ -839,29 +856,30 @@ def check_summary(store, digest, pack, versions=None):
     out = {"verdicts": {v: 0 for v in VERDICTS}, "by_same_version": {}, "by_backstage": {},
            "by_mode": by_mode(store, digest, pack, versions)}
     for v, n in q("SELECT c.verdict, COUNT(*) FROM record_checks c JOIN records r USING (record_id) "
-                  "WHERE c.engine_digest=? AND c.pack_hash=?" + vf + " GROUP BY 1", (digest, pack, *vs)):
+                  f"WHERE c.engine_digest=? AND c.pack_hash={PACK_OF}" + vf + " GROUP BY 1", (digest, *of_pack(pack), *vs)):
         out["verdicts"][v] = n
     for key, col in (("by_same_version", "c.same_version"), ("by_backstage", "r.backstage")):
         for k, v, n in q(f"SELECT {col}, c.verdict, COUNT(*) FROM record_checks c JOIN records r USING (record_id) "
-                         "WHERE c.engine_digest=? AND c.pack_hash=?" + vf + " GROUP BY 1, 2 ORDER BY 1, 2",
-                         (digest, pack, *vs)):
+                         f"WHERE c.engine_digest=? AND c.pack_hash={PACK_OF}" + vf + " GROUP BY 1, 2 ORDER BY 1, 2",
+                         (digest, *of_pack(pack), *vs)):
             out[key].setdefault(int(k), {})[v] = n
     return out
 
 
 def run_check(store, record_cls, msg_cls, digest, pack, rerun=False, versions=None):
-    """`check` with one hosted runtime (a new one after an error); prints the counts."""
+    """`check` with one hosted runtime for each hotfix mode (a new one after an error); prints the counts."""
     from gamelab.sim import host
     box = {}
 
-    def play(m):
-        if "lua" not in box:
-            box["lua"] = host.new_runtime()
-            host.load(box["lua"])
+    def play(m, mode="off"):
+        if mode not in box:
+            lua = host.new_runtime(hotfix=mode)
+            host.load(lua)
+            box[mode] = lua
         try:
-            return host.run(box["lua"], host.lua_shape(m))
+            return host.run(box[mode], host.lua_shape(m))
         except Exception:  # a Lua error leaves the engine mid-battle
-            box.pop("lua", None)
+            box.pop(mode, None)
             raise
 
     cnt = check(store, record_cls, msg_cls, play, digest, pack, rerun, versions)
@@ -1066,12 +1084,12 @@ def main(argv=None):
                 have = [r[0] for r in store.db.execute("SELECT DISTINCT bt_version FROM records ORDER BY 1")]
                 if any(v not in have for v in vers):
                     sys.exit(f"no stored record of bt_version {[v for v in vers if v not in have]}; stored: {have}")
-            run_check(store, get("msg.BtRecord"), get("msg.BtMsg"), history.engine_digest(), lineup.pack_hash(),
+            run_check(store, get("msg.BtRecord"), get("msg.BtMsg"), history.engine_digest(), hotfix.versions(work_dir()),
                       args.rerun, vers)
         return 0
     with store:
         _print(harvest(store, dirs, pool, key) if args.cmd == "harvest"
-               else stats(store, history.engine_digest(), lineup.pack_hash()))
+               else stats(store, history.engine_digest(), hotfix.versions(work_dir())))
     return 0
 
 

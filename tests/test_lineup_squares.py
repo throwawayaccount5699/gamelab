@@ -649,12 +649,57 @@ class FitToField(unittest.TestCase):
         self.assertEqual(both[21][0]["slotID"], 13)
 
     def test_a_pool_that_does_not_fit_at_once_fits_team_by_team(self):
-        """8 squares, 5 heroes and 2 pets: one subordinate has a square, a second has none."""
+        """8 squares, 5 heroes and 2 pets: one subordinate has a square, a second has none beside two pet units."""
         got = self.fit(self.tpl((13, 12), {21: [self.sub(901, 13)], 22: [self.sub(902, 13)]}), 8)[0]
         for h in (21, 22):
             lineup.check_slots(lineup.default_slots(got, (h,)) + got["pet_start"], range(1, 9), 4)
-        with self.assertRaisesRegex(ValueError, "no free square of 1-8 for the subordinate 902 on square 13"):
-            lineup.default_slots(got, (21, 22))
+        five = (21, 22, 3, 4, 5)
+        for pets in (None, 2):
+            with self.assertRaisesRegex(ValueError, "no free square of 1-8 for the subordinate 902 on square 13"):
+                lineup.default_slots(got, five, pets)
+        for team, pets in ((five, 1), (five, 0), ((21, 22), None), ((21, 22, 3), 2)):  # what the team leaves unused
+            sl = lineup.default_slots(got, team, pets)
+            used = got["pet_start"][:pets]
+            lineup.check_slots(sl + used, range(1, 9), len(team) + 2 + len(used))
+
+    def test_default_squares_change_only_for_teams_that_had_none(self):
+        """Every team of a small field against the rule before a team could use a square it leaves empty: the same squares
+        when that rule had some, else free squares unless the team has more units than the field has squares."""
+        def before(t, heroes):
+            subs = [u for _, u in lineup.sub_units(t, heroes)]
+            taken, out = {*t["hero_slots"], *(t["pet_start"] or ())}, []
+            for u in subs:
+                out.append(lineup.nearest_free(t["near"], taken, u["slotID"], "x"))
+                taken.add(out[-1])
+            return tuple(t["hero_slots"][:len(heroes)]) + tuple(out)
+        subs = {21: [self.sub(901, 13)], 22: [self.sub(902, 13), self.sub(903, 4)], 23: [self.sub(904, 2)]}
+        same = new = none = 0
+        for n in (7, 8, 9, 10):
+            for start in (None, (13, 12), (1, 9)):
+                got = self.fit(self.tpl(start, subs), n)[0]
+                for size in range(1, 6):
+                    for team in itertools.permutations((21, 22, 23, 4, 5), size):
+                        units = size + sum(len(subs.get(h, ())) for h in team)
+                        try:
+                            old = before(got, team)
+                        except ValueError:
+                            old = None
+                        for pets in (None, 0, 1, 2) if start else (None, 0):
+                            held = (got["pet_start"] or ())[:pets]
+                            if units + len(held) > n:
+                                self.assertIsNone(old)
+                                with self.assertRaises(ValueError):
+                                    lineup.default_slots(got, team, pets)
+                                none += 1
+                                continue
+                            sl = lineup.default_slots(got, team, pets)
+                            lineup.check_slots(sl + held, range(1, n + 1), units + len(held))
+                            if old is None:
+                                new += 1
+                            else:
+                                self.assertEqual(sl, old)
+                                same += 1
+        self.assertTrue(same and new and none)
 
     def test_too_few_squares_raise(self):
         with self.assertRaisesRegex(ValueError, "no free square of 1-4 for the hero slot on square 11"):

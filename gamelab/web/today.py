@@ -302,11 +302,6 @@ class _Day:
         best = [t[2]["result"] for t in row["teams"] if t[2] is not None]
         out = (modes_pages._tower_table(self.app, self.names, row["mode"], self.name, best, self.roster, self.newest)
                if best else "")
-        floor, _group, team, _why = row["teams"][0]
-        if team is not None:  # a run of floors shows its heroes, one floor alone does not
-            _other, runs = modes_pages._group_floors(self.app, self.names, row["mode"], best, self.roster)
-            if not any(kind == "group" and any(x[2] is team["result"] for x in run) for _passed, (kind, run) in runs):
-                out += f"<h4>Floor {int(floor)}</h4>" + "".join(modes_pages._mini_team(self.app, t["heroes"]) for t in team["fields"])
         lacking = {}
         for floor, _group, team, why in row["teams"]:
             if team is None:

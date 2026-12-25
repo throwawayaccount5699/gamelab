@@ -7,7 +7,7 @@ from unittest import mock
 from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
 
 from tests.test_capture_coverage import GATE_UP, KEY, OWN_UP, UP_LOGIN, body, stream
-from gamelab import packs
+from gamelab import hotfix, packs
 from gamelab.wire import f_bytes, f_varint
 from tools import replay_battles as rb
 
@@ -118,7 +118,7 @@ class MainOutput(unittest.TestCase):
     """`main` with the host, the streams and the natives replaced by fakes: the host-mode output is exactly the
     lines the tool printed before `--natives` existed, and device mode adds its own lines after them."""
 
-    def run_main(self, argv, battles, run, natives_available=True):
+    def run_main(self, argv, battles, run, natives_available=True, new_runtime=None):
         import contextlib
         import io
         from unittest import mock
@@ -130,7 +130,7 @@ class MainOutput(unittest.TestCase):
         device = mock.Mock(unregistered=[("Vector3Util", "x")], registered=13, library="0123456789ab", machine=mock.Mock(log_calls=3, registry_writes=0))
         out = io.StringIO()
         with mock.patch.object(host, "available", return_value=True), mock.patch.object(host, "pool", return_value=pool), \
-                mock.patch.object(host, "new_runtime", return_value=object()), mock.patch.object(host, "load"), \
+                mock.patch.object(host, "new_runtime", new_runtime or mock.Mock(return_value=object())), mock.patch.object(host, "load"), \
                 mock.patch.object(host, "run", side_effect=run), \
                 mock.patch.object(host, "astar_big_sorts", return_value=0), \
                 mock.patch.object(native, "available", return_value=natives_available), \
@@ -164,6 +164,48 @@ class MainOutput(unittest.TestCase):
             "1 of 1 recorded battles reproduce exactly",
             "1 of 1 recorded battles equal in every number (3 numbers compared)",
             "open lists of 24 or more nodes: 0"])
+
+    def two_versions(self):
+        """Battles of server versions 5, 6 and 5."""
+        out = []
+        for i, version in enumerate((5, 6, 5)):
+            (_, path, data, output), = self.battles()
+            output.btSvrVersion = version
+            out.append((i, path, data, output))
+        return out
+
+    def played_with_file(self, argv=(), versions=hotfix.Versions(6, "with", "plain")):
+        """(the hotfix modes of the runtimes made, which runtime played each battle, the output lines)."""
+        modes, played = [], []
+
+        def new_runtime(miss_cache=None, hotfix=None):
+            modes.append(hotfix)
+            return hotfix
+
+        def run(lua, msg):
+            played.append(lua)
+            return {"result": 1, "damage": 50, "rounds": [], "btSvrVersion": 6 if lua == "auto" else 1}
+        with mock.patch.object(hotfix, "versions", return_value=versions):
+            lines, *_ = self.run_main(["x.bin", *argv], self.two_versions(), run, new_runtime=new_runtime)
+        return modes, played, lines
+
+    def test_a_battle_of_the_files_label_plays_with_it_and_the_others_without(self):
+        modes, played, lines = self.played_with_file()
+        self.assertEqual((modes, played), (["off", "auto"], ["off", "auto", "off"]))
+        self.assertIn("3 of 3 recorded battles reproduce exactly", lines)
+        self.assertIn("hotfix file: plays the battles of btSvrVersion 6; version label equal 1 of 3", lines)
+
+    def test_without_a_file_one_runtime_plays_all_and_no_line_is_added(self):
+        modes, played, lines = self.played_with_file(versions=hotfix.Versions(None, "p", "p"))
+        self.assertEqual((modes, played), (["off"], ["off"] * 3))
+        self.assertFalse([x for x in lines if x.startswith("hotfix")])
+
+    def test_the_version_filter_is_as_before(self):
+        self.assertEqual(self.played_with_file(["--bt-version", "6"])[1], ["auto"])
+        self.assertEqual(self.played_with_file(["--bt-version", "5"])[:2], (["off"], ["off", "off"]))
+        with mock.patch.object(packs, "BY_BT_VERSION", {6: "v6"}):
+            self.assertEqual(self.played_with_file(["--pack", "v6"])[1], ["auto"])
+            self.assertEqual(self.played_with_file(["--pack", "hotupdate"])[1], ["off", "off"])
 
     def test_device_mode_prints_natives_and_counts_each_distinct_error(self):
         def boom(*a):
@@ -265,6 +307,20 @@ class MainOutput(unittest.TestCase):
         self.assertIn("  #3 .reply mode 0 v6: match", v6)
         self.assertEqual(hot[0], "2 recorded battles; btSvrVersion counts {5: 1, 6: 1, 7: 1}; current 5")
         self.assertIn("2 of 2 recorded battles reproduce exactly", hot)
+
+    def test_the_packs_of_the_main_folder_decide(self):
+        """`replay_all --work DIR` with any name of DIR: the child of its hot-update folder leaves out what plays on v126."""
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(packs.BY_BT_VERSION, {6: "v6"}, clear=True), \
+                mock.patch.dict(packs.BY_LINE, {0: "v126"}, clear=True), \
+                mock.patch.dict("os.environ", {"GAMELAB_WORK_DIR": str(Path(tmp, "afk-work-hotupdate"))}):
+            other = Path(tmp, "other")
+            (other / "packs" / "v126").mkdir(parents=True)
+            alone = self.played(["x.bin", "--pack", "hotupdate"])
+            told = self.played(["x.bin", "--pack", "hotupdate", "--main", str(other)])
+        self.assertTrue(alone[0].startswith("2 recorded battles"), alone[0])
+        self.assertTrue(told[0].startswith("0 recorded battles"), told[0])
 
     def test_pack_with_no_battle_is_not_an_error(self):
         run = mock.Mock(return_value=self.OK)

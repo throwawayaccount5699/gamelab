@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 
 from gamelab.web import check, modes
-from tests.test_web_server import Served, XSS
+from tests.test_web_server import SQUARES, Served, XSS
 
 HERO_A, HERO_B, SUB = 1, 2, 55  # hero 1 gets the subordinate 55 (its name is the XSS string) in `setUp`
 
@@ -39,6 +39,11 @@ def lineup(kind, stage, damage, wins=3, login=1000, slots=(1, 7, 8), pets=(), st
                                     "placed": [placed] if placed_ else [], "artifacts": arts if placed_ else []}}}
 
 
+# the fields of these made-up groups have the squares of a stage (`build.read_stage_fields`); Dura's 41xx and boss 4099 do not
+STAGE_SET = {str(k): tuple(v) for k, v in SQUARES.items()}
+STAGE_FIELDS = {str(g): [1, 2, 3, 4, 5] for g in (9, 99, *range(4001, 4099), *range(4200, 4401))}
+
+
 class ModesCase(Served):
     def setUp(self):
         super().setUp()
@@ -46,16 +51,20 @@ class ModesCase(Served):
         self.addCleanup(self.tmp2.cleanup)
         self.root = Path(self.tmp2.name) / "modes"
         self.root.mkdir()
+        self.keys = self.root.parent / "keys"  # the account registry: `begin` and `put` name the accounts of the test
+        self.keys.mkdir()
         row = json.loads(self.db.execute("SELECT json FROM heroes WHERE id=?", (HERO_A,)).fetchone()[0])
         row["subs"] = [SUB]
         with self.db:
             self.db.execute("UPDATE heroes SET json=? WHERE id=?", (json.dumps(row), HERO_A))
+            self.db.execute("INSERT OR REPLACE INTO meta VALUES ('stage_fields', ?)", (json.dumps(STAGE_FIELDS),))
             self.db.execute("INSERT INTO names VALUES ('artifact', 8001, 'Test Spell', 'en', 'c')")
             self.db.execute("INSERT INTO names VALUES ('artifact', 8002, 'Other Spell', 'en', 'c')")
 
     def put(self, account, name, doc, raw=None, mtime=None):
         d = self.root / account
         d.mkdir(exist_ok=True)
+        (self.keys / f"{account}.uid").touch()  # empty: nothing on the pages reads it
         p = d / name
         p.write_text(raw if raw is not None else json.dumps(doc), encoding="utf-8")
         if mtime:
@@ -183,6 +192,7 @@ class Listing(ModesCase):
         self.begin()
         self.assertIn("No account folder", self.get("/modes")[2])
         (self.root / "acct1").mkdir()
+        (self.keys / "acct1.uid").touch()
         (self.root / "state").mkdir()  # not an account
         _, _, body = self.get("/modes")
         self.assertIn("Account 1", body)
@@ -393,7 +403,7 @@ class Detail(ModesCase):
         _, _, body = self.begin().get("/modes/a1/legend-trial-t1-f148")
         self.assertIn("Legend Trial: name not known yet", body)
         self.assertIn("won 3 of 3 test battles", body)
-        self.assertIn("your own saved artifact", body)
+        self.assertIn("The artifact of this result is not known yet.", body)  # an old file, and no answer of `tools.starts`
         self.assertIn("unit 56, pet", body)
 
     def test_no_squares_saved_still_lists_the_heroes(self):
@@ -403,7 +413,7 @@ class Detail(ModesCase):
         self.put("a1", "x.json", doc)
         _, _, body = self.begin().get("/modes/a1/x")
         self.assertEqual(body.count('<svg class="field"'), 0)
-        self.assertIn("Squares not saved", body)
+        self.assertIn("The squares and the artifact of this result are not known yet", body)
         self.assertIn("no square", body)
 
 
@@ -456,15 +466,14 @@ class Review(ModesCase):
         self.put("a1", "legend-trial-t1-f1.json", lineup("legend-trial", 4201, 8e9, placed_=False, rule_pets=True))
         _, _, body = self.begin().get("/modes/a1/legend-trial-t1-f1")
         self.assertEqual(body.count('<svg class="field"'), 0)
-        self.assertIn("Squares not saved", body)
-        self.assertIn("A camp pet (and its extra unit) also fought", body)
-        self.assertIn("the file does not say which pet", body)
+        self.assertIn("The squares and the artifact of this result are not known yet", body)
+        self.assertIn("A camp pet (and its extra unit) may have fought too", body)  # this app has no card tables
         self.assertIn("Also fielded, on squares not saved:", body)
         self.assertIn("Heroa&#x27;s second unit", body)  # hero 1's subordinate (55) and hero 2's (70) are named
         self.assertEqual(body.count('data-kind="sub"'), 2)
         self.assertEqual(body.count('class="hcard"') + body.count('class="hcard pet"'), 4)  # two heroes and their two subordinates
 
-    def test_2_every_unplaced_real_result_file_says_so(self):
+    def test_2_every_unplaced_real_result_file_says_where_its_squares_are_from(self):
         from gamelab import paths
         try:
             root = paths.work_dir("modes")
@@ -484,9 +493,9 @@ class Review(ModesCase):
         self.start()
         self.app.modes_root = root
         for a, name in unplaced:
-            _, _, body = self.get(f"/modes/{a}/{name}")
-            self.assertIn("Squares not saved", body, name)
-            self.assertEqual(body.count('<svg class="field"'), 0, name)
+            text = visible(self.get(f"/modes/{a}/{name}")[2])
+            said = ["of this result are not known yet" in text, "worked out from the formation" in text, "as saved in this result" in text]
+            self.assertEqual(sum(said), 1, name)  # no stored battles in this app: the file, `tools.starts` or neither
 
     def test_3_leftover_subordinates_add_a_note_and_are_listed(self):
         self.put("a1", "x.json", hunt(fields=1, slots=[1, 7, 8]))  # hero 2's subordinate has no square
@@ -789,6 +798,17 @@ class Twins(ModesCase):
         self.assertIn("Hero71's illusion", visible(self.page([71], [1, 7])))
         self.assertIn("Hero3's second unit", visible(self.page([3], [1, 7])))
 
+    def test_an_unplaced_result_with_its_start_saved_is_drawn_with_its_pet(self):  # WEB-14
+        doc = lineup("legend-trial", 4300, 1e9, placed_=False, rule_pets=True)
+        doc["stages"]["4300"]["ranking"][0].update(slots=[1, 7, 8, 3], pets=[{"tid": 56, "slot": 3, "row": 1}])
+        self.put("acct1", "u.json", doc)
+        (team,) = modes.read(self.root, "acct1", "u.json")["teams"]
+        self.assertEqual((team["slots"], team["pets"], team["pets_rule"]), ([1, 7, 8, 3], [(56, 3)], False))
+        self.begin()
+        status, _, body = self.get("/modes/acct1/u")
+        self.assertEqual(status, 200)
+        self.assertNotIn("not known yet, so the board", body)
+
     def test_an_unplaced_result_still_names_them(self):
         doc = lineup("legend-trial", 4300, 1e9, placed_=False)
         doc["stages"]["4300"]["ranking"][0]["team"] = [84]
@@ -845,6 +865,41 @@ class Pictures(ModesCase):
                 return body
             time.sleep(0.2)
         self.fail("the pictures were not drawn in time: " + visible(body)[:300])
+
+    def test_the_pet_note_of_an_unplaced_result_is_exact_when_the_tables_can_say(self):  # WEB-14
+        path = self.base / "web" / "card_tables.json"
+        t = json.loads(path.read_text(encoding="utf-8"))
+        for tid, row in t["unit"].items():
+            row["camp"] = int(tid in ("1", "2"))
+        t["camp_pet"] = {"1": [56, 57]}
+        with self.db:
+            self.db.execute("INSERT OR REPLACE INTO names VALUES ('unit', 57, 'Petling', 'en', 'c57')")
+        may = "A camp pet (and its extra unit) may have fought too, on a square not saved; the file does not say."
+        fought = "The camp pet also fought, on a square not saved: an unnamed unit and Petling."
+        none = "No camp pet fought: the team has too few units of one faction."
+
+        def note(pets_num, std=0, rule=9):
+            path.write_text(json.dumps(dict(t, pets_num=pets_num)), encoding="utf-8")
+            doc = lineup("legend-trial", 4201, 8e9, placed_=False, rule_pets=True, std=std)
+            doc["stages"]["4201"]["rule"] = rule
+            self.put("acct1", "u.json", doc)
+            if not getattr(self, "app", None):
+                self.begin()
+            self.app.mode_cards = None
+            text = visible(self.get("/modes/acct1/u")[2])
+            return [x for x in (may, fought, none) if x in text]
+        self.assertEqual(note({"9": 2}), [fought])
+        self.assertEqual(note({"9": 3}), [none])
+        self.assertEqual(note({"15": 2}), [may])  # a rule no stage uses is not in the tables
+        self.assertEqual(note({"9": 2}, rule=None), [may])
+        self.assertEqual(note({"9": 2}, std=9001), [may])  # a standard level can ban pets, and these tables do not say
+        t["std_rules"] = {"9001": dict(t["std_rules"]["9001"], no_pet=1), "9003": dict(t["std_rules"]["9001"], no_pet=0)}
+        self.assertEqual(note({"9": 2}, std=9003), [fought])
+        self.assertEqual(note({"9": 2}, std=9001), [])
+        self.assertIn("No camp pet fought.", visible(self.get("/modes/acct1/u")[2]))
+        path.unlink()
+        self.app.mode_cards = None
+        self.assertIn(may, visible(self.get("/modes/acct1/u")[2]))
 
     def test_a_placed_team_is_a_design_a_picture_made_once_and_served(self):
         self.put("acct1", "h.json", hunt(fields=2))
@@ -925,17 +980,17 @@ class Pictures(ModesCase):
         self.begin()
         team = modes.read(self.root, "acct1", "h.json")["teams"][0]
         units, _, _ = modes_pages._units(self.app, team, modes_pages._subs(self.app))
-        card, _ = mode_cards.build_card(self.app, "acct1", dict(team, login_ms=None), units, "t", "n", std=9002)
+        card, _ = mode_cards.build_card(self.app, "acct1", dict(team, login_ms=None), units, "t", "n", cells=STAGE_SET, std=9002)
         self.assertTrue(all(u["look"]["level"] is None for u in card["units"] if u["look"]))
         self.assertIn("they are not shown", card["footer"])
         self.assertTrue(all(not u["look"]["gems"] and u["look"]["quality"] >= 7 for u in card["units"] if u["look"] and u["kind"] == "hero"))
-        card, _ = mode_cards.build_card(self.app, "acct1", dict(team, login_ms=None), units, "t", "n", std=9001)
+        card, _ = mode_cards.build_card(self.app, "acct1", dict(team, login_ms=None), units, "t", "n", cells=STAGE_SET, std=9001)
         self.assertIn("tiers and charms are your own", card["footer"])
-        card, _ = mode_cards.build_card(self.app, "acct1", dict(team, login_ms=None), units, "t", "n", std=9999)  # a row nobody typed in
+        card, _ = mode_cards.build_card(self.app, "acct1", dict(team, login_ms=None), units, "t", "n", cells=STAGE_SET, std=9999)  # a row nobody typed in
         self.assertNotIn("charms are set", card["footer"])
         with self.assertRaises(mode_cards.CardUnavailable):
-            mode_cards.build_card(self.app, "acct1", dict(team, login_ms=None), units, "t", "n", std=777)
-        card, _ = mode_cards.build_card(self.app, "acct1", dict(team, login_ms=None), units, "t", "n", std=0)
+            mode_cards.build_card(self.app, "acct1", dict(team, login_ms=None), units, "t", "n", cells=STAGE_SET, std=777)
+        card, _ = mode_cards.build_card(self.app, "acct1", dict(team, login_ms=None), units, "t", "n", cells=STAGE_SET, std=0)
         self.assertTrue(all(u["look"]["level"] is not None for u in card["units"] if u["look"]))
         self.assertTrue(card["footer"].startswith("Levels as of"))
 
@@ -950,10 +1005,10 @@ class Pictures(ModesCase):
         got = {"source": "newest", "login_ms": 1_780_000_000_000, "logins": 1, "why": "", "what_if": False,
                "heroes": {1: rec(tid=1), 2: rec(tid=2)}}
         with mock.patch("gamelab.web.levels.team", return_value=got):
-            card, _ = mode_cards.build_card(self.app, "acct1", dict(team, login_ms=None), units, "t", "n", std=9002)
+            card, _ = mode_cards.build_card(self.app, "acct1", dict(team, login_ms=None), units, "t", "n", cells=STAGE_SET, std=9002)
             self.assertIn("Tiers are from your login of", card["footer"])
             self.assertIn("may not be what the battle used", card["footer"])
-            card, _ = mode_cards.build_card(self.app, "acct1", dict(team, login_ms=None), units, "t", "n", std=9001)
+            card, _ = mode_cards.build_card(self.app, "acct1", dict(team, login_ms=None), units, "t", "n", cells=STAGE_SET, std=9001)
             self.assertNotIn("your own", card["footer"])  # one sentence that fits: not "your own" and then "may not be"
             self.assertIn("tiers and charms are from your login of", card["footer"])
             self.assertEqual(card["footer"].count("may not be what the battle used"), 1)
@@ -961,7 +1016,7 @@ class Pictures(ModesCase):
                 line = mode_cards.tier_detail(self.app, 9002, newest)
                 self.assertEqual("may not be what the battle used" in line, newest)
                 self.assertEqual("the tiers the battle used" in line, not newest)
-            card, _ = mode_cards.build_card(self.app, "acct1", dict(team, login_ms=None), units, "t", "n", std=0)
+            card, _ = mode_cards.build_card(self.app, "acct1", dict(team, login_ms=None), units, "t", "n", cells=STAGE_SET, std=0)
             self.assertIn("Levels, tiers and charms are from your login of", card["footer"])
             self.assertIn("may not be what the battle used", card["footer"])
 
@@ -969,7 +1024,7 @@ class Pictures(ModesCase):
         from gamelab.web import battle_facts
         doc = lineup("dura", 4101, 5e9)
         doc["inputs"]["account"].update(uid=77, state="st1")
-        doc["stages"]["4101"]["rule"] = 9
+        doc["stages"]["4101"].update(rule=9, start={"artifact": None, "cells": CELLS})
         self.put("acct1", "dura-t4-f1.json", doc)
         self.begin()
         facts_file = self.base / "web" / "facts.json"
@@ -1017,10 +1072,11 @@ class Pictures(ModesCase):
                 return list.__getitem__(self, i - 1)
         class Lua:
             def eval(self, src):
-                return lambda: Rows([Rows([9002, 7, 3, 7, 8, 0]), Rows([9001, 0, 0, 0, 0, 0]), Rows([9998, 0, 0, 0, 0, 1])])
+                return lambda: Rows([Rows([9002, 7, 3, 7, 8, 0, 1]), Rows([9001, 0, 0, 0, 0, 0, 0]), Rows([9998, 0, 0, 0, 0, 1, 0])])
         got = build.read_std_rules(Lua())
-        self.assertEqual(got, {"9002": {"quality": 7, "low": 3, "high": 7, "gem": 8, "ban": 0}, "9001": {"quality": 0, "low": 0, "high": 0, "gem": 0, "ban": 0},
-                       "9998": {"quality": 0, "low": 0, "high": 0, "gem": 0, "ban": 1}})
+        self.assertEqual(got, {"9002": {"quality": 7, "low": 3, "high": 7, "gem": 8, "ban": 0, "no_pet": 1},
+                               "9001": {"quality": 0, "low": 0, "high": 0, "gem": 0, "ban": 0, "no_pet": 0},
+                       "9998": {"quality": 0, "low": 0, "high": 0, "gem": 0, "ban": 1, "no_pet": 0}})
         self.put("acct1", "h.json", hunt(fields=1))
         self.begin()
         self.assertIn("never lowers", mode_cards.tier_detail(self.app, 9002))
@@ -1079,7 +1135,7 @@ class Pictures(ModesCase):
         body = self.get("/modes/acct1/u")[2]
         self.assertNotIn("modecard", body)
         self.assertEqual(body.count('<svg class="field"'), 0)
-        self.assertIn("Squares not saved", visible(body))
+        self.assertIn("The squares and the artifact of this result are not known yet", visible(body))
 
     def test_another_accounts_cache_does_not_draw_a_picture(self):
         self.put("acct2", "h.json", hunt(fields=1))
@@ -1103,6 +1159,79 @@ class Pictures(ModesCase):
         self.assertEqual(card_rules.unit_label(5027, "sub", 72, t), "Turret 2")
         self.assertEqual(card_rules.unit_label(5013, "sub", 71, t), "Hero71's illusion")
 
+    # ---- WEB-14: the result's own cells, and pets that are not the rule's
+    def pet_tables(self, **camp):
+        """Card tables that hold the camp-pet rule: heroes 1 and 2 of camp 1, whose pet is 56 from 2 of a camp under rule 9."""
+        path = self.base / "web" / "card_tables.json"
+        t = json.loads(path.read_text(encoding="utf-8"))
+        for u in t["unit"].values():
+            u["camp"] = 0
+        for tid in ("1", "2"):
+            t["unit"][tid]["camp"] = 1
+        t["unit"]["56"] = {"icon": "p.png", "battle_icon": False, "tag": 1, "sub": [], "camp": 0}
+        t.update(camp_pet={"1": [56, 0]}, pets_num={"9": 2}, **camp)
+        path.write_text(json.dumps(t), encoding="utf-8")
+
+    def ruled(self, rule, pets, std=0):
+        doc = lineup("legend-trial", 4300, 1e9, placed_=False, std=std)
+        doc["stages"]["4300"].update(rule=rule, start={"artifact": None, "cells": CELLS})
+        doc["stages"]["4300"]["ranking"][0].update(slots=[1, 7, 8, 9] + [s for _t, s in pets],
+                                                   pets=[{"tid": t, "slot": s, "row": 1} for t, s in pets])
+        self.put("acct1", "r.json", doc)
+
+    def test_stored_pets_that_are_not_the_rules_give_no_picture_and_the_reason_in_details(self):
+        self.pet_tables()
+        self.begin()
+        for pets in ([], [(77, 3)]):  # none although the rule gives 56; another one
+            self.ruled(9, pets)
+            body = self.get("/modes/acct1/r")[2]
+            self.assertNotIn("modecard", body)
+            self.assertNotIn("data-drawing", body)
+            self.assertIn("so no pet is shown", visible(body))
+            self.assertNotIn('data-kind="pet"', body)
+            self.assertIn("are not the ones rule 9 gives this team", body[body.index('<details class="tech"'):])
+            self.assertEqual(body.count('<svg class="field"'), 1)  # the heroes' squares are right
+        self.ruled(9, [(56, 3)])
+        self.assertNotIn("so no pet is shown", self.wait_for_cards("/modes/acct1/r", 1))
+
+    def test_a_standard_level_that_bans_pets_is_part_of_the_rule(self):
+        path = self.base / "web" / "card_tables.json"
+        rows = json.loads(path.read_text(encoding="utf-8"))["std_rules"]
+        row = dict(rows["9001"], ban=0)
+        self.pet_tables(std_rules={"9001": dict(row, no_pet=1), "9003": dict(row, no_pet=0), "9004": row})
+        self.begin()
+        for std, pets, right in ((9001, [], True), (9001, [(56, 3)], False), (9003, [], False), (9003, [(56, 3)], True),
+                                 (9004, [], False), (9004, [(56, 3)], True)):
+            if std == 9004:  # tables from before the key: not judged, so both are shown
+                right = True
+            with self.subTest(std=std, pets=pets):
+                self.ruled(9, pets, std)
+                body = self.wait_for_cards("/modes/acct1/r", 1) if right else self.get("/modes/acct1/r")[2]
+                self.assertEqual("so no pet is shown" in visible(body), not right)
+                self.assertEqual(f"rule 9 gives this team at standard level {std}." in body, not right)
+
+    def test_pets_are_not_judged_when_the_tables_cannot_say(self):
+        self.begin()
+        self.ruled(9, [])  # tables from before the camp-pet rule
+        self.wait_for_cards("/modes/acct1/r", 1)
+        self.pet_tables()
+        self.ruled(4, [])  # a rule the tables do not hold
+        self.wait_for_cards("/modes/acct1/r", 1)
+
+    def test_the_picture_stands_on_the_results_own_cells(self):
+        from tools import share_card
+        cards, real = [], share_card.draw
+        self.addCleanup(setattr, share_card, "draw", real)
+        share_card.draw = lambda card, *a, **k: (cards.append(card), real(card, *a, **k))[1]
+        doc = lineup("dura", 4101, 5e9, placed_=False)
+        doc["stages"]["4101"]["start"] = {"artifact": [8002, 20], "cells": CELLS}
+        doc["stages"]["4101"]["ranking"][0].update(slots=[1, 7, 8, 9], pets=[])
+        self.put("acct1", "d.json", doc)
+        self.begin()
+        self.wait_for_cards("/modes/acct1/d", 1)
+        self.assertEqual([tuple(c) for c in cards[0]["squares"]], [tuple(c) for c in CELLS.values()])
+        self.assertEqual([tuple(u["cell"]) for u in cards[0]["units"]], [(-3, -1), (-3, -7), (-3, -8), (-3, -9)])
+
     # ---- WEB-13 step 3: WebP, the wait, the stage folder
     def one_card(self):
         from gamelab.web import mode_cards, modes_pages
@@ -1110,7 +1239,7 @@ class Pictures(ModesCase):
         self.begin()
         team = modes.read(self.root, "acct1", "h.json")["teams"][0]
         units, _, _ = modes_pages._units(self.app, team, modes_pages._subs(self.app))
-        return mode_cards.build_card(self.app, "acct1", dict(team, login_ms=None), units, "t", "n")[0]
+        return mode_cards.build_card(self.app, "acct1", dict(team, login_ms=None), units, "t", "n", cells=STAGE_SET)[0]
 
     def drawer(self, release=None, error=None):
         """Replace `share_card.draw`: the calls, each held until `release` is set, or raising `error`."""
@@ -1487,7 +1616,7 @@ class RosterFolders(unittest.TestCase):
                 self.assertEqual(web._roster_folders(args), ["/some/folder"])
 
 
-class Facts(ModesCase):
+class FactsCase(ModesCase):
     """gamelab.web.battle_facts and its use by the pages, on a made-up store (an injected query): times, recovered squares."""
 
     def setUp(self):
@@ -1518,6 +1647,8 @@ class Facts(ModesCase):
         return {"mode": "dura", "account": "a1", "file": f"f{group}.json", "uid": 77, "state": "st1", "teams": [team],
                 "mtime": mtime, "seed_list": [1, 2, 3]}, team
 
+
+class Facts(FactsCase):
     def test_the_time_is_the_mean_of_the_wins_played_with_the_shown_squares_only(self):
         order = [HERO_A, HERO_B]
         res, team = self.res(slots=[100, 101], pets=[(5116, 9)], artifact=8002)
@@ -1609,6 +1740,258 @@ class Facts(ModesCase):
         self.get("/modes")
         self.facts.join()
         self.assertIn("average winning battle 30.0 s", visible(self.get("/modes")[2]))
+
+
+CELLS = {"1": [-3, -1], "3": [-3, -3], "7": [-3, -7], "8": [-3, -8], "9": [-3, -9]}  # a field that is not the cache's stage set
+
+
+class Played(FactsCase):
+    """WEB-14: what a result was played on, from the file, else its stored battles, else `tools.starts`."""
+    NOT_KNOWN = "The squares and the artifact of this result are not known yet"
+
+    def setUp(self):
+        super().setUp()
+        self.side = self.root.parent / "web" / modes.STARTS_FILE
+        self.side.parent.mkdir()
+
+    def old(self, kind="dura", stage=4101, new=None, **stage_keys):
+        """A result file without a placement; `new` {slots, pets}: what a ranking row saved since WEB-14 holds."""
+        doc = lineup(kind, stage, 5e9, placed_=False)
+        doc["inputs"]["account"].update(uid=77, state="st1")
+        doc["inputs"]["seed_list"] = [1, 2, 3]
+        doc["stages"][str(stage)].update(rule=9, **stage_keys)
+        doc["stages"][str(stage)]["ranking"][0].update(new or {})
+        return self.put("a1", "x.json", doc)
+
+    def answer(self, path, stage=4101, version=modes.STARTS_VERSION, **keys):
+        ans = {"cells": CELLS, "artifact": [8002, 20],
+               "teams": {f"{HERO_A}-{HERO_B}": {"slots": [1, 7, 8, 9, 3], "pets": [{"tid": 56, "slot": 3, "row": 1}]}}, **keys}
+        self.side.write_text(json.dumps({"version": version, "files": {f"a1/{path.name}": {
+            "mtime_ns": path.stat().st_mtime_ns, "stages": {str(stage): {k: v for k, v in ans.items() if v is not False}}}}}))
+
+    def page(self):
+        if not hasattr(self, "app"):
+            self.begin()
+            self.app.facts = self.facts
+        self.get("/modes/a1/x")
+        self.facts.join()
+        status, _, body = self.get("/modes/a1/x")
+        self.assertEqual(status, 200)
+        self.assertNotIn("your own saved artifact", body)
+        return body
+
+    def counted(self):
+        from gamelab.web import modes_pages
+        return modes_pages.count_played(self.app)
+
+    def store(self, **keys):
+        self.rows[4101] = [self.row([HERO_A, HERO_B], 20, squares=[1, 7], **keys)]
+
+    def assertCells(self, body, *squares):
+        """The board draws exactly CELLS, with a token on each square of `squares`."""
+        self.assertEqual(body.count('<svg class="field"'), 1)
+        self.assertEqual(body.count('class="hex sq"'), len(CELLS))
+        self.assertEqual(body.count('class="hex own"'), len(squares))
+        for s in squares:
+            self.assertRegex(body, rf'data-kind="\w+" data-tid="\d+">[^<]*square {s}<')
+        self.assertNotIn("is not on the saved board", body)
+
+    def test_a_new_format_file_says_it_itself_before_every_other_source(self):
+        path = self.old(new={"slots": [1, 7, 8, 9, 3], "pets": [{"tid": 56, "slot": 3, "row": 1}]},
+                        start={"artifact": [8001, 25], "cells": CELLS})
+        self.answer(path, artifact=[8002, 1], cells={"1": [0, 0]})
+        body = self.page()
+        self.assertCells(body, 1, 7, 8, 9, 3)
+        text = visible(body)
+        self.assertIn("The squares, pet and artifact are as saved in this result.", text)
+        self.assertIn("Artifact: Test Spell, level 25.", text)
+        self.assertEqual(self.counted()[1], "  squares from the file itself 1, stored battles 0, tools.starts 0")
+
+    def test_an_old_file_with_stored_battles_takes_them_and_the_cells_of_the_side_file(self):
+        path = self.old()
+        self.store()
+        self.answer(path, artifact=False, teams=False, why="played on another script pack than the one in use")
+        body = self.page()
+        self.assertIn('class="hex sq"', body)
+        self.assertEqual(body.count('class="hex sq"'), len(CELLS))
+        text = visible(body)
+        self.assertIn("are from the 1 stored winning battles of this team", text)
+        self.assertIn("Artifact: Other Spell, level 20.", text)
+        self.assertNotIn("script pack", body)  # nothing is unknown: no reason
+        self.assertEqual(self.counted()[1], "  squares from the file itself 0, stored battles 1, tools.starts 0")
+
+    def test_an_old_file_is_shown_as_derived(self):
+        self.answer(self.old())
+        body = self.page()
+        self.assertCells(body, 1, 7, 8, 9, 3)
+        self.assertIn("The squares, pet and artifact are worked out from the formation this result started from.", visible(body))
+        self.assertIn("Artifact: Other Spell, level 20.", visible(body))
+        self.assertEqual(self.counted(), [
+            "mode results: 1 of 1 results with a best team have every part on the page: squares, board, extra units, artifact, and no pet the rule contradicts; not known 0",
+            "  squares from the file itself 0, stored battles 0, tools.starts 1"])
+
+    def test_an_old_file_with_neither_says_so_and_names_the_reason_and_the_command_in_details(self):
+        path = self.old()
+        self.answer(path, artifact=False, teams=False, why="no capture holds the template")
+        body = self.page()
+        fold = body[body.index('<details class="tech"'):]
+        self.assertIn(self.NOT_KNOWN, visible(body))
+        self.assertNotIn("template", visible(body))
+        self.assertIn("no capture holds the template", fold)
+        self.assertIn("-m tools.starts", fold)
+        self.assertEqual(body.count('<svg class="field"'), 0)
+        self.assertEqual(self.counted(), [
+            "mode results: 0 of 1 results with a best team have every part on the page: squares, board, extra units, artifact, and no pet the rule contradicts; not known 1",
+            "  squares from the file itself 0, stored battles 0, tools.starts 0", "  not known: 1 x no capture holds the template"])
+        self.assertEqual(check.modes_lines(self.app), (["modes: 1 of 1 result files render"], True))
+
+    def test_an_odd_digit_in_the_side_files_cells_never_breaks_a_page(self):
+        self.answer(self.old(), cells={"\u00b2": [0, 1], "1": [0, 0]})
+        body = self.page()  # "\u00b2".isdigit() is true and int() refuses it
+        self.assertEqual(body.count('<svg class="field"'), 0)
+        self.assertIsNone(modes.field_cells({"\u00b2": [0, 1]}))
+
+    def test_a_dura_result_with_no_cells_draws_no_board_and_says_so(self):
+        self.old()
+        self.store()
+        body = self.page()
+        self.assertEqual(body.count('<svg class="field"'), 0)
+        self.assertIn("The squares of this field are not known yet, so the board is not drawn.", visible(body))
+        self.assertIn("-m tools.starts", body[body.index('<details class="tech"'):])
+        self.assertIn("  shown without the board, units: 1", self.counted())  # the made-up battles hold no second units
+
+    def test_a_field_known_to_have_a_stages_squares_stands_on_them_without_cells(self):
+        self.old(kind="legend-trial", stage=4201, new={"slots": [1, 7], "pets": []})
+        body = self.page()
+        self.assertEqual(body.count('<svg class="field"'), 1)
+        self.assertEqual(body.count('class="hex sq"'), len(self.app.squares))
+        self.assertNotIn("not known yet, so the board", visible(body))
+
+    NO_BOARD = "The squares of this field are not known yet, so the board is not drawn."
+
+    def climb(self, boss, **more):
+        """A Dream Realm climb file: it never holds the squares of its field."""
+        return self.put("a1", "x.json", {"boss": boss, "std_level": 5, "battles": 10, "seeds": [1], "damage": [1e9], "validation": None,
+                                         "start": None, "teams": [{"artifact": 8001, "heroes": [HERO_A, HERO_B], "squares": [1, 7, 8]}], **more})
+
+    def test_a_dream_realm_boss_on_another_field_has_no_board_without_cells(self):
+        for what, put, command in (("lineup", lambda: self.old(kind="dream-realm", stage=4099, new={"slots": [1, 7], "pets": []}), True),
+                                   ("climb", lambda: self.climb(4099), False)):
+            with self.subTest(what):
+                put()
+                body = self.page()
+                self.assertEqual(body.count('<svg class="field"'), 0)
+                self.assertNotIn("modecard", body)
+                self.assertIn(self.NO_BOARD, visible(body))
+                tech = body[body.index('<details class="tech"'):]
+                self.assertEqual("-m tools.starts" in tech, command)  # it reads lineup files only
+                self.assertEqual("the pack does not give this field the squares of a stage" in tech, not command)
+                self.assertTrue([t for t in self.counted() if t.startswith("  shown without the board")], self.counted())
+
+    def test_the_same_boss_with_cells_stands_on_those(self):
+        self.old(kind="dream-realm", stage=4099, new={"slots": [1, 7], "pets": []}, start={"artifact": [8001, 25], "cells": CELLS})
+        self.assertCells(self.page(), 1, 7)
+
+    def test_a_dream_realm_boss_on_a_stage_field_has_its_board(self):
+        self.climb(4001)
+        body = self.page()
+        self.assertEqual(body.count('<svg class="field"'), 1)
+        self.assertNotIn(self.NO_BOARD, visible(body))
+
+    def test_a_hunt_draws_only_its_known_fields(self):
+        with self.db:
+            self.db.execute("UPDATE meta SET value=? WHERE key='stage_fields'", (json.dumps({"9": [1, 3]}),))
+        self.put("a1", "x.json", hunt(fields=3))
+        body = self.page()
+        self.assertEqual(body.count('<svg class="field"'), 2)
+        self.assertEqual(visible(body).count(self.NO_BOARD), 1)
+
+    def test_a_cache_that_does_not_say_which_fields_draws_none_and_names_the_build(self):
+        with self.db:
+            self.db.execute("DELETE FROM meta WHERE key='stage_fields'")
+        self.climb(4001)
+        body = self.page()
+        self.assertEqual(body.count('<svg class="field"'), 0)
+        self.assertIn(self.NO_BOARD, visible(body))
+        self.assertIn("tools.web build --part stages", body[body.index('<details class="tech"'):])
+
+    def test_the_build_keeps_the_fields_with_the_squares_of_a_stage(self):
+        from unittest import mock
+        from gamelab.web import build
+        from tools import lineup as tool, modes as tool_modes
+        stage, small = {1: (0, 1), 2: (0, 2)}, {1: (0, 1)}
+        cells = {(10, 1): stage, (11, 1): small, (20, 1): stage, (20, 2): small, (20, 3): stage, (30, 1): stage, (31, 1): stage,
+                 (50, 1): stage, (60, 1): {1: (0, 1), 2: (5, 5)}}
+        raw = {"realm": [{"boss": 10}, {"boss": 11}, {"boss": 12}], "hunt": [{"group": 20, "units": [1, 1, 1]}],
+               "towers": [{"kind": "legend-trial", "lo": 30, "hi": 31}, {"kind": "dura", "lo": 40, "hi": 41}]}
+        lua = mock.MagicMock()
+        lua.eval.return_value.return_value = {1: 60}
+        with mock.patch.object(tool, "group_cells", lambda _lua, g, f: cells[g, f]), \
+                mock.patch.object(tool_modes, "read_union_config", return_value=(1, 5, [50])), mock.patch("builtins.print") as said:
+            got = build.read_stage_fields(lua, raw, {"1": [0, 1], "2": [0, 2]})
+            self.assertIsNone(build.read_stage_fields(lua, None, {"1": [0, 1]}))
+            self.assertIsNone(build.read_stage_fields(lua, raw, None))
+        self.assertEqual(got, {"10": [1], "20": [1, 3], "30": [1], "31": [1], "50": [1]})  # boss 12: the pack cannot build it
+        said.assert_called_once_with("stage fields: 6 of 10 mode fields have the squares of a stage")
+
+    def test_an_artifact_of_unknown_level_is_named_and_the_page_says_the_level_is_not_saved(self):
+        self.answer(self.old(), artifact=[8002, None], artifact_why="from the login")
+        self.assertIn("Artifact: Other Spell, level not saved.", visible(self.page()))
+
+    def test_no_artifact_and_an_unknown_one_are_told_apart(self):
+        self.answer(self.old(), artifact=None)
+        self.assertIn("No artifact was used.", visible(self.page()))
+        self.put("a1", "x.json", lineup("legend-trial", 4201, 5e9))  # placed, and nothing names its artifact
+        text = visible(self.page())
+        self.assertIn("The artifact of this result is not known yet.", text)
+        self.assertIn("The squares are as saved in this result.", text)
+        self.assertIn("  shown without the units, artifact: 1", self.counted())
+
+    def test_a_placed_old_file_takes_only_the_artifact_from_the_side_file(self):
+        path = self.put("a1", "x.json", lineup("legend-trial", 4201, 5e9, slots=(1, 7, 8, 9)))
+        self.answer(path, stage=4201)
+        text = visible(self.page())
+        self.assertIn("The squares are as saved in this result; the artifact is worked out from the formation this result "
+                      "started from.", text)
+        self.assertIn("Artifact: Other Spell, level 20.", text)
+
+    def test_a_missing_half_written_old_or_odd_side_file_never_breaks_a_page(self):
+        path = self.old()
+        self.assertIn(self.NOT_KNOWN, visible(self.page()))  # missing
+        self.answer(path)
+        whole = self.side.read_text()
+        entry = json.loads(whole)["files"]
+        stage = entry["a1/x.json"]["stages"]["4101"]
+
+        def files(**keys):
+            return json.dumps({"version": 1, "files": {"a1/x.json": dict(entry["a1/x.json"], **keys)}})
+        for i, raw in enumerate((
+                "", whole[:len(whole) // 2], "[]", "null", "[" * 100_000, json.dumps({"version": 2, "files": entry}),
+                json.dumps({"version": 1, "files": []}), json.dumps({"version": 1, "files": {"a1/x.json": 5}}),
+                files(mtime_ns=1), files(stages=[1]), files(stages={"4101": 3}), files(stages={"4101": {}}),
+                files(stages={"4101": dict(stage, teams=[1])}),
+                files(stages={"4101": dict(stage, teams={"1-2": {"slots": "x", "pets": 4}})}))):
+            self.side.write_text(raw)
+            os.utime(self.side, (2_000_000 + i, 2_000_000 + i))
+            self.assertIn("not known yet", visible(self.page()), raw[:80])
+        for i, odd in enumerate(({"cells": {"a": 1}}, {"cells": {"1": [1]}}, {"cells": 7}, {"artifact": "x"}, {"artifact": [1]},
+                                 {"artifact": ["a", "b"]}, {"why": 7})):
+            self.side.write_text(files(stages={"4101": dict(stage, **odd)}))
+            os.utime(self.side, (3_000_000 + i, 3_000_000 + i))
+            self.page()
+        self.side.write_text(whole)
+        self.assertIn("worked out from", visible(self.page()))  # and the good file is read again
+
+    def test_an_answer_for_an_older_file_is_not_used(self):
+        path = self.old()
+        self.answer(path)
+        self.assertNotIn(self.NOT_KNOWN, visible(self.page()))
+        os.utime(path, (1_000_000, 1_000_000))
+        self.assertIn(self.NOT_KNOWN, visible(self.page()))
+
+    def test_the_side_files_name_and_version_are_the_commands(self):
+        from tools import starts
+        self.assertEqual((modes.STARTS_FILE, modes.STARTS_VERSION), (starts.FILE, starts.VERSION))
 
 
 class Grouped(Words):
@@ -1769,6 +2152,127 @@ class Grouped(Words):
         self.assertIn("Test Treasure, floors 2 to 4", text)
         row = text[text.index("Test Treasure, floors 2 to 4"):][:300]
         self.assertIn("Made before your last level-up.", row)
+
+
+class ModeList(ModesCase):
+    """WEB-14: the portraits of every row, the account folders, the towers nobody has simulated."""
+    names = Words.names
+
+    def setUp(self):
+        super().setUp()
+        self.names()
+
+    def rows(self, body=None):
+        """[(text, [[hero ids] per line of portraits])] of the listed rows."""
+        body = body or (self.app if hasattr(self, "app") else self.begin()) and self.get("/modes")[2]
+        return [(r, [[int(t) for t in re.findall(r'data-tid="(\d+)"', m)] for m in r.split('<div class="mini-team">')[1:]])
+                for r in re.findall(r'<tr[^>]* data-result=.*?</tr>', body, re.S)]
+
+    def counted(self):
+        from gamelab.web import modes_pages
+        return modes_pages.count_rows(self.app)
+
+    def test_a_single_floor_and_a_group_show_the_portraits_of_their_team(self):
+        for stage in (4101, 4102, 4105):
+            self.put("acct1", f"dura-t4-f{stage - 4100}.json", lineup("dura", stage, 5e9))
+        rows = self.rows()
+        self.assertEqual([(("floors" in text), heroes) for text, heroes in rows], [(True, [[1, 2]]), (False, [[1, 2]])])
+        self.assertEqual(self.counted(), (["mode rows: 2 of 2 result rows with a team show its portraits"], True))
+
+    def test_a_row_of_the_other_results_shows_them_too(self):
+        self.put("acct1", "a.json", lineup("dura", 4101, 5e9, wins=3))
+        self.put("acct1", "b.json", lineup("dura", 4101, 5e9, wins=1))
+        body = self.begin().get("/modes")[2]
+        fold = body[body.index("Other results (1)"):body.index('<details class="tech"')]
+        self.assertEqual([h for _t, h in self.rows(fold)], [[[1, 2]]])
+
+    def test_a_three_field_hunt_shows_a_line_per_distinct_team(self):
+        doc = hunt(fields=3)
+        doc["teams"][1]["heroes"] = [HERO_A, 99]
+        doc["teams"][2]["heroes"] = [HERO_B, HERO_A]  # the first field's team in another order
+        self.put("acct1", "h.json", doc)
+        self.assertEqual([h for _t, h in self.rows()], [[[1, 2], [1, 99]]])
+        self.assertEqual(self.counted()[0], ["mode rows: 1 of 1 result rows with a team show its portraits"])
+
+    def test_a_row_with_an_unreadable_team_has_no_portraits_and_no_error(self):
+        doc = lineup("dura", 4101, 5e9)
+        for row in doc["stages"]["4101"]["ranking"] + doc["stages"]["4101"]["placed"]:
+            row.update(team=["x"], order=["x"])
+        self.put("acct1", "odd.json", doc)
+        self.put("acct1", "half.json", None, raw="{")
+        self.begin()
+        status, _, body = self.get("/modes")
+        self.assertEqual(status, 200)
+        self.assertNotIn("mini-team", body)
+        self.assertEqual(self.counted(), (["mode rows: 0 of 0 result rows with a team show its portraits"], True))
+
+    def test_the_count_sees_a_row_without_its_team(self):
+        from unittest import mock
+        from gamelab.web import modes_pages
+        self.put("acct1", "a.json", lineup("dura", 4101, 5e9))
+        self.begin()
+        real = modes_pages._mini_team
+        for wrong in (lambda app, heroes: "", lambda app, heroes: real(app, [HERO_A, 99])):
+            with mock.patch.object(modes_pages, "_mini_team", wrong):
+                self.assertEqual(self.counted(), (["mode rows: 0 of 1 result rows with a team show its portraits"], False))
+
+    def test_only_a_registered_account_is_listed(self):
+        self.put("acct1", "a.json", lineup("dura", 4101, 5e9))
+        for name in ("state", "start-teams", "acct5"):
+            (self.root / name).mkdir()
+            (self.root / name / "h.json").write_text(json.dumps(hunt()), encoding="utf-8")
+        (self.keys / "acct5.uid").mkdir()  # a folder is no key file
+        (self.keys / "acct6.uid").touch()  # registered, no results folder
+        (self.keys / "state.key").touch()
+        self.assertEqual(modes.accounts(self.root), ["acct1"])
+        body = self.begin().get("/modes")[2]
+        self.assertEqual(re.findall(r'data-account="([^"]+)"', body), ["acct1"])
+        for name in ("state", "start-teams", "acct5"):
+            self.assertEqual(self.get(f"/modes/{name}/h")[0], 404)
+
+    def test_without_a_keys_folder_no_account_is_listed_and_the_page_says_so(self):
+        self.put("acct1", "a.json", lineup("dura", 4101, 5e9))
+        for f in self.keys.iterdir():
+            f.unlink()
+        self.begin()
+        self.assertIn("No account folder with saved results yet.", self.get("/modes")[2])  # an empty registry
+        self.keys.rmdir()
+        self.assertEqual(modes.accounts(self.root), [])
+        status, _, body = self.get("/modes")
+        self.assertEqual(status, 200)
+        self.assertIn("No account is set up on this computer", visible(body))
+
+    def test_a_symlinked_account_folder_or_key_file_is_refused(self):
+        self.put("acct1", "a.json", lineup("dura", 4101, 5e9))
+        (self.root / "acct2").symlink_to(self.root / "acct1", target_is_directory=True)
+        (self.keys / "acct2.uid").touch()
+        (self.root / "acct3").mkdir()
+        (self.keys / "acct3.uid").symlink_to(self.keys / "acct1.uid")
+        self.assertEqual(modes.accounts(self.root), ["acct1"])
+
+    def test_a_tower_with_no_result_is_not_simulated_yet_and_one_with_only_passed_floors_is(self):
+        towers = MODE_NAMES["towers"] + [{"kind": "dura", "lo": 5000 + i, "hi": 5000 + i, "floor0": 1, "name": n, "open": "", "tid": 9}
+                                         for i, n in enumerate(("Test Vault", "Test Vault", "Lost Vault"))]
+        with self.db:
+            self.db.execute("INSERT OR REPLACE INTO meta VALUES ('mode_names', ?)", (json.dumps(dict(MODE_NAMES, towers=towers)),))
+        self.put("acct1", "dura-t4-f1.json", lineup("dura", 4101, 5e9))
+        roster_file(self.root, "acct1", [HERO_A, HERO_B])
+        path = self.root / "state" / "roster-acct1.json"
+        path.write_text(json.dumps(dict(json.loads(path.read_text()), progress={"dura": {"4": 60}})))
+        body = self.begin().get("/modes")[2]
+        self.assertIn("Every saved floor of this mode is one you have passed.", body)
+        self.assertEqual(re.findall(r'data-tower="none">([^<]*)<', body), ["Test Vault: not simulated yet", "Lost Vault: not simulated yet"])
+
+    def test_a_tower_with_only_results_that_are_not_best_was_simulated(self):
+        towers = [dict(MODE_NAMES["towers"][0], kind="dura", lo=5000 + i, hi=5000 + i, name=n) for i, n in enumerate(("Test Vault", "Lost Vault"))]
+        with self.db:
+            self.db.execute("INSERT OR REPLACE INTO meta VALUES ('mode_names', ?)", (json.dumps(dict(MODE_NAMES, towers=towers)),))
+        self.put("acct1", "dura-t4-f1.json", lineup("dura", 5000, 5e9))
+        roster_file(self.root, "acct1", [HERO_A])  # hero B is not owned (any more): the result is never best
+        body = self.begin().get("/modes")[2]
+        self.assertIn("Other results (1)", body)
+        self.assertEqual(re.findall(r'data-tower="none">([^<]*)<', body),
+                         ["Test Vault: no saved result that can be played now; see Other results", "Lost Vault: not simulated yet"])
 
 
 # ---- OPT-59: a Primal Lord result file (`mode` `primal-lord`), hand-made with invented ids
@@ -1977,7 +2481,7 @@ class PrimalLord(ModesCase):
         for name in docs:
             s, _, page = self.get(f"/modes/a1/{name}")
             self.assertEqual((s, page.count('class="stagecard modes-team"')), (200, 1), name)
-        self.assertIn("Squares not saved", self.get("/modes/a1/squares-odd")[2])
+        self.assertIn("The squares of this result are not known yet", self.get("/modes/a1/squares-odd")[2])
 
     def test_a_file_without_the_mode_key_is_read_as_before(self):
         team = {"artifact": 8001, "heroes": [HERO_A, HERO_B], "squares": [1, 7, 8]}

@@ -43,6 +43,62 @@ def rec(**kw):
             "skinID": 0, "hasGloryWing": False, "gemIDs": [], **kw}
 
 
+def camp_tables():
+    """Units 101-107 of camp 1 (one-unit pet 51), 201-207 of camp 2 (pet 52 with second unit 53), 301-303 of camp 3 (no pet
+    row); 51, 52, 53 and 901 count for no camp. Rule 9 needs 3 units, 16 needs 2, 4 has no pets."""
+    camps = {**{100 * c + i: c for c, n in ((1, 7), (2, 7), (3, 3)) for i in range(1, n + 1)}, 51: 0, 52: 0, 53: 0, 901: 0}
+    return {"unit": {str(t): {"camp": c} for t, c in camps.items()}, "camp_pet": {"1": [51, 0], "2": [52, 53]},
+            "pets_num": {"9": 3, "16": 2, "4": 0}}
+
+
+class CampPets(unittest.TestCase):
+    def pets(self, tids, rule=9, t=None):
+        return cr.camp_pets(t or camp_tables(), rule, tids)
+
+    def test_none(self):
+        self.assertEqual(self.pets([]), ())
+        self.assertEqual(self.pets([101, 102, 201, 202]), ())  # two of a camp are too few
+        self.assertEqual(self.pets([101, 102, 103], rule=4), ())  # a rule without pets
+        self.assertEqual(self.pets([301, 302, 303]), ())  # a camp without a pet
+
+    def test_one_unit_pet(self):
+        self.assertEqual(self.pets([101, 201, 102, 103]), (51,))
+
+    def test_two_unit_pet(self):
+        self.assertEqual(self.pets([201, 101, 202, 203]), (52, 53))
+
+    def test_the_rules_own_number(self):
+        self.assertEqual((self.pets([101, 102], rule=16), self.pets([101, 201], rule=16)), ((51,), ()))
+
+    def test_tie_goes_to_the_lower_camp(self):
+        self.assertEqual(self.pets([201, 202, 203, 101, 102, 103]), (51,))
+        self.assertEqual(self.pets([201, 202, 203, 204, 101, 102, 103]), (52, 53))  # no tie: the larger camp
+
+    def test_units_that_do_not_count(self):
+        self.assertEqual(self.pets([101, 102, 901, 53, 51]), ())
+        self.assertEqual(self.pets([101, 102, 103, 901, 53, 52, 51]), (51,))
+
+    def test_unknown_rule_and_unit(self):
+        for rule in (77, None):
+            with self.assertRaisesRegex(CardError, f"rule {rule} is not in the tables"):
+                self.pets([101, 102, 103], rule=rule)
+        with self.assertRaisesRegex(CardError, "unit 999 is not in the tables"):
+            self.pets([101, 102, 103, 999])
+
+    def test_old_tables(self):
+        for key in ("pets_num", "camp_pet"):
+            t = camp_tables()
+            del t[key]
+            with self.assertRaisesRegex(CardError, "tools.web build --part stages"):
+                self.pets([101, 102, 103], t=t)
+        with self.assertRaisesRegex(CardError, "camp-pet rule"):  # tables without the camp-pet keys
+            self.pets([1, 2, 3], t=T)
+        t = camp_tables()
+        del t["unit"]["102"]["camp"]
+        with self.assertRaisesRegex(CardError, "unit 102 has no camp"):
+            self.pets([101, 102, 103], t=t)
+
+
 def kind(ids):
     return cr.charm_set(ids, T)["kind"]
 

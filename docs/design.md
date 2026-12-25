@@ -158,6 +158,10 @@ mention "the other group" mean earlier work by this project's own author; it is 
    --from-floor A --to-floor B] -- <lineup options>` finds, per open floor of the day's tower (cap from IdolTowerPeriod), a team
    that wins; `legend-trial <captures> [--date D --tower TYPE --from-floor A --to-floor B] -- <lineup options>` (OPT-35) does the same for
    the open Legend Trial towers (floors, unlock phase and race limit read from TowerFloor/BattlePrLimit; pool filtered by `Unit.UnitRace`). Results go to `WORK/modes/`.
+   `python -m tools.starts` (WEB-14) derives on which squares, with which pets and artifact, a mode result saved without them
+   was played, with `tools.lineup`'s own template code and no battle, and proves it against the stored battles, the PC's run
+   logs and the results that say it themselves (exit 1 when one differs), and counts the teams by what they were held against.
+   A file of another shape is named and skipped. It writes `WORK/web/mode_starts.json`.
    `python -m tools.raid` (OPT-60) is the adapter of Stellar Ascent (TowerRaid, mode 81), beside `tools.modes`: `floors` counts
    what the config holds, `check --raid R` counts the engine facts on every floor with plain heroes, `reference <captures>`
    compares own battles of the mode with the host, `show <captures> --acct NAME` prints the day's level cut per floor, `search`
@@ -371,9 +375,13 @@ is built and counts as missing until its file exists.
 | The game's calendar, from the tables of a decoded pack: `check` tests its rules on every login, `list` prints what is ahead, `forecast` writes that to a ledger and `score` judges the ledger by later logins, `diff OLD NEW` prints what a newer pack adds. For a new pack see [emulator.md](emulator.md#a-new-script-pack) | `python -m tools.almanac check\|list\|forecast\|score --acct NAME` |
 | A new script pack, decoded: does it play stored battles as the pack in use does. In this order: this scan (what the engine opens), `python -m tools.packdiff key --pack hotupdate --register` (the pack in use goes into the table first, and while it is there this changes nothing), `python -m tools.packdiff key --pack FOLDER --register` (verifies the files, notes the key; refused while the table lacks the pack in use), all before FOLDER becomes the pack in use, `python -m tools.packdiff report --a hotupdate --b FOLDER`, `python -m tools.packfine fine --a hotupdate --b FOLDER` (what differs, finer), and when the keys are equal `python -m tools.packdiff audit --a hotupdate --b FOLDER --sample 20`. A test pack belongs in `WORK/packscope/`, not in `WORK/packs/`, which the gate compares with the PC | `python -m tools.packtrace scan --pack FOLDER --battles 20` |
 | What a new script pack changes in stored battles: `sample` writes stored battles of the pack in use with all their inputs (it plays nothing), `compare` plays them on both packs and writes `report.json` with winner flips, damage and time by line and hero. `compare` runs on the PC through `scripts/pc.py` | `python -m tools.packdiff sample --pack hotupdate --out FILE`, then `python -m tools.packdiff compare --sample FILE --a hotupdate --b FOLDER --out DIR` |
+| A startup hotfix file for the engine (SIM-22): keep a fetched one, then find out which pack it is for, without a battle and in a child process without network. That is no proof that the file is harmless. No command gives a pack a new hotfix file yet: `adopt` refuses for now. The engine plays a file that lies in a pack's `hotfix/` folder, whoever put it there, with the rights of this user, as it does the pack | `python -m tools.packwatch import FILE`, then `python -m tools.packwatch describe --pack hotupdate` |
+| Which packs have a hotfix file, of how many | `python -m tools.packwatch status` |
+| Make a new pack the pack in use and keep the one before it ([below](#making-a-new-pack-the-pack-in-use)) | `python -m tools.packwatch use --pack FOLDER --keep-as v126 --plan`, then without `--plan` |
 | What to upgrade (after every login and every PC run) | `python -m tools.upgrades all --acct NAME` |
 | Which upgrade beats a blocker (after a fresh reach): the size and the PC command, then without `--plan` the result, then `all` | `python -m tools.upgrades value --acct NAME --plan` |
 | Legend Trial: how many open floors have a saved team that wins every seed, and where each tower stops (plays nothing; `--carry` fills the floors) | `python -m tools.modes legend-trial CAPTURES --acct NAME --date D --report` |
+| The squares, pets and artifact of mode results saved without them, derived and proven (after every batch of fetched results; `--prove-stages` widens the proof) | `python -m tools.starts` |
 | Fetch queue | `python -m tools.fetch_queue plan QUEUE` |
 | Site restart | `scripts/site_restart.py` |
 | Mode play by AdbAutoPlayer | `python -m tools.capture_run` |
@@ -394,6 +402,30 @@ is built and counts as missing until its file exists.
 | PC results while the run goes on | `scripts/pc.py live NAME` |
 | PC gate | `scripts/pc.py gate` |
 | Test files of one step, on the PC, with what is not committed (no gate) | `scripts/pc.py test PATH` |
+
+### Making a new pack the pack in use
+
+`python -m tools.packwatch use --pack WORK/packscope/N --keep-as v126 --plan` prints the steps and changes nothing; the same
+command without `--plan` does them. Do it when no run is live here and every run of the PC is fetched: it refuses
+otherwise, and when a file of either pack is not the one of its manifest.
+
+1. The pack in use becomes `WORK/packs/v126`: links to its files and the keys, and a copy of its hotfix folder. Recorded
+   battles of its version lines play there from then on (`gamelab.packs.BY_LINE`).
+2. The new pack moves to `WORK/igame-hotupdate-N`, and a link stays where it was.
+3. The target before is noted in `WORK/packscope/in-use.json`.
+4. `afk-work-hotupdate/igame` points to the new pack. When that has a hotfix file, the file is in place before; when it has
+   none, the old one leaves after. In between, the engine refuses to play the pack in use, because its file is for another
+   patch. For the same reason two packs of one patch are refused when either has a file. For now a new pack with a hotfix
+   file is refused before anything is changed, because not every reader of pack hashes knows such a pack.
+
+One `use` runs at a time: a second one ends at once with exit code 5. The lock ends with its process.
+
+A run that stopped is started again with the same arguments. It counts a step as done when its result is there with the
+right content, and goes on from the first that is not.
+
+**Then send the new pack to the PC.** It is about 439 MB, over the usual limit of a push, and the PC still has files of the old
+one: `scripts/pc.py inputs --push --limit 500 --prune`. No search and no gate starts there before that. A result made on
+the pack before is stale, because its key holds the pack's hash.
 
 ## Analysis contract
 

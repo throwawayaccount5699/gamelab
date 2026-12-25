@@ -1124,7 +1124,40 @@ class DuraPicks(unittest.TestCase):
 
 
 class DuraCommand(unittest.TestCase):
-    def run_show(self, *extra, sched=True, done=((3, 1), (4, 2))):
+    def test_a_floor_no_team_fits_is_passed_over(self):   # OPT-70
+        from tools import modes
+        with tempfile.TemporaryDirectory() as tmp:
+            groups = []
+
+            def main(argv):
+                group = argv[argv.index("--battle") + 1].split(":")[0]
+                groups.append(group)
+                if group == "302":
+                    raise lineup.NoTeamFits("stage 302: none of the 1 teams fits the field; why")
+                row = {"team": [1, 2, 3, 4, 5], "wins": 3, "damage": 9}
+                Path(argv[argv.index("--json") + 1]).write_text(json.dumps(
+                    {"inputs": {"seed_list": [1, 2, 3]}, "stages": {group: {"ranking": [row], "placed": []}}}))
+                return 0
+            with mock.patch.object(modes, "results_folder", return_value=Path(tmp)), \
+                    mock.patch.object(modes, "floor_team", return_value=([1, 2, 3, 4, 5], None)), \
+                    mock.patch.object(lineup, "main", side_effect=main):
+                code, text = self.run_show("--date", "2026-12-06", show=False)
+        self.assertEqual((code, groups), (0, ["302", "303", "304"]))
+        self.assertIn("  floor 2: not played, stage 302: none of the 1 teams fits the field; why", text)
+        self.assertIn("tower 3 floors 2-4: 2 of 2 floors have a team that wins every seed; first floor without one: none; "
+                      "not played, no team fits: 1 (floor 2)\n", text)
+
+    def test_the_summary_names_the_floors_when_no_floor_was_played(self):
+        from tools import modes
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(modes, "results_folder", return_value=Path(tmp)), \
+                mock.patch.object(modes, "floor_team", return_value=([1, 2, 3, 4, 5], None)), \
+                mock.patch.object(lineup, "main", side_effect=lineup.NoTeamFits("why")):
+            code, text = self.run_show("--date", "2026-12-06", show=False)
+        self.assertEqual(code, 0)
+        self.assertIn("0 of 0 floors have a team that wins every seed; first floor without one: none; "
+                      "not played, no team fits: 3 (floor 2-4)\n", text)
+
+    def run_show(self, *extra, sched=True, done=((3, 1), (4, 2)), show=True):
         from types import SimpleNamespace as N
         from tools import modes
         user = N(schedules=[N(id=900, openTs=OPEN, closeTs=0)] if sched else [],
@@ -1144,7 +1177,7 @@ class DuraCommand(unittest.TestCase):
                 mock.patch.object(modes, "own_pool", return_value=[]), \
                 mock.patch.object(modes.accounts.registry, "load", return_value={}), \
                 mock.patch.object(modes.accounts, "read_account", return_value={**acc, "name": None, "uid": 5, "note": "n"}):
-            code = parse("dura", "cap", "--show", *extra, out=out)
+            code = parse("dura", "cap", *(["--show"] if show else []), *extra, out=out)
         return code, out.getvalue()
 
     def test_accepts(self):
@@ -1700,6 +1733,56 @@ Legend Trial 2026-12-07: tower 1 (Human) floors 1-2: 1 of 2 floors have a team t
         self.save(1, self.TEAM)
         with mock.patch.object(self, "lineup_main", side_effect=lambda a: Path(a[a.index("--json") + 1]).write_text("{") and 3):
             self.assertEqual(self.play("--tower", "1", "--carry")[0], 3)
+
+    def no_fit(self, *pools):
+        """`lineup_main` for which no team of `pools` fits the field (the run ends before it writes a file)."""
+        real = self.lineup_main
+
+        def main(argv):
+            if argv[argv.index("--pool") + 1] in pools:
+                self.calls.append(argv)
+                raise lineup.NoTeamFits("stage 9: none of the 1 teams fits the field; why")
+            return real(argv)
+        return mock.patch.object(self, "lineup_main", side_effect=main)
+
+    def test_a_carried_team_that_does_not_fit_goes_on_to_the_next_step(self):   # OPT-70
+        go = ("--tower", "1", "--from-floor", "2", "--to-floor", "2", "--carry")
+        self.save(1, self.LOW)
+        self.save(2, self.TEAM)
+        self.wins = {(2, self.team(self.LOW)): 3, (2, self.FULL): 3}
+        with self.no_fit(self.team(self.TEAM)):          # the next carried team
+            code, text = self.play(*go)
+        self.assertEqual((code, self.played()), (0, [self.team(self.TEAM), self.team(self.LOW)]))
+        self.assertIn("floor 2: the carried team is not played, stage 9: none of the 1 teams fits the field; why", text)
+        self.assertIn("1 of 1 floors have a team that wins every seed (0 saved before, 1 carried, 0 searched)", text)
+        (self.folder / self.name(2)).unlink()
+        with self.no_fit(self.team(self.TEAM), self.team(self.LOW)):   # no carried team is left: the search
+            code, text = self.play(*go, "--searches", "1")
+        self.assertEqual((code, self.played()), (0, [self.team(self.TEAM), self.team(self.LOW), self.FULL]))
+        self.assertIn("(0 saved before, 0 carried, 1 searched)", text)
+
+    def test_a_search_in_which_no_team_fits_is_the_towers_blocker(self):
+        with self.no_fit(self.FULL):
+            code, text = self.play("--tower", "1", "--carry", "--searches", "1")
+        self.assertEqual((code, self.played(), self.saved()), (0, [self.FULL], []))
+        self.assertIn("blocker: floor 1, stage 9: none of the 1 teams fits the field; why", text)
+        self.assertIn("stopped at floor: 1", text)
+
+    def test_without_carry_a_floor_no_team_fits_is_passed_over(self):
+        with mock.patch.object(self, "lineup_main", side_effect=self.first_floor_does_not_fit(self.lineup_main)):
+            code, text = self.play("--tower", "1", "--from-floor", "1", "--to-floor", "2")
+        self.assertEqual((code, len(self.calls), self.saved()), (0, 2, [self.name(2)]))
+        self.assertIn("  floor 1: not played, stage 9: none", text)
+        self.assertIn("0 of 1 floors have a team that wins every seed; first floor without one: 2; "
+                      "not played, no team fits: 1 (floor 1)\n", text)
+
+    def first_floor_does_not_fit(self, real):
+        def main(argv):
+            if not self.calls:
+                self.calls.append(argv)
+                raise lineup.NoTeamFits("stage 9: none of the 1 teams fits the field; why")
+            return real(argv)
+        return main
 
     def test_report_counts_floors_of_every_tower_and_plays_nothing(self):
         self.progress = [(1, 1, True), (3, 2, False)]
