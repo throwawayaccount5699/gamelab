@@ -5,6 +5,7 @@ import gzip
 import hashlib
 import json
 import os
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -131,6 +132,63 @@ class InfoTest(unittest.TestCase):
         else:
             self.assertIsNone(data["memory_free"])
         json.dumps(data)
+
+    def test_slots_in_use(self):
+        (self.root / "slots").mkdir()
+        files = [self.root / "slots" / f"{n:02}" for n in range(3)]
+        self.assertEqual(pc_remote.info(self.root, {"tests": str(self.root / "none")}, b"")[0]["tests"], 0)
+        with pc_remote.held(files, 2, 0, "busy"):
+            self.assertEqual(pc_remote.info(self.root, {"tests": str(self.root)}, b"")[0]["tests"], 2)
+            with self.assertRaises(pc_remote.Refused) as e, pc_remote.held(files, 2, 0, "busy"):
+                pass
+            self.assertEqual((e.exception.code, str(e.exception)), (5, "busy"))
+            with pc_remote.held(files, 1, 0, "busy"):  # the call that was refused kept none
+                self.assertEqual(pc_remote.slots_used(self.root), 3)
+        self.assertEqual(pc_remote.slots_used(self.root), 0)
+
+    def test_only_the_tmpdir_of_a_test_call_is_looked_for(self):
+        root = self.root.resolve()
+        ours = pc_remote.test_tmp(root, "0123456789ab")
+        with self.assertRaises(ValueError):  # no mark
+            pc_remote.with_tmpdir(ours)
+        pc_remote.mark_tests(root, root.parent / "another")
+        self.assertEqual(pc_remote.with_tmpdir(ours), [])
+        environs = {11: f"TMPDIR={ours}", 12: f"TMPDIR={ours}/x/runs/smoke-1/tmp", 21: f"TMPDIR={ours}2",
+                    22: f"TMPDIR={ours.parent}", 23: f"TMPDIR_2={ours}", 24: f"X=TMPDIR={ours}",
+                    25: f"TMPDIR={root}/runs/smoke-1/tmp", os.getpid(): f"TMPDIR={ours}"}
+        (root / "proc" / "self").mkdir(parents=True)
+        for pid, text in environs.items():  # as Linux tells them
+            (root / "proc" / str(pid)).mkdir()
+            (root / "proc" / str(pid) / "environ").write_text(f"A=b\0{text}\0Z=\0", encoding="utf-8")
+        (root / "proc" / "31").mkdir()  # it has ended
+        self.assertEqual(sorted(pc_remote.with_tmpdir(ours, root / "proc")), [11, 12])
+        for folder in (root, root / "tmp", ours.parent, ours / "x", root / "runs" / "0123456789ab" / "t",
+                       root / "runs" / "smoke-1" / "tmp", root / "tmp" / "notes" / "t", Path("/tmp/a/b")):
+            with self.assertRaises(ValueError, msg=str(folder)):
+                pc_remote.with_tmpdir(folder)
+
+    def test_clean_up_goes_on_when_the_mark_is_gone(self):
+        record = self.root / "record.json"
+        env = {**os.environ, "TMPDIR": str(pc_remote.test_tmp(self.root.resolve(), "0123456789ab"))}
+        before = [signal.getsignal(s) for s in pc_remote.SIGNALS]
+        with open(self.root / "log.txt", "wb") as log, self.assertRaises(ValueError):  # it was never marked
+            pc_remote.guarded([sys.executable, "-c", ""], self.root, env, log, record, time.monotonic() + 30)
+        self.assertFalse(record.exists())
+        self.assertEqual([signal.getsignal(s) for s in pc_remote.SIGNALS], before)
+
+    def test_two_first_calls_at_once(self):
+        """The other call writes the mark after this one has looked for it."""
+        root, real = self.root.resolve(), Path.iterdir
+
+        def late(path):
+            (root / pc_remote.TESTS_MARK).write_text("", encoding="ascii")
+            return real(path)
+        with mock.patch.object(Path, "iterdir", late):
+            pc_remote.mark_tests(root, root.parent / "another")
+        (root / pc_remote.TESTS_MARK).unlink()
+        (root / "a.txt").touch()
+        with self.assertRaises(pc_remote.Refused):
+            pc_remote.mark_tests(root, root.parent / "another")
 
     def test_memory_unknown_without_proc(self):
         with mock.patch("builtins.open", side_effect=FileNotFoundError):

@@ -14,7 +14,8 @@ every battle of three real climbs (one per scorer) replayed in fresh processes, 
 process's first battle, gave the same score and the same whole engine output. `check` repeats the comparison that
 counts: each of the three climbs and the charm study (`tools.charms`) with 1 worker and with N, on the bytes of the result file and on the printed lines, and
 prints the seconds of both. It plays battles in bulk, so it belongs on the PC (docs/second-machine.md), as the climbs and
-the charm study do, but `scripts/pc.py` starts none of them.
+the charm study do. `scripts/pc.py` has a row for it, for the Dream Realm climb and for the charm study, and its fetch
+writes the record that these two need; `tools.modes dream-hunt` and `tools.primal climb` have none.
 
 The unit is one battle, a key of plain values the scorer makes (`key(field, team, seed)`) and plays (`run_key`). The
 pool holds no more battles than workers in the executor, and the rest in `todo`: `ProcessPoolExecutor` cannot take back
@@ -47,6 +48,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from tools import run_cost  # noqa: E402
 
+CHECK_BUDGET = 30    # of each climb of `check`; scripts/pc.py writes no record for less
 MISS = object()      # `take`: the pool does not have this battle, play it here
 _SCORER = None       # a worker's scorer
 
@@ -322,7 +324,8 @@ def main(argv=None):
     cp = sub.add_parser("check", help="run the climbs with 1 worker and with N and compare files and output")
     cp.add_argument("--acct", required=True, metavar="NAME", help="the account whose stored captures are used")
     cp.add_argument("--date", default=None, metavar="YYYY-MM-DD", help="UTC date of the climbs (default: today)")
-    cp.add_argument("--budget", type=int, default=30, metavar="B", help="budget of each climb (default 30; the charm study has none)")
+    cp.add_argument("--budget", type=int, default=CHECK_BUDGET, metavar="B",
+                    help=f"budget of each climb (default {CHECK_BUDGET}; the charm study has none)")
     cp.add_argument("--workers", type=int, default=4, metavar="N", help="workers of the second run (default 4)")
     cp.add_argument("--out", default=None, metavar="DIR", help="folder for the results and logs (default: a new "
                                                                "temporary folder)")

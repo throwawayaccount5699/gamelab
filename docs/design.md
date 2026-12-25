@@ -359,8 +359,8 @@ is built and counts as missing until its file exists.
 | Re-score a saved lineup | `python -m tools.modes dream-hunt --teams FILE --budget 0` |
 | Record ladder (after a new login) | `python -m tools.ladder run --acct NAME` |
 | The stages ahead with the fewest lineup changes, from our own stored battles: `plan` plays nothing, `run` plays the plan (after a new login), `report` prints it, `extend` carries the lineups into stages without a winner of today's inputs, `played FOLDER` counts what a capture holds of it | `python -m tools.push plan\|run\|report\|extend\|played --acct NAME` |
-| The part of the history store that the push plan and the climbs read, as files that travel to the PC: `sync` writes them, `build` makes a store from them there, `check --acct NAME` compares the readers on both. `history/slice` is in no scope of `scripts/pc.py`, so it travels only with `--needs` | `python -m tools.store_slice sync\|build\|check` |
-| Which charms add the most damage to one Dream Realm team, and which the account can equip or craft now (every full set per hero, on all heroes, and none). It plays about a thousand battles, depending on the team, so it belongs on the PC; `scripts/pc.py` does not start it | `python -m tools.modes dream-realm CAPTURES --acct NAME --date D --search charms [--teams FILE]` |
+| The part of the history store that the push plan and the climbs read, as files that travel to the PC: `sync` writes them, `build` makes a store from them there, `check --acct NAME` compares the readers on both. `history/slice` is in no scope of `scripts/pc.py`, because nothing there runs `build` | `python -m tools.store_slice sync\|build\|check` |
+| Which charms add the most damage to one Dream Realm team, and which the account can equip or craft now (every full set per hero, on all heroes, and none). It plays about a thousand battles, depending on the team, so it belongs on the PC (`scripts/pc.py start`, [second-machine.md](second-machine.md#allowed-runs)), with a new `--out` file below `studies/` | `python -m tools.modes dream-realm CAPTURES --acct NAME --date D --search charms [--teams FILE] [--out FILE]` |
 | Stellar Ascent, the day's search (then `python -m tools.raid report FOLDER --date D`) | `python -m tools.raid search CAPTURES --acct NAME --date D` |
 | Controlled comparison of one team on given squares in Stellar Ascent | `python -m tools.raid play CAPTURES --acct NAME --date D --floors A-B --team IDS --slots SQUARES --slots SQUARES` |
 | The game's calendar, from the tables of a decoded pack: `check` tests its rules on every login, `list` prints what is ahead, `forecast` writes that to a ledger and `score` judges the ledger by later logins, `diff OLD NEW` prints what a newer pack adds. For a new pack see [emulator.md](emulator.md#a-new-script-pack) | `python -m tools.almanac check\|list\|forecast\|score --acct NAME` |
@@ -386,6 +386,7 @@ is built and counts as missing until its file exists.
 | PC run (then `scripts/pc.py wait NAME`, `scripts/pc.py fetch NAME`) | `scripts/pc.py start NAME` |
 | PC results while the run goes on | `scripts/pc.py live NAME` |
 | PC gate | `scripts/pc.py gate` |
+| Test files of one step, on the PC, with what is not committed (no gate) | `scripts/pc.py test PATH` |
 
 ## Analysis contract
 

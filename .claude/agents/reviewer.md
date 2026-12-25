@@ -10,7 +10,7 @@ You review one change in this repository with fresh eyes. Read AGENTS.md and CON
 Check, in this order:
 1. **Hard rules and numbers**: the full gate is `scripts/gate.py`, and the orchestrator runs it beside your review: do not run
    the whole suite. When you are given its lines, read them: they are the hard-rule and number checks. Run single tests
-   where a finding needs one, and try mutations in a scratch copy, never in the worktree. Spend the review on
+   where a finding needs one, with `scripts/pc.py test PATH` (on this machine only what needs game files, or all without a PC config), and try mutations in a scratch copy, never in the worktree. Spend the review on
    correctness and evidence. Also check that tools that write call `ensure_outside_repo()` and that nothing contacts official servers.
 2. **Correctness**: does the code do what the claim says, on every input the docs promise ("matched N of M", not
    "it works")? Determinism in `gamelab/sim/` (no wall clock, no `random`, no set iteration).

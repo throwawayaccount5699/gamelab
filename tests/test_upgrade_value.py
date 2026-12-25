@@ -370,15 +370,15 @@ class Plan(unittest.TestCase):
         args = NS(captures=[], acct="acctx", season=frontier.SEASON, when="2026-01-02", account_from=None)
         import pc
         with mock.patch.dict(pc.MODULES):
-            pc.MODULES.pop("tools.frontier", None)
+            pc.MODULES.pop("tools.frontier rank")
             lines = upgrades.pc_lines(args, ["pet:1=+3"])
-            self.assertTrue(lines[0].startswith("THE PC REFUSES THIS COMMAND: tools.frontier is not in the table"))
+            self.assertTrue(lines[0].startswith("THE PC REFUSES THIS COMMAND: tools.frontier rank has no row in the table"))
             self.assertNotRegex(lines[0], r"\bYET\b|\b[A-Z]+-\d+\b")
             self.assertNotIn("--canary", "\n".join(lines))  # no advice for a command that is refused
             row = {"kind": "search", "pack": None, "canary": ("twice",), "adopt": (), "machine": ()}
-            pc.MODULES["tools.frontier"] = row
+            pc.MODULES["tools.frontier rank"] = row
             twice = upgrades.pc_lines(args, ["pet:1=+3"])
-            pc.MODULES["tools.frontier"] = {**row, "canary": ("spool",)}
+            pc.MODULES["tools.frontier rank"] = {**row, "canary": ("spool",)}
             lines = upgrades.pc_lines(args, ["pet:1=+3"])
         self.assertIn("`--canary twice` before the `--`", twice[2])
         self.assertEqual(twice[:2] + twice[3:], lines)
@@ -390,10 +390,24 @@ class Plan(unittest.TestCase):
                                       "then plan with it, on another day with the day of the round:",
                                       "  .venv/bin/python -m tools.upgrades plan --acct acctx --when 2026-01-02"])
 
+    def test_the_pc_accepts_the_printed_command(self):
+        """The real table: a named account passes and is told of the canary, without one the PC would refuse."""
+        import pc
+        args = NS(captures=["a folder"], acct="acctx", season=frontier.SEASON + 1, when="now", account_from=["auto"])
+        lines = upgrades.pc_lines(args, ["pet:1=+3", "hero:24:gems=12:8/12:8/10:1", "artifact:played=+2"])
+        self.assertEqual(lines[0], "on the PC:")
+        self.assertIn("`--canary twice` before the `--`", lines[2])
+        words = shlex.split(lines[1])
+        self.assertEqual(pc.module_kind("tools.frontier", words[words.index("--") + 2:], "twice"), "search")
+        args.acct = None
+        lines = upgrades.pc_lines(args, ["pet:1=+3"])
+        self.assertIn("THE PC REFUSES THIS COMMAND: tools.frontier rank needs one --acct or --uid (R2)", lines[0])
+        self.assertNotIn("--canary", "\n".join(lines))
+
     def test_the_rule_gets_the_words_of_the_printed_command(self):
         import pc
         args = NS(captures=["a folder"], acct="acctx", season=frontier.SEASON, when="2026-01-02", account_from=["x y"])
-        with mock.patch.object(pc, "module_kind") as rule, mock.patch.dict(pc.MODULES, {"tools.frontier": {"canary": ()}}):
+        with mock.patch.object(pc, "module_kind") as rule, mock.patch.dict(pc.MODULES, {"tools.frontier rank": {"canary": ()}}):
             line = upgrades.pc_lines(args, ["pet:1=+3"])[1]
         words = shlex.split(line)
         module, *argv = words[words.index("--") + 1:]

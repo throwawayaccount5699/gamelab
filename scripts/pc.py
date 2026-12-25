@@ -17,6 +17,8 @@ by this file; docs/second-machine.md holds the machine's setup and rules.
     .venv/bin/python scripts/pc.py spool NAME [--plan]       # its battles, into this machine's history store
     .venv/bin/python scripts/pc.py parity [--tree PATH]      # does the PC replay every recorded battle exactly?
     .venv/bin/python scripts/pc.py gate [--tree PATH] [--beside]  # scripts/pr_gate.py there, and its verdict
+    .venv/bin/python scripts/pc.py test [--tree PATH] [--jobs N] [--max S] [--wait S] [-k E] [-m E] [-x] [PATH|ID...]
+        # these tests of the tree as it is now, with what is not committed; no gate
     .venv/bin/python scripts/pc.py drop NAME [--keep|--withdraw]  # done with it; what it wrote goes to the PC's trash
     .venv/bin/python scripts/pc.py runs [--local]  # every run; --local: the ones not fetched, without asking the PC
 
@@ -29,11 +31,13 @@ recorded are the second machine; this one plays none), and the fetch of a run st
 <module>-<key>.json. This machine plays no battle: when a search that logs battles ends with exit 0, the PC's runner
 plays REPLAYED of them again in a new process, and replay() reads what came out. --canary spool needs that before
 anything is adopted; --canary overlap=FILE compares the run's file with FILE, the
-same unit computed here, and adopts nothing. A canary is one unit (one_unit()). A spool canary needs --decided like any
-other search. An overlap canary runs under the maintainer's standing decision (OVERLAP_DECIDED), and its ticket says so,
-when not_covered() finds that FILE is this module's finished result of the same unit with the same settings; otherwise,
-and with --unchecked, it needs --decided too. Its battles are never merged. A canary that fails stays open: an overlap is
-compared again by the next `fetch`, `drop` ends it. One whose battles came out differently is suspect and never passes.
+same unit computed here, and adopts nothing; --canary twice is for a search that logs no battles: the runner plays the
+whole unit a second time, and second_pass() reads whether every field came out the same. A canary is one unit
+(one_unit()). A spool canary needs --decided like any other search. An overlap canary runs under the maintainer's
+standing decision (OVERLAP_DECIDED), and its ticket says so, when not_covered() finds that FILE is this module's
+finished result of the same unit with the same settings; otherwise, and with --unchecked, it needs --decided too. Its
+battles are never merged. A canary that fails stays open: an overlap is compared again by the next `fetch`, `drop` ends
+it. One whose battles came out differently is suspect and never passes.
 
 A run that did not end with exit 0 is not fetched: `resume` it, or `fetch --partial` takes what it finished and closes
 it, with exit 1.
@@ -58,6 +62,11 @@ it starts: its pass writes nothing and leaves an older record alone, its failure
 --recorded it is refused before it begins. This machine's part, the skipped tests and MAC_LINES, is
 never in a record: what it reads cannot be listed.
 
+Tests of a worker (ENV-12). `test` sends the tree as it is, uncommitted files too, as a commit that no branch holds
+(snapshot()), to a second root on the PC, and runs the chosen tests there with scripts/pytest_parts.py. That root holds
+code and no work folder, so a test on game data skips there as it does in CI, and no run, lock or file of the run root is
+touched. The call waits for the end. It is no evidence: it writes no record, and scripts/gate.py stays the gate.
+
 Streams (ENV-9). A capture stream (*_up.bin, *_dn.bin) holds login tokens, so it never leaves this machine as it is: what
 travels is what tools.clean_streams makes of it. mac_manifest() has the size and sha256 of those bytes and Inputs.pack()
 sends them, so every comparison and gate_key() are about the files as the PC has them. WORK/pc-sync/clean-cache.json
@@ -67,7 +76,8 @@ searches what travels for the tokens, then the whole run root of the PC, and eac
 archive it cannot look into counts too. It only reads.
 
 Config, WORK/pc-sync/pc.json (GAMELAB_PC_CONFIG names another file): `ssh` (the destination), `distro`, `user`,
-`wsl_root` (the run root inside WSL, absolute), and optionally `wsl_python` and `uv`. Other keys are ignored.
+`wsl_root` (the run root inside WSL, absolute), and optionally `wsl_python`, `uv` and `tests_root` (the root of `test`,
+default `<wsl_root>-tests`). Other keys are ignored.
 
 The transport. Every call is `ssh <ssh> wsl.exe -d <distro> -u <user> --cd / -- <command>` with its data on standard
 input, because a command line has a length limit and two shells' quoting: only the config's values, checked against
@@ -90,6 +100,7 @@ import contextlib
 import datetime
 import difflib
 import fcntl
+import functools
 import gzip
 import hashlib
 import io
@@ -103,6 +114,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 import xml.etree.ElementTree as ElementTree
 from pathlib import Path
@@ -119,6 +131,7 @@ from tools import clean_streams  # noqa: E402
 CONFIG_ENV = "GAMELAB_PC_CONFIG"
 REQUIRED = ("ssh", "distro", "user", "wsl_root")
 DEFAULTS = {"wsl_python": "python3", "uv": "~/.local/bin/uv"}
+OPTIONAL = ("tests_root",)
 VALUE = re.compile(r"(?!-)[A-Za-z0-9_.@/~-]+")  # no leading dash: ssh and wsl.exe would read an option
 HELPER = ROOT / "scripts" / "pc_remote.py"
 MARK = b"@@pc "
@@ -145,7 +158,8 @@ SIM_INPUTS = (
     *(f"{w}/{p}" for w in pc_remote.WORK_FOLDERS
       for p in ("lineup", "hero_names.json", "artifact_names.json", LANG, "keys")),
     "afk-work/packs/*/keys")
-# The reports of tools.frontier are read by the gate's tests, by no module of MODULES: a report must not hold a start.
+# The reports of tools.frontier are read by the gate's tests; the one row that reads some of them names those itself
+# (`inputs`): a report must not hold a start.
 # test-captures.json tells the tests which recorded captures they play (tests/real_captures.py); without it they skip there.
 GATE_INPUTS = (*SIM_INPUTS, *(f"{w}/frontier" for w in pc_remote.WORK_FOLDERS), "afk-work/test-captures.json")
 SCOPES = {"sim": SIM_INPUTS, "gate": GATE_INPUTS}
@@ -175,8 +189,12 @@ LINEUP_INPUTS = {*SHARED_INPUTS, *LINEUP_FIELDS.values(), "stages", "effort", "f
 
 # What may run on the PC. `adopt`: where its results go; `machine`: the fields of a result that name the machine, not
 # the battle; `canary`: how the first unit is checked, `spool` by the PC's own replay, `overlap` against the same unit
-# from this machine; `pack`: "hot" when the run is told to play the hot-update pack, None when the module chooses by
-# itself. A module gets a row after its source was read for what it connects to, writes and logs, and which pack it
+# from this machine, `twice` by a second pass on the PC; `pack`: "hot" when the run is told to play the hot-update
+# pack, None when the module chooses by itself. `inputs`: what the row reads beside SIM_INPUTS; `replace`: results with
+# a fixed name, which take the place of the file that was here when the run began; `alone`: no other run's results may
+# wait on the PC; `logs`: False when it logs no battles that the PC could play again; `shows`: the rows whose record
+# this check makes, each with the climbs that must be equal. A row of one subcommand is named "MODULE SUBCOMMAND"
+# (row_of()). A module gets a row after its source was read for what it connects to, writes and logs, and which pack it
 # plays with GAMELAB_WORK_DIR unset and on the hot-update folder.
 LINEUP = {"kind": "search", "pack": "hot", "canary": ("spool", "overlap"), "adopt": ("afk-work*/lineup/*.json",),
           "machine": ("inputs/captures", "inputs/cost")}
@@ -187,13 +205,44 @@ MODULES = {
     "tools.raid": {"kind": "search", "pack": "hot", "canary": ("overlap",), "adopt": ("afk-work*/modes/**/*.json",),
                    "machine": ("inputs/captures",)},
     "tools.packdiff": {"kind": "check", "pack": None, "canary": (), "machine": (),
-                       "adopt": ("afk-work/packscope/compare/*/report.json",)}}
+                       "adopt": ("afk-work/packscope/compare/*/report.json",)},
+    "tools.frontier rank": {
+        "kind": "search", "pack": "hot", "canary": ("twice",), "machine": ("run_at",), "alone": True,
+        "logs": False, "adopt": ("afk-work*/frontier/*/rank-*.json", "afk-work*/frontier/*/rank.json"),
+        "replace": tuple(f"afk-work*/frontier/*/{f}.json" for f in ("rank-levers", "rank", "rank-baseline")),
+        "inputs": tuple(f"{pc_remote.HOT}/frontier/*/{f}.json" for f in ("rank-" + 4 * "[0-9a-f]" + "*", "rank-levers",
+                                                                       "closeness"))},
+    "tools.modes dura": {"kind": "search", "pack": "hot", "canary": ("spool",), "adopt": ("afk-work*/modes/**/*.json",),
+                         "machine": ("inputs/captures", "inputs/cost")},
+    "tools.modes dream-realm": {"kind": "search", "pack": "hot", "canary": (), "machine": (), "logs": False,
+                                "adopt": ("afk-work*/modes/**/*.json", "afk-work*/studies/**/*.json")},
+    "tools.score_pool": {"kind": "check", "pack": None, "canary": (), "machine": (), "adopt": (),
+                         "shows": {"tools.modes dream-realm": ("dream-realm", "charms")}}}
+# Why a subcommand of a module with named rows has none; "" is any other.
+NO_ROW = {"tools.frontier": {
+    **dict.fromkeys(("report", "levers", "check"), "plays nothing: run it on this machine"),
+    "closeness": "reads the history store, which the PC does not have",
+    "": "has no row in the table of what may run on the PC"},
+    "tools.modes": {"fetch": "talks to the game's servers: run it on this machine",
+                    "": "has no row in the table of what may run on the PC"}}
 ON_PC = "--on-pc"  # the option of scripts/pr_gate.py that leaves the personal check's private list for the Mac
 # What of a pull request's checks only this machine can show: the PC has neither the keys nor the private list.
 GATE_ARGUMENTS = ["--sim", "--base", ON_PC]  # of scripts/pr_gate.py on the PC; a part of gate_key()
 MAC_LINES = ("the data check with every key", "the personal check with the private list", "the report lines")
 RULED = ("--plan", "--min-wins", "--buff-date", "--acct", "--out-dir", "--battle", "--fit",
          "--date", "--floors", "--stage")  # options that a rule reads
+RANK_NUMBERS = ("--held-out", "--blockers", "--horizon", "--seeds", "--max-formations", "--min-wins", "--season")
+RANK_OPTIONS = (*RANK_NUMBERS, *ACCOUNT, "--when", "--lever", "--baseline", "--hero-levers", "--include-saving", "--verbose",
+                "--plan", "--show", "--json", "--results", "--account-from")  # all that tools.frontier rank takes
+DURA_OPTIONS = (*ACCOUNT, "--state", "--account-from", "--date", "--utc-offset", "--tower", "--from-floor", "--to-floor",
+                "--extra", "--show")  # all that tools.modes dura takes before the `--`
+# What tools.modes dura may pass on to tools.lineup, behind the `--`: how much is searched, never what is played or for whom.
+SIZE_OPTIONS = ("--workers", "--seeds", "--phase1-seeds", "--top", "--effort", "--fit", "--place-when", "--place",
+                "--place-search", "--place-top", "--place-moves", "--pet-search", "--pet-top")
+DREAM_OPTIONS = (*ACCOUNT, *(f"--{o}" for o in (
+    "state", "account-from", "date", "boss-group", "level", "std-level", "extra", "show", "search", "teams", "examples",
+    "examples-file", "bench", "artifacts", "seeds", "seed", "fresh", "budget", "moves", "order", "validate", "out",
+    "workers", "back-test")))  # all that tools.modes dream-realm takes
 TO_ROOT = "../../../../"  # from a run tree, the current folder of a run, to the folder that holds the work folders
 MAX_LOAD = 8
 MIN_DISK, MIN_MEMORY = 20 * 10**9, 12 * 10**9
@@ -201,6 +250,17 @@ START_WAIT = 30  # seconds for the runner to show up
 LIVE_EVERY = 90  # seconds between two rounds of `live`
 GATE_EVERY = 30  # seconds between two looks at a gate, which takes about half an hour
 REPLAYED = 32  # battles of a run that the PC plays again in a new process
+TEST_JOBS, TEST_JOBS_MOST = 4, 8  # processes of one `test` call; pc_remote.SLOTS is for all calls together
+TEST_MAX, TEST_WAIT = 900, 120  # seconds that the tests may take, and that a call waits for room
+TEST_BUNDLE = 20 * 1000 * 1000  # bytes of a snapshot; the whole history is far smaller
+TEST_FOLDERS = ("gamelab", "tools", "tests", "scripts", "docs")  # where a file that HEAD has not may lie
+NAMED = 20  # names on one printed line
+TEST_COUNT = re.compile(r"^tests: (\d+) passed, (\d+) skipped, (\d+) failed of (\d+) in \d+ parts, (\d+) at a time, .*$",
+                        re.M)
+SNAPSHOT_BY = {f"GIT_{who}_{what}": value for who in ("AUTHOR", "COMMITTER") for what, value in (
+    ("NAME", "snapshot"), ("EMAIL", "snapshot@example.com"), ("DATE", "946684800 +0000"))}  # same content, same id
+SECOND_WORKERS = 5  # of the second pass of --canary twice, or one less: another split of the battles than the first one's
+KEPT = ("spool", "twice")  # the canaries whose results are adopted when they pass
 LOOK_CODE = {"queued": 10, "running": 10, "died": 12, "stopped": 12}
 
 
@@ -231,7 +291,7 @@ def load_config():
         raise PcError(f"the PC config cannot be read as JSON {hint}", 2) from None
     if not isinstance(raw, dict):
         raise PcError(f"the PC config is not a JSON object {hint}", 2)
-    config = {**DEFAULTS, **{k: raw[k] for k in (*REQUIRED, *DEFAULTS) if k in raw}}
+    config = {**DEFAULTS, **{k: raw[k] for k in (*REQUIRED, *DEFAULTS, *OPTIONAL) if k in raw}}
     for key in REQUIRED:
         if key not in config:
             raise PcError(f"the PC config has no `{key}`", 2)
@@ -240,11 +300,19 @@ def load_config():
             raise PcError(f"the PC config's `{key}` holds a character that is not allowed", 2)
     if not config["wsl_root"].startswith("/"):
         raise PcError("the PC config's `wsl_root` is not an absolute path", 2)
+    run, tests = (Path(posixpath.normpath(p)) for p in (config["wsl_root"], tests_root(config)))
+    if not tests.is_absolute() or run == tests or run in tests.parents or tests in run.parents:
+        raise PcError("the PC config's `tests_root` is not absolute, or is `wsl_root`, inside it or around it", 2)
     return config
+
+
+def tests_root(config):
+    return config.get("tests_root") or posixpath.normpath(config["wsl_root"]) + "-tests"
 
 
 class Ssh:
     """The PC. `call` runs one verb of the helper; `anchor` has Windows start a run that outlives the connection."""
+    run_root = None  # of a tests root: the root that it must stay away from
 
     def __init__(self, config):
         self.config, self.root, self.python = config, config["wsl_root"], config["wsl_python"]
@@ -252,7 +320,7 @@ class Ssh:
         self.sha = hashlib.sha256(self.source).hexdigest()
         self.helper = f"{self.root}/staging/helper-{self.sha[:12]}.py"
         home = f"/home/{config['user']}"
-        names = {home: "HOME", config["ssh"]: "<pc>", self.root: "PCROOT",
+        names = {home: "HOME", config["ssh"]: "<pc>", tests_root(config): "PCTESTS", self.root: "PCROOT",
                  **{p: "<pc>" for p in config["ssh"].split("@") if p}}
         self._names = {k.lower(): v for k, v in names.items()}
         self._rx = re.compile("|".join(re.escape(n) + (r"(?![\w.-])" if names[n] == "HOME" else "")
@@ -296,6 +364,8 @@ class Ssh:
 
     def install(self):
         """Write the helper beside its place, and rename it only when its sha256 is right."""
+        if self.run_root:
+            self.mark()
         new, end = f"{self.helper}.$$", f"PC_{self.sha}"
         hash_it = "import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],'rb').read()).hexdigest())"
         script = (f"mkdir -p {self.root}/staging || exit 1\ncat > {new} <<'{end}'\n{self.source.decode('ascii')}{end}\n"
@@ -305,6 +375,25 @@ class Ssh:
         if f"installed {self.sha}".encode() not in out:
             raise PcError(f"the helper could not be installed on the PC (exit {code})",
                           detail=(out + b"\n" + err).decode("utf-8", "replace"))
+
+    def mark(self):
+        """Have the PC check that this root may be a tests root, and mark it, before anything is written there: the
+        helper runs from standard input."""
+        script = (f"far = {{'__name__': 'pc_remote'}}\nexec({self.source.decode('ascii')!r}, far)\n"
+                  f"far['respond'](lambda: (far['mark_tests'](far['Path']({self.root!r}), {self.run_root!r}), "
+                  "({'ok': True}, b''))[1])\n")
+        self.checked(self.reply(self.run(self.argv([self.python, "-I", "-X", "utf8", "-"]), script.encode("ascii"),
+                                         CALL_TIMEOUT))[0])
+
+    @staticmethod
+    def checked(reply):
+        """Raise what the helper reports."""
+        if reply.get("ok") is not True:
+            error = str(reply.get("error") or "no reason given")
+            if reply.get("refused"):
+                raise PcError(q.clean(error), int(reply["refused"]), str(reply.get("traceback") or ""))
+            raise PcError(f"the helper failed on the PC: {q.clean(error.splitlines()[0])}",
+                          detail=str(reply.get("traceback")))
 
     def call(self, verb, payload=None, timeout=None, **args):
         """Run one verb; returns its data and its download, both verified."""
@@ -318,12 +407,7 @@ class Ssh:
             self.install()
             result = self.run(argv, stdin, timeout)
         reply, download = self.reply(result)
-        if reply.get("ok") is not True:
-            error = str(reply.get("error") or "no reason given")
-            if reply.get("refused"):
-                raise PcError(q.clean(error), int(reply["refused"]), str(reply.get("traceback") or ""))
-            raise PcError(f"the helper failed on the PC: {q.clean(error.splitlines()[0])}",
-                          detail=str(reply.get("traceback")))
+        self.checked(reply)
         if len(download) != reply["bytes"] or hashlib.sha256(download).hexdigest() != reply["sha256"]:
             raise Damaged(f"the download arrived damaged ({len(download)} of {reply['bytes']} bytes, or another sha256)")
         return reply["data"], download
@@ -411,9 +495,10 @@ def link(pc, say):
     say(f"link: up {rate['up']:.2f} MB/s, down {rate['down']:.2f} MB/s, path {word}")
 
 
-def git(tree, *args, code=3, stdin=None):
-    """git in a tree of this machine. A failure ends with `code`."""
-    p = subprocess.run(["git", "-C", str(tree), *args], input=stdin, capture_output=True, text=True)
+def git(tree, *args, code=3, stdin=None, env=None):
+    """git in a tree of this machine. A failure ends with `code`. `env`: variables on top of this process's."""
+    p = subprocess.run(["git", "-C", str(tree), *args], input=stdin, capture_output=True, text=True,
+                       env=env and {**os.environ, **env})
     if p.returncode:
         raise PcError(f"git {args[0]} failed on this machine (exit {p.returncode})", code, p.stderr)
     return p.stdout.strip()
@@ -429,14 +514,26 @@ def clean_tree(path):
     return top, git(top, "rev-parse", "HEAD")
 
 
+def refuse_keys(tree, commits, known=None):
+    """R12, for every file of `commits`; with `known`, commits that the PC has, for every file that a commit it has not
+    adds or changes: a bundle brings them all."""
+    if known is None:
+        names = "".join(git(tree, "ls-tree", "-r", "-z", "--name-only", c) for c in commits)
+    else:
+        between = git(tree, "rev-list", *commits, *(f"^{k}" for k in known))
+        names = git(tree, "diff-tree", "--stdin", "-r", "-m", "--root", "-z", "--name-only", "--no-renames",
+                    "--no-commit-id", "--diff-filter=d", stdin=between + "\n")
+    keys = sorted({f for f in names.split("\0") if f and not pc_remote.allowed(f"afk-work/{f}")})
+    if keys:
+        where = "the commit holds" if known is None else "an earlier commit that the PC has not holds"
+        raise PcError(f"{where} {len(keys)} files that may not go to the PC (R12)", 4, "\n".join(keys))
+
+
 def send_code(pc, path, base=None):
     """Make sure the PC has the HEAD of the clean tree at `path`, and `base` (a ref of it, `origin/main`) when given.
     Returns the commit. Only what the PC lacks is bundled."""
     top, commit = clean_tree(path)
-    keys = [f for f in git(top, "ls-tree", "-r", "-z", "--name-only", commit).split("\0")
-            if f and not pc_remote.allowed(f"afk-work/{f}")]
-    if keys:
-        raise PcError(f"the commit holds {len(keys)} files that may not go to the PC (R12)", 4, "\n".join(keys))
+    refuse_keys(top, [commit])
     refs = {commit: "HEAD"}
     if base is not None:
         name = git(top, "rev-parse", "--symbolic-full-name", base, code=2)
@@ -448,6 +545,7 @@ def send_code(pc, path, base=None):
     if missing:
         kinds = git(top, "cat-file", "--batch-check", stdin="".join(t + "\n" for t in answer["tips"]))
         known = [line.split()[0] for line in kinds.splitlines() if line.split()[1] == "commit"]
+        refuse_keys(top, missing, known)
         out = paths.work_dir("pc-sync") / "out"
         out.mkdir(parents=True, exist_ok=True)
         bundle = out / f"{commit[:12]}.bundle"
@@ -695,6 +793,23 @@ def do_sweep(pc, args, say):
     return int(bad or bool(names))
 
 
+def split_off(arguments):
+    """The arguments before the first `--`, and what follows it."""
+    at = arguments.index("--") if "--" in arguments else len(arguments)
+    return arguments[:at], arguments[at + 1:]
+
+
+def equal_climbs(text):
+    """An output of `tools.score_pool check`: (the climbs that are equal at 1 worker and at N, its total as text). No climb
+    counts when the total is not full or is not of the climbs that the output names."""
+    total = re.findall(r"^climbs equal at 1 and (\d+) workers: (\d+) of (\d+)$", text, re.M)
+    names = re.findall(r"^([a-z-]+): \d+ s with 1 worker, \d+ s with \d+$", text, re.M)
+    if len(total) != 1:
+        return set(), "no total line: the output is cut"
+    _, n, of = total[0]
+    return set(names) if n == of and len(set(names)) == int(of) else set(), f"{n} of {of} climbs equal"
+
+
 def option(arguments, name):
     """Every value given to `--name`, as `--name V` or `--name=V`; None where it has none."""
     return [a[len(name) + 1:] if a != name else (arguments[i + 1] if i + 1 < len(arguments) else None)
@@ -706,6 +821,131 @@ def is_day(text):
         return re.fullmatch(r"\d{4}-\d\d-\d\d", text or "") is not None and bool(datetime.date.fromisoformat(text))
     except ValueError:
         return False
+
+
+def row_of(module, arguments):
+    """The name of the row of MODULES for a command, None without one: `MODULE SUBCOMMAND` goes before `MODULE`."""
+    return next((name for name in (" ".join([module, *arguments[:1]]), module) if name in MODULES), None)
+
+
+def ticket_row(ticket):
+    """The row a run was started under. A ticket from before rows had names has the module only; a gate has no row."""
+    return ticket.get("row") or ticket["module"]
+
+
+def record_stem(row):
+    return row.replace(" ", ".")
+
+
+def no_short_form(arguments, ruled, refuse):
+    """For options that are not all known here: an abbreviation of one that a rule reads is refused, and `--`."""
+    for a in arguments:
+        name = a.partition("=")[0]
+        if a == "--" or name.startswith("--") and name not in ruled and any(r.startswith(name) for r in ruled):
+            refuse(f"write options in full, without {q.clean(name)}")
+
+
+def in_full(arguments, known, refuse):
+    """For a row that knows every option of its command: any other one is refused, an abbreviation and `--` too."""
+    for a in arguments:
+        name = a.partition("=")[0]
+        if name.startswith("--") and name not in known:
+            refuse(f"write options in full, without {q.clean(name)}")
+
+
+def rank_rules(arguments, refuse):
+    """R2 for `tools.frontier rank`; whether it plays nothing."""
+    in_full(arguments, RANK_OPTIONS, refuse)
+    given = {o: option(arguments, o) for o in RANK_OPTIONS}
+    number = re.compile(r"[0-9]+").fullmatch
+    if given["--results"]:
+        refuse("leave --results out: a round is judged on the saved results that are in step")
+    if len(given["--acct"] + given["--uid"]) != 1:
+        refuse("tools.frontier rank needs one --acct or --uid")
+    if len(given["--when"]) != 1 or not (is_day(given["--when"][0]) or number(given["--when"][0] or "")):
+        refuse("tools.frontier rank needs one --when, a day YYYY-MM-DD or an epoch second: the clock decides the season's "
+               "phase and the daily buff of each blocker")
+    for name in RANK_NUMBERS:
+        if not all(number(v or "") for v in given[name]):
+            refuse(f"{name} takes a whole number")
+    if given["--held-out"] and not given["--lever"]:
+        refuse("--held-out goes with --lever")
+    still = "--plan" in arguments or "--show" in arguments
+    if given["--json"] and not still:
+        refuse("leave --json out of a run that plays: `tools.upgrades value` reads rank-levers.json in the account's "
+               "frontier folder")
+    return still
+
+
+def one_day(command, arguments, refuse):
+    """`--date` exactly once, and a day."""
+    days = option(arguments, "--date")
+    if not days:
+        refuse(f"{command} needs --date YYYY-MM-DD: its default follows the clock")
+    if len(days) > 1:
+        refuse(f"{command} takes one --date")
+    if not is_day(days[0]):
+        refuse(f"--date {q.clean(days[0] or '')} is no day YYYY-MM-DD")
+
+
+def dura_rules(arguments, refuse):
+    """R2 for `tools.modes dura`; whether it plays nothing. What follows `--` goes to tools.lineup for every floor."""
+    own, more = split_off(arguments)
+    in_full(own, DURA_OPTIONS, refuse)
+    if "--" in more:
+        refuse("one -- at most: what follows it goes to tools.lineup")
+    value = False  # whether the argument may be the value of the option before it
+    for a in more:
+        name, eq, _ = a.partition("=")
+        if not (value and not a.startswith("-") or a == "--plan" or name in SIZE_OPTIONS):
+            refuse(f"after the -- only --plan and the options for the size of the search ({', '.join(SIZE_OPTIONS)}), in full, "
+                   f"without {q.clean(name)}: another one changes what is played or for whom, and the file would lie there "
+                   "as the floor's own result")
+        value = name in SIZE_OPTIONS and not eq
+    if len(option(own, "--acct")) != 1:
+        refuse("tools.modes dura needs one --acct")
+    one_day("tools.modes dura", own, refuse)
+    if option(more, "--fit") and "--plan" not in more:
+        refuse("name --effort: --fit chooses by this machine's speed")
+    return "--show" in own or "--plan" in more
+
+
+def dream_rules(arguments, refuse):
+    """R2 for `tools.modes dream-realm`; whether it plays nothing, or recorded battles only."""
+    in_full(arguments, DREAM_OPTIONS, refuse)
+    if "--back-test" in arguments:
+        return True  # it reads no account
+    if len(option(arguments, "--acct")) != 1:
+        refuse("tools.modes dream-realm needs one --acct")
+    one_day("tools.modes dream-realm", arguments, refuse)
+    if "--show" in arguments:
+        return True
+    search, teams = option(arguments, "--search"), option(arguments, "--teams")
+    if search not in (["climb"], ["charms"]):
+        refuse("tools.modes dream-realm needs one --search climb or --search charms: `enumerate`, its default, has no row")
+    stored = any(not t or t == "examples" or t.startswith("share:") for t in teams)
+    if stored or search == ["climb"] and len(teams) != 1:
+        refuse("name the start with one --teams FILE: the other starts of a climb come from the history store, which the PC "
+               "does not have")
+    if len(option(arguments, "--out")) != 1:
+        refuse("tools.modes dream-realm needs one --out FILE, a new name in the work folders: its own name is the same for "
+               "every run, and a result never takes the place of another")
+    return False
+
+
+def score_rules(arguments, refuse):
+    """R2 for `tools.score_pool`, which is a check."""
+    if arguments[:1] != ["check"]:
+        refuse("of tools.score_pool only `check` may run")
+    in_full(arguments, ("--acct", "--date", "--budget", "--workers", "--out", "--climb"), refuse)
+    if len(option(arguments, "--acct")) != 1:
+        refuse("tools.score_pool check needs one --acct")
+    one_day("tools.score_pool check", arguments, refuse)
+    return False
+
+
+RULES = {"tools.frontier rank": rank_rules, "tools.modes dura": dura_rules, "tools.modes dream-realm": dream_rules,
+         "tools.score_pool": score_rules}  # the rows with a function of their own for R2
 
 
 def one_unit(module, arguments):
@@ -723,6 +963,15 @@ def one_unit(module, arguments):
         value = (stages + battles + [None])[0] or "--"
         fine = len(at) == 1 and alone(at[0] + ("=" not in arguments[at[0]])) and not value.startswith("--")
         return None if fine and (battles or number(value)) else "one --stage N or one --battle GROUP"
+    if module == "tools.frontier":
+        small = option(arguments, "--blockers") == ["1"] and "--hero-levers" not in arguments
+        form = "one --lever SPEC or more, or --blockers 1 without --hero-levers"
+        return None if small or option(arguments, "--lever") else form
+    if module == "tools.modes":
+        own = split_off(arguments)[0]
+        values = [option(own, name) for name in ("--tower", "--from-floor", "--to-floor")]
+        fine = all(len(v) == 1 and number(v[0] or "") for v in values) and int(values[1][0]) == int(values[2][0])
+        return None if fine else "one --tower T, and --from-floor F --to-floor F with the same F"
     floors = option(arguments, "--floors")
     return None if len(floors) == 1 and number(floors[0] or "") else "one --floors N"
 
@@ -731,14 +980,16 @@ def module_kind(module, arguments, canary):
     """R2: `check` or `search`, if the table allows this module with these arguments."""
     def refuse(why):
         raise PcError(f"{why} (R2)", 4)
-    row = MODULES.get(module)
+    row = MODULES.get(row_of(module, arguments))
+    if row is None and module in NO_ROW:
+        why = NO_ROW[module]
+        refuse(f"{q.clean(' '.join([module, *arguments[:1]]))} {why.get((arguments or [''])[0], why[''])}")
     if row is None:
         refuse(f"{q.clean(module)} is not in the table of what may run on the PC")
+    rules = RULES.get(row_of(module, arguments))
     ruled = () if module == "tools.packdiff" else RULED  # no rule reads its options, and its --a and --out begin like some
-    for a in arguments:
-        name = a.partition("=")[0]
-        if a == "--" or name.startswith("--") and name not in ruled and any(r.startswith(name) for r in ruled):
-            refuse(f"write options in full, without {q.clean(name)}")
+    if not rules:
+        no_short_form(arguments, ruled, refuse)
     if module == "tools.replay_all" and arguments:
         refuse("tools.replay_all takes no arguments here")
     if module == "tools.packdiff" and arguments[:1] != ["compare"]:
@@ -751,7 +1002,7 @@ def module_kind(module, arguments, canary):
         if not days or not all(map(is_day, days)):
             refuse("tools.raid search needs --date: its default follows the clock; the default is the last day of the "
                    "open phase, which tools.raid show prints")
-    plan = "--plan" in arguments
+    plan = rules(arguments, refuse) if rules else "--plan" in arguments
     if row is LINEUP:
         dates = option(arguments, "--buff-date")
         if option(arguments, "--fit") and not plan:
@@ -980,7 +1231,10 @@ def to_pc(arguments, cwd, base):
     """The arguments with each path into this machine's work folders (below `base`) as the run tree names it, and
     those paths relative to `base`. They are typed as they are valid in `cwd`; links are not followed."""
     out, found = [], []
-    for a in arguments:
+    for before, a in zip([None, *arguments], arguments):
+        if before == "--lever" or a.startswith("--lever="):  # an upgrade, whose text may hold slashes
+            out.append(a)
+            continue
         head, _, value = a.partition("=") if a.startswith("--") and "=" in a else ("", "", a)
         rel = posixpath.relpath(posixpath.abspath(posixpath.join(cwd, value)), base) if value else ""
         if "/" in value and not value.startswith("~") and rel.split("/")[0] in pc_remote.WORK_FOLDERS:
@@ -992,16 +1246,13 @@ def to_pc(arguments, cwd, base):
 
 def stays_inside(name, argument):
     """R3. A path argument may name something in the run tree or in the work folders, as seen from the run tree."""
-    for value in {argument, argument.partition("=")[2] if argument.startswith("--") else argument}:
-        if value.startswith(("/", "~")):
-            return False
-        parts = value.split("/")
-        if ".." in parts:
-            place = posixpath.normpath(f"{pc_remote.CLONE}/.claude/worktrees/run-{name}/{value}").split("/")
-            if place[:4] != [pc_remote.CLONE, ".claude", "worktrees", f"run-{name}"] \
-                    and place[0] not in pc_remote.WORK_FOLDERS:
-                return False
-    return True
+    value = argument.partition("=")[2] if argument.startswith("--") and "=" in argument else argument  # as to_pc() reads it
+    if value.startswith(("/", "~")):
+        return False
+    if ".." not in value.split("/"):
+        return True
+    place = posixpath.normpath(f"{pc_remote.CLONE}/.claude/worktrees/run-{name}/{value}").split("/")
+    return place[:4] == [pc_remote.CLONE, ".claude", "worktrees", f"run-{name}"] or place[0] in pc_remote.WORK_FOLDERS
 
 
 def state_key(digests):
@@ -1009,20 +1260,25 @@ def state_key(digests):
     return hashlib.sha256("\n".join(f"{k} {digests[k]}" for k in sorted(digests)).encode()).hexdigest()[:16]
 
 
-def agreed(args, kind, module, digests):
-    """R13: a search needs the record that the PC replays the recorded battles exactly, a batch also its module's canary."""
+def agreed(args, kind, row, digests):
+    """R13: a search needs the record that the PC replays the recorded battles exactly, a batch also its row's canary."""
     if kind != "search":
         return
     records, key = paths.work_dir("pc-runs") / "records", state_key(digests)
     if not (records / f"parity-{key}.json").is_file():
         raise PcError(f"no parity record for this state of the code, {key} (R13; scripts/pc.py parity)", 6)
-    if not (args.canary or args.unchecked or (records / f"{module}-{key}.json").is_file()):
-        raise PcError(f"no canary record of {module} for this state of the code, {key}: --canary with one unit first, "
-                      "or --unchecked (R13)", 6)
+    if args.canary or args.unchecked or (records / f"{record_stem(row)}-{key}.json").is_file():
+        return
+    maker = next((name for name, other in MODULES.items() if row in other.get("shows", ())), None)
+    if maker:
+        raise PcError(f"no record of {row} for this state of the code, {key}: `{maker} check --acct NAME --date D` on "
+                      "the PC first, whose fetch writes it, or --unchecked (R13)", 6)
+    raise PcError(f"no canary record of {row} for this state of the code, {key}: --canary with one unit first, "
+                  "or --unchecked (R13)", 6)
 
 
 def write_record(stem, digests, **facts):
-    """R13's evidence: `stem` (parity, or a module) was shown for this state of the code."""
+    """R13's evidence: `stem` (parity, or record_stem() of a row) was shown for this state of the code."""
     pc_remote.write_json(records_folder() / f"{stem}-{state_key(digests)}.json", {"digests": digests, **facts})
 
 
@@ -1088,10 +1344,60 @@ def overlap_file(canary, base):
     return f"overlap={rel}"
 
 
+def new_result(row_name, typed, base):
+    """R3 for the `--out` of a climb or a charm study: a new file, where `fetch` places the results of the row."""
+    rel = posixpath.relpath(posixpath.abspath(posixpath.join(os.getcwd(), option(typed, "--out")[0] or "")), base)
+    if pc_remote.classify(rel, MODULES[row_name]["adopt"]) != "adopt":
+        raise PcError("--out is a .json file below modes/ or studies/ of a work folder (R3)", 4)
+    if option(typed, "--search") == ["charms"] and rel.split("/")[1] != "studies":
+        raise PcError("the --out of a charm study lies below studies/ of a work folder: below modes/ it would count as a "
+                      "real result (R3)", 4)
+    if (base / rel).exists():
+        raise PcError("the --out file is there already, and a result never takes the place of another: give it a new "
+                      "name (R3)", 4)
+
+
+def owner_named(base, row, arguments):
+    """R10 for a row that reads the saved stage results: accounts.json, which never travels, may say whose the ones without
+    an account are (`unlabelled`). Without it the PC would count them for the account of the run."""
+    who, uid = option(arguments, "--acct"), option(arguments, "--uid")
+    for work in pc_remote.WORK_FOLDERS:
+        folder = base / work / "keys"
+        try:
+            owner = next((name for name, entry in accounts.settings(folder).items() if entry.get("unlabelled")), None)
+            named = owner is None or owner in who or str(accounts.load(folder)[owner]) in uid
+        except accounts.AccountError as e:
+            raise PcError(f"{e} (R10)", 6) from None
+        if not named:
+            raise PcError(f"accounts.json marks another account than the one named as the owner of the saved results without "
+                          f"an account, and it does not travel: {row} on the PC would count them for the named one. Run it on "
+                          "this machine, or name that account (R10)", 6)
+
+
+def nothing_waits(pc, row):
+    """R5 for a row that is `alone`: what a run that is not fetched has written is on the PC and not here, and R10 leaves it
+    out, so the run would read other saved results than this machine has."""
+    for r in pc.call("runs")[0]["runs"]:
+        if not r["fetched"] and pc.call("look", name=r["name"])[0]["new_files"]:
+            raise PcError(f"{r['name']} has written files and is not fetched: {row} would read them, and this machine does "
+                          "not have them; fetch or drop it first (R5)", 5)
+
+
+def to_replace(base, row, inputs):
+    """{path: sha256} of the files here that a result of the run may replace, as the run's inputs have them."""
+    here = pc_remote.scope_files(base, row["replace"])[0]
+    return {rel: inputs.files[rel][1] if rel in inputs.files else file_sha(path) for rel, path in here.items()}
+
+
 def do_start(pc, args, say):
     name, module, arguments = args.name, args.command[0], args.command[1:]
     kind = module_kind(module, arguments, args.canary)
-    typed, base, scope = arguments, mac_base(), [*SIM_INPUTS, *args.needs]
+    row_name = row_of(module, arguments)
+    row = MODULES[row_name]
+    typed, base, scope = arguments, mac_base(), [*SIM_INPUTS, *row.get("inputs", ()), *args.needs]
+    if row.get("alone") and args.after:
+        raise PcError(f"{row_name} waits behind no other run, whose results it would read before this machine has them: "
+                      "leave --after out (R5)", 4)
     canary = overlap_file(args.canary, base)
     words, day = decided(args, kind, canary, base)
     arguments, named = to_pc(typed, os.getcwd(), str(base))
@@ -1102,13 +1408,18 @@ def do_start(pc, args, say):
     for a in args.adopt:
         if not pc_remote.safe(a.replace("*", "x")) or a.split("/")[0] not in pc_remote.WORK_FOLDERS:
             raise PcError("--adopt is a pattern below afk-work/ or afk-work-hotupdate/ (R3)", 4)
+    if row_name == "tools.modes dream-realm" and kind == "search":
+        new_result(row_name, typed, base)
     active = room(pc, name, args.after)
-    facts = pc.call("info")[0]
+    if row.get("alone"):
+        owner_named(base, row_name, typed)
+        nothing_waits(pc, row_name)
+    facts = pc.call("info", tests=tests_root(pc.config))[0]
     quiet(facts, active, args.busy_ok)
     top, commit = clean_tree(args.tree)
     if (words, day) == OVERLAP_DECIDED:
         same_defaults(top, commit)
-    pack = MODULES[module]["pack"]
+    pack = row["pack"]
     if pack == "hot" and not (base / pc_remote.HOT).is_dir():
         raise PcError("this machine has no hot-update work folder (R9)", 6)
     loose = [rel for rel in named if (base / rel).exists()
@@ -1116,20 +1427,24 @@ def do_start(pc, args, say):
     if loose:
         raise PcError(f"{len(loose)} arguments name files of the work folders that are not kept in step with the PC "
                       "(R10; --needs PATTERN)", 6, "\n".join(loose))
-    inputs = in_step(pc, scope, "".join(f" --needs {n}" for n in args.needs))
+    inputs = in_step(pc, scope, "".join(f" --needs {shlex.quote(n)}" for n in scope[len(SIM_INPUTS):]))
     able(facts)
     digests = mac_digests(top)
-    agreed(args, kind, module, digests)
+    agreed(args, kind, row_name, digests)
     if send_code(pc, top) != commit:
         raise PcError("the tree's HEAD changed during the checks (R8)", 6)
-    ticket = {"name": name, "kind": kind, "module": module, "arguments": arguments, "commit": commit,
+    ticket = {"name": name, "kind": kind, "module": module, "row": row_name, "arguments": arguments, "commit": commit,
               "digests": {"mac": digests}, "inputs": inputs.total, "patterns": scope,
               "workers": args.workers, "decided": words, "decided_on": day,
-              "adopt": [*MODULES[module]["adopt"], *args.adopt], "audit": args.audit, "unchecked": args.unchecked,
+              "adopt": [*row["adopt"], *args.adopt], "audit": args.audit, "unchecked": args.unchecked,
               "canary": canary, "pack": pack, "after": args.after, "uv": pc.config["uv"]}
-    if kind == "search" and "spool" in MODULES[module]["canary"]:
+    if kind == "search" and "spool" in row["canary"]:
         ticket["cross"] = REPLAYED
+    if kind == "search" and canary == "twice":
+        ticket.update(twice=SECOND_WORKERS, machine=list(row["machine"]))
     prepare(pc, ticket, inputs)
+    if "replace" in row:
+        pc_remote.write_json(paths.work_dir("pc-runs") / name / "replace.json", to_replace(base, row, inputs))
     rewritten = sum(a != b for a, b in zip(typed, arguments))
     if rewritten:
         say(f"paths: {rewritten} arguments rewritten to the PC's work folders")
@@ -1153,9 +1468,10 @@ def room(pc, name, after, gate=False, beside=False):
 
 
 def quiet(facts, active, busy_ok):
-    """R7."""
-    if facts["load"] > MAX_LOAD and not active and not busy_ok:
-        raise PcError(f"the PC is busy with something else, load {facts['load']:.1f} (R7; --busy-ok starts anyway)", 5)
+    """R7. The processes of `test` calls are ours, so they are taken off the load."""
+    load = facts["load"] - facts["tests"]
+    if load > MAX_LOAD and not active and not busy_ok:
+        raise PcError(f"the PC is busy with something else, load {load:.1f} (R7; --busy-ok starts anyway)", 5)
 
 
 def in_step(pc, scope, options=""):
@@ -1303,6 +1619,8 @@ class Results:
             raise PcError(f"no ticket of {q.clean(name)} on this machine", 2)
         self.ticket = pc_remote.ticket_of(self.folder)
         self.base = mac_base()
+        file = self.folder / "replace.json"  # to_replace(); most rows have none
+        self.replace = json.loads(file.read_text(encoding="utf-8")) if file.is_file() else {}
         self.archive, self.ledger_file = self.folder / f"{ledger}.tar.gz", self.folder / f"{ledger}.json"
         try:
             self.ledger = json.loads(self.ledger_file.read_text(encoding="utf-8"))
@@ -1395,6 +1713,21 @@ class Results:
             kept.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(aside, kept)
 
+    def put_first_back(self, rel):
+        """Whether the file that lay at `rel` when the run began (replace.json) is back there from `replaced/`: not over a
+        file that somebody has written since."""
+        sha, target = self.replace.get(rel) or "", self.base / rel
+        kept = self.folder / "replaced" / sha[:12] / rel
+        if not sha or not kept.is_file() or file_sha(kept) != sha:
+            return False
+        try:
+            os.link(kept, target)
+        except FileExistsError:
+            if target.is_symlink() or not target.is_file() or not os.path.samefile(kept, target):  # else a drop was killed here
+                return False
+        kept.unlink()
+        return True
+
     def take_aside(self, rel, sha):
         """Move the file at `rel` to aside() if its bytes have `sha`. They are looked at again after the move: what
         somebody else wrote in between goes back."""
@@ -1413,7 +1746,8 @@ class Results:
 
     def adopt(self, m, data, placed=None, before=None):
         """Put a result in its place, never over another one: `adopted`, `same` or `held`. `placed` is the sha256 of
-        what `live` put there for this run: while the place still has it, it is `replaced` and kept in `replaced/`.
+        what `live` put there for this run: while the place still has it, or what replace.json names, it is `replaced` and
+        kept in `replaced/`.
         `before` gets the file that will be linked to the place, before it is written and again when it is whole."""
         target = self.base / m.name
         folder = paths.ensure_outside_repo(target.parent)
@@ -1435,7 +1769,7 @@ class Results:
                 except FileExistsError:
                     if target.is_file() and target.read_bytes() == data:
                         return "same"
-                if not self.take_aside(m.name, placed):
+                if not any(self.take_aside(m.name, sha) for sha in (placed, self.replace.get(m.name))):
                     return "held"
                 try:
                     os.link(new, target)
@@ -1669,7 +2003,7 @@ def do_fetch(pc, args, say):
         return run.ledger["code"]
     if (run.folder / "fetched").exists():
         raise PcError(f"{name} is dropped", 4)
-    kind = run.ticket["kind"]
+    kind, row_name = run.ticket["kind"], ticket_row(run.ticket)
     # a plan plays nothing, so it is no canary
     canary, _, mac_file = (kind == "search" and run.ticket["canary"] or "").partition("=")
     seen = pc.call("look", name=name)[0]
@@ -1687,7 +2021,8 @@ def do_fetch(pc, args, say):
     run.bring()
     packed, count = run.packed, dict.fromkeys(("adopted", "same", "held", "broken"), 0)
     moved = []
-    if packed["members"] or canary:
+    shows = MODULES.get(row_name, {}).get("shows", {})
+    if packed["members"] or canary or shows and clean(seen):
         top = Path(git(args.tree, "rev-parse", "--show-toplevel", code=2))
         moved = pc_remote.unequal(run.ticket["digests"]["mac"], mac_digests(top))
     passed, crossed, merged, twins = not canary, "", None, []
@@ -1696,6 +2031,9 @@ def do_fetch(pc, args, say):
         passed, crossed = replay(pc, merged)
         crossed += "; the run is suspect" if merged.ticket.get("suspect") else ""
         run.ticket = merged.ticket
+    elif canary == "twice" and not moved:
+        passed, crossed = second_pass(pc, run)
+        crossed += "; the run is suspect" if run.ticket.get("suspect") else ""
     checked = None  # what the PC found for a run that is no canary: its files may be here already, from `live`
     if kind == "search" and not canary and clean(seen) and run.ticket.get("cross"):
         checked = replay(pc, run)
@@ -1714,7 +2052,7 @@ def do_fetch(pc, args, say):
             f.write(journal_line(rel, sha, new))
     inbox = run.folder / "inbox"
     shutil.rmtree(inbox, ignore_errors=True)  # of a fetch that did not end
-    verified, results, last_log = 0, 0, (0, None)
+    verified, results, last_log, shown = 0, 0, (0, b""), {}
     if args.partial:
         count["broken"] = packed.get("aside", 0)
     with tarfile.open(run.archive, mode="r:gz") as tar:
@@ -1738,7 +2076,7 @@ def do_fetch(pc, args, say):
                     json.loads(data)
                 except ValueError:
                     result = "broken"
-            if result != "broken" and pc_remote.classify(m.name, MODULES[run.ticket["module"]]["adopt"]) == "adopt":
+            if result != "broken" and pc_remote.classify(m.name, MODULES[row_name]["adopt"]) == "adopt":
                 results += 1
             if result != "broken" and passed and not moved and pc_remote.classify(m.name, run.ticket["adopt"]) == "adopt":
                 if suspect:
@@ -1757,10 +2095,10 @@ def do_fetch(pc, args, say):
             live_settle(Results(pc, name, "results", "live"))
     if last_log[0]:
         (run.folder / "log.txt").write_bytes(last_log[1])
-    empty = canary == "spool" and not results
+    empty = canary in KEPT and not results
     total, new, said = len(packed["members"]), sum(packed["folders"].values()), 0
     if canary == "overlap" and not moved and verified == total:
-        passed, crossed = same_unit(twins, run.base / mac_file, MODULES[run.ticket["module"]]["machine"])
+        passed, crossed = same_unit(twins, run.base / mac_file, MODULES[row_name]["machine"])
     if kind == "gate":
         lines, said, facts = verdict(run, seen, args.tree)
         last = lines.pop()
@@ -1771,18 +2109,34 @@ def do_fetch(pc, args, say):
         lines = [f"fetch {name}: {'' if clean(seen) else how + '; '}log only; new files: {new}, not fetched"]
         if new:
             lines.append("  " + ", ".join(f"{k} {v}" for k, v in sorted(packed["folders"].items())[:6]))
+        climbs, text = equal_climbs(last_log[1].decode("utf-8", "replace").replace("\r\n", "\n"))
+        if shows and clean(seen):
+            from tools import score_pool
+            budgets = [int(b) for b in option(run.ticket["arguments"], "--budget")]
+            if min(budgets, default=score_pool.CHECK_BUDGET) < score_pool.CHECK_BUDGET:
+                climbs, text = set(), f"{text}, but with a budget below {score_pool.CHECK_BUDGET}, the default"
+        if shows and moved:
+            lines.append(f"no record: the tree here has other {', '.join(moved)} than the run (R14); fetch again with "
+                         "--tree")
+        for other, needed in shows.items() if not moved else ():
+            left = [c for c in needed if c not in climbs]
+            if clean(seen) and not left:
+                shown[other] = text
+            lines.append(f"record of {other}: {text}" if other in shown else f"no record of {other}: {text}"
+                         + (f"; not in it: {', '.join(left)}" if climbs else ""))
     elif moved:
         lines = [f"{head}: {verified} of {total} files verified; nothing adopted: the tree here has other "
                  f"{', '.join(moved)} than the run (R14); all are in pc-runs/{name}/inbox; fetch again with --tree"]
     else:
         placed = f"adopted {count['adopted']}, same {count['same']}, held {count['held']}, broken {count['broken']}"
-        if canary and not (passed and canary == "spool"):
+        if canary and not (passed and canary in KEPT):
             placed = "nothing adopted" + ("" if passed else f"; no record; all are in pc-runs/{name}/inbox")
         elif empty:
             placed += "; no record: the run wrote no result"
         placed += f"; {still} were here from live fetches" if still else ""
+        label = "second pass" if canary == "twice" else "cross-check"
         lines = [f"{head}: {verified} of {total} files verified; "
-                 f"{f'cross-check: {crossed}; ' if crossed else ''}{placed}"]
+                 f"{f'{label}: {crossed}; ' if crossed else ''}{placed}"]
         if merged:
             lines.append(merged.ledger["line"])
         elif packed["spool"][0] and not canary:
@@ -1818,8 +2172,11 @@ def do_fetch(pc, args, say):
     resumed = False
     if verified == total and passed and not moved:
         if canary and not empty:
-            write_record(run.ticket["module"], run.ticket["digests"]["mac"], run=name, canary=canary, result=crossed,
+            write_record(record_stem(row_name), run.ticket["digests"]["mac"], run=name, canary=canary, result=crossed,
                          exit=seen["exit"], files=results or len(twins))
+        for other, text in shown.items():
+            write_record(record_stem(other), run.ticket["digests"]["mac"], run=name, canary=None, result=text,
+                         exit=seen["exit"])
         gone = close(pc, name, seen["attempt"], packed["attempt"])
         resumed = gone is None
         if not resumed:
@@ -1907,12 +2264,44 @@ def merge_spool(pc, name):
     return run
 
 
+def mark_suspect(pc, run):
+    pc.call("suspect", name=run.name)
+    run.ticket["suspect"] = True
+    pc_remote.write_json(run.folder / "ticket.json", run.ticket)
+
+
+def second_pass(pc, run):
+    """What came out when the PC played a `twice` canary a second time (pc_remote.second_pass()): (whether every field of
+    every result is equal and one of them is new, the counts as text). Without a new result under a name of its own (a pair),
+    all came from the store and nothing was played twice; what the row `replace`s is written by every run. twice.txt in the
+    run's folder keeps the second pass's output. A difference marks the run `suspect`, as in replay()."""
+    there = pc.call("twice", name=run.name)[0]
+    with open(run.folder / "twice.txt", "w", encoding="utf-8", newline="\n") as f:
+        f.write(pc.scrub(there["log"]))
+    found = there["record"]
+    if found is None or found["exit"]:
+        how = f"ended with exit {found['exit']}" if found else "left no result"
+        return False, f"it {how}, so nothing was compared"
+    text = f"{found['equal']} of {found['fields']} fields equal in {found['files']} files"
+    if found["differ"]:
+        text += f"; differs: {q.clean(', '.join(found['differ']))}"
+        mark_suspect(pc, run)
+    row = MODULES[ticket_row(run.ticket)]
+    new = [rel for rel in run.packed["members"] if pc_remote.classify(rel, row["adopt"]) == "adopt"
+           and pc_remote.classify(rel, row.get("replace", ())) != "adopt"]
+    if found["files"] and not new:
+        text += "; no new pair, so no battle was played twice"
+    return bool(new) and not found["differ"] and not run.ticket.get("suspect"), text
+
+
 def replay(pc, run):
     """What came out when the PC played battles of the run again (pc_remote.cross_check()): (True when all that could be
     compared are the same, False when not, None when there was nothing to compare, the counts as text). Nothing is played
     here; cross.txt in the run's folder keeps the output. A difference marks the run `suspect` on both machines, and a
     suspect run never passes again. What tools.history_replay cannot rebuild is counted and is no difference."""
     if not run.ticket.get("cross"):
+        if MODULES.get(ticket_row(run.ticket), {}).get("logs") is False:
+            return None, "none, the run logs no battles"
         return None, "none, the run is older than the PC's own replay"
     there = pc.call("cross", name=run.name)[0]
     cross = there["record"].get("cross")
@@ -1936,9 +2325,7 @@ def replay(pc, run):
     text = f"{same} of {selected[0]} battles same"
     if differ:
         text += f", {differ} differ"
-        pc.call("suspect", name=run.name)
-        run.ticket["suspect"] = True
-        pc_remote.write_json(run.folder / "ticket.json", run.ticket)
+        mark_suspect(pc, run)
     if selected[1] > rebuilt[0]:
         text += f", {selected[1] - rebuilt[0]} not rebuilt"
     if selected[2]:
@@ -1966,14 +2353,6 @@ def already_here(run, members):
     return f"suspect: {len(here)} of its files are already here: {q.clean(', '.join(here[:5]))}{more}"
 
 
-def leaves(value, path=()):
-    """Every value that holds no other one, by its path, as text that tells 1 from 1.0 and from true."""
-    if isinstance(value, (dict, list)) and value:
-        inside = value.items() if isinstance(value, dict) else enumerate(value)
-        return {k: v for name, below in inside for k, v in leaves(below, (*path, str(name))).items()}
-    return {path: repr(value)}
-
-
 def same_unit(twins, mac_file, machine):
     """The run's file and this machine's file of one unit, without the fields that name the machine."""
     if len(twins) != 1:
@@ -1982,22 +2361,10 @@ def same_unit(twins, mac_file, machine):
         documents = [json.loads(twins[0]), json.loads(mac_file.read_bytes())]
     except (OSError, ValueError):
         return False, "one of the two files is missing or is no JSON"
-    ignored = set()
-    for document in documents:
-        for field in machine:
-            *above, last = field.split("/")
-            holder = document
-            for k in above:
-                holder = holder.get(k) if isinstance(holder, dict) else None
-            if isinstance(holder, dict) and last in holder:
-                del holder[last]
-                ignored.add(field)
-    far, near = map(leaves, documents)
-    fields = sorted(far.keys() | near.keys())
-    differ = [f for f in fields if far.get(f) != near.get(f)]
-    text = f"{len(fields) - len(differ)} of {len(fields)} fields equal, {len(ignored)} ignored"
+    fields, differ, ignored = pc_remote.unlike(documents, machine)
+    text = f"{fields - len(differ)} of {fields} fields equal, {ignored} ignored"
     if differ:
-        text += f"; differs: {q.clean(', '.join('/'.join(f) for f in differ[:3]))}"
+        text += f"; differs: {q.clean(', '.join(differ[:3]))}"
     return not differ, text
 
 
@@ -2127,7 +2494,7 @@ def do_gate(pc, args, say):
     base = git(top, "rev-parse", "--verify", f"{args.base}^{{commit}}", code=2)
     name, scope = next_name(pc, "gate"), SCOPES[args.scope]
     active = room(pc, name, args.after, gate=True, beside=args.beside)
-    facts = pc.call("info")[0]
+    facts = pc.call("info", tests=tests_root(pc.config))[0]
     quiet(facts, active, args.busy_ok)
     inputs = in_step(pc, scope, f" --scope {args.scope}")
     able(facts)
@@ -2207,8 +2574,9 @@ def verdict(run, seen, tree):
 
 def withdraw(run):
     """Move what `live` placed, and for a suspect run what `fetch` placed too, to `withdrawn/`, unless somebody has
-    written it since: (how many files are in `withdrawn/`, the names of the others)."""
-    placed = [run.ledger["files"], run.ledger["fetched"] if run.ticket.get("suspect") else {}]
+    written it since: (how many files are in `withdrawn/`, the names of the others, how many files that lay there when the
+    run began are back in their place)."""
+    back, placed = 0, [run.ledger["files"], run.ledger["fetched"] if run.ticket.get("suspect") else {}]
     with run.placing():
         for rel in sorted({rel for noted in placed for rel in noted}):
             shas, to = [noted[rel] for noted in placed if rel in noted], run.folder / "withdrawn" / rel
@@ -2217,17 +2585,19 @@ def withdraw(run):
                 shutil.move(run.aside(run.base / rel), to)
             elif not to.is_file() or file_sha(to) not in shas:  # else a drop that was killed had moved it
                 continue
+            back += run.put_first_back(rel)
             for noted in placed:
                 noted.pop(rel, None)
     run.note()
-    return sum(p.is_file() for p in (run.folder / "withdrawn").rglob("*")), sorted({*placed[0], *placed[1]})
+    return sum(p.is_file() for p in (run.folder / "withdrawn").rglob("*")), sorted({*placed[0], *placed[1]}), back
 
 
 def withdrawn(run):
     """withdraw(), as the end of a line."""
-    moved, left = withdraw(run)
+    moved, left, back = withdraw(run)
     names = f": {q.clean(', '.join(left[:5]))}" if run.ticket.get("suspect") else ""
     return f"; {moved} live files moved to pc-runs/{run.name}/withdrawn" \
+           + (f", {back} files from before the run put back" if back else "") \
            + (f", {len(left)} left: changed or gone since{names}" if left else "")
 
 
@@ -2261,6 +2631,198 @@ def drop(pc, args, say, live=None):
     moved = f"; {gone['moved']} files moved to trash/{gone['n']}" if gone.get("moved") else ""
     kept = f"; {gone['kept']} kept: changed since" if gone.get("kept") else ""
     say(f"{args.name}: {word}{moved}{kept}{back}")
+
+
+@contextlib.contextmanager
+def snapshot(top):
+    """(store, commit, changed, new): the tree at `top` as it is now, as a commit on its HEAD, the files that differ from
+    HEAD and those of them that HEAD has not; HEAD itself when none does. Works on a copy of the index, and what git
+    writes goes to `store`, a temporary repository that reads this one's objects: nothing here changes."""
+    head = git(top, "rev-parse", "HEAD", code=2)
+    with tempfile.TemporaryDirectory() as tmp:
+        store, index = Path(tmp) / "store", Path(tmp) / "index"
+        git(tmp, "init", "-q", "--bare", "--template=", str(store))
+        objects = Path(top, git(top, "rev-parse", "--git-path", "objects")).resolve()
+        (store / "objects" / "info").mkdir(exist_ok=True)
+        (store / "objects" / "info" / "alternates").write_text(f"{objects}\n", encoding="utf-8")
+        real = Path(git(top, "rev-parse", "--absolute-git-dir")) / "index"
+        if real.is_file():
+            shutil.copy2(real, index)  # with its time: git reads a file changed at that time again
+        env = {"GIT_INDEX_FILE": str(index), "GIT_OBJECT_DIRECTORY": str(store / "objects")}
+        git(top, "add", "-A", env=env)
+        tree = git(top, "write-tree", env=env)
+        words = git(store, "diff-tree", "-r", "-z", "--name-status", "--no-renames", head, tree).split("\0")[:-1]
+        changed, new = words[1::2], [name for kind, name in zip(words[::2], words[1::2]) if kind == "A"]
+        commit = git(store, "commit-tree", tree, "-p", head, "-m", "snapshot", env=SNAPSHOT_BY) if changed else head
+        yield store, commit, changed, new
+
+
+def token_search():
+    """A function: some bytes -> whether they hold a login token of the captures here."""
+    found = pc_remote.scope_files(mac_base(), GATE_INPUTS)[0]
+    return clean_streams.holder(clean_streams.emptied(found, stream_key()))
+
+
+def refuse_tokens(store, commit, known, search):
+    """Every file that a commit which the PC has not brings along, also one that a later commit changes or removes."""
+    lines = git(store, "rev-list", "--objects", commit, *(f"^{k}" for k in known)).splitlines()
+    out = io.BytesIO(subprocess.run(["git", "-C", str(store), "cat-file", "--batch"], capture_output=True, check=True,
+                                    input="".join(f"{line.split(' ')[0]}\n" for line in lines).encode()).stdout)
+    holds, tokens = search(), []
+    for line in lines:
+        _, kind, size = out.readline().split()
+        data = out.read(int(size))
+        out.read(1)
+        if kind == b"blob" and holds(data):
+            tokens.append(line.partition(" ")[2])
+    if tokens:
+        raise PcError(f"{len(tokens)} files of commits that the PC has not hold a login token of a capture: "
+                      f"{', '.join(map(q.clean, tokens[:NAMED]))}; nothing was sent (R15)", 4, "\n".join(tokens))
+
+
+def refuse_unfit(store, commit, changed, new, search):
+    """Nothing leaves this machine that a commit could not hold, or that somebody may not have meant to send."""
+    refuse_keys(store, [commit])
+    away = [f for f in new if "/" not in f or f.split("/")[0] not in TEST_FOLDERS]
+    if away:
+        folders = ", ".join(f"{f}/" for f in TEST_FOLDERS)
+        raise PcError(f"{len(away)} files that are not committed lie outside {folders}: "
+                      f"{', '.join(map(q.clean, away[:NAMED]))}; nothing was sent: move them away, or commit what "
+                      "belongs to the code", 4, "\n".join(away))
+    p = subprocess.run([sys.executable, "-I", str(ROOT / "scripts" / "check_no_game_data.py"), "--commits", "--no-walk",
+                        commit], cwd=store, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace")
+    if p.returncode:
+        first = next((line for line in p.stdout.splitlines() if line), f"exit {p.returncode}")
+        raise PcError(f"the data check refuses the tree: {q.clean(first)}; nothing was sent", 4, p.stdout + p.stderr)
+    key, streams, tokens = stream_key(), [], []
+    holds = search() if changed else None
+    for name in changed:
+        p = subprocess.run(["git", "-C", str(store), "cat-file", "blob", f"{commit}:{name}"], capture_output=True)
+        if p.returncode:  # a deleted file has no blob
+            continue
+        if clean_streams.side(name) or clean_streams.disguised(p.stdout, key):
+            streams.append(name)
+        if holds(p.stdout):
+            tokens.append(name)
+    if tokens:
+        raise PcError(f"{len(tokens)} files hold a login token of a capture: {', '.join(map(q.clean, tokens[:NAMED]))}; "
+                      "nothing was sent (R15)", 4, "\n".join(tokens))
+    if streams:
+        raise PcError(f"{len(streams)} files look like a capture, which may hold a login token: "
+                      f"{', '.join(map(q.clean, streams[:NAMED]))}; nothing was sent (R15)", 4, "\n".join(streams))
+
+
+def send_snapshot(far, store, commit, search):
+    """Make sure that the tests root has `commit` of the repository `store`. Like send_code(), for a snapshot()."""
+    answer = far.call("t_have", commits=[commit], run_root=far.run_root)[0]
+    if not answer["missing"]:
+        return
+    kinds = git(store, "cat-file", "--batch-check", stdin="".join(t + "\n" for t in answer["tips"]))
+    known = sorted({line.split()[0] for line in kinds.splitlines() if line.split()[1] == "commit"})
+    refuse_keys(store, [commit], known)
+    refuse_tokens(store, commit, known, search)
+    without = [f"^{k}" for k in known]
+    ref, bundle = "refs/pc-test/snapshot", store / "bundle"  # a bundle carries refs, not bare commits
+    git(store, "update-ref", ref, commit)
+    git(store, "bundle", "create", "-q", str(bundle), ref, *without)
+    size = bundle.stat().st_size
+    if size > TEST_BUNDLE:
+        objects = git(store, "rev-list", "--objects", commit, *without)
+        rows = git(store, "cat-file", "--batch-check=%(objecttype) %(objectsize) /%(rest)", stdin=objects + "\n")
+        blobs = sorted(((int(n), name[1:]) for kind, n, name in (r.split(" ", 2) for r in rows.splitlines())
+                        if kind == "blob"), reverse=True)
+        most = ", ".join(f"{q.clean(name)} ({n / 1e6:.1f} MB)" for n, name in blobs[:3])
+        raise PcError(f"the snapshot is {size / 1e6:.1f} MB, over the limit of {TEST_BUNDLE / 1e6:g} MB; nothing was "
+                      f"sent; the largest files: {most}", 4)
+    far.call("t_receive", bundle.read_bytes(), timeout=CODE_TIMEOUT, refs=[ref], commits=[commit], run_root=far.run_root)
+
+
+def selected(top, args):
+    """The arguments of pytest_parts.py that choose the tests."""
+    if not (args.what or args.k):
+        raise PcError("name a test file, an id or -k EXPR; the whole suite is scripts/gate.py", 2)
+    for text in args.what:
+        file = text.partition("::")[0]
+        path = top / file
+        if not file or file.startswith(("/", "-", "@")) or ".." in file.split("/") or not path.exists() \
+                or not path.resolve().is_relative_to(top.resolve()):
+            raise PcError(f"not a test path or id below the top of the tree: {q.clean(text)}", 2)
+    given = {"-k": args.k, "-m": args.m}
+    return [*(word for option, text in given.items() if text for word in (option, text)), *args.what]
+
+
+def do_test(pc, args, say):
+    top = Path(git(args.tree, "rev-parse", "--show-toplevel", code=2))
+    select = selected(top, args)
+    if not (top / "scripts" / "pytest_parts.py").is_file():
+        raise PcError("this tree has no scripts/pytest_parts.py: bring it up to date with main", 6)
+    far = type(pc)({**pc.config, "wsl_root": tests_root(pc.config)})
+    far.run_root = pc.root
+    with snapshot(top) as (store, commit, changed, new):
+        search = functools.cache(token_search)  # it reads every capture: once a call, and not when nothing goes
+        refuse_unfit(store, commit, changed, new, search)
+        if new:
+            more = f" and {len(new) - NAMED} more; log: {write_log(pc.scrub, ''.join(f'{n}{chr(10)}' for n in new))}"
+            say(f"files that are not committed and go along: {', '.join(map(q.clean, new[:NAMED]))}"
+                f"{more if len(new) > NAMED else ''}")
+        send_snapshot(far, store, commit, search)
+    key = hashlib.sha256(str(top.resolve()).encode()).hexdigest()[:12]
+    data, download = far.call("t_run", timeout=CODE_TIMEOUT + 2 * args.wait + args.max + CALL_TIMEOUT, key=key,
+                              commit=commit, run_root=pc.root, uv=pc.config["uv"], jobs=args.jobs, max=args.max,
+                              wait=args.wait, select=select, options=["-x"] if args.x else [])
+    if data["removed"]:
+        names = ", ".join(f"{name} ({size / 1e6:.0f} MB)" for name, size in data["removed"])
+        say(f"test trees on the PC not used for 7 days, removed: {names}")
+    found = json.loads(gzip.decompress(download))
+    logs = paths.work_dir("logs")
+    logs.mkdir(parents=True, exist_ok=True)
+    skips = logs / f"pc-test-{key}-skipped.txt"
+    skips.unlink(missing_ok=True)
+
+    def keep(path, text):
+        with open(path, "w", encoding="utf-8", errors="backslashreplace", newline="\n") as f:
+            f.write(pc.scrub(text))
+    keep(logs / f"pc-test-{key}.log", found["log"])
+
+    compiled = re.findall(r"^compileall[^:\n]*: (?:PASS|FAIL|SKIPPED).*$", found["log"], re.M)
+    for line in compiled:
+        if ": PASS" not in line:
+            say(q.clean(line))
+    if len(compiled) < 2 and data["codes"][0] is not None:
+        say("compileall: FAIL, the functions of scripts/pr_gate.py could not be used; see the log")
+    count, end = None, f"snapshot of {len(changed)} changed files; not a gate"
+    for count in TEST_COUNT.finditer(found["log"]):  # the last one: a failed test may have printed such a line too
+        pass
+    log = f"log: logs/pc-test-{key}.log in the work folder"
+    if data["codes"][-1] is None:
+        done = re.findall(r"^now: (pytest .*)$", found["log"], re.M)
+        say(f"{q.clean(done[-1])}; {log}" if done else log)
+        say(f"tests on the PC: ended at the time limit of {args.max} s, no count; {end}")
+        return 1
+    if count is None:
+        why = re.findall(r"^tests: (.*)$", found["log"], re.M)
+        say(log)
+        say(f"tests on the PC: nothing ran: {q.clean(why[-1]) if why else 'pytest_parts.py gave no count'}; {end}")
+        return 1
+    passed, skipped, failed, total, jobs = map(int, count.groups())
+    cases = list(ElementTree.fromstring(found["junit"]).iter("testcase")) if found["junit"] else []
+    bad = [test_id(c) for c in cases if c.find("failure") is not None or c.find("error") is not None]
+    for name in bad[:20]:
+        say(f"failed: {q.clean(name)}")
+    if len(bad) > 20:
+        say(f"failed: {len(bad) - 20} more; {log}")
+    elif failed or data["codes"] != [0, 0]:
+        say(log)
+    if passed + skipped + failed != total or (data["codes"][1] and not failed):  # a test or a part did not report
+        say(q.clean(count[0]))
+    if skipped:
+        keep(skips, "".join(f"{test_id(c)}: {' '.join((s.get('message') or '').split())}\n" for c in cases
+                            if (s := c.find("skipped")) is not None and s.get("type") != "pytest.xfail"))
+        say(f"skipped {skipped}: they need this machine's files or macOS; scripts/gate.py runs them "
+            f"(logs/{skips.name} in the work folder)")
+    say(f"tests on the PC: {'' if passed or failed else 'nothing ran: '}{passed} passed, {skipped} skipped, "
+        f"{failed} failed of {total} in {data['seconds']:.0f} s; {jobs} at a time; {end}")
+    return 0 if data["codes"] == [0, 0] and passed and not failed else 1
 
 
 def describe(ticket):
@@ -2334,7 +2896,7 @@ def main(argv, transport=Ssh, out=None):
     start.add_argument("--decided-on", metavar="YYYY-MM-DD")
     start.add_argument("--after", metavar="RUN", help="begin when RUN, the last of the chain, is over")
     start.add_argument("--workers", type=whole_number, metavar="N", help="GAMELAB_WORKERS for the run")
-    start.add_argument("--canary", metavar="spool|overlap=FILE", help="the run is the first unit, to compare")
+    start.add_argument("--canary", metavar="spool|twice|overlap=FILE", help="the run is the first unit, to compare")
     start.add_argument("--unchecked", action="store_true", help="a batch without a canary record")
     start.add_argument("--adopt", metavar="GLOB", action="append", default=[], help="one more place for results")
     start.add_argument("--needs", metavar="PATTERN", type=scope_pattern, action="append", default=[],
@@ -2381,6 +2943,19 @@ def main(argv, transport=Ssh, out=None):
     gate.add_argument("--recorded", action="store_true", help="refuse to begin when a pass could not be recorded")
     gate.add_argument("--scope", choices=SCOPES, default="gate", help="the inputs that must be in step")
     gate.set_defaults(do=do_gate)
+    test = verbs.add_parser("test", help="run chosen tests of this tree on the PC, changes included; no gate")
+    test.add_argument("what", nargs="*", metavar="PATH|ID", help="a test file or id, from the top of the tree")
+    test.add_argument("-k", metavar="EXPR", help="as pytest's")
+    test.add_argument("-m", metavar="EXPR", help="as pytest's")
+    test.add_argument("-x", action="store_true", help="each part of the tests stops at its first failure")
+    test.add_argument("--tree", default=".", help="the tree on this machine (default: the one of the current folder)")
+    test.add_argument("--jobs", type=int, choices=range(1, TEST_JOBS_MOST + 1), default=TEST_JOBS,
+                      help=f"test processes at a time ({TEST_JOBS})")
+    test.add_argument("--max", type=whole_number, default=TEST_MAX, metavar="S",
+                      help=f"end the tests after S seconds ({TEST_MAX})")
+    test.add_argument("--wait", type=whole_number, default=TEST_WAIT, metavar="S",
+                      help=f"for another call of this tree, and for room, at most S seconds each ({TEST_WAIT})")
+    test.set_defaults(do=do_test)
     drop = verbs.add_parser("drop", help="be done with a run without its results")
     drop.add_argument("name")
     after = drop.add_mutually_exclusive_group()

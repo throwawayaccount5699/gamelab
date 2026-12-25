@@ -241,7 +241,8 @@ Tokens are the scarce resource: spend them on decisions, not on repetition.
 **Heavy work goes to the PC** (maintainer decision 2026-12-24). Test a tree with `scripts/gate.py`: the gate runs on the
 PC, then this machine runs the tests the PC skipped and the two checks that need its files; a tree that passed is not run
 there again. The orchestrator runs it, once on the finished tree: a worker runs only the tests of its step, a reviewer only
-single tests (maintainer decision 2026-12-25). Nobody edits the checkout while it runs (it ends with FAIL): other work
+single tests (maintainer decision 2026-12-25), both with `scripts/pc.py test PATH`, which is no gate: only tests that need
+game files run on this machine, and all of them without a PC config. Nobody edits the checkout while it runs (it ends with FAIL): other work
 goes in a worktree. Tests and review start together, in one message. Before any job over 10 minutes, say in one line whether it can be split, run beside other
 work, moved to the PC, or skipped because the same tree and inputs passed. Without a PC config `scripts/pr_gate.py` is the gate.
 

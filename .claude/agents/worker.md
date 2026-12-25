@@ -24,10 +24,11 @@ data, derived output outside the repo, live requests only as its section 1 allow
   account gave goes in your report, and the orchestrator records it in the notes.
 - Stop only processes you started, by PID. Never use a broad `pkill` on pytest or `pr_gate.py`: it ends other
   sessions' runs.
-- Before you report, run the tests of your step (the files the step names and those that test the modules you changed),
-  then `.venv/bin/python scripts/pr_gate.py --no-tests --report` (add `--sim` for simulator changes). Do not run the whole
-  suite: the orchestrator runs `scripts/gate.py` once on the finished tree. Do not commit or push unless the orchestrator asked you to.
+- Before you report, run the tests of your step (the files the step names and those that test the modules you changed)
+  with `scripts/pc.py test PATH`, which is no gate (only tests that need game files run on this machine, and all without a PC config),
+  then `.venv/bin/python scripts/pr_gate.py --no-tests --report`. With a PC config never add `--sim`: it plays the recorded
+  battles on this machine, and the gate plays them on the PC. Do not run the whole suite: the orchestrator runs `scripts/gate.py` once on the finished tree. Do not commit or push unless the orchestrator asked you to.
 
-Report: the output of `.venv/bin/python scripts/pr_gate.py --no-tests --report` (with `--sim` for simulator changes) as
+Report: the output of `.venv/bin/python scripts/pr_gate.py --no-tests --report` as
 printed, the test files you ran with their pass and fail counts, then one line per case (`case: test name: pass | fail | not tested`), then what is left open. Do not describe what
 the output already says.

@@ -28,7 +28,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import pc  # noqa: E402
 import pc_remote  # noqa: E402
 from tests import test_clean_streams as frames  # noqa: E402
-from tools import clean_streams, history, raid  # noqa: E402
+from tools import clean_streams, history, raid, score_pool  # noqa: E402
 
 CONFIG = {"ssh": "someone@pc.example", "distro": "Distro-1", "user": "worker", "wsl_root": "/srv/root"}
 
@@ -390,6 +390,7 @@ FAKE_TREE = {
     "tools/mode_smoke.py": "import os\ndef use_hotupdate_pack():\n    os.environ.setdefault('GAMELAB_WORK_DIR', 'afk-work-hotupdate')\n",
     "tools/stage_pngs.py": "print('noise')\ndef code_digest():\n    return 'code-1'\n",
     "tools/history.py": "def engine_digest():\n    return 'engine-1'\n",
+    "tools/run_cost.py": "import os\ndef default_workers():\n    return int(os.environ.get('GAMELAB_WORKERS', 2))\n",
     "tools/lineup.py": "import os\ndef pack_hash():\n"
                        "    return 'hot' if os.environ.get('GAMELAB_WORK_DIR', '').endswith('hotupdate') else 'the wrong pack'\n"}
 
@@ -644,6 +645,657 @@ class CodeTest(CodeBase):
             with self.assertRaises(ValueError):
                 pc_remote.tree_path(self.root, name)
 
+
+
+# A tree with the real runner of the tests and the real compile lines; the fake `uv` knows no Python 3.11.
+TEST_TREE = {**FAKE_TREE, "gamelab/a.py": "", "tools/capture_coverage.py": "",
+             "scripts/pytest_parts.py": (ROOT / "scripts" / "pytest_parts.py").read_text(encoding="utf-8"),
+             "scripts/pr_gate.py": (ROOT / "scripts" / "pr_gate.py").read_text(encoding="utf-8"),
+             "tests/test_a.py": "def test_a():\n    pass\n\n\ndef test_b():\n    pass\n"}
+FACTS = "import json, os\nfrom pathlib import Path\n"
+
+
+class TestVerbTest(CodeBase):
+    """`pc.py test`, in a second root beside the run root."""
+
+    def setUp(self):
+        super().setUp()
+        self.mac = self.repository("mac-tests", TEST_TREE)
+        self.far = Path(f"{self.root}-tests")
+        self.clone = self.far / "afk-simulator"
+        self.assertEqual(self.main("init")[0], 0)
+
+    def verb(self, *args, tree=None):
+        self.sent.clear()
+        return self.main("test", "--tree", str(tree or self.mac), *(args or ["tests/test_a.py"]),
+                         transport=self.transport)
+
+    def put(self, name, text, tree=None):
+        path = (tree or self.mac) / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+    def far_tree(self, tree=None):
+        key = hashlib.sha256(str(tree or self.mac).encode()).hexdigest()[:12]
+        return self.clone / ".claude" / "worktrees" / f"test-{key}"
+
+    def seen(self, script, *args):
+        """What a test that runs `script`, which sets `out`, finds on the PC."""
+        file = self.tmp / "seen.json"
+        self.put("tests/test_seen.py", FACTS + f"\n\ndef test_seen():\n    {script}\n"
+                                               f"    Path({str(file)!r}).write_text(json.dumps(out))\n")
+        code, lines = self.verb("tests/test_seen.py", *args)
+        self.assertEqual(code, 0, lines)
+        return json.loads(file.read_text(encoding="utf-8"))
+
+    def files(self, folder):
+        return {str(p.relative_to(folder)): (p.lstat().st_mtime_ns, p.read_bytes() if p.is_file() else None)
+                for p in folder.rglob("*")}
+
+    def test_verb_all_pass(self):
+        self.put("tests/test_new.py", "def test_new():\n    pass\n")
+        before = self.files(self.root)
+        code, lines = self.verb("tests/test_a.py", "tests/test_new.py")
+        self.assertEqual((code, len(lines)), (0, 3), lines)
+        self.assertEqual(lines[0], "files that are not committed and go along: tests/test_new.py")
+        self.assertRegex(lines[1], r"^compileall 3\.11: SKIPPED, ")  # no 3.11 on the PC: named
+        self.assertRegex(lines[2], r"^tests on the PC: 3 passed, 0 skipped, 0 failed of 3 in \d+ s; 2 at a time; "
+                                   r"snapshot of 1 changed files; not a gate$")
+        self.assertEqual(self.files(self.root), before)  # the run root
+        self.assertFalse((self.work / "pc-runs").exists())  # no record
+        self.assertEqual(self.sent, ["t_have", "t_receive", "t_run"])
+        log = next((self.work / "logs").glob("pc-test-*.log")).read_text(encoding="utf-8")
+        self.assertIn("compileall: PASS", log)
+        self.assertIn("tests: 3 passed", log)
+
+    def test_verb_environment(self):
+        self.assertTrue(os.environ["GAMELAB_WORK_DIR"])
+        out = self.seen("out = [os.getcwd(), os.environ['TMPDIR'], [k for k in os.environ if k.startswith('GAMELAB_')]]")
+        self.assertEqual(out[0], str(self.far_tree()))
+        self.assertTrue(out[1].startswith(f"{self.far}/tmp/"))
+        self.assertEqual(out[2], [])
+
+    def test_snapshot_content(self):
+        self.commit(self.mac, {"tracked.txt": "old", "gone.txt": "x", "staged.txt": "old", "twice.txt": "old"})
+        self.put(".gitignore", TEST_TREE[".gitignore"] + "ignored.txt\n")
+        for name in ("tracked", "docs/new", "docs/ignored", "staged", "twice"):
+            self.put(f"{name}.txt", "one")
+        (self.mac / "gone.txt").unlink()
+        self.git(self.mac, "add", "staged.txt", "twice.txt")
+        self.put("twice.txt", "two")  # as long as before, and in the same moment
+        out = self.seen("out = {p.name: p.read_text() for p in Path().rglob('*.txt') if '.venv' not in p.parts}")
+        self.assertEqual(out, {"tracked.txt": "one", "new.txt": "one", "staged.txt": "one", "twice.txt": "two"})
+        (self.mac / "docs" / "new.txt").unlink()  # what an earlier snapshot held is gone, .venv is not
+        self.assertNotIn("new.txt", self.seen("out = {p.name: 1 for p in Path().rglob('*.txt') if '.venv' not in p.parts}"))
+
+    def test_snapshot_sent_once(self):
+        self.put("docs/new.txt", "x")
+        self.assertEqual(self.verb()[0], 0)
+        self.assertEqual(self.sent, ["t_have", "t_receive", "t_run"])
+        self.assertEqual(self.verb()[0], 0)
+        self.assertEqual(self.sent, ["t_have", "t_run"])
+        self.put("docs/new.txt", "y")
+        self.assertEqual(self.verb()[0], 0)
+        key = self.far_tree().name[5:]
+        self.assertEqual([r.split()[0] for r in self.refs()], [f"refs/tests/{key}"])  # no pin of an old snapshot
+
+    def test_snapshot_of_a_clean_tree_is_head(self):
+        head = self.commit(self.mac, {"b.txt": "b"})  # the PC has none of it yet
+        with pc.snapshot(self.mac) as (_, *found):
+            self.assertEqual(found, [head, [], []])
+        code, lines = self.verb()
+        self.assertEqual(code, 0)
+        self.assertIn("snapshot of 0 changed files", lines[-1])
+        self.assertEqual(self.head(self.far_tree()), head)
+
+    def test_snapshot_leaves_the_worktree_alone(self):
+        tree = self.tmp / "linked"
+        self.git(self.mac, "worktree", "add", "-q", "-b", "topic", str(tree))
+        self.put("docs/staged.txt", "one", tree)
+        self.git(tree, "add", "docs/staged.txt")
+        self.put("docs/staged.txt", "two", tree)
+        self.put("docs/new.txt", "x", tree)
+        index = Path(self.git(tree, "rev-parse", "--absolute-git-dir")) / "index"
+
+        def state():
+            git = {name: data for name, (_, data) in self.files(self.mac / ".git").items()}  # refs and objects too
+            return self.files(tree), index.read_bytes(), git
+        before = state()
+        self.assertEqual(self.verb(tree=tree)[0], 0)
+        self.assertEqual(state(), before)
+        with mock.patch.object(pc, "TEST_BUNDLE", 10):  # and when nothing is sent
+            self.put("docs/new.txt", "y", tree)
+            before = state()
+            self.assertEqual(self.verb(tree=tree)[0], 4)
+        self.assertEqual(state(), before)
+
+    def test_snapshot_with_a_key_file(self):
+        self.put("some.password", "made up")
+        code, lines = self.verb()
+        self.assertEqual((code, len(lines), self.sent), (4, 1, []))
+        self.assertIn("(R12)", lines[0])
+
+    def test_snapshot_too_large(self):
+        self.put("docs/small.txt", "x")
+        self.put("docs/large.txt", " zz ".join(os.urandom(200_000).hex(" ", 9).split()))
+        with mock.patch.object(pc, "TEST_BUNDLE", 100_000):
+            code, lines = self.verb()
+        self.assertEqual((code, len(lines), self.sent), (4, 2, ["t_have"]))
+        self.assertRegex(lines[1], r"over the limit of 0\.1 MB; nothing was sent; the largest files: docs/large\.txt \(0\.5 MB\)")
+
+    def test_verb_arguments(self):
+        outside = self.tmp / "test_x.py"
+        outside.write_text("", encoding="utf-8")
+        (self.mac / "tests" / "test_link.py").symlink_to(outside)
+        for args in (["-m", "slow"], ["-x"], ["-k", ""]):
+            code, lines = self.verb(*args)
+            self.assertEqual((code, len(lines)), (2, 1), args)
+            self.assertIn("scripts/gate.py", lines[0])
+        for what in (str(self.mac / "tests/test_a.py"), "../test_x.py", "tests/../../test_x.py", "tests/test_link.py",
+                     "tests/test_none.py", "", "::test_a", "@tests/test_a.py"):
+            code, lines = self.verb("tests/test_a.py", what)
+            self.assertEqual((code, len(lines)), (2, 1), what)
+        for args in (["--junitxml=a"], ["--basetemp", "a"], ["-p", "a"], ["-c", "a"], ["-o", "a=b"], ["--rootdir=a"],
+                     ["--jobs", "0"], ["--jobs", "9"], ["--max", "0"]):
+            with self.assertRaises(SystemExit) as e, contextlib.redirect_stderr(io.StringIO()):
+                self.verb("tests/test_a.py", *args)
+            self.assertEqual(e.exception.code, 2, args)
+        self.assertEqual((self.sent, self.far.exists()), ([], False))
+
+    def test_verb_chooses(self):
+        for args, count in ((["tests/test_a.py::test_a"], 1), (["-k", "test_b"], 1), (["tests", "-k", "a or b"], 2),
+                            (["tests/test_a.py", "-m", "not slow"], 2)):
+            code, lines = self.verb(*args)
+            self.assertEqual(code, 0, lines)
+            self.assertIn(f" {count} passed, 0 skipped, 0 failed of {count} in", lines[-1])
+
+    def test_verb_x_stops_a_part(self):
+        self.put("tests/test_a.py", "def test_a():\n    assert 0\n\n\ndef test_b():\n    pass\n")
+        code, lines = self.verb("tests/test_a.py", "-x")
+        self.assertEqual(code, 1)
+        self.assertTrue(any("1 did not report" in line for line in lines), lines)
+
+    def test_verb_tests_root(self):
+        for bad in (str(self.root), f"{self.root}/", f"{self.root}/x", str(self.root.parent), "x/y",
+                    f"{self.root}-a/../{self.root.name}"):
+            self.write_config({**self.config, "tests_root": bad})
+            code, lines = self.main("test", "tests/test_a.py", transport=self.transport)
+            self.assertEqual((code, len(lines)), (2, 1), bad)
+            self.assertIn("`tests_root`", lines[0])
+        link = self.tmp / "link"  # only the PC can see this one
+        link.symlink_to(self.root)
+        self.write_config({**self.config, "uv": str(self.uv), "tests_root": str(link)})
+        self.assertEqual(self.verb()[0], 2)
+        self.assertFalse((self.root / "afk-simulator").exists())
+        other = self.tmp / "other"
+        self.write_config({**self.config, "uv": str(self.uv), "tests_root": str(other)})
+        for name in pc_remote.WORK_FOLDERS:
+            (other / name).mkdir(parents=True)
+            code, lines = self.verb()
+            self.assertEqual(code, 2)
+            self.assertIn(f"PCTESTS/{name} lies beside", lines[0])  # the folder, and the way out
+            self.assertIn("move it away on the PC, or name another `tests_root`", lines[0])
+            self.assertEqual([p.name for p in other.iterdir()], [name])
+            (other / name).rmdir()
+        self.assertEqual(self.verb()[0], 0)
+        (other / "afk-work").mkdir()  # as a test may do
+        self.assertEqual(self.verb()[0], 2)
+        self.assertFalse(self.far.exists())
+
+    def test_verb_beside_the_run_root(self):
+        me = {"pid": os.getpid(), "start": pc_remote.pid_start(os.getpid())}
+        for name, record in (("alive", me), ("waiting", None)):
+            (self.root / "runs" / name).mkdir()
+            (self.root / "runs" / name / "ticket.json").write_text("{}", encoding="utf-8")
+            if record:
+                (self.root / "runs" / name / "attempt-1.json").write_text(json.dumps(record), encoding="utf-8")
+        self.assertEqual(pc_remote.run_counts(self.root), {"live": 1, "queued": 1, "to_fetch": 0})
+        with pc_remote.locked(self.root), mock.patch.object(pc_remote, "LOCK_WAIT", 0):
+            before = self.files(self.root)
+            self.assertEqual(self.verb()[0], 0)
+            self.assertEqual(self.files(self.root), before)
+
+    def test_verb_two_worktrees_at_once(self):
+        other = self.tmp / "other"
+        self.git(self.mac, "worktree", "add", "-q", "--detach", str(other))
+        for me, you, tree in (("one", "two", self.mac), ("two", "one", other)):  # each waits for the other
+            self.put("tests/test_meet.py", "import time\n" + FACTS + f"\n\ndef test_meet():\n    here = Path({str(self.tmp)!r})\n"
+                     f"    (here / {me!r}).write_text(os.getcwd())\n    end = time.time() + 60\n"
+                     f"    while not (here / {you!r}).exists():\n        assert time.time() < end\n        time.sleep(0.1)\n", tree)
+        done = {}
+        threads = [threading.Thread(target=lambda t=t: done.update({t: self.verb("tests/test_meet.py", tree=t)}))
+                   for t in (self.mac, other)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual([code for code, _ in done.values()], [0, 0], done)
+        self.assertEqual({(self.tmp / n).read_text() for n in ("one", "two")},
+                         {str(self.far_tree()), str(self.far_tree(other))})
+
+    def test_verb_same_worktree_twice(self):
+        self.assertEqual(self.verb()[0], 0)
+        lock = self.far / "trees" / f"{self.far_tree().name[5:]}.lock"
+        with pc_remote.held([lock], 1, 0, "busy"):
+            code, lines = self.verb("tests/test_a.py", "--wait", "1")
+            self.assertEqual((code, len(lines)), (5, 1))
+            self.assertIn("another test call of this worktree", lines[0])
+        holder = pc_remote.held([lock], 1, 0, "busy")
+        holder.__enter__()
+        timer = threading.Timer(1, holder.__exit__, (None, None, None))
+        timer.start()
+        self.addCleanup(timer.join)
+        self.assertEqual(self.verb("tests/test_a.py", "--wait", "60")[0], 0)  # it waits, then runs
+
+    def test_slots_used_up(self):
+        self.assertEqual(self.verb()[0], 0)
+        slots = [self.far / "slots" / f"{n:02}" for n in range(pc_remote.SLOTS)]
+        with pc_remote.held(slots, 13, 0, "busy"):
+            self.assertEqual(self.pc.call("info", tests=str(self.far))[0]["tests"], 13)
+            code, lines = self.verb("tests/test_a.py", "--wait", "1")  # 4 are not free
+            self.assertEqual((code, len(lines)), (5, 1))
+            self.assertIn("no room", lines[0])
+            self.assertEqual(self.verb("tests/test_a.py", "--wait", "1", "--jobs", "3")[0], 0)
+        self.assertEqual(self.pc.call("info", tests=str(self.far))[0]["tests"], 0)
+        self.assertEqual(self.pc.call("info")[0]["tests"], 0)
+
+    def test_slots_are_taken_off_the_load(self):
+        pc.quiet({"load": 20.0, "tests": 12}, {}, False)
+        with self.assertRaises(pc.PcError) as e:
+            pc.quiet({"load": 20.5, "tests": 12}, {}, False)
+        self.assertEqual(e.exception.code, 5)
+        self.assertIn("load 8.5 (R7;", str(e.exception))
+
+    def test_verb_lockfile_and_packages(self):
+        self.write_uv(then="cp uv.lock .venv/lock")
+        self.assertEqual(self.verb()[0], 0)
+        self.put("uv.lock", "lock 2\n")
+        self.assertEqual(self.verb()[0], 0)
+        self.assertEqual((self.far_tree() / ".venv" / "lock").read_text(encoding="utf-8"), "lock 2\n")
+        self.write_uv(then="exit 2")
+        code, lines = self.verb()
+        self.assertEqual((code, len(lines)), (6, 1))
+        self.assertIn("uv sync --locked ended with exit 2", lines[0])
+
+    def test_verb_tree_that_a_cut_call_left_broken(self):
+        self.assertEqual(self.verb()[0], 0)
+        git_dir = Path(self.git(self.far_tree(), "rev-parse", "--absolute-git-dir"))
+        (git_dir / "index.lock").touch()
+        self.put("docs/new.txt", "x")
+        self.assertEqual(self.verb()[0], 0)
+        real = self.git(self.mac, "rev-parse", "HEAD^{tree}")
+        with self.assertRaises(pc.PcError) as e:  # not a commit that is there
+            self.pc.__class__({**self.pc.config, "wsl_root": str(self.far)}).call(
+                "t_run", key="0" * 12, commit=real, run_root=str(self.root), uv=str(self.uv), jobs=1, max=9, wait=1,
+                select=[], options=[])
+        self.assertEqual(e.exception.code, 6)
+
+    def test_verb_removes_unused_trees(self):
+        other = self.tmp / "other"
+        self.git(self.mac, "worktree", "add", "-q", "--detach", str(other))
+        self.assertEqual(self.verb(tree=other)[0], 0)
+        lock = self.far / "trees" / f"{self.far_tree(other).name[5:]}.lock"
+        os.utime(lock, (time.time() - 6 * 86400,) * 2)
+        self.assertEqual(self.verb()[0], 0)
+        self.assertTrue(self.far_tree(other).exists())
+        os.utime(lock, (time.time() - 8 * 86400,) * 2)
+        foreign = self.far_tree().with_name("other-work")  # not one of ours
+        foreign.mkdir()
+        with pc_remote.held([lock], 1, 0, "busy"):  # in use, whatever its time says
+            self.assertNotIn("removed", "\n".join(self.verb()[1]))
+            self.assertTrue(self.far_tree(other).exists())
+        code, lines = self.verb()
+        self.assertEqual(code, 0)
+        self.assertRegex(lines[0], rf"^test trees on the PC not used for 7 days, removed: {self.far_tree(other).name} "
+                                   r"\(\d+ MB\)$")
+        self.assertTrue(foreign.exists())
+        foreign.rmdir()
+        self.assertEqual([p.name for p in self.far_tree().parent.iterdir()], [self.far_tree().name])
+        self.assertEqual(self.verb(tree=other)[0], 0)  # and it can come back
+
+    def hanging(self, own=False, stubborn=False):
+        """A test that starts a child, in a session of its `own` or not, and hangs; returns the function that reads both pids."""
+        file = self.tmp / "pids"
+        self.put("tests/test_hang.py", "import os, signal, subprocess, sys, time\nfrom pathlib import Path\n\n\ndef test_hang():\n"
+                 f"    if {stubborn}:\n        signal.signal(signal.SIGINT, signal.SIG_IGN)\n"
+                 f"    p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(300)'], start_new_session={own})\n"
+                 "    below = {**os.environ, 'TMPDIR': os.environ['TMPDIR'] + '/x/runs/smoke-1/tmp'}  # as a run's\n"
+                 f"    r = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(300)'], env=below,\n"
+                 f"                         start_new_session={own})\n"
+                 f"    Path({str(file)!r}).write_text(f'{{os.getpid()}} {{p.pid}} {{r.pid}}')\n    time.sleep(300)\n")
+
+        def pids(there=True):
+            end = time.monotonic() + 60
+            while there and not (file.exists() and " " in file.read_text()):
+                self.assertLess(time.monotonic(), end)
+                time.sleep(0.05)
+            return [int(p) for p in file.read_text().split()]
+        return pids
+
+    def gone(self, pids, seconds=30):
+        end = time.monotonic() + seconds
+        while any(pc_remote.pid_start(p) for p in pids):
+            self.assertLess(time.monotonic(), end, "still there")
+            time.sleep(0.1)
+
+    def test_verb_time_limit(self):
+        pids = self.hanging()
+        code, lines = self.verb("tests/test_hang.py", "--max", "6")
+        self.assertEqual(code, 1)
+        self.assertRegex(lines[-1], "^tests on the PC: ended at the time limit of 6 s, no count; .*; not a gate$")
+        self.gone(pids(), 0)
+        self.assertEqual(self.verb("tests/test_a.py", "--wait", "1")[0], 0)  # the locks are free
+
+    def cut(self, how, **k):
+        """Begin a call that hangs, end its connection with `how`, and expect the next call to work."""
+        pids = self.hanging(**k)
+        helpers = []
+
+        class Held(self.transport):
+            def run(self, argv, stdin, timeout):
+                if b'"t_run"' not in stdin[:20]:
+                    return super().run(argv, stdin, timeout)
+                p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                p.stdin.write(stdin)
+                p.stdin.close()
+                helpers.append(p)
+                raise pc.PcError("the connection was cut")
+        code, lines = self.main("test", "--tree", str(self.mac), "tests/test_hang.py", transport=Held)
+        self.assertEqual(code, 3, lines)
+        helper, left = helpers[0], pids()
+        how(helper)
+        helper.wait(60)
+        helper.stdout.close()
+        return left
+
+    def test_verb_cut_connection_ends_the_tests(self):
+        left = self.cut(lambda p: p.stdout.close())
+        self.gone(left)
+        self.assertEqual(self.verb("tests/test_a.py", "--wait", "5")[0], 0)
+
+    def test_verb_hangup_ends_the_tests(self):
+        self.gone(self.cut(lambda p: p.send_signal(signal.SIGHUP)))
+        self.assertEqual(self.verb("tests/test_a.py", "--wait", "5")[0], 0)
+
+    def test_verb_after_a_killed_helper(self):
+        left = self.cut(lambda p: p.kill())
+        self.assertTrue(all(pc_remote.pid_start(p) for p in left))  # nobody could end them
+        self.assertEqual(self.verb("tests/test_a.py", "--wait", "5")[0], 0)
+        self.gone(left, 0)
+
+    def test_verb_a_process_in_a_session_of_its_own_ends(self):
+        run = {**os.environ, "TMPDIR": str(self.root / "runs" / "alive" / "tmp")}  # of a live run, and near misses
+        ours = pc_remote.test_tmp(self.far, self.far_tree().name[5:])
+        others = [run, {**run, "TMPDIR": f"{ours}2"}, {**run, "TMPDIR": str(ours.parent)}, {**run, "TMPDIR_2": str(ours)}]
+        live = [subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)"], env=e, start_new_session=True)
+                for e in others]
+        for p in live:
+            self.addCleanup(p.wait)
+            self.addCleanup(p.kill)
+        pids = self.hanging(own=True)
+        self.assertEqual(self.verb("tests/test_hang.py", "--max", "6")[0], 1)
+        self.gone(pids(), 0)
+        (self.tmp / "pids").unlink()
+        self.gone(self.cut(lambda p: p.stdout.close(), own=True), 5)
+        (self.tmp / "pids").unlink()
+        left = self.cut(lambda p: p.kill(), own=True)
+        self.assertTrue(all(map(pc_remote.pid_start, left[1:])))
+        self.assertEqual(self.verb()[0], 0)  # the next call of the tree
+        self.gone(left, 0)
+        self.assertEqual([p.poll() for p in live], [None] * 4)
+
+    def test_verb_second_signal_during_the_clean_up(self):
+        def twice(p):  # the test does not end on SIGINT, so the clean-up takes a while
+            p.send_signal(signal.SIGHUP)
+            time.sleep(1)
+            p.send_signal(signal.SIGTERM)
+
+        def cut_off(p):
+            p.stdout.close()
+            time.sleep(4)
+            p.send_signal(signal.SIGTERM)
+        for how in (twice, cut_off):
+            self.gone(self.cut(how, own=True, stubborn=True), 0)
+            (self.tmp / "pids").unlink()
+
+    def test_verb_ends_what_a_killed_call_of_another_tree_left(self):
+        other = self.tmp / "other"
+        self.git(self.mac, "worktree", "add", "-q", "--detach", str(other))
+        left = self.cut(lambda p: p.kill(), own=True)
+        record = self.far / "trees" / f"{self.far_tree().name[5:]}.json"
+        true = record.read_text(encoding="utf-8")
+        time.sleep(1.1)  # macOS tells the start of a process in whole seconds
+        me = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)"], start_new_session=True)
+        self.addCleanup(me.wait)
+        self.addCleanup(me.kill)
+        lock = record.with_suffix(".lock")
+        with pc_remote.held([lock], 1, 0, "busy"):  # a call that is at work
+            self.assertEqual(self.verb(tree=other)[0], 0)
+            self.assertTrue(all(pc_remote.pid_start(p) for p in left))
+        self.assertEqual(self.verb(tree=other)[0], 0)
+        self.gone(left, 0)
+        self.assertFalse(record.exists())
+        record.write_text(json.dumps({**json.loads(true), "pid": me.pid}), encoding="utf-8")  # the number is used again
+        self.assertEqual(self.verb(tree=other)[0], 0)
+        self.assertIsNone(me.poll())
+        self.assertFalse(record.exists())
+
+    def test_verb_only_in_a_marked_root(self):
+        """Another project's folder with a clone of its own, one of whose worktrees is away: nothing in it changes."""
+        other, away = self.tmp / "project", self.tmp / "away"
+        clone = other / "afk-simulator"
+        self.commit_in(clone)
+        self.git(clone, "worktree", "add", "-q", "--detach", str(away))
+        away.rename(self.tmp / "unplugged")
+        self.write_config({**self.config, "uv": str(self.uv), "tests_root": str(other)})
+        for helper in (False, True):  # and when the helper is there already
+            if helper:
+                (other / "staging").mkdir()
+                (other / "staging" / Path(self.pc.helper).name).write_bytes(pc.HELPER.read_bytes())
+            before = self.files(other)
+            code, lines = self.verb()
+            self.assertEqual((code, len(lines)), (2, 1), lines)
+            self.assertIn("name a new or empty folder as `tests_root`", lines[0])
+            self.assertEqual(self.files(other), before)
+        plain = self.tmp / "plain"
+        plain.mkdir()
+        (plain / "a.txt").write_text("a", encoding="utf-8")
+        self.write_config({**self.config, "uv": str(self.uv), "tests_root": str(plain)})
+        self.assertEqual(self.verb()[0], 2)
+        self.assertEqual([p.name for p in plain.iterdir()], ["a.txt"])
+        (plain / "a.txt").unlink()
+        self.assertEqual(self.verb()[0], 0)  # an empty one is taken
+        self.assertTrue((plain / pc_remote.TESTS_MARK).is_file())
+        (plain / pc_remote.TESTS_MARK).unlink()
+        self.assertEqual(self.verb()[0], 2)
+
+    def commit_in(self, folder):
+        folder.mkdir(parents=True)
+        self.git(folder, "init", "-q", "-b", "main")
+        self.commit(folder, {"f": "x"})
+
+    def test_verb_a_link_out_of_the_tests_root(self):
+        self.commit_in(self.root / "afk-simulator")
+        self.assertEqual(self.verb()[0], 0)
+        shutil.move(self.clone, self.tmp / "kept")
+        self.clone.symlink_to(self.root / "afk-simulator")
+        before = self.files(self.root)
+        code, lines = self.verb()
+        self.assertEqual((code, self.sent), (2, ["t_have"]))
+        self.assertIn("leads out of its place", lines[-1])
+        self.clone.unlink()
+        self.clone.mkdir()
+        (self.clone / ".git").write_text(f"gitdir: {self.root / 'afk-simulator' / '.git'}\n", encoding="utf-8")
+        self.assertEqual(self.verb()[0], 2)
+        shutil.rmtree(self.clone)
+        shutil.move(self.tmp / "kept", self.clone)
+        self.assertEqual(self.verb()[0], 0)
+        for place in (self.far / "trees", self.far_tree()):
+            shutil.move(place, self.tmp / "kept")
+            place.symlink_to(self.root / "afk-simulator")
+            self.assertEqual(self.verb()[0], 2, place)
+            place.unlink()
+            shutil.move(self.tmp / "kept", place)
+        self.assertEqual(self.files(self.root), before)
+        self.assertEqual(self.verb()[0], 0)
+
+    def test_verb_a_lock_file_of_another_name(self):
+        self.assertEqual(self.verb()[0], 0)
+        for name in ("notes.lock", "0123456789abc.lock", "notes.json"):
+            (self.far / "trees" / name).touch()
+        self.assertEqual(self.verb()[0], 0)
+
+    def test_snapshot_refuses_what_nobody_named(self):
+        for name in ("login-token.txt", "reply.json", "dump.cs", "notes-private.md", "other/a.py"):
+            self.put(name, "made up")
+            for staged in (False, True):
+                if staged:
+                    self.git(self.mac, "add", name)
+                code, lines = self.verb()
+                self.assertEqual((code, len(lines), self.sent), (4, 1, []), name)
+                self.assertIn(f"gamelab/, tools/, tests/, scripts/, docs/: {name}; nothing was sent", lines[0])
+            self.git(self.mac, "rm", "-q", "-f", name)
+        self.put("tests/test_new.py", "")
+        self.assertEqual(self.verb()[1][0], "files that are not committed and go along: tests/test_new.py")
+
+    def test_snapshot_refuses_a_capture_and_game_data(self):
+        capture = frames.stream(frames.frame(frames.sdk_login()))
+        file = self.mac / "tests" / "sample.txt"
+        file.write_bytes(capture)
+        code, lines = self.verb()
+        self.assertEqual((code, len(lines), self.sent), (4, 1, []))
+        self.assertIn("look like a capture, which may hold a login token: tests/sample.txt; nothing was sent", lines[0])
+        file.unlink()
+        (self.mac / "tests" / "test_a.py").write_bytes(capture)  # a file that is committed, changed
+        self.assertEqual((self.verb()[0], self.sent), (4, []))
+        self.git(self.mac, "checkout", "-q", ".")
+        file.write_bytes(b"\x7fELF" + b"made up")
+        code, lines = self.verb()
+        self.assertEqual((code, len(lines), self.sent), (4, 1, []))
+        self.assertIn("the data check refuses the tree: tests/sample.txt: ELF executable; nothing was sent", lines[0])
+
+    def test_snapshot_refuses_a_known_token(self):
+        """In a changed file, tracked or new, raw or in another form. The value is printed nowhere."""
+        capture = self.work / "captures" / "streams" / "one"
+        capture.mkdir(parents=True)
+        (capture / "1_up.bin").write_bytes(frames.stream(frames.frame(frames.sdk_login(), frames.REQUEST)))
+        token = frames.TOKEN.decode("latin-1")
+        for name in ("tests/test_a.py", "docs/new.md"):
+            for text in (f"x = {token!r}\n", f"see {base64.b64encode(b'id:' + frames.TOKEN).decode()}\n"):
+                self.put(name, text)
+                code, lines = self.verb()
+                self.assertEqual((code, len(lines), self.sent), (4, 1, []), lines)
+                self.assertIn(f"1 files hold a login token of a capture: {name}; nothing was sent", lines[0])
+                self.assertNotIn(token, lines[0] + self.logs())
+            self.git(self.mac, "checkout", "-q", ".")
+        self.put("docs/new.md", "x = 'another value'\n")
+        self.assertEqual(self.verb()[0], 0)
+
+    def test_snapshot_refuses_a_known_token_in_a_commit(self):
+        """Of a commit that the PC has not, also when a later one removed it, with and without a change on top."""
+        capture = self.work / "captures" / "streams" / "one"
+        capture.mkdir(parents=True)
+        (capture / "1_up.bin").write_bytes(frames.stream(frames.frame(frames.sdk_login(), frames.REQUEST)))
+        token = frames.TOKEN.decode("latin-1")
+        self.assertEqual(self.verb()[0], 0)
+
+        def refused():
+            code, lines = self.verb()
+            self.assertEqual((code, self.sent), (4, ["t_have"]), lines)
+            self.assertIn("1 files of commits that the PC has not hold a login token of a capture: docs/a.md; nothing was "
+                          "sent", lines[-1])
+            self.assertNotIn(token, lines[-1] + self.logs())
+        self.commit(self.mac, {"docs/a.md": f"x = {token!r}\n"})
+        refused()
+        self.git(self.mac, "rm", "-q", "docs/a.md")
+        self.commit(self.mac, {"docs/b.md": "b"})
+        refused()
+        self.put("docs/new.md", "x")
+        refused()
+
+    def test_snapshot_refuses_a_key_file_in_an_earlier_commit(self):
+        self.assertEqual(self.verb()[0], 0)
+        self.commit(self.mac, {"docs/some.password": "made up"})
+        self.git(self.mac, "rm", "-q", "docs/some.password")
+        self.commit(self.mac, {"docs/a.md": "b"})
+        code, lines = self.verb()
+        self.assertEqual((code, len(lines), self.sent), (4, 1, ["t_have"]))
+        self.assertIn("an earlier commit that the PC has not holds 1 files", lines[0])
+
+    def test_snapshot_sends_only_what_changed(self):
+        self.commit(self.mac, {"docs/big.md": " zz ".join(os.urandom(100_000).hex(" ", 9).split())})
+        self.assertEqual(self.verb()[0], 0)
+        for text in ("one", "two"):
+            self.put("docs/new.txt", text)
+            with mock.patch.object(self.transport, "run", autospec=True, side_effect=pc.Local.run) as run:
+                self.assertEqual(self.verb()[0], 0)
+            sent = [c.args[2] for c in run.call_args_list if b'"t_receive"' in c.args[2][:30]]
+            self.assertEqual(len(sent), 1)
+            self.assertLess(len(sent[0]), 20_000)
+
+    def test_verb_failures(self):
+        self.put("tests/test_bad.py", "import pytest\n\n\n@pytest.mark.parametrize('n', range(25))\n"
+                                      "def test_bad(n):\n    assert n < 0\n")
+        code, lines = self.verb("tests/test_bad.py", "tests/test_a.py")
+        self.assertEqual(code, 1)
+        named = [line for line in lines if line.startswith("failed: tests/test_bad.py::test_bad[")]
+        self.assertEqual(len(named), 20)
+        self.assertRegex(lines[22], r"^failed: 5 more; log: logs/pc-test-\w+\.log in the work folder$")
+        self.assertRegex(lines[-1], "^tests on the PC: 2 passed, 0 skipped, 25 failed of 27 in ")
+
+    def test_verb_test_without_a_status(self):
+        self.put("tests/test_bad.py", "import os\n\n\ndef test_a():\n    pass\n\n\ndef test_b():\n    os._exit(0)\n")
+        code, lines = self.verb("tests/test_bad.py")
+        self.assertEqual(code, 1)
+        self.assertTrue(any("1 did not report: tests/test_bad.py::test_b" in line for line in lines), lines)
+
+    def test_verb_compile_failure(self):
+        self.put("tools/bad.py", "def (\n")
+        code, lines = self.verb()
+        self.assertEqual(code, 1)
+        self.assertRegex(lines[1], "^compileall: FAIL")
+        self.assertIn("2 passed, 0 skipped, 0 failed", lines[-1])
+        self.put("tools/bad.py", "")
+        self.put("scripts/pr_gate.py", "import no_such_module\n")
+        code, lines = self.verb()
+        self.assertEqual(code, 1)
+        self.assertRegex(lines[1], "^compileall: FAIL, the functions")
+
+    def test_verb_skips(self):
+        self.put("tests/test_skip.py", "import os, unittest\n\n\nclass T(unittest.TestCase):\n    def test_s(self):\n"
+                                       "        self.skipTest('needs ' + os.getcwd())\n")
+        code, lines = self.verb("tests/test_skip.py", "tests/test_a.py")
+        self.assertEqual(code, 0)
+        self.assertRegex(lines[-2], r"^skipped 1: they need this machine's files or macOS; scripts/gate\.py runs them "
+                                    r"\(logs/pc-test-\w+-skipped\.txt in the work folder\)$")
+        file = self.work / "logs" / re.search(r"logs/(\S+)", lines[-2])[1]
+        text = file.read_text(encoding="utf-8")
+        self.assertRegex(text, r"^tests/test_skip\.py::T::test_s: needs PCTESTS/afk-simulator/\S+\n$")
+        code, lines = self.verb("tests/test_skip.py")
+        self.assertEqual(code, 1)
+        self.assertRegex(lines[-1], "^tests on the PC: nothing ran: 0 passed, 1 skipped, 0 failed of 1 in .*; not a gate$")
+        code, lines = self.verb("-k", "no_such_test")
+        self.assertEqual(code, 1)
+        self.assertRegex(lines[-1], "^tests on the PC: nothing ran: no tests; .*; not a gate$")
+
+    def test_verb_output_is_scrubbed(self):
+        self.put("tests/test_bad.py", "import os\nimport pytest\n\n\n@pytest.mark.parametrize('x', [os.getcwd()])\n"
+                                      f"def test_bad(x):\n    assert 0, x + {str(self.root)!r}\n")
+        code, lines = self.verb("tests/test_bad.py")
+        self.assertEqual(code, 1)
+        text = "\n".join(lines) + self.logs()
+        self.assertIn("PCTESTS/afk-simulator", "\n".join(lines))
+        self.assertIn("PCROOT", self.logs())
+        self.assertNotIn(str(self.root), text)
+        self.write_uv(then="pwd; exit 2")
+        code, lines = self.verb()
+        self.assertEqual(code, 6)
+        self.assertNotIn(str(self.root), "\n".join(lines) + self.logs())
+
+    def test_verb_no_answer(self):
+        self.fake_ssh("sys.exit(255)")
+        code, lines = self.main("test", "--tree", str(self.mac), "tests/test_a.py", transport=pc.Ssh)
+        self.assertEqual((code, len(lines)), (3, 1), lines)
 
 
 class PathWordTest(Base):
@@ -1499,6 +2151,12 @@ RUN_TREE = {**FAKE_TREE, "docs/a.md": "a", "tools/raid.py": "import sys\nfrom pa
             + "if __name__ == '__main__':\n    import json, sys\n    print(json.dumps(sys.argv[1:]))\n",
             "tools/lineup.py": FAKE_TREE["tools/lineup.py"] + "if __name__ == '__main__':\n    import json, sys\n"
             "    print(json.dumps(sys.argv[1:]))\n",
+            "tools/frontier.py": "import json, os, sys, time\nfrom pathlib import Path\n" + DO
+            + "root = Path.cwd().parents[3]\nhot = root / 'afk-work-hotupdate'\nif do.exists():\n    exec(do.read_text())\n"
+            + SHOW,
+            "tools/modes.py": "import json, sys\nfrom pathlib import Path\n" + DO
+            + "root = Path.cwd().parents[3]\nwork = root / 'afk-work'\nif do.exists():\n    exec(do.read_text())\n" + SHOW,
+            "tools/score_pool.py": "import sys\nfrom pathlib import Path\n" + DO + "exec(do.read_text())\n",
             "tools/replay_all.py": "import os, sys\nfrom pathlib import Path\nhere = Path.cwd()\n"
                                    "root = here.parents[3]\nwork = root / 'afk-work'\n"
                                    "exec((root / 'do' / f'{here.name[4:]}.py').read_text())\n",
@@ -1520,6 +2178,10 @@ IDLE = {"load": 0.0, "disk_free": 10**12, "memory_free": None}
 SEARCH = ["--decided", WORDS, "--decided-on", "2026-12-20"]
 STAGE = ["tools.stage_pngs", "1", "--acct", "nobody", "--min-wins", "99", "--buff-date", "auto@2026-12-20"]
 FLOOR = ["tools.raid", "search", *DATE, "--floors", "3"]
+RANK = ["tools.frontier", "rank", "--acct", "acctx", "--when", "2026-12-20"]
+ROUND = [*RANK, "--lever", "pet:1=+3", "--held-out", "10"]
+DURA = ["tools.modes", "dura", "--acct", "acctx", *DATE, "--tower", "2", "--from-floor", "3", "--to-floor", "3"]
+CLIMBS = ["tools.score_pool", "check", "--acct", "acctx", *DATE]
 
 
 class RunBase(CodeBase):
@@ -2041,6 +2703,13 @@ class RefusalTest(RunBase):
     def test_r12_no_key_file_in_the_commit(self):
         self.commit(self.mac, {"notes/sign.key": "x"})
         self.refuse(4, word="(R12)")
+        self.assertNotIn("receive", self.sent)
+
+    def test_r12_no_key_file_in_an_earlier_commit(self):
+        self.commit(self.mac, {"notes/sign.key": "x"})
+        self.git(self.mac, "rm", "-q", "notes/sign.key")
+        self.commit(self.mac, {"docs/a.md": "b"})
+        self.refuse(4, word="an earlier commit that the PC has not holds 1 files that may not go to the PC (R12)")
         self.assertNotIn("receive", self.sent)
 
     def test_r13_a_search_needs_its_records(self):
@@ -4900,6 +5569,727 @@ THREE = "tests(*(('tests.test_a.A', f'test_{n}', '') for n in 'abc'))\n"
 LEFT = "the data check with every key, the personal check with the private list, the report lines"
 
 
+class FrontierTest(ResultBase):
+    """The row `tools.frontier rank` and its canary `twice` (ENV-12): the module writes into the account's frontier folder
+    of the hot-update work folder."""
+
+    # Plays the pair if it is not stored, writes the round's document, and notes its workers and what was there.
+    PLAY = ("folder = hot / 'frontier' / 'acctx'\nfolder.mkdir(parents=True, exist_ok=True)\n"
+            "workers = os.environ.get('GAMELAB_WORKERS')\npair = folder / 'rank-abcd01.json'\n"
+            "with open(root / 'passes.txt', 'a') as f:\n"
+            "    f.write(json.dumps([workers, sorted(p.name for p in folder.iterdir())]) + '\\n')\n"
+            "second = workers == '5'\n"
+            "if not pair.exists():\n    pair.write_text(json.dumps({'key': 'abcd01', 'wins': [[1, 0]]}))\n"
+            "(folder / 'rank-levers.json').write_text(json.dumps({'run_at': time.time_ns(), 'pairs': [{'won': 1}]}))\n")
+
+    def setUp(self):
+        super().setUp()
+        self.kept_records = self.work / "pc-runs" / "records"
+        self.here, self.there = (side / "afk-work-hotupdate" / "frontier" / "acctx" for side in (self.tmp, self.root))
+
+    def put(self, name, value, sides=2):
+        for folder in (self.here, self.there)[:sides]:
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / name).write_text(json.dumps(value), encoding="utf-8")
+            os.utime(folder / name, (1_700_000_000, 1_700_000_000))
+
+    def round(self, script=PLAY, *options, name="smoke-1", command=ROUND, wait=0):
+        self.do(name, script)
+        code, lines = self.start(name, *SEARCH, *(options or ("--canary", "twice")), command=command)
+        self.assertEqual(code, 0, lines)
+        if wait is not None:
+            self.wait(name, wait)
+
+    def passes(self):
+        return [json.loads(line) for line in (self.root / "passes.txt").read_text(encoding="utf-8").splitlines()]
+
+    def read(self, name, folder=None):
+        file = (folder or self.here) / name
+        return json.loads(file.read_text(encoding="utf-8")) if file.is_file() else None
+
+    def records(self):
+        return sorted(p.name for p in self.kept_records.iterdir() if "frontier" in p.name)
+
+    def ticket(self, name="smoke-1"):
+        return json.loads((self.root / "runs" / name / "ticket.json").read_text(encoding="utf-8"))
+
+    def rule(self, *arguments, canary=None):
+        return pc.module_kind("tools.frontier", list(arguments), canary)
+
+    def refused(self, *arguments, word, canary=None):
+        with self.assertRaises(pc.PcError) as e:
+            self.rule(*arguments, canary=canary)
+        self.assertEqual(e.exception.code, 4, arguments)
+        self.assertIn(word, str(e.exception))
+        self.assertTrue(str(e.exception).endswith("(R2)"))
+
+    def test_frontier_only_rank_may_run(self):
+        for sub, why in (("report", "plays nothing"), ("levers", "plays nothing"), ("check", "plays nothing"),
+                         ("closeness", "reads the history store"), ("cheapest", "has no row in the table of what may run"),
+                         ("other", "has no row in the table"), ("--when", "has no row in the table")):
+            self.refused(sub, *RANK[2:], word=f"tools.frontier {sub} {why}")
+        self.refused(word="tools.frontier has no row in the table")
+        self.refuse(4, *SEARCH, command=["tools.frontier", "cheapest"], word="(R2)")
+
+    def test_frontier_needs_a_fixed_day(self):
+        for when in ([], ["--when", "now"], ["--when"], ["--when=2026-02-30"], ["--when", "soon"], ["--when", "-5"],
+                     ["--when", "2026-12-20", "--when", "2026-12-20"]):
+            self.refused("rank", "--acct", "acctx", *when, word="the clock decides the season's phase and the daily buff")
+        for when in (["--when", "1700000000"], ["--when=2026-12-20"]):
+            self.assertEqual(self.rule("rank", "--acct", "acctx", *when), "search")
+
+    def test_frontier_arguments(self):
+        good = RANK[1:]
+        self.refused("rank", "--when", "2026-12-20", word="needs one --acct or --uid")
+        self.refused(*good, "--uid", "5", word="needs one --acct or --uid")
+        self.refused(*good, "--held-out", "10", word="--held-out goes with --lever")
+        self.refused(*ROUND[1:-1], "-1", word="--held-out takes a whole number")
+        self.refused(*good, "--json", "x.json", word="`tools.upgrades value` reads rank-levers.json")
+        self.refused(*good, "--results", "x", word="leave --results out")
+        for number in ("--blockers", "--horizon", "--seeds", "--max-formations", "--min-wins", "--season"):
+            for bad in ([number], [number, "x"], [f"{number}="], [number, "1.5"]):
+                self.refused(*good, *bad, word=f"{number} takes a whole number")
+            self.assertEqual(self.rule(*good, number, "2"), "search")
+        for short in ("--lev", "--held", "--", "--stage"):
+            self.refused(*good, short, word=f"write options in full, without {short}")
+        for fine in (["--lever=pet:1=+3"], ["--lever", "pet:1=+3", "--lever", "artifact:played=+2"], ["--baseline"],
+                     ["--hero-levers", "--include-saving", "--verbose"], ["a", "b", "--account-from", "auto"]):
+            self.assertEqual(self.rule(*good, *fine), "search")
+
+    def test_frontier_plan_and_show_are_checks(self):
+        for still in ("--plan", "--show"):
+            self.assertEqual(self.rule(*ROUND[1:], still, "--json", "x"), "check")
+        for p in self.kept_records.iterdir():  # no record is asked for, and no words
+            p.unlink()
+        self.do("smoke-1", self.PLAY)
+        self.assertEqual(self.start("smoke-1", command=[*ROUND, "--plan"])[0], 0)
+        self.wait("smoke-1")
+        code, lines = self.fetch("smoke-1")
+        self.assertEqual((code, lines[0]), (0, "fetch smoke-1: log only; new files: 2, not fetched"))
+        self.assertFalse(self.here.exists())
+
+    def test_frontier_a_canary_is_a_round_or_one_blocker(self):
+        good = RANK[1:]
+        for fine in (ROUND[1:], [*good, "--blockers", "1"], [*good, "--blockers=1"]):
+            self.assertEqual(self.rule(*fine, canary="twice"), "search")
+        for more in ([], ["--blockers", "2"], ["--blockers", "1", "--hero-levers"]):
+            self.refused(*good, *more, canary="twice", word="a canary is one unit: one --lever SPEC or more, or --blockers 1")
+        for other in ("spool", "overlap=x", "twice=2"):
+            self.refused(*ROUND[1:], canary=other, word="--canary for tools.frontier: twice")
+        with self.assertRaisesRegex(pc.PcError, r"--canary for tools\.raid: overlap"):
+            pc.module_kind("tools.raid", FLOOR[1:], "twice")
+
+    def test_frontier_a_lever_is_no_path(self):
+        spec = "hero:24:gems=12:8/12:8/10:1"
+        self.assertEqual(pc.to_pc(["--lever", spec, f"--lever={spec}"], str(self.work), str(self.tmp)),
+                         (["--lever", spec, f"--lever={spec}"], []))
+        self.round("", command=[*RANK, "--lever", spec, f"--lever={spec}"])
+        self.assertEqual(self.ticket()["arguments"], [*RANK[1:], "--lever", spec, f"--lever={spec}"])
+
+    def test_frontier_waits_for_no_run(self):
+        self.refuse(4, *SEARCH, "--canary", "twice", "--after", "other", command=ROUND, word="leave --after out (R5)")
+        self.search("other", "print('nothing')")
+        self.search("wrote", "(work / 'modes' / 'a.json').write_text('{}')")
+        line = self.refuse(5, *SEARCH, "--canary", "twice", command=ROUND, word="wrote has written files and is not fetched")
+        self.assertNotIn("other", line)
+        self.assertEqual(self.fetch("wrote")[0], 0)
+        self.round()
+
+    def test_frontier_reads_the_stored_pairs_in_step(self):
+        for name in ("rank-abcd01.json", "rank-levers.json", "closeness.json"):
+            self.put(name, {"n": 1}, sides=1)
+            line = self.refuse(6, *SEARCH, "--canary", "twice", command=ROUND, word="1 to send")
+            self.assertIn("(R10; scripts/pc.py inputs --push --needs 'afk-work-hotupdate/frontier/*/rank-[0-9a-f]", line)
+            wanted = [w for p in pc.MODULES["tools.frontier rank"]["inputs"] for w in ("--needs", p)]
+            self.assertEqual(self.pcpy("inputs", "--push", *wanted)[0], 0)
+        self.put("report.json", {"n": 1}, sides=1)  # nothing the run reads
+        self.round()
+        self.put("rank-abcd01.json", {"n": 2}, sides=1)  # the reports still hold no other start
+        self.search("smoke-2", "")
+
+    def test_frontier_needs_its_own_record(self):
+        self.refuse(6, *SEARCH, command=ROUND, word="no canary record of tools.frontier rank")
+        self.give_record("tools.frontier")
+        self.refuse(6, *SEARCH, command=ROUND, word="no canary record of tools.frontier rank")
+        self.give_record("tools.frontier.rank")
+        self.round(self.PLAY, "--audit")
+        self.assertNotIn("twice", self.ticket())
+        self.assertEqual(self.fetch("smoke-1")[1][0], "fetch smoke-1: 2 of 2 files verified; adopted 2, same 0, held 0, broken 0")
+        self.assertEqual([w for w, _ in self.passes()], [None])
+
+    def test_twice_equal(self):
+        self.put("rank-abcd99.json", {"n": 1})  # stored before the run: both passes find it, none compares it
+        self.round(self.PLAY, "--canary", "twice", "--audit", "--workers", "3")
+        ticket = self.ticket()
+        self.assertEqual((ticket["twice"], ticket["row"], ticket["pack"], "cross" in ticket),
+                         (5, "tools.frontier rank", "hot", False))
+        self.assertEqual(self.passes(), [["3", ["rank-abcd99.json"]], ["5", ["rank-abcd99.json"]]])
+        code, lines = self.pcpy("live", "smoke-1", "--once", "--tree", str(self.mac))
+        self.assertEqual((code, "smoke-1 is a canary" in lines[0]), (2, True))
+        code, lines = self.fetch("smoke-1")
+        self.assertEqual((code, lines[0]), (0, "fetch smoke-1: 2 of 2 files verified; second pass: 4 of 4 fields equal in 2 files; "
+                                               "adopted 2, same 0, held 0, broken 0"))
+        self.assertTrue(lines[1].startswith("inputs read: "), lines)
+        self.assertEqual(self.read("rank-abcd01.json")["wins"], [[1, 0]])
+        self.assertEqual(self.read("rank-levers.json"), self.read("rank-levers.json", self.there))
+        self.assertEqual(self.records(), [f"tools.frontier.rank-{pc.state_key(self.digests())}.json"])
+        self.assertFalse(self.is_open())
+        self.assertEqual(self.start("smoke-2", *SEARCH, command=RANK)[0], 0)  # the record lets a batch in
+
+    def no_verdict(self, *words, suspect):
+        code, lines = self.fetch("smoke-1")
+        self.assertEqual(code, 1)
+        for word in (*words, "nothing adopted; no record; all are in pc-runs/smoke-1/inbox"):
+            self.assertIn(word, lines[0])
+        self.assertEqual((self.records(), self.here.exists(), self.is_open()), ([], False, True))
+        self.assertEqual(bool(self.ticket().get("suspect")), suspect)
+        self.assertEqual("; the run is suspect" in lines[0], suspect)
+        return lines
+
+    def test_twice_with_one_other_field(self):
+        self.round(self.PLAY.replace("[[1, 0]]", "[[1, int(second)]]"))
+        said = "second pass: 3 of 4 fields equal in 2 files; differs: rank-abcd01.json wins/0/1; the run is suspect"
+        for _ in range(2):  # nor does it pass when it is asked again
+            self.no_verdict(said, suspect=True)
+
+    def test_twice_with_a_file_of_one_pass(self):
+        for which, word in (("not second", "first"), ("second", "second")):
+            self.round(self.PLAY + f"if {which}:\n    (folder / 'rank-abcd02.json').write_text('{{}}')\n")
+            self.no_verdict(f"4 of 5 fields equal in 3 files; differs: rank-abcd02.json (only in the {word} pass)", suspect=True)
+            self.assertEqual(self.pcpy("drop", "smoke-1")[0], 0)
+            shutil.rmtree(self.root / "runs" / "smoke-1")
+            shutil.rmtree(self.work / "pc-runs" / "smoke-1")
+            self.assertFalse(self.there.exists())  # `drop` took what the second pass wrote
+
+    def test_twice_with_another_number_of_workers(self):
+        """Another split of the battles than the first pass had, also when that one had the usual number of the second, by
+        --workers or by the PC's own default."""
+        self.round(self.PLAY, "--canary", "twice", "--workers", "5")
+        self.assertEqual([w for w, _ in self.passes()], ["5", "4"])
+        self.assertEqual(self.fetch("smoke-1")[0], 0)
+        (self.root / "passes.txt").unlink()
+        (self.there / "rank-abcd01.json").unlink()
+        (self.here / "rank-abcd01.json").unlink()
+        self.commit(self.mac, {"tools/run_cost.py": "def default_workers():\n    return 5\n"})
+        self.round(self.PLAY, name="smoke-2")
+        self.assertEqual([w for w, _ in self.passes()], [None, "4"])
+
+    def test_twice_with_every_pair_stored_before(self):
+        """Then neither pass played a battle, and rank-levers.json, which every run writes, says nothing."""
+        self.put("rank-abcd01.json", {"key": "abcd01", "wins": [[1, 0]]})
+        self.round()
+        code, lines = self.fetch("smoke-1")
+        self.assertEqual((code, self.records()), (1, []))
+        self.assertIn("second pass: 1 of 1 fields equal in 1 files; no new pair, so no battle was played twice; "
+                      "nothing adopted; no record", lines[0])
+        self.assertFalse((self.here / "rank-levers.json").exists())
+        self.assertFalse(self.ticket().get("suspect"))
+
+    def test_twice_without_a_result(self):
+        self.round("")
+        code, lines = self.fetch("smoke-1")
+        self.assertEqual((code, self.records()), (1, []))
+        self.assertIn("second pass: 0 of 0 fields equal in 0 files; nothing adopted; no record", lines[0])
+
+    def test_twice_after_a_module_that_failed(self):
+        self.round(self.PLAY + "sys.exit(1)\n", wait=11)
+        self.assertEqual(len(self.passes()), 1)
+        self.assertFalse(list((self.root / "runs" / "smoke-1").glob("twice-*")))
+        self.assertIn("not fetched", self.fetch("smoke-1")[1][0])
+
+    def test_twice_when_the_second_pass_fails(self):
+        self.round(self.PLAY + "if second:\n    print('it broke')\n    sys.exit(3)\n")
+        self.no_verdict("second pass: it ended with exit 3, so nothing was compared", suspect=False)
+        self.assertIn("it broke", (self.work / "pc-runs" / "smoke-1" / "twice.txt").read_text(encoding="utf-8"))
+
+    def test_twice_stopped_and_resumed(self):
+        """A stop in the second pass leaves no verdict; `resume` plays both passes again, from nothing."""
+        flag = "if second and not (root / 'go').exists():\n    (root / 'at').touch()\n    time.sleep(60)\n"
+        self.put("rank-abcd99.json", {"n": 1})
+        self.round(self.PLAY + flag, wait=None)
+        self.until((self.root / "at").exists)
+        self.assertEqual(self.pcpy("stop", "smoke-1")[0], 0)
+        self.assertFalse(list((self.root / "runs" / "smoke-1").glob("twice-*.json")))
+        self.assertIn("not fetched", self.fetch("smoke-1")[1][0])
+        (self.root / "go").touch()
+        self.assertEqual(self.pcpy("resume", "smoke-1")[0], 0)
+        self.wait("smoke-1")
+        self.assertEqual(self.passes(), [[w, ["rank-abcd99.json"]] for w in (None, "5", None, "5")])
+        code, lines = self.fetch("smoke-1")
+        self.assertEqual((code, "4 of 4 fields equal in 2 files; adopted 2" in lines[0]), (0, True), lines)
+
+    def test_twice_in_a_tree_with_other_code(self):
+        self.round()
+        with mock.patch.object(pc, "mac_digests", return_value={**self.digests(), "engine": "other"}):
+            code, lines = self.fetch("smoke-1")
+        self.assertEqual((code, "twice" in self.sent, self.records()), (1, False, []))
+        self.assertIn("other engine than the run (R14)", lines[0])
+        self.assertEqual(self.fetch("smoke-1")[0], 0)
+
+    def test_replace_what_was_here_at_the_start(self):
+        """rank-levers.json has a fixed name: the new one takes the place of the one the run began with."""
+        self.put("rank-levers.json", {"old": 1})
+        self.put("rank.json", {"old": 2}, sides=1)  # in no scope, and still known by its sha256
+        self.put("rank-abcd99.json", {"n": 1}, sides=1)
+        wanted = [w for p in pc.MODULES["tools.frontier rank"]["inputs"] for w in ("--needs", p)]
+        self.assertEqual(self.pcpy("inputs", "--push", *wanted)[0], 0)
+        self.round(self.PLAY + "(folder / 'rank.json').write_text('[3]')\n")
+        code, lines = self.fetch("smoke-1")
+        self.assertEqual((code, "3 of 3 files verified" in lines[0], "adopted 3" in lines[0]), (0, True, True), lines)
+        self.assertEqual((self.read("rank-levers.json")["pairs"], self.read("rank.json")), ([{"won": 1}], [3]))
+        kept = self.work / "pc-runs" / "smoke-1" / "replaced"
+        self.assertEqual(sorted(json.loads(p.read_text(encoding="utf-8"))["old"] for p in kept.rglob("*.json")), [1, 2])
+
+    def test_replace_leaves_what_changed_since(self):
+        self.put("rank-levers.json", {"old": 1})
+        self.round()
+        self.put("rank-levers.json", {"mine": 1}, sides=1)
+        self.put("rank-abcd01.json", {"key": "abcd01", "wins": [[1, 0]]}, sides=1)  # the bytes the run wrote
+        code, lines = self.fetch("smoke-1")
+        self.assertEqual((code, "adopted 0, same 1, held 1" in lines[0]), (1, True), lines)
+        self.assertEqual(self.read("rank-levers.json"), {"mine": 1})
+        self.assertEqual(self.inbox(), {"afk-work-hotupdate/frontier/acctx/rank-levers.json"})
+
+    def test_replace_only_the_names_of_the_row(self):
+        self.round()
+        self.put("rank-abcd01.json", {"other": 1}, sides=1)
+        code, lines = self.fetch("smoke-1")  # rank-levers.json was absent: placed
+        self.assertEqual((code, "adopted 1, same 0, held 1" in lines[0]), (1, True), lines)
+        self.assertEqual(self.read("rank-abcd01.json"), {"other": 1})
+
+    def test_replace_what_live_brings(self):
+        self.give_record("tools.frontier.rank")
+        self.put("rank-levers.json", {"old": 1})
+        self.round(self.PLAY, "--audit")
+        for file in self.there.iterdir():
+            os.utime(file, (time.time() - 9,) * 2)
+        code, lines = self.pcpy("live", "smoke-1", "--once", "--tree", str(self.mac))
+        self.assertEqual((code, "1 new, 1 replaced" in lines[0]), (0, True), lines)
+        self.assertEqual(self.fetch("smoke-1")[0], 0)
+
+    def live_round(self, script=PLAY):
+        """A batch whose rank-levers.json `live` has put over the one that lay here."""
+        self.give_record("tools.frontier.rank")
+        self.put("rank-levers.json", {"old": 1})
+        self.round(script, "--audit")
+        for file in self.there.iterdir():
+            os.utime(file, (time.time() - 9,) * 2)
+        self.assertIn("1 new, 1 replaced", self.pcpy("live", "smoke-1", "--once", "--tree", str(self.mac))[1][0])
+        self.assertEqual(self.read("rank-levers.json")["pairs"], [{"won": 1}])
+
+    def test_replace_is_undone_by_a_withdraw(self):
+        self.live_round()
+        self.assertEqual(self.pcpy("drop", "smoke-1", "--withdraw")[1][0].partition("; 2 live")[2],
+                         " files moved to pc-runs/smoke-1/withdrawn, 1 files from before the run put back")
+        self.assertEqual((self.read("rank-levers.json"), self.read("rank-abcd01.json")), ({"old": 1}, None))
+        folder = self.work / "pc-runs" / "smoke-1"
+        self.assertEqual([p for p in (folder / "replaced").rglob("*") if p.is_file()], [])
+        self.assertEqual(self.read("rank-levers.json", folder / "withdrawn" / "afk-work-hotupdate" / "frontier" / "acctx")["pairs"],
+                         [{"won": 1}])
+
+    def test_replace_is_not_undone_over_a_later_file(self):
+        self.live_round()
+        (self.here / "rank-levers.json").write_text('{"mine": 1}', encoding="utf-8")
+        line = self.pcpy("drop", "smoke-1", "--withdraw")[1][0]
+        self.assertIn("1 live files moved to pc-runs/smoke-1/withdrawn, 1 left", line)
+        self.assertNotIn("put back", line)
+        self.assertEqual(self.read("rank-levers.json"), {"mine": 1})
+        self.assertEqual(len([p for p in (self.work / "pc-runs" / "smoke-1" / "replaced").rglob("*") if p.is_file()]), 1)
+
+    def test_frontier_the_owner_of_the_results_without_an_account(self):
+        """accounts.json stays on this machine, so the PC would count them for the account of the round."""
+        for work in (self.work, self.tmp / "afk-work-hotupdate"):
+            for side in (work, self.root / work.name):
+                (side / "keys").mkdir()
+                for name, uid in (("acctx", "70000001"), ("other", "70000002")):
+                    (side / "keys" / f"{name}.uid").write_text(uid, encoding="ascii")
+                    os.utime(side / "keys" / f"{name}.uid", (1_700_000_000, 1_700_000_000))
+            file = work / "keys" / "accounts.json"
+            file.write_text('{"other": {"unlabelled": true}, "acctx": {"unlabelled": false}}', encoding="utf-8")
+            line = self.refuse(6, *SEARCH, "--canary", "twice", command=ROUND, word="accounts.json marks another account")
+            self.assertTrue(line.endswith("(R10)"))
+            self.assertNotIn("7000000", line)
+            self.refuse(6, command=[*ROUND, "--plan"], word="accounts.json marks another account")
+            by_uid = [w for w in ROUND if w not in ("--acct", "acctx")]
+            self.refuse(6, *SEARCH, "--canary", "twice", command=[*by_uid, "--uid", "70000001"], word="marks another account")
+            pc.owner_named(self.tmp, "a row", ["--uid", "70000002"])
+            pc.owner_named(self.tmp, "a row", ["--acct=other"])
+            file.write_text("{", encoding="utf-8")
+            self.refuse(6, *SEARCH, "--canary", "twice", command=ROUND, word="accounts.json: is not valid JSON")
+            file.unlink()
+        file.write_text('{"other": {}, "acctx": {"unlabelled": true}}', encoding="utf-8")
+        self.round()
+
+    def test_what_ifs_and_studies_are_no_stage_results(self):
+        """The rows whose results are read as real ones hold what a what-if round or a study writes, and a round puts nothing
+        where those are read."""
+        for rel in ("afk-work-hotupdate/frontier/acctx/rank-levers.json", "afk-work-hotupdate/frontier/acctx/rank-abcd01.json",
+                    "afk-work/studies/acctx/a.json", "afk-work/studies/a.json"):
+            for row in ("tools.lineup", "tools.stage_pngs", "tools.raid", "tools.replay_all", "tools.modes dura"):
+                self.assertEqual(pc_remote.classify(rel, pc.MODULES[row]["adopt"]), "held", (rel, row))
+        for rel in ("afk-work/lineup/1.json", "afk-work-hotupdate/lineup/1.json", "afk-work/modes/acctx/a.json",
+                    "afk-work/studies/a.json", "afk-work-hotupdate/frontier/acctx/valued.json"):
+            self.assertEqual(pc_remote.classify(rel, pc.MODULES["tools.frontier rank"]["adopt"]), "held", rel)
+        for rel in ("afk-work/lineup/1.json", "afk-work-hotupdate/lineup/1.json", "afk-work-hotupdate/frontier/acctx/rank.json"):
+            self.assertEqual(pc_remote.classify(rel, pc.MODULES["tools.modes dream-realm"]["adopt"]), "held", rel)
+
+
+class DuraTest(ResultBase):
+    """The row `tools.modes dura` (ENV-12): one floor after another through tools.lineup, whose options follow a `--`."""
+    battles, played = EqualityTest.battles, EqualityTest.played
+    RESULT = ("(work / 'modes' / 'acctx').mkdir(parents=True, exist_ok=True)\n"
+              "(work / 'modes' / 'acctx' / 'dura-2026-12-20-t2-f3.json').write_text('{}')\n")
+
+    def refused(self, *arguments, word, canary=None):
+        with self.assertRaises(pc.PcError) as e:
+            pc.module_kind("tools.modes", list(arguments), canary)
+        self.assertEqual(e.exception.code, 4, arguments)
+        self.assertIn(word, str(e.exception))
+        self.assertTrue(str(e.exception).endswith("(R2)"))
+
+    def kind(self, *arguments, canary=None):
+        return pc.module_kind("tools.modes", list(arguments), canary)
+
+    def test_row_of(self):
+        for module, arguments, row in (("tools.modes", ["dura", "x"], "tools.modes dura"), ("tools.modes", ["x", "dura"], None),
+                                       ("tools.modes", [], None), ("tools.raid", ["search"], "tools.raid"),
+                                       ("tools.raid", [], "tools.raid"), ("tools.frontier", ["rank"], "tools.frontier rank")):
+            self.assertEqual(pc.row_of(module, arguments), row)
+        self.assertEqual(pc.ticket_row({"module": "tools.raid"}), "tools.raid")
+
+    def test_dura_other_subcommands_have_no_row(self):
+        for sub, why in (*((sub, "has no row in the table of what may run on the PC (R2)")
+                           for sub in ("legend-trial", "dream-hunt", "union-campaign", "dream")),
+                         ("fetch", "talks to the game's servers")):
+            self.refused(sub, *DURA[2:], word=f"tools.modes {sub} {why}")
+        self.refused(word="tools.modes has no row in the table")
+        self.refuse(4, *SEARCH, command=["tools.modes", "legend-trial", *DATE], word="(R2)")
+
+    def test_dura_needs_one_day(self):
+        good = ["dura", "captures", "--acct", "acctx"]
+        self.refused(*good, word="tools.modes dura needs --date YYYY-MM-DD: its default follows the clock")
+        self.refused(*good, "--", *DATE, word="without --date")
+        self.refused(*good, *DATE, *DATE, word="tools.modes dura takes one --date")
+        for bad in (["--date", "2026-02-30"], ["--date=today"], ["--date"], ["--date="]):
+            self.refused(*good, *bad, word="is no day YYYY-MM-DD")
+        self.assertEqual(self.kind(*good, "--date=2026-12-20"), "search")
+        self.refused("dura", *DATE, word="tools.modes dura needs one --acct")
+        self.refused("dura", *DATE, "--uid", "5", word="tools.modes dura needs one --acct")
+
+    def test_dura_options_in_full_on_both_sides(self):
+        good = DURA[1:]
+        self.refused(*good, "--", "--effort", "full", "--", "--plan", word="one -- at most")
+        for short in ("--dat", "--from", "--stage", "--plan"):
+            self.refused(*good, short, word=f"write options in full, without {short}")
+        for short in ("--pla", "--fi", "--see", "--work", "--eff"):
+            self.refused(*good, "--", short, "5", word=f"in full, without {short}: another one changes what is played")
+        for fine in (["--"], ["--", "--effort", "quick", "--workers=4", "--seeds", "5", "--phase1-seeds", "2", "--top", "9"],
+                     ["--", "--place-when", "always", "--place", "4", "--place-search", "swap", "--place-top=3",
+                      "--place-moves", "9", "--pet-search", "off", "--pet-top", "1"],
+                     ["--state", "x", "--utc-offset", "2", "--extra=3", "--account-from", "auto"]):
+            self.assertEqual(self.kind(*good, *fine), "search")
+
+    def test_dura_only_the_size_of_the_search_goes_to_lineup(self):
+        """Anything else would play another battle or for another account, in the file of the floor's own result."""
+        good = [*DURA[1:], "--"]
+        for name in ("--std-level", "--battle-kind", "--battle-field", "--uid", "--acct", "--account", "--account-from", "--stage",
+                     "--team", "--what-if", "--flip", "--battle", "--json", "--buff-date", "--pool", "--size", "--ults",
+                     "--score", "--artifacts", "--history", "--extra", "--seed-from", "--slots", "--show"):
+            for given in ([name, "1"], [f"{name}=1"], ["--effort", "quick", name], ["--seeds", name], ["--plan", name]):
+                self.refused(*good, *given, word=f"without {name}: another one changes what is played or for whom")
+        for stray in (["x"], ["--effort", "quick", "x"], ["--effort=quick", "x"], ["--plan", "x"]):  # a capture folder more
+            self.refused(*good, *stray, word="without x")
+        self.refused(*good, "--fit", "5", word="name --effort")
+        self.assertEqual(self.kind(*good, "--fit", "5", "--plan"), "check")
+        self.assertEqual(self.kind(*DURA[1:], "--show"), "check")
+
+    def test_dura_a_canary_is_one_floor(self):
+        self.assertEqual(self.kind(*DURA[1:], "--", "--effort", "full", canary="spool"), "search")
+        head, floor = DURA[1:6], ["--from-floor", "3", "--to-floor", "3"]
+        for unit in ([], floor, ["--tower", "2"], ["--tower", "2", "--from-floor", "3"], ["--tower", "2", *floor[:3], "4"],
+                     ["--tower", "2", "--tower", "3", *floor], ["--tower", "x", *floor]):
+            self.refused(*head, *unit, canary="spool", word="a canary is one unit: one --tower T, and --from-floor F")
+        self.refused(*DURA[1:], canary="twice", word="--canary for tools.modes: spool")
+        self.refuse(4, *SEARCH, "--canary", "spool", command=DURA[:-1] + ["4"], word="a canary is one unit")
+
+    def test_dura_a_state_outside_the_inputs(self):
+        (self.work / "elsewhere").mkdir()
+        (self.work / "elsewhere" / "a").write_text("a", encoding="utf-8")
+        self.refuse(6, *SEARCH, "--canary", "spool", command=[*DURA, "--state", str(self.work / "elsewhere")],
+                    word="(R10; --needs PATTERN)")
+
+    def test_dura_has_its_own_record(self):
+        for other in ("tools.raid", "tools.modes", "tools.lineup"):
+            self.give_record(other)
+        self.refuse(6, *SEARCH, command=DURA, word="no canary record of tools.modes dura")
+        for record in (self.work / "pc-runs" / "records").glob("tools.raid-*"):
+            record.unlink()
+        self.give_record("tools.modes.dura")
+        self.refuse(6, *SEARCH, command=FLOOR, word="no canary record of tools.raid")
+        self.assertEqual(self.start("smoke-1", *SEARCH, command=DURA)[0], 0)
+
+    def test_dura_canary(self):
+        """From the start to the record: the PC plays the floor's battles again, and the file goes where /modes reads."""
+        self.do("smoke-1", self.battles(3) + self.RESULT)
+        self.played(counts(3))
+        command = [*DURA, "--", "--effort", "full"]
+        code, lines = self.start("smoke-1", *SEARCH, "--canary", "spool", "--audit", command=command)
+        self.assertEqual(code, 0, lines)
+        self.wait("smoke-1")
+        ticket = json.loads((self.root / "runs" / "smoke-1" / "ticket.json").read_text(encoding="utf-8"))
+        self.assertEqual((ticket["row"], ticket["cross"], ticket["pack"], ticket["arguments"]),
+                         ("tools.modes dura", 32, "hot", command[1:]))
+        code, lines = self.fetch("smoke-1")
+        self.assertEqual((code, lines[0]), (0, "fetch smoke-1: 1 of 1 files verified; cross-check: 3 of 3 battles same; "
+                                               "adopted 1, same 0, held 0, broken 0"), lines)
+        self.assertTrue((self.near / "modes" / "acctx" / "dura-2026-12-20-t2-f3.json").is_file())
+        records = [p.name for p in (self.work / "pc-runs" / "records").iterdir()]
+        self.assertIn(f"tools.modes.dura-{pc.state_key(self.digests())}.json", records)
+        self.do("smoke-2", "")
+        self.assertEqual(self.start("smoke-2", *SEARCH, command=DURA[:7])[0], 0)  # the record lets a batch in
+        self.wait("smoke-2")
+
+    def test_dura_ticket_has_cross_and_raid_none(self):
+        """What the runner plays again is decided by the row's canary."""
+        self.search("a-floor")
+        self.do("a-tower", "")
+        self.give_record("tools.modes.dura")
+        self.assertEqual(self.start("a-tower", *SEARCH, command=DURA)[0], 0)
+        self.wait("a-tower")
+        for name, cross in (("a-floor", None), ("a-tower", 32)):
+            for folder in (self.root / "runs", self.work / "pc-runs"):
+                self.assertEqual(pc_remote.ticket_of(folder / name).get("cross"), cross)
+
+    def test_dura_a_ticket_from_before_rows_had_names(self):
+        self.search("smoke-1", "(work / 'modes' / 'a.json').write_text('{}')", "--canary", "overlap=" + self.held("a.json"),
+                    wait=True)
+        for folder in (self.root / "runs", self.work / "pc-runs"):
+            ticket = json.loads((folder / "smoke-1" / "ticket.json").read_text(encoding="utf-8"))
+            self.assertEqual(ticket.pop("row"), "tools.raid")
+            (folder / "smoke-1" / "ticket.json").write_text(json.dumps(ticket), encoding="utf-8")
+        self.assertFalse((self.work / "pc-runs" / "smoke-1" / "replace.json").exists())
+        for record in (self.work / "pc-runs" / "records").glob("tools.raid-*"):
+            record.unlink()
+        code, lines = self.fetch("smoke-1")
+        self.assertEqual((code, "fields equal" in lines[0]), (0, True), lines)
+        self.assertTrue((self.work / "pc-runs" / "records" / f"tools.raid-{pc.state_key(self.digests())}.json").is_file())
+
+    def held(self, name):
+        """A file of this machine that an overlap canary compares with."""
+        file = self.near / "kept" / name
+        file.parent.mkdir()
+        file.write_text("{}", encoding="utf-8")
+        return str(file)
+
+
+class DreamTest(ResultBase):
+    """The row `tools.modes dream-realm`, the climb and the charm study, and the check that makes its record,
+    `tools.score_pool check` (ENV-12)."""
+    # Writes `{}` where --out says, as the run tree sees it.
+    PLAY = ("out = Path(sys.argv[sys.argv.index('--out') + 1])\nout.parent.mkdir(parents=True, exist_ok=True)\n"
+            "out.write_text('{}')\n")
+
+    def setUp(self):
+        super().setUp()
+        (self.near / "modes").mkdir(exist_ok=True)
+        for base in (self.near, self.far):
+            (base / "modes" / "team.json").write_text("[]", encoding="utf-8")
+            os.utime(base / "modes" / "team.json", (1_700_000_000, 1_700_000_000))
+        self.team = str(self.near / "modes" / "team.json")
+
+    def command(self, search, out=None, *more):
+        out = out or ("studies/acctx/a.json" if search == "charms" else "modes/acctx/a.json")
+        teams = ["--teams", self.team] if search == "climb" else []
+        return ["tools.modes", "dream-realm", "x", "--acct", "acctx", *DATE, "--search", search, *teams, "--out",
+                str(self.near / out), *more]
+
+    def kind(self, *arguments, module="tools.modes", canary=None):
+        return pc.module_kind(module, list(arguments), canary)
+
+    def refused(self, *arguments, word, module="tools.modes", canary=None):
+        with self.assertRaises(pc.PcError) as e:
+            self.kind(*arguments, module=module, canary=canary)
+        self.assertEqual(e.exception.code, 4, arguments)
+        self.assertIn(word, str(e.exception))
+        self.assertTrue(str(e.exception).endswith("(R2)"))
+
+    def records(self):
+        return sorted(p.name.rpartition("-")[0] for p in (self.work / "pc-runs" / "records").iterdir())
+
+    def output(self, *options, differs=()):
+        """What the real tools.score_pool check prints, its climbs played by nobody."""
+        def run(argv, **k):
+            name, out = Path(argv[-1]).stem, Path(argv[-1])
+            out.write_text("w" if name in differs else "same", encoding="utf-8")
+            return subprocess.CompletedProcess(argv, 0, f"a line\nresult: {out}\n", "")
+        lines, work = [], self.tmp / "other-work"
+        (work / "captures" / "streams" / "one").mkdir(parents=True, exist_ok=True)
+        real = score_pool.check
+        with mock.patch.dict(os.environ, {"GAMELAB_WORK_DIR": str(work)}), \
+                mock.patch.object(score_pool, "check", lambda args: real(args, run, lines.append)):
+            code = score_pool.main([*CLIMBS[1:], "--out", str(work / "out"), *options])
+        return code, "".join(f"{line}\n" for line in lines)
+
+    def check(self, name="climbs-1", options=(), code=None, text=None, differs=()):
+        """Run the check on the PC with that output, and the lines of its fetch."""
+        found, printed = self.output(*options, differs=differs)
+        code = found if code is None else code
+        self.do(name, f"print({printed if text is None else text!r}, end='')\nsys.exit({code})\n")
+        got, lines = self.start(name, command=[*CLIMBS, *options])
+        self.assertEqual(got, 0, lines)
+        self.wait(name, 11 if code else 0)
+        return self.fetch(name)
+
+    # the arguments
+
+    def test_dream_realm_plays_climb_and_charms_only(self):
+        good = ["dream-realm", "x", "--acct", "acctx", *DATE, "--out", "y"]
+        for search in ([], ["--search", "enumerate"], ["--search=enumerate"], ["--search"], ["--search", "climb", "--search", "climb"]):
+            self.refused(*good, *search, word="`enumerate`, its default, has no row (R2)")
+        self.refused(*good, "--search", "charms", canary="spool", word="--canary for tools.modes: none")
+        for short in ("--sear", "--", "--place"):
+            self.refused(*good, short, word=f"write options in full, without {short}")
+
+    def test_dream_realm_climb_needs_a_team_file(self):
+        good = ["dream-realm", "x", "--acct", "acctx", *DATE, "--out", "y", "--search"]
+        for teams in ([], ["--teams", "share:2"], ["--teams", "examples"], ["--teams=share:1"], ["--teams"], ["--teams="],
+                      ["--teams", "a", "--teams", "b"]):
+            self.refused(*good, "climb", *teams, word="history store, which the PC does not have")
+        self.assertEqual(self.kind(*good, "climb", "--teams", "a"), "search")
+        self.refused(*good, "charms", "--teams", "share:2", word="history store")
+        self.assertEqual(self.kind(*good, "charms"), "search")
+        self.assertEqual(self.kind(*good, "charms", "--teams", "a", "--seeds", "8", "--fresh=3"), "search")
+
+    def test_dream_realm_needs_one_day_and_one_out(self):
+        good = ["dream-realm", "x", "--search", "charms", "--acct", "acctx"]
+        self.refused(*good, "--out", "y", word="tools.modes dream-realm needs --date")
+        self.refused(*good, *DATE, *DATE, "--out", "y", word="takes one --date")
+        self.refused(*good, "--date", "today", "--out", "y", word="is no day")
+        for out in ([], ["--out", "a", "--out", "b"]):
+            self.refused(*good, *DATE, *out, word="needs one --out FILE, a new name in the work folders")
+
+    def test_dream_realm_show_and_back_test_are_checks(self):
+        self.assertEqual(self.kind("dream-realm", "x", "--acct", "acctx", *DATE, "--show"), "check")
+        self.assertEqual(self.kind("dream-realm", "x", "--back-test"), "check")
+        self.refused("dream-realm", "x", "--acct", "acctx", "--show", word="needs --date")
+        self.do("smoke-1", "")
+        for p in (self.work / "pc-runs" / "records").iterdir():  # no record is asked for, and no words
+            p.unlink()
+        self.assertEqual(self.start("smoke-1", command=["tools.modes", "dream-realm", "x", "--back-test"])[0], 0)
+        self.wait("smoke-1")
+
+    def test_dream_realm_needs_an_account(self):
+        good = ["dream-realm", "x", *DATE, "--out", "y", "--search", "charms"]
+        for who in ([], ["--uid", "5"], ["--acct", "a", "--acct", "b"]):
+            self.refused(*good, *who, word="tools.modes dream-realm needs one --acct")
+        self.refused("dream-realm", "x", *DATE, "--show", word="tools.modes dream-realm needs one --acct")
+        self.assertEqual(self.kind(*good, "--acct=a"), "search")
+
+    def test_dream_realm_where_the_result_goes(self):
+        self.refuse(4, *SEARCH, command=self.command("climb", "other/a.json"), word="below modes/ or studies/")
+        self.refuse(4, *SEARCH, command=self.command("climb", "modes/a.txt"), word="below modes/ or studies/")
+        self.refuse(4, *SEARCH, command=[*self.command("charms")[:-1], "a.json"], word="below modes/ or studies/")
+        self.refuse(4, *SEARCH, command=self.command("charms", "modes/acctx/a.json"), word="would count as a real result")
+        (self.near / "studies").mkdir()
+        (self.near / "studies" / "old.json").write_text("{}", encoding="utf-8")
+        self.refuse(4, *SEARCH, command=self.command("charms", "studies/old.json"), word="is there already")
+
+    def test_dream_realm_files_outside_the_inputs(self):
+        (self.near / "elsewhere.json").write_text("[]", encoding="utf-8")
+        outside = str(self.near / "elsewhere.json")
+        for command in ([*self.command("charms"), "--teams", outside], self.command("climb", None, "--examples-file", outside)):
+            self.refuse(6, *SEARCH, "--unchecked", command=command, word="(R10; --needs PATTERN)")
+
+    def test_score_pool_arguments(self):
+        good = CLIMBS[1:]
+        self.assertEqual(self.kind(*good, "--climb", "charms", "--workers", "4", "--budget=9", module=CLIMBS[0]), "check")
+        self.refused(module=CLIMBS[0], word="only `check` may run")
+        self.refused("other", *good[1:], module=CLIMBS[0], word="only `check` may run")
+        self.refused("check", *DATE, module=CLIMBS[0], word="needs one --acct")
+        self.refused("check", "--acct", "acctx", module=CLIMBS[0], word="tools.score_pool check needs --date")
+        self.refused(*good, "--clim", "x", module=CLIMBS[0], word="write options in full")
+        self.refused(*good, canary="spool", module=CLIMBS[0], word="--canary for tools.score_pool: none")
+
+    # the record
+
+    def test_dream_realm_climb_and_study_from_the_record_to_the_result(self):
+        self.refuse(6, *SEARCH, command=self.command("climb"),
+                    word="no record of tools.modes dream-realm for this state of the code")
+        line = self.refuse(6, *SEARCH, command=self.command("charms"), word="`tools.score_pool check --acct NAME --date D`")
+        self.assertTrue(line.endswith("or --unchecked (R13)"))
+        code, lines = self.check()
+        self.assertEqual((code, lines), (0, ["fetch climbs-1: log only; new files: 0, not fetched",
+                                             "record of tools.modes dream-realm: 4 of 4 climbs equal"]))
+        self.assertIn("tools.modes.dream-realm", self.records())
+        self.assertFalse(self.is_open("climbs-1"))
+        for name, search, rel in (("smoke-1", "climb", "modes/acctx/a.json"), ("smoke-2", "charms", "studies/acctx/a.json")):
+            self.do(name, self.PLAY)
+            code, lines = self.start(name, *SEARCH, command=self.command(search))
+            self.assertEqual(code, 0, lines)
+            self.wait(name)
+            ticket = json.loads((self.root / "runs" / name / "ticket.json").read_text(encoding="utf-8"))
+            self.assertEqual((ticket["row"], ticket["pack"], "cross" in ticket), ("tools.modes dream-realm", "hot", False))
+            code, lines = self.pcpy("spool", name)
+            self.assertEqual((code, lines[-1]), (0, "cross-check: none, the run logs no battles"))
+            code, lines = self.fetch(name)
+            self.assertEqual((code, lines[0]), (0, f"fetch {name}: 1 of 1 files verified; adopted 1, same 0, held 0, broken 0"))
+            self.assertTrue((self.near / rel).is_file())
+
+    def test_score_pool_below_the_total(self):
+        code, lines = self.check(differs=("primal-w1",))
+        self.assertEqual((code, lines[-1]), (1, "no record of tools.modes dream-realm: 3 of 4 climbs equal"))
+        self.assertNotIn("tools.modes.dream-realm", self.records())
+
+    def test_score_pool_with_another_exit_code(self):
+        self.check(code=3)
+        self.assertNotIn("tools.modes.dream-realm", self.records())
+
+    def test_score_pool_with_a_budget_below_the_default(self):
+        self.assertEqual(score_pool.CHECK_BUDGET, 30)
+        for n, budget in enumerate((["--budget", "29"], ["--budget=0"]), 1):
+            code, lines = self.check(f"climbs-{n}", budget)
+            self.assertEqual((code, lines[-1]), (0, "no record of tools.modes dream-realm: 4 of 4 climbs equal, but with a "
+                                                    "budget below 30, the default"))
+            self.assertNotIn("tools.modes.dream-realm", self.records())
+        self.assertEqual(self.check("climbs-3", ("--budget", "30"))[1][-1], "record of tools.modes dream-realm: 4 of 4 climbs equal")
+        self.assertIn("tools.modes.dream-realm", self.records())
+
+    def test_score_pool_that_leaves_a_climb_out(self):
+        code, lines = self.check(options=("--climb", "dream-realm", "--climb", "primal"))
+        self.assertEqual((code, lines[-1]), (0, "no record of tools.modes dream-realm: 2 of 2 climbs equal; not in it: charms"))
+        self.assertNotIn("tools.modes.dream-realm", self.records())
+        code, lines = self.check("climbs-2", ("--climb", "dream-realm", "--climb", "charms"))
+        self.assertEqual((code, lines[-1]), (0, "record of tools.modes dream-realm: 2 of 2 climbs equal"))
+        self.assertIn("tools.modes.dream-realm", self.records())
+
+    def test_score_pool_with_an_output_that_is_cut(self):
+        full = self.output()[1]
+        self.assertEqual(pc.equal_climbs(full), ({"dream-realm", "dream-hunt", "primal", "charms"}, "4 of 4 climbs equal"))
+        self.assertEqual(pc.equal_climbs(full.partition("\n")[2])[0], set())  # a climb is missing from the lines
+        code, lines = self.check(text=full.rpartition("climbs equal")[0])
+        self.assertEqual((code, lines[-1]), (0, "no record of tools.modes dream-realm: no total line: the output is cut"))
+        self.assertNotIn("tools.modes.dream-realm", self.records())
+
+    def test_score_pool_in_a_tree_with_other_code(self):
+        self.do("climbs-1", f"print({self.output()[1]!r}, end='')")
+        self.assertEqual(self.start("climbs-1", command=CLIMBS)[0], 0)
+        self.wait("climbs-1")
+        with mock.patch.object(pc, "mac_digests", return_value={**self.digests(), "engine": "other"}):
+            code, lines = self.fetch("climbs-1")
+        self.assertEqual((code, lines[-1]), (1, "no record: the tree here has other engine than the run (R14); fetch again "
+                                                "with --tree"))
+        self.assertNotIn("tools.modes.dream-realm", self.records())
+        self.assertTrue(self.is_open("climbs-1"))
+        self.assertEqual(self.fetch("climbs-1")[0], 0)
+        self.assertIn("tools.modes.dream-realm", self.records())
+
+    def test_dream_realm_unchecked(self):
+        self.do("smoke-1", self.PLAY)
+        code, lines = self.start("smoke-1", *SEARCH, "--unchecked", command=self.command("charms"))
+        self.assertEqual(code, 0, lines)
+        self.wait("smoke-1")
+
+
 class GateTest(RunBase):
     """`gate`: a tree with a made-up scripts/pr_gate.py and three tests, collected by the real pytest."""
 
@@ -5629,6 +7019,21 @@ class PathTest(RunBase):
         (self.work / "real").mkdir()
         (self.work / "link").symlink_to("real")
         self.assertEqual(self.to_pc("../afk-work/link/a"), [f"{up}/link/a"])
+
+    def test_a_path_behind_an_equals_sign(self):
+        """`--opt=PATH` is judged by its path, as `--opt PATH` is: at the start too, not only by to_pc()."""
+        up = "../../../../afk-work"
+        for value, inside in ((f"{up}/modes/new", True), (f"{up}-hotupdate/lineup", True), ("docs/../x", True), ("", True),
+                              ("../run-other/x", False), ("../../../../afk-game/x", False), ("../../../../../x", False),
+                              (f"{up}/../x", False), ("/x", False), ("~/x", False)):
+            for argument in (value, f"--out-dir={value}"):
+                self.assertEqual(pc.stays_inside("smoke-1", argument), inside, argument)
+        self.do("smoke-1", "")
+        code, lines = self.start("smoke-1", command=self.raid(f"--out-dir={self.work}/modes/new"))
+        self.assertEqual(code, 0, lines)
+        self.wait("smoke-1")
+        ticket = json.loads((self.root / "runs" / "smoke-1" / "ticket.json").read_text(encoding="utf-8"))
+        self.assertIn(f"--out-dir={up}/modes/new", ticket["arguments"])
 
     def test_what_stays_as_typed(self):
         out = ["../afk-work-old/x", "../afk-game/x", "../AFK-work/x", "../afk-work/../../x",

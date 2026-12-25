@@ -306,6 +306,25 @@ def _finder(values):
     return find
 
 
+def emptied(found, key):
+    """The values that cleaning the streams of `found` ({relative path: path}) empties. A stream that cannot be judged
+    gives none."""
+    values = set()
+    for rel, path in found.items():
+        if side(rel):
+            try:
+                values.update(clean(Path(path).read_bytes(), side(rel), key)[1])
+            except (Unsure, FileNotFoundError):  # or it went away since the scope was read
+                continue
+    return values
+
+
+def holder(values):
+    """A function: a text -> whether it holds one of `values`, raw or in one of the forms of _forms()."""
+    find = _finder(values)
+    return lambda text: any(value in text for value in values) or bool(find(text))
+
+
 def _is_pack(rel):
     return any(part.startswith("igame") for part in rel.split("/")[:-1])
 

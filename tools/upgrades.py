@@ -1223,7 +1223,7 @@ def pc_judges(line):
         pc.module_kind(module, argv, None)
     except pc.PcError as e:
         return str(e), ()
-    return None, pc.MODULES[module]["canary"]
+    return None, pc.MODULES[pc.row_of(module, argv)]["canary"]
 
 
 def pc_lines(args, asked):

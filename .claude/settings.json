@@ -10,5 +10,8 @@
   "env": {
     "MCP_TOOL_TIMEOUT": "86400000"
   },
-  "enabledMcpjsonServers": ["rea"]
+  "enabledMcpjsonServers": ["rea"],
+  "permissions": {
+    "allow": ["Bash(.venv/bin/python scripts/pc.py test:*)"]
+  }
 }

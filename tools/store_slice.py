@@ -7,8 +7,8 @@
 Why: `<history>/battles.db` never leaves its machine, and a copy of it on the PC would be a second store that drifts.
 Without it `tools.push` has no plan and a climb silently loses its shared starts. So the machine that owns the store
 writes what those readers need as text files, and the other machine makes a store of its own from them, with the schema
-of its own code. No reader knows the difference. `history/slice` is in no scope of `scripts/pc.py`: name it with
-`--needs`, for `inputs --push` and for `start`.
+of its own code. No reader knows the difference. Nothing on the PC runs `build`, so `history/slice` is in no scope
+of `scripts/pc.py`, and what runs there does without the store: a Dream Realm climb names its start with `--teams FILE`.
 
 `sync` reads the store (read-only) and writes `<history>/slice/`:
 

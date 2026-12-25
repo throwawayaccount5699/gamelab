@@ -30,8 +30,20 @@ The cross-check. When the ticket of a search has `cross` and its module ended wi
 the run's battles again in a new process, from a scratch store in the run's folder (cross_check()). It has to happen here
 and before the end, because `shipped` removes the run tree. The verb `cross` tells what came out.
 
+The second pass. When the ticket of a search has `twice` and its module ended with exit 0, the runner moves the results of
+the run aside, runs the same command again with that many workers and compares every field (second_pass()). It is for a
+module that logs no battles. The verb `twice` tells what came out.
+
 Login tokens. `sweep` looks for capture streams that a token may be in: the Mac tells the sha256 of its full files. It
 only reads, and follows no link.
+
+Tests (`pc.py test`). The verbs `t_*` run with this file installed in a second root, which has a clone and no work folder
+(tests_only()), so nothing they do can touch a run. mark_tests() makes that root before this file is installed there, and
+a folder without its mark is left alone. There, `trees/<key>.lock` belongs to one worktree of the Mac and
+`slots/` holds one file for each of SLOTS processes; both are held with flock, which ends with its holder. t_run() works
+while its caller waits: it writes a line break each second, so that a cut connection
+shows, and then ends the tests, those processes too that a test put in a session of their own: they are known by the
+TMPDIR of the call.
 
 One writer at a time. The verbs marked `alone` hold the lock of `staging/pc.lock` from their first check to their last
 write, so that what one of them found (no run, inputs in step) still holds when it writes.
@@ -50,6 +62,7 @@ import io
 import json
 import os
 import platform
+import posixpath
 import re
 import shlex
 import shutil
@@ -137,6 +150,22 @@ ARCHIVES = (".tar", ".tgz", ".gz", ".zip", ".7z", ".rar", ".xz", ".txz", ".bz2",
 CAPTURES = re.compile(r"\.pcap|\.cap$")  # in a name in lower case: as recorded, with every login token
 LOCK_WAIT = 30  # seconds that a writer waits for the one before it
 GRACE = 10  # seconds between SIGINT, SIGTERM and SIGKILL
+SLOTS = 16  # test processes of all `pc.py test` calls together
+UNUSED = 7 * 86400  # seconds after which the tree of a worktree that tests no more is removed
+TREE_KEY = r"[0-9a-f]{12}"
+TESTS_MARK = "TESTS_ROOT"  # in a tests root: no other folder is one, and nothing is changed there
+LOG_MOST = 20 * 1000 * 1000  # bytes of the end of a test log that go to the Mac
+# The two compile lines of scripts/pr_gate.py, made by its own functions in the tree under test.
+COMPILE = """
+import sys
+from scripts import pr_gate as gate
+good = []
+for part in (lambda: gate.step("compileall", [gate.PY, "-m", "compileall", "-q", *gate.SOURCES]), gate.compile_oldest):
+    ok, line = part()
+    print(line, flush=True)
+    good.append(ok)
+sys.exit(not all(good))
+"""
 
 
 class Refused(Exception):
@@ -231,7 +260,7 @@ def mem_available():
 def info(root, args, upload):
     return {"python": platform.python_version(), "processors": os.cpu_count(), "memory_free": mem_available(),
             "disk_free": shutil.disk_usage(root).free, "load": os.getloadavg()[0], "runs": run_counts(root),
-            "spool_only": (root / SPOOL_ONLY).is_file()}, b""
+            "tests": slots_used(args.get("tests")), "spool_only": (root / SPOOL_ONLY).is_file()}, b""
 
 
 def init(root, args, upload):
@@ -1018,6 +1047,83 @@ def cross_check(root, folder, n, ticket, env):
             shutil.rmtree(store, ignore_errors=True)
 
 
+def leaves(value, path=()):
+    """Every value that holds no other one, by its path, as text that tells 1 from 1.0 and from true."""
+    if isinstance(value, (dict, list)) and value:
+        inside = value.items() if isinstance(value, dict) else enumerate(value)
+        return {k: v for name, below in inside for k, v in leaves(below, (*path, str(name))).items()}
+    return {path: repr(value)}
+
+
+def unlike(documents, machine):
+    """Two JSON documents without the fields of `machine`, which name the machine or the clock: (how many fields they have
+    together, the paths of those that differ, how many of `machine` were there)."""
+    ignored = set()
+    for document in documents:
+        for field in machine:
+            *above, last = field.split("/")
+            holder = document
+            for k in above:
+                holder = holder.get(k) if isinstance(holder, dict) else None
+            if isinstance(holder, dict) and last in holder:
+                del holder[last]
+                ignored.add(field)
+    far, near = map(leaves, documents)
+    fields = sorted(far.keys() | near.keys())
+    return len(fields), ["/".join(f) for f in fields if far.get(f) != near.get(f)], len(ignored)
+
+
+def set_results_aside(root, folder, ticket, place):
+    """Move the results of the run, the classes adopt and held, to `place` in its folder; their names."""
+    own = [rel for rel in own_files(root, folder) if classify(rel, ticket["adopt"]) in ("adopt", "held")]
+    for rel in own:
+        (folder / place / rel).parent.mkdir(parents=True, exist_ok=True)
+        os.replace(root / rel, folder / place / rel)
+    return own
+
+
+def second_pass(root, folder, n, ticket, env, argv):
+    """Run the module's command again with another number of workers than the first pass had, ticket["twice"] or one less,
+    and compare its results with those of the first pass, which are kept in `first-<n>/`. What was there before the run stays
+    in its place for both. The output is `twice-<n>.log`; `twice-<n>.json` says how it ended, the workers of both passes and
+    what was equal. After a `stop` there is none."""
+    found = {"exit": 125, "files": 0, "fields": 0, "equal": 0, "differ": [], "workers": []}
+    with open(folder / f"twice-{n}.log", "w", encoding="utf-8") as log:
+        try:
+            tree = tree_path(root, ticket["name"])
+            asked = subprocess.run([argv[0], "-c", "from tools import run_cost; print(run_cost.default_workers())"], cwd=tree,
+                                   env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=log, text=True, check=True)
+            before = int(asked.stdout.split()[-1])
+            workers = ticket["twice"] - (before == ticket["twice"])
+            found["workers"] = [before, workers]
+            first = set(set_results_aside(root, folder, ticket, f"first-{n}"))
+            code = subprocess.run(argv, cwd=tree, env={**env, "GAMELAB_WORKERS": str(workers)}, stdin=subprocess.DEVNULL,
+                                  stdout=log, stderr=subprocess.STDOUT).returncode
+            if code == 0:
+                again = {rel for rel in own_files(root, folder) if classify(rel, ticket["adopt"]) in ("adopt", "held")}
+                differ = []
+                for rel in sorted(first | again):
+                    name = posixpath.basename(rel)
+                    if rel not in first or rel not in again:
+                        fields, off = 1, [f"{name} (only in the {'first' if rel in first else 'second'} pass)"]
+                    elif rel.endswith(".json"):
+                        fields, off, _ = unlike([json.loads((p / rel).read_bytes()) for p in (folder / f"first-{n}", root)],
+                                                ticket["machine"])
+                        off = [f"{name} {field}" for field in off]
+                    else:
+                        same = (folder / f"first-{n}" / rel).read_bytes() == (root / rel).read_bytes()
+                        fields, off = 1, [] if same else [name]
+                    found["fields"] += fields
+                    found["equal"] += fields - len(off)
+                    differ += off
+                found.update(files=len(first | again), differ=differ[:3])
+            found["exit"] = 128 - code if code < 0 else code
+        except Exception:  # the module's own end stays as it is
+            log.write(traceback.format_exc())
+    if not (folder / f"stop-{n}").exists():
+        write_json(folder / f"twice-{n}.json", found)
+
+
 def attempt(root, folder, n):
     """The life of attempt `n`, in the process that leads its group. Signals to the group are for the run; the leader
     stays to write down how it ended."""
@@ -1038,6 +1144,8 @@ def attempt(root, folder, n):
             part = folder / "before.part"
             part.write_bytes(gzip.compress(json.dumps(snapshot(root)).encode("ascii")))
             os.replace(part, folder / "before.json.gz")
+        if ticket.get("twice"):  # both passes play everything: nothing of an earlier attempt is reused
+            set_results_aside(root, folder, ticket, f"earlier-{n}")
         uv = shutil.which(os.path.expanduser(ticket["uv"])) or ""
         env = {**run_environment(root, ticket), "PYTHONUTF8": "1", "TMPDIR": str(folder / "tmp"),
                "PATH": f"{os.path.dirname(uv)}{os.pathsep}{os.environ.get('PATH', os.defpath)}"}
@@ -1059,6 +1167,8 @@ def attempt(root, folder, n):
         record["exit"] = 128 - code if code < 0 else code
         if code == 0 and ticket.get("cross"):  # a ticket from before ENV-12 has none
             record["cross"] = cross_check(root, folder, n, ticket, env)
+        if code == 0 and ticket.get("twice"):
+            second_pass(root, folder, n, ticket, env, argv)
     except Exception:  # nobody reads this process's output
         with open(folder / f"attempt-{n}.log", "a", encoding="utf-8") as log:
             log.write(traceback.format_exc())
@@ -1106,6 +1216,14 @@ def cross(root, args, upload):
     n, record = last_attempt(folder)
     log = folder / f"cross-{n}.log"
     return {"record": record, "log": log.read_text(encoding="utf-8", errors="replace")[-65536:] if log.is_file() else ""}, b""
+
+
+def twice(root, args, upload):
+    """What second_pass() of the last attempt found, None without one, and the end of what the second pass printed."""
+    folder = run_folder(root, args["name"])
+    file, log = (folder / f"twice-{last_attempt(folder)[0]}.{kind}" for kind in ("json", "log"))
+    return {"record": json.loads(file.read_text(encoding="utf-8")) if file.is_file() else None,
+            "log": log.read_text(encoding="utf-8", errors="replace")[-65536:] if log.is_file() else ""}, b""
 
 
 def audited(folder, ticket, own):
@@ -1450,10 +1568,301 @@ def sweep(root, args, upload):
     return {kind: [len(names), sorted(names)[:SWEPT]] for kind, names in found.items()}, b""
 
 
+def slots_used(tests_root):
+    """How many test processes the calls of `pc.py test` hold now, from outside: only reads."""
+    used = 0
+    for file in Path(tests_root).glob("slots/*") if tests_root else ():
+        with open(file, encoding="utf-8") as f:
+            try:
+                fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                used += 1
+    return used
+
+
+@contextlib.contextmanager
+def held(files, n, wait, busy):
+    """Hold the flock of `n` of `files`, or of none: Refused with `busy` after `wait` seconds."""
+    end = time.monotonic() + wait
+    while True:
+        got = []
+        try:
+            for file in files:
+                f = open(file, "a", encoding="utf-8")  # no child inherits it
+                try:
+                    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    got.append(f)
+                except BlockingIOError:
+                    f.close()
+                if len(got) == n:
+                    yield
+                    return
+        finally:
+            for f in got:
+                f.close()
+        if time.monotonic() >= end:
+            raise Refused(busy, code=5)
+        time.sleep(0.5)
+
+
+def apart(root, run_root):
+    """Tests run in a root of their own without work folders, where they skip what needs game data, as in CI. Nor may a
+    link lead from a place of this root to another one."""
+    run = Path(run_root).resolve()
+    if root == run or run in root.parents or root in run.parents:
+        raise Refused("the tests root is the run root, inside it or around it", code=2)
+    for name in WORK_FOLDERS:
+        if (root / name).exists():
+            raise Refused(f"{root / name} lies beside the clone of the tests root, where tests must find no work folder: "
+                          "look what it holds (a test may have made it) and move it away on the PC, or name another "
+                          "`tests_root` in the PC config", code=2)
+    clone = root / CLONE
+    places = [root / "staging", root / "trees", root / "slots", root / "tmp", clone / ".git",
+              clone / ".claude" / "worktrees"]
+    for place in [*places, *(root / "tmp").glob("*"), *(clone / ".claude" / "worktrees").glob("*")]:
+        if place.resolve() != place or (place == clone / ".git" and place.is_file()):  # a .git file names another place
+            raise Refused(f"{place} leads out of its place in the tests root", code=2)
+
+
+def mark_tests(root, run_root):
+    """Make `root`, new or empty, a tests root: the mark is written before anything else is. pc.py runs this before the
+    helper is there, so it is no verb."""
+    root = root.resolve()
+    apart(root, run_root)
+    if (root / TESTS_MARK).is_file():
+        return
+    if root.exists() and (not root.is_dir() or any(root.iterdir())) \
+            and not (root / TESTS_MARK).is_file():  # looked for again: another first call may have written it just now
+        raise Refused("the tests root is not empty and was not made by pc.py test: name a new or empty folder as "
+                      "`tests_root` in the PC config", code=2)
+    root.mkdir(parents=True, exist_ok=True)
+    (root / TESTS_MARK).write_text("made by scripts/pc.py test, which may remove what is in this folder\n",
+                                   encoding="ascii")
+
+
+def tests_only(root, run_root):
+    """What each verb `t_*` asks first."""
+    if not (root / TESTS_MARK).is_file():
+        raise Refused("the folder has not the mark of a tests root: name a new or empty folder as `tests_root` in the "
+                      "PC config", code=2)
+    apart(root.resolve(), run_root)
+
+
+def t_have(root, args, upload):
+    """have(), and the commits that the snapshots here were made on: the Mac keeps no snapshot, so only these help it
+    to send less."""
+    tests_only(root, args["run_root"])
+    reply, _ = have(root, args, upload)
+    if (root / CLONE / ".git").exists():
+        reply["tips"] += git(root / CLONE, "for-each-ref", "--format=%(parent)", "refs/tests").split()
+    return reply, b""
+
+
+@alone
+def t_receive(root, args, upload):
+    tests_only(root, args["run_root"])
+    return receive(root, args, upload)
+
+
+def test_tree(root, key):
+    if not re.fullmatch(TREE_KEY, key):
+        raise ValueError(f"bad key of a test tree: {key!r}")
+    return root / CLONE / ".claude" / "worktrees" / f"test-{key}"
+
+
+def test_tmp(root, key):
+    """TMPDIR of a call, which no other tree and no run has."""
+    return root / "tmp" / key / "t"
+
+
+def tree_locks(root):
+    return sorted(p for p in (root / "trees").glob("*.lock") if re.fullmatch(TREE_KEY, p.stem))
+
+
+def check_out(root, key, commit):
+    """Bring the tree of `key` to `commit`; ignored files (.venv) stay. One ref for each tree holds what it needs, so the
+    pins of old snapshots do not pile up."""
+    clone, path = root / CLONE, test_tree(root, key)
+    try:
+        if not (path / ".git").exists():
+            raise RuntimeError("no tree yet")
+        git(path, "checkout", "-q", "--detach", "--force", commit)
+        git(path, "clean", "-ffdq")
+    except RuntimeError:  # none yet, or a call that was cut left it unusable
+        shutil.rmtree(path, ignore_errors=True)
+        git(clone, "worktree", "prune")
+        git(clone, "worktree", "add", "-q", "--detach", path, commit)
+    git(clone, "update-ref", f"refs/tests/{key}", commit)
+    git(clone, "update-ref", "-d", f"refs/mac/{commit[:12]}")
+
+
+def remove_unused(root):
+    """Remove the test trees that no call used for UNUSED seconds: [name, bytes] of each. The caller has asked
+    tests_only(), so they are ours; one whose lock is held is in use."""
+    gone = []
+    for lock in tree_locks(root):
+        path = test_tree(root, lock.stem)
+        if not path.exists():
+            continue
+        with contextlib.suppress(Refused), held([lock], 1, 0, "in use"):
+            if lock.stat().st_mtime > time.time() - UNUSED:
+                continue
+            size = sum(os.lstat(os.path.join(folder, f)).st_size for folder, _, files in os.walk(path) for f in files)
+            shutil.rmtree(path, ignore_errors=True)
+            shutil.rmtree(root / "tmp" / lock.stem, ignore_errors=True)
+            git(root / CLONE, "worktree", "prune")
+            git(root / CLONE, "update-ref", "-d", f"refs/tests/{lock.stem}")
+            if not path.exists():
+                gone.append([path.name, size])
+    return gone
+
+
+def end_group(pid, reap=lambda: None):
+    """End what is left of the process group `pid`. `reap` reads the exit code of a leader that is our child."""
+    for s in (signal.SIGINT, signal.SIGTERM, signal.SIGKILL):
+        reap()
+        if not group_size(pid):
+            return
+        with contextlib.suppress(ProcessLookupError, PermissionError):  # it is gone (macOS: PermissionError for a zombie)
+            os.killpg(pid, s)
+        end = time.monotonic() + GRACE
+        while group_size(pid) and time.monotonic() < end:
+            reap()
+            time.sleep(0.1)
+
+
+def with_tmpdir(folder, proc="/proc"):
+    """The processes that were started with `folder`, a test_tmp(), or a folder below it as TMPDIR, this one left out. A
+    test that starts runs gives each a TMPDIR of its own, below the call's."""
+    folder = Path(folder)
+    root = folder.parents[2]
+    if not (re.fullmatch(TREE_KEY, folder.parent.name) and folder == test_tmp(root, folder.parent.name)
+            and (root / TESTS_MARK).is_file()):
+        raise ValueError(f"not the TMPDIR of a test call: {str(folder)!r}")
+    want, found = f"TMPDIR={folder}".encode(), []
+    if os.path.isdir(f"{proc}/self"):
+        for pid in filter(str.isdecimal, os.listdir(proc)):
+            with contextlib.suppress(OSError):  # another user's, or it has ended
+                with open(f"{proc}/{pid}/environ", "rb") as f:
+                    if any(v == want or v.startswith(want + b"/") for v in f.read().split(b"\0")):
+                        found.append(int(pid))
+    else:  # macOS, for the tests: the variables stand behind the command, a space between two
+        out = subprocess.run(["ps", "-A", "-ww", "-E", "-o", "pid=,command="], capture_output=True,
+                             stdin=subprocess.DEVNULL).stdout
+        found = [int(line.split()[0]) for line in out.splitlines()
+                 if b" " + want + b" " in line + b" " or b" " + want + b"/" in line]
+    return [pid for pid in found if pid != os.getpid()]
+
+
+def end_strays(folder):
+    """End what the tests of a call left in sessions of their own: end_group() does not reach it."""
+    end = time.monotonic() + GRACE
+    while (left := with_tmpdir(folder)) and time.monotonic() < end:  # again: one may have started another
+        for pid in left:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.kill(pid, signal.SIGKILL)
+        time.sleep(0.1)
+
+
+def end_left(root, key):
+    """End what a killed call of the tree `key` left. The caller holds the tree's lock, so no call is at work there."""
+    record = root / "trees" / f"{key}.json"
+    if record.exists():
+        left = json.loads(record.read_text(encoding="utf-8"))
+        if left["start"] and pid_start(left["pid"]) == left["start"]:  # the number may belong to another process now
+            end_group(left["pid"])
+    end_strays(test_tmp(root, key))
+    record.unlink(missing_ok=True)
+
+
+SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+
+
+def leave(number, frame):
+    """The first signal ends the call through every `finally`; the ones after it change nothing."""
+    for s in SIGNALS:
+        signal.signal(s, signal.SIG_IGN)
+    sys.exit(128 + number)
+
+
+def guarded(argv, tree, env, log, record, end):
+    """Run `argv` as a process group: its exit code, or None when it had to be ended at `end`. Nothing that it started
+    is left, however this ends; `record` names the group for the next call, should this process be killed."""
+    child = subprocess.Popen([str(a) for a in argv], cwd=tree, env=env, stdin=subprocess.DEVNULL, stdout=log,
+                             stderr=subprocess.STDOUT, start_new_session=True)
+    try:
+        write_json(record, {"pid": child.pid, "start": pid_start(child.pid)})
+        while time.monotonic() < end:
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                return child.wait(max(0, min(1, end - time.monotonic())))
+            sys.stdout.buffer.write(b"\n")  # fails when the connection is cut
+            sys.stdout.buffer.flush()
+        return None
+    finally:
+        before = [signal.signal(s, signal.SIG_IGN) for s in SIGNALS]  # nothing may cut this short
+        try:
+            end_group(child.pid, child.poll)
+            end_strays(env["TMPDIR"])  # fails when a test took the mark of the tests root away
+        finally:
+            record.unlink(missing_ok=True)
+            for s, handler in zip(SIGNALS, before):
+                signal.signal(s, handler)
+
+
+def t_run(root, args, upload):
+    """Test `commit` in the tree of `key`: the compile lines, then scripts/pytest_parts.py with `select`. The download is
+    gzip JSON: the log, and the junit file or null."""
+    tests_only(root, args["run_root"])
+    for s in SIGNALS:
+        signal.signal(s, leave)
+    key, jobs, tree = args["key"], args["jobs"], test_tree(root, args["key"])
+    for name in ("trees", "slots"):
+        (root / name).mkdir(exist_ok=True)
+    lock, record, tmp = root / "trees" / f"{key}.lock", root / "trees" / f"{key}.json", root / "tmp" / key
+    slots = [root / "slots" / f"{n:02}" for n in range(SLOTS)]
+    for other in tree_locks(root):  # a killed call gave its slots back, but its tests may go on
+        if (root / "trees" / f"{other.stem}.json").exists():
+            with contextlib.suppress(Refused), held([other], 1, 0, "in use"):
+                end_left(root, other.stem)
+    with held([lock], 1, args["wait"], "another test call of this worktree is at work on the PC"):
+        os.utime(lock)
+        end_left(root, key)
+        with locked(root):
+            try:
+                removed = remove_unused(root)
+                check_out(root, key, args["commit"])
+            except RuntimeError as e:
+                raise Refused("the test tree could not be prepared on the PC", str(e)) from None
+        prepare_venv(tree, args["uv"])
+        shutil.rmtree(tmp, ignore_errors=True)
+        test_tmp(root, key).mkdir(parents=True)
+        uv, junit = shutil.which(os.path.expanduser(args["uv"])), tmp / "junit.xml"
+        python = tree / ".venv" / "bin" / "python"
+        env = environment(PATH=f"{os.path.dirname(uv)}{os.pathsep}{os.environ.get('PATH', os.defpath)}", PYTHONUTF8="1",
+                          TMPDIR=str(test_tmp(root, key)),
+                          PYTEST_ADDOPTS=shlex.join([f"--junitxml={junit}", *args["options"]]))
+        with held(slots, jobs, args["wait"], f"no room for {jobs} more test processes on the PC, which takes {SLOTS}"), \
+                open(tmp / "log.txt", "wb") as log:
+            began = time.monotonic()
+            codes = []
+            for argv in ([python, "-c", COMPILE],
+                         [python, "-u", "scripts/pytest_parts.py", "--jobs", jobs, *args["select"]]):
+                codes.append(guarded(argv, tree, env, log, record, began + args["max"]))
+                if codes[-1] is None:
+                    break
+            seconds = time.monotonic() - began
+    with open(tmp / "log.txt", "rb") as f:
+        f.seek(max(0, f.seek(0, os.SEEK_END) - LOG_MOST))
+        text = f.read().decode("utf-8", "replace")
+    found = {"log": text, "junit": junit.read_text(encoding="utf-8") if junit.is_file() else None}
+    return {"codes": codes, "seconds": seconds, "removed": removed}, gzip.compress(json.dumps(found).encode("ascii"))
+
+
 VERBS = {"info": info, "init": init, "echo": echo, "blob": blob, "have": have, "receive": receive, "tree": tree,
          "untree": untree, "compare": compare, "apply": apply, "prune": prune, "runs": runs, "prepare": prepare,
-         "look": look, "cross": cross, "live": live, "stop": stop, "resume": resume, "pack": pack, "chunk": chunk,
-         "shipped": shipped, "drop": drop, "spooled": spooled, "suspect": suspect, "sweep": sweep}
+         "look": look, "cross": cross, "twice": twice, "live": live, "stop": stop, "resume": resume, "pack": pack,
+         "chunk": chunk, "shipped": shipped, "drop": drop, "spooled": spooled, "suspect": suspect, "sweep": sweep,
+         "t_have": t_have, "t_receive": t_receive, "t_run": t_run}
 
 
 def answer(root, stdin):
@@ -1467,12 +1876,10 @@ def answer(root, stdin):
             "sha256": hashlib.sha256(download).hexdigest()}, download
 
 
-def main():
-    if sys.argv[1:2] == ["run"]:
-        return runner(sys.argv[2], int(sys.argv[3]))
-    root = Path(__file__).resolve().parent.parent
+def respond(work):
+    """Write what `work` returns, (reply, download), or how it failed."""
     try:
-        reply, download = answer(root, sys.stdin.buffer)
+        reply, download = work()
     except Refused as e:
         reply, download = {"ok": False, "refused": e.code, "error": str(e), "traceback": e.detail}, b""
     except Exception as e:  # everything is reported to the Mac, which logs the traceback
@@ -1481,6 +1888,13 @@ def main():
     sys.stdout.buffer.write(base64.encodebytes(download))
     sys.stdout.buffer.flush()
     return 0 if reply["ok"] else 1
+
+
+def main():
+    if sys.argv[1:2] == ["run"]:
+        return runner(sys.argv[2], int(sys.argv[3]))
+    root = Path(__file__).resolve().parent.parent
+    return respond(lambda: answer(root, sys.stdin.buffer))
 
 
 if __name__ == "__main__":
