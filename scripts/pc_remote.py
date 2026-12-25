@@ -1735,7 +1735,7 @@ def with_tmpdir(folder, proc="/proc"):
     """The processes that were started with `folder`, a test_tmp(), or a folder below it as TMPDIR, this one left out. A
     test that starts runs gives each a TMPDIR of its own, below the call's."""
     folder = Path(folder)
-    root = folder.parents[2]
+    root = folder.parent.parent.parent  # not parents[2], which a short path has not
     if not (re.fullmatch(TREE_KEY, folder.parent.name) and folder == test_tmp(root, folder.parent.name)
             and (root / TESTS_MARK).is_file()):
         raise ValueError(f"not the TMPDIR of a test call: {str(folder)!r}")

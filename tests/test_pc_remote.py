@@ -163,7 +163,8 @@ class InfoTest(unittest.TestCase):
         (root / "proc" / "31").mkdir()  # it has ended
         self.assertEqual(sorted(pc_remote.with_tmpdir(ours, root / "proc")), [11, 12])
         for folder in (root, root / "tmp", ours.parent, ours / "x", root / "runs" / "0123456789ab" / "t",
-                       root / "runs" / "smoke-1" / "tmp", root / "tmp" / "notes" / "t", Path("/tmp/a/b")):
+                       root / "runs" / "smoke-1" / "tmp", root / "tmp" / "notes" / "t", Path("/tmp/a/b"),
+                       Path("/tmp/a"), Path("/tmp"), Path("/"), Path("t")):
             with self.assertRaises(ValueError, msg=str(folder)):
                 pc_remote.with_tmpdir(folder)
 
