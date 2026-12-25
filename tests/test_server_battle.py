@@ -1,5 +1,6 @@
 """gamelab.server.battle: the campaign battle builders (SRV-16 step 1), on a hand-built schema (tests/stage_schema)."""
 import unittest
+from unittest import mock
 
 from gamelab.server import battle
 from tests.stage_schema import classes
@@ -157,6 +158,31 @@ class Problems(unittest.TestCase):
 
     def test_empty_team(self):
         self.assertEqual(battle.formation_problems(login(), cls("msg.FormationTeam")()), ["no player unit"])
+
+
+class EngineHotfix(unittest.TestCase):
+    """The hotfix mode an Engine asks the host for (SIM-21); no runtime is started."""
+
+    def modes(self, eng):
+        try:
+            from gamelab.sim import host
+        except ImportError:
+            self.skipTest("lupa missing")
+        with mock.patch.object(host, "new_runtime", side_effect=lambda **kw: object()) as new, \
+                mock.patch.object(host, "load"), mock.patch.object(host, "lua_shape", return_value={}), \
+                mock.patch.object(host, "run", side_effect=RuntimeError("boom")):
+            eng._runtime()
+            eng._runtime()
+            with self.assertRaises(battle.EngineError):
+                eng.run(object())  # drops the runtime
+            eng._runtime()
+        return [c.kwargs for c in new.call_args_list]
+
+    def test_default_is_the_hosts(self):
+        self.assertEqual(self.modes(battle.Engine()), [{"hotfix": None}] * 2)
+
+    def test_off_also_after_an_error(self):
+        self.assertEqual(self.modes(battle.Engine(hotfix="off")), [{"hotfix": "off"}] * 2)
 
 
 if __name__ == "__main__":

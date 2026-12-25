@@ -6867,6 +6867,58 @@ class DreamTest(ResultBase):
         self.wait("smoke-1")
 
 
+class VerdictTest(ResultBase):
+    """The row `tools.verdict check`: the captured starts played on the PC, and a log that holds the rows (SIM-21)."""
+    GOOD = ["tools.verdict", "check", "--play"]
+
+    def play(self, script):
+        """The good command with a made-up module, waited for; its ticket on the PC."""
+        self.commit(self.mac, {"tools/verdict.py": SHOW + "import os\nprint(os.environ.get('GAMELAB_WORK_DIR'))\n" + script})
+        self.assertEqual(self.start("smoke-1", command=self.GOOD)[0], 0)  # no words and no canary
+        return self.root / "runs" / "smoke-1" / "ticket.json"
+
+    def log(self):
+        return (self.work / "pc-runs" / "smoke-1" / "log.txt").read_text(encoding="utf-8").splitlines()
+
+    def test_verdict_check_takes_play_alone(self):
+        for more in (["--play"], ["--run", "smoke-2"], ["--rows", "x"], ["--root", "x"], ["--main", "x"], ["--wrong"],
+                     ["--out", "x"], ["--out=x"], ["x"], ["--"]):
+            self.refuse(4, command=[*self.GOOD, *more], word="tools.verdict takes exactly `check --play` here (R2)")
+        self.refuse(4, command=["tools.verdict", "check", "x", "--play"], word="takes exactly `check --play` here (R2)")
+        for canary in ("spool", "twice", "overlap=x"):
+            self.refuse(4, "--canary", canary, command=self.GOOD, word="--canary for tools.verdict: none")
+
+    def test_verdict_check_without_play(self):
+        for more in ([], ["--pla"], ["--play=1"], ["--run", "smoke-2"], ["--rows", "x"], ["--wrong"]):
+            self.refuse(4, command=["tools.verdict", "check", *more], word="plays nothing: run it on this machine (R2)")
+
+    def test_verdict_other_subcommands_have_no_row(self):
+        for arguments, word in ((["list"], "tools.verdict list plays nothing: run it on this machine (R2)"),
+                                (["levels"], "tools.verdict levels plays nothing: run it on this machine (R2)"),
+                                (["play", "--pack", "x"], "tools.verdict play is the child of `tools.verdict check --play`"),
+                                (["--play", "check"], "tools.verdict --play has no row in the table"),
+                                (["other"], "tools.verdict other has no row in the table"),
+                                ([], "tools.verdict has no row in the table")):
+            self.refuse(4, command=["tools.verdict", *arguments], word=word)
+
+    def test_verdict_from_the_start_to_the_log(self):
+        file = self.play("print('verdict-row {}')\n")
+        self.wait("smoke-1")
+        ticket = json.loads(file.read_text(encoding="utf-8"))
+        self.assertEqual([ticket[k] for k in ("kind", "row", "module", "arguments", "pack", "canary", "decided")],
+                         ["check", "tools.verdict check", "tools.verdict", ["check", "--play"], None, None, None])
+        self.assertEqual(self.fetch("smoke-1"), (0, ["fetch smoke-1: log only; new files: 0, not fetched"]))
+        self.assertEqual(self.log(), ['["check", "--play"]', "None", "verdict-row {}"])  # it sets each pack itself
+        self.assertFalse(self.is_open())
+
+    def test_verdict_with_a_wrong_start_is_fetched(self):
+        self.play("print('verdict-row {}')\nsys.exit(25)\n")
+        self.wait("smoke-1", 11)
+        self.assertEqual(self.fetch("smoke-1"),
+                         (1, ["fetch smoke-1: ended with exit 25; log only; new files: 0, not fetched"]))
+        self.assertEqual(self.log()[-1], "verdict-row {}")
+
+
 class GateTest(RunBase):
     """`gate`: a tree with a made-up scripts/pr_gate.py and three tests, collected by the real pytest."""
 

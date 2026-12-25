@@ -106,7 +106,7 @@ What the client reads (READ IN CODE, `afk-work/decompiled`):
 
 Shortcuts (each is `shortcut:` in `battle.py` or `handlers/stage.py`):
 
-- shortcut: no `RetryCD`/`RetryCost`; `influenceID` stays 0: the level is server-side state, and an account with no try history gets 0 (ASSUMED, LD-15; the one differing start reply of 29).
+- shortcut: no `RetryCD`/`RetryCost`; `influenceID` stays 0: the level is server-side state and its rule is not known (LD-15; 9 of 86 captured starts carry one).
 - shortcut: `hasBtRecord` false; `btSvrVersion` and `verifySecs` unset.
 - shortcut: no `cs.Dn.extra`, so a won stage does not advance and nothing is rewarded.
 - shortcut: the engine runs on the event loop.

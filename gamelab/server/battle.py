@@ -149,9 +149,10 @@ class EngineError(Exception):
 class Engine:
     """The hosted battle engine and the config rows a campaign battle needs, loaded on first use (about a second).
     `gamelab.sim.host` and `tools.phase_buff` are imported inside the methods, so importing this module needs neither
-    `lupa` nor a work folder. The pack is the one `GAMELAB_WORK_DIR` names (`host.igame_dir`)."""
+    `lupa` nor a work folder. The pack is the one `GAMELAB_WORK_DIR` names (`host.igame_dir`), in the `hotfix` mode of `host.new_runtime` (None: its default)."""
 
-    def __init__(self):
+    def __init__(self, hotfix=None):
+        self._hotfix = hotfix
         self._lua = None
         self._phase_config = {}
 
@@ -163,7 +164,7 @@ class Engine:
     def _runtime(self):
         if self._lua is None:
             from gamelab.sim import host
-            lua = host.new_runtime()
+            lua = host.new_runtime(hotfix=self._hotfix)
             host.load(lua)
             self._lua, self._phase_config = lua, {}
         return self._lua

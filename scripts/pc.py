@@ -202,6 +202,7 @@ LINEUP = {"kind": "search", "pack": "hot", "canary": ("spool", "overlap"), "adop
           "machine": ("inputs/captures", "inputs/cost")}
 MODULES = {
     "tools.replay_all": {"kind": "check", "pack": None, "canary": (), "adopt": (), "machine": ()},
+    "tools.verdict check": {"kind": "check", "pack": None, "canary": (), "adopt": (), "machine": ()},
     "tools.stage_pngs": LINEUP,
     "tools.lineup": LINEUP,
     "tools.raid": {"kind": "search", "pack": "hot", "canary": ("overlap",), "adopt": ("afk-work*/modes/**/*.json",),
@@ -232,7 +233,10 @@ NO_ROW = {"tools.frontier": {
     "closeness": "reads the history store, which the PC does not have",
     "": "has no row in the table of what may run on the PC"},
     "tools.modes": {"fetch": "talks to the game's servers: run it on this machine",
-                    "": "has no row in the table of what may run on the PC"}}
+                    "": "has no row in the table of what may run on the PC"},
+    "tools.verdict": {**dict.fromkeys(("list", "levels"), "plays nothing: run it on this machine"),
+                      "play": "is the child of `tools.verdict check --play`: start that",
+                      "": "has no row in the table of what may run on the PC"}}
 ON_PC = "--on-pc"  # the option of scripts/pr_gate.py that leaves the personal check's private list for the Mac
 # What of a pull request's checks only this machine can show: the PC has neither the keys nor the private list.
 GATE_ARGUMENTS = ["--sim", "--base", ON_PC]  # of scripts/pr_gate.py on the PC; a part of gate_key()
@@ -1033,6 +1037,15 @@ def score_rules(arguments, refuse):
     return False
 
 
+def verdict_rules(arguments, refuse):
+    """R2 for `tools.verdict check`, which is a check."""
+    if "--play" not in arguments:
+        refuse("tools.verdict check without --play plays nothing: run it on this machine")
+    if arguments != ["check", "--play"]:
+        refuse("tools.verdict takes exactly `check --play` here")
+    return False
+
+
 def loses_a_win(old, new):
     """Whether the saved floor `old` stays; both are the bytes of a result of tools.lineup. One with a team that wins every
     seed stays while `new`, of the same login, account state and pack, is no better evidence: a win on fewer seeds, or a loss
@@ -1055,7 +1068,7 @@ def loses_a_win(old, new):
 KEEPS = {"tools.modes legend-trial": loses_a_win}  # by row: which file here is better than the one it may `replace`
 RULES = {"tools.frontier rank": rank_rules, "tools.modes dura": dura_rules, "tools.modes dream-realm": dream_rules,
          "tools.modes legend-trial": legend_rules, "tools.modes dream-hunt": hunt_rules,
-         "tools.score_pool": score_rules}  # the rows with a function of their own for R2
+         "tools.score_pool": score_rules, "tools.verdict check": verdict_rules}  # the rows with a function of their own for R2
 
 
 def one_unit(module, arguments):
