@@ -104,6 +104,15 @@ class Listing(ModesCase):
         self.assertIn("5 of 5 bosses beaten, 100.0 s in total", body)
         self.assertIn('<a href="/modes">Modes</a>', self.get("/")[2])
 
+    def test_the_team_library_beside_a_dream_hunt_is_not_listed(self):
+        self.put("acct1", "dream-hunt-a.json", hunt(group=1))
+        self.put("acct1", "dream-hunt-a.teams.jsonl", None, raw='{"library":1}\n')
+        self.assertEqual(modes.files(self.root, "acct1"), ["dream-hunt-a.json"])
+        _, _, body = self.begin().get("/modes")
+        self.assertIn('data-result="dream-hunt-a"', body)
+        self.assertNotIn("dream-hunt-a.teams", body)
+        self.assertEqual(self.get("/modes/acct1/dream-hunt-a.teams")[0], 404)
+
     def test_dream_hunt_best_is_kills_then_lower_time_within_one_group_whatever_the_kind_of_run(self):
         self.put("a1", "x1.json", hunt(group=1, kills=4, ms=250000))
         self.put("a1", "x2.json", hunt(group=1, kills=4, ms=240000, slots=[1, 7, 8, 9]))
@@ -1249,6 +1258,7 @@ class Pictures(ModesCase):
         self.assertEqual(mode_cards.picture(self.app, "acct1", card)[0], "failed")  # just failed: say so
         mk.failed_at[path] = time.time() - 100
         self.assertEqual(mode_cards.picture(self.app, "acct1", card)[0], "drawing")  # a while ago: drawn again
+        mk.jobs[path].result(timeout=60)  # it writes into the folder that the end of the test removes
 
     def test_the_rules_are_read_from_the_config_rows_and_the_details_say_what_they_do(self):
         from gamelab.web import build, mode_cards

@@ -435,7 +435,7 @@ class Arguments(unittest.TestCase):
 
 
 class CheckTests(unittest.TestCase):
-    def go(self, change=lambda name, workers, doc: doc, code=0, climb=None):
+    def go(self, change=lambda name, workers, doc: doc, code=0, climb=None, library=None):
         """`check` with made-up climbs: (exit code, printed lines, command lines run)."""
         lines, runs = [], []
 
@@ -445,6 +445,8 @@ class CheckTests(unittest.TestCase):
             doc = change(out.name.split("-w")[0], workers, "same")
             if doc is not None:
                 out.write_text(doc, encoding="utf-8")
+            if library:
+                out.with_suffix(".teams.jsonl").write_text(library(out.name.split("-w")[0], workers), encoding="utf-8")
             return SimpleNamespace(returncode=code, stdout=f"best 7; result: {out}\n", stderr="")
         with tempfile.TemporaryDirectory() as t:
             (Path(t) / "captures" / "streams" / "one").mkdir(parents=True)
@@ -472,6 +474,9 @@ class CheckTests(unittest.TestCase):
         got, lines, _ = self.go(lambda name, w, doc: doc + str(w) if name == "primal" else doc)
         self.assertEqual((got, lines[-1]), (1, "climbs equal at 1 and 4 workers: 3 of 4"))
         self.assertIn("primal: differs in result file", lines[-3])
+        got, lines, _ = self.go(library=lambda name, w: str(w) if name == "dream-hunt" else "same")
+        self.assertEqual((got, lines[-1]), (1, "climbs equal at 1 and 4 workers: 3 of 4"))
+        self.assertIn("dream-hunt: differs in team library", "\n".join(lines))
         for kw in ({"code": 1}, {"change": lambda name, w, doc: None}):
             got, lines, _ = self.go(**kw)
             self.assertEqual((got, lines[-1]), (1, "climbs equal at 1 and 4 workers: 0 of 4"))

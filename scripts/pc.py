@@ -201,7 +201,8 @@ LINEUP_INPUTS = {*SHARED_INPUTS, *LINEUP_FIELDS.values(), "stages", "effort", "f
 # pack, None when the module chooses by itself. `inputs`: what the row reads beside SIM_INPUTS; `replace`: results with
 # a fixed name, which take the place of the file that was here when the run began; `alone`: no other run's results may
 # wait on the PC; `logs`: False when it logs no battles that the PC could play again; `shows`: the rows whose record
-# this check makes, each with the climbs that must be equal. A row of one subcommand is named "MODULE SUBCOMMAND"
+# this check makes, each with the climbs that must be equal; `code`: files that the row's record is tied to beside the
+# three digests, which do not cover them. A row of one subcommand is named "MODULE SUBCOMMAND"
 # (row_of()). A module gets a row after its source was read for what it connects to, writes and logs, and which pack it
 # plays with GAMELAB_WORK_DIR unset and on the hot-update folder.
 LINEUP = {"kind": "search", "pack": "hot", "canary": ("spool", "overlap"), "adopt": ("afk-work*/lineup/*.json", "afk-work*/modes/*/*.json"),
@@ -224,15 +225,22 @@ MODULES = {
     "tools.modes dura": {"kind": "search", "pack": "hot", "canary": ("spool",), "adopt": ("afk-work*/modes/**/*.json",),
                          "machine": ("inputs/captures", "inputs/cost")},
     "tools.modes dream-realm": {"kind": "search", "pack": "hot", "canary": (), "machine": (), "logs": False,
-                                "adopt": ("afk-work*/modes/**/*.json", "afk-work*/studies/**/*.json")},
+                                "adopt": ("afk-work*/modes/**/*.json", "afk-work*/studies/**/*.json"),
+                                "code": ("tools/charms.py", "tools/modes.py", "tools/score_pool.py", "tools/team_split.py",
+                                         "gamelab/learn/order.py", "gamelab/learn/ridge.py")},
     "tools.modes legend-trial": {
         "kind": "search", "pack": "hot", "canary": ("spool",), "adopt": ("afk-work*/modes/**/*.json",),
         "machine": ("inputs/captures", "inputs/cost"), "replace": ("afk-work*/modes/*/legend-trial-*.json",)},
     "tools.modes dream-hunt": {"kind": "search", "pack": "hot", "canary": (), "machine": (), "logs": False,
-                               "adopt": ("afk-work*/modes/**/*.json",)},
+                               "adopt": ("afk-work*/modes/**/*.json", "afk-work*/modes/**/*.teams.jsonl"),
+                               "inputs": ("afk-work/learn/briefs",),
+                               "code": ("tools/modes.py", "tools/score_pool.py", "tools/team_split.py")},
     "tools.primal climb": {"kind": "search", "pack": "hot", "canary": (), "machine": (), "logs": False,
-                           "adopt": ("afk-work*/modes/**/*.json",)},
+                           "adopt": ("afk-work*/modes/**/*.json",),
+                           "code": ("tools/primal.py", "tools/primal_starts.py", "tools/modes.py", "tools/score_pool.py",
+                                    "tools/team_split.py", "gamelab/learn/order.py", "gamelab/learn/ridge.py")},
     "tools.score_pool": {"kind": "check", "pack": None, "canary": (), "machine": (), "adopt": (),
+                         "inputs": ("afk-work/learn/briefs",),
                          "shows": {"tools.primal climb": ("primal",),
                                    "tools.modes dream-hunt": ("dream-hunt",),
                                    "tools.modes dream-realm": ("dream-realm", "charms")}}}
@@ -263,7 +271,8 @@ LEGEND_OPTIONS = (*ACCOUNT, "--state", "--account-from", "--date", "--tower", "-
                   "--carry", "--searches")  # those of tools.modes legend-trial before the `--`, without --report
 HUNT_OPTIONS = (*ACCOUNT, *(f"--{o}" for o in (
     "state", "account-from", "date", "show", "teams", "bench", "artifacts", "seeds", "seed", "budget", "attempts", "validate",
-    "climb", "moves", "out", "workers", "back-test")))  # all that tools.modes dream-hunt takes
+    "climb", "moves", "out", "workers", "back-test", "converge", "starts", "library", "patience", "field-budget",
+    "bench-heroes")))  # all that tools.modes dream-hunt takes
 # What tools.modes dura and legend-trial may pass on to tools.lineup, behind the `--`: how much is searched, never what is played or for whom.
 SIZE_OPTIONS = ("--workers", "--seeds", "--phase1-seeds", "--top", "--effort", "--fit", "--place-when", "--place",
                 "--place-search", "--place-top", "--place-moves", "--pet-search", "--pet-top")
@@ -1028,6 +1037,8 @@ def hunt_rules(arguments, refuse):
     teams = option(arguments, "--teams")
     if len(teams) > 1 or any(not t or t.startswith(("share:", "-")) for t in teams):
         refuse("--teams takes one FILE: the shared lineups come from the history store, which the PC does not have")
+    if any(a.partition("=")[2 if a.startswith("--") else 0].startswith("share:") for a in arguments):
+        refuse("--starts takes FILEs: the shared lineups come from the history store, which the PC does not have")
     if len(option(arguments, "--out")) != 1:
         refuse("tools.modes dream-hunt needs one --out FILE, a new name in the work folders: a result never takes the place "
                "of another")
@@ -1429,13 +1440,23 @@ def state_key(digests):
     return hashlib.sha256("\n".join(f"{k} {digests[k]}" for k in sorted(digests)).encode()).hexdigest()[:16]
 
 
-def agreed(args, kind, row, digests):
+def row_digests(row, digests, tree):
+    """`digests` with the row's own `code` in `tree`: what the record of that row is tied to."""
+    files = MODULES[row].get("code", ())
+    if not files:
+        return digests
+    text = "".join(f"{rel} {hashlib.sha256((Path(tree) / rel).read_bytes()).hexdigest()}\n" for rel in files)
+    return {**digests, "row": hashlib.sha256(text.encode()).hexdigest()[:16]}
+
+
+def agreed(args, kind, row, digests, tree):
     """R13: a search needs the record that the PC replays the recorded battles exactly, a batch also its row's canary."""
     if kind != "search":
         return
     records, key = paths.work_dir("pc-runs") / "records", state_key(digests)
     if not (records / f"parity-{key}.json").is_file():
         raise PcError(f"no parity record for this state of the code, {key} (R13; scripts/pc.py parity)", 6)
+    key = state_key(row_digests(row, digests, tree))
     if args.canary or args.unchecked or (records / f"{record_stem(row)}-{key}.json").is_file():
         return
     maker = next((name for name, other in MODULES.items() if row in other.get("shows", ())), None)
@@ -1517,8 +1538,8 @@ def new_result(row_name, typed, base):
     """R3 for the `--out` of a climb, a Dream Hunt search or a charm study: a new file, where `fetch` places the results of the row."""
     rel = posixpath.relpath(posixpath.abspath(posixpath.join(os.getcwd(), option(typed, "--out")[0] or "")), base)
     adopt = MODULES[row_name]["adopt"]
-    if pc_remote.classify(rel, adopt) != "adopt":
-        places = " or ".join(f"{pattern.split('/')[1]}/" for pattern in adopt)
+    if pc_remote.classify(rel, adopt) != "adopt" or not rel.endswith(".json"):
+        places = " or ".join(dict.fromkeys(f"{pattern.split('/')[1]}/" for pattern in adopt))
         raise PcError(f"--out is a .json file below {places} of a work folder (R3)", 4)
     if option(typed, "--search") == ["charms"] and rel.split("/")[1] != "studies":
         raise PcError("the --out of a charm study lies below studies/ of a work folder: below modes/ it would count as a "
@@ -1627,7 +1648,7 @@ def do_start(pc, args, say):
     inputs = in_step(pc, scope, "".join(f" --needs {shlex.quote(n)}" for n in scope[len(SIM_INPUTS):]))
     able(facts)
     digests = mac_digests(top)
-    agreed(args, kind, row_name, digests)
+    agreed(args, kind, row_name, digests, top)
     if send_code(pc, top) != commit:
         raise PcError("the tree's HEAD changed during the checks (R8)", 6)
     ticket = {"name": name, "kind": kind, "module": module, "row": row_name, "arguments": arguments, "commit": commit,
@@ -1635,6 +1656,8 @@ def do_start(pc, args, say):
               "workers": args.workers, "decided": words, "decided_on": day,
               "adopt": [*row["adopt"], *args.adopt], "audit": args.audit, "unchecked": args.unchecked,
               "canary": canary, "pack": pack, "after": args.after, "uv": pc.config["uv"]}
+    if "shows" in row:
+        ticket["shown"] = {other: row_digests(other, digests, top) for other in row["shows"]}
     if kind == "search" and "spool" in row["canary"]:
         ticket["cross"] = REPLAYED
     if kind == "search" and row_name == "tools.modes legend-trial":
@@ -2377,7 +2400,8 @@ def do_fetch(pc, args, say):
             write_record(record_stem(row_name), run.ticket["digests"]["mac"], run=name, canary=canary, result=crossed,
                          exit=seen["exit"], files=results or len(twins))
         for other, text in shown.items():
-            write_record(record_stem(other), run.ticket["digests"]["mac"], run=name, canary=None, result=text,
+            write_record(record_stem(other), run.ticket.get("shown", {}).get(other, run.ticket["digests"]["mac"]),
+                         run=name, canary=None, result=text,
                          exit=seen["exit"])
         gone = close(pc, name, seen["attempt"], packed["attempt"])
         resumed = gone is None

@@ -140,6 +140,8 @@ recorded battle. The rules, the counts and what is not done are in docs/sim/rule
 import argparse
 import contextlib
 import datetime
+import hashlib
+import inspect
 import json
 import math
 import os
@@ -157,7 +159,7 @@ from gamelab.paths import work_dir  # noqa: E402
 from gamelab.server import codec  # noqa: E402
 from gamelab.sim import search_key  # noqa: E402
 from gamelab.web.build import read_mode_names  # noqa: E402
-from tools import accounts, fetch_records, lineup, replay_battles, score_pool, team_split  # noqa: E402
+from tools import accounts, briefs, fetch_records, hunt_mix, lineup, replay_battles, score_pool, team_split  # noqa: E402
 
 MODES = (14, 73, 20, 96)
 MODE_NAMES = {14: "Dream Realm", 73: "Dura's Trials", 20: "Legend Trial", 96: "Union Campaign"}
@@ -3612,6 +3614,147 @@ def hunt_write(path, doc):
     return p
 
 
+def hunt_library_path(path):
+    """The side file of the result file `path`: `x.teams.jsonl` beside `x.json` (OPT-64)."""
+    path = Path(path)
+    return path.with_name(path.name.removesuffix(".json") + ".teams.jsonl")
+
+
+def hunt_inputs(scorer, tpl_self):
+    """The one digest in the header of a version 1 library, to compare such a file with: the values the scorer was built
+    from, the decoded pack and the engine code. It covers the whole roster, so one level-up changes it (`hunt_state`)."""
+    from tools import history
+    doc = {"profile": scorer.profile, "ults": scorer.ults, "self": tpl_self, "roster": scorer.roster, "owned": scorer.owned,
+           "group": scorer.group, "std": scorer.std, "rule": scorer.rule, "pack": lineup.pack_hash(),
+           "engine": history.engine_digest()}
+    return hashlib.sha256(history.canon(doc).encode("utf-8")).hexdigest()[:16]
+
+
+# The code beside `history.engine_digest`'s that makes an entry of a battle: all of tools/lineup.py and these.
+_ENTRY_CODE = (hunt_entry, HuntScorer, hunt_fields, hunt_templates, str(HUNT_POINT_SCALE))
+
+
+def _entry_code():
+    """A digest of the code that makes an entry of a battle beside `history.engine_digest`'s."""
+    text = [Path(lineup.__file__).read_text(encoding="utf-8"),
+            *(x if isinstance(x, str) else inspect.getsource(x) for x in _ENTRY_CODE)]
+    return hashlib.sha256("\0".join(text).encode("utf-8")).hexdigest()[:16]
+
+
+# The `_entry_code` that version 1 libraries were written with: their digest does not cover that code, so such a file is of
+# this run's state only while the code is still that one.
+_ENTRY_CODE_1 = "2bbdfa9f70b279fd"
+
+
+def hunt_state(scorer, state, login_ms=None):
+    """The account state in a library's header, which says whether a line is fresh. READ IN CODE `lineup._battle`: a battle
+    reads the profile without its heroes and artifacts, the template's `self` without `slotUnits` and `fairies`, the
+    messages of the team's own heroes and the level of its artifact. So `common` is a digest of the first two, the pack and
+    the code, `heroes` {id: a digest of its message}, `artifacts` {id: level}. `state` names the three together, and
+    `login_ms`, the time of the login, only orders two states. `state` (the argument) is `round_state`'s."""
+    from tools import history
+
+    def digest(doc):
+        return hashlib.sha256(history.canon(doc).encode("utf-8")).hexdigest()[:16]
+    d = type(state[0]).FromString(scorer.profile)
+    for p in d.self.players[:1]:
+        del p.heroes[:]
+        del p.fairies[:]
+    d.seed = d.groupID = d.attrRuleID = 0
+    doc = {"common": digest({"profile": d.SerializeToString(), "ults": scorer.ults, "pack": lineup.pack_hash(),
+                             "code": _entry_code(), "engine": history.engine_digest(),
+                             "self": {k: v for k, v in state[1].items() if k not in ("slotUnits", "fairies")}}),
+           "heroes": {str(h): digest(scorer.roster[h]) for h in sorted(scorer.roster)},
+           "artifacts": {str(a): scorer.owned[a] for a in sorted(scorer.owned)}}
+    return {**doc, "state": digest(doc), **({"login_ms": login_ms} if login_ms else {})}
+
+
+def hero_ids(text):
+    """The ids of `--bench-heroes ID,ID,...`, in that order, none twice."""
+    ids = [int(x) for x in text.split(",") if x.isascii() and x.isdigit()]
+    if len(ids) != len(text.split(",")) or len(set(ids)) != len(ids):
+        raise argparse.ArgumentTypeError(f"{text!r}: hero ids separated by commas, each once")
+    return ids
+
+
+def hunt_line(doc):
+    return (json.dumps(doc, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+
+
+class HuntLibrary:
+    """The team library of a running search. It is `x.part.teams.jsonl` until `finish` gives it its name, so the library of
+    an earlier result stays with that result. A part with the same `header`, left by a run that was killed, is kept and gone
+    on from; one with another header is put aside as `x.part-<digest of that header>.teams.jsonl`. Unbuffered: each line is
+    one write, so a killed run leaves whole lines."""
+
+    def __init__(self, path, header):
+        from gamelab.paths import ensure_outside_repo
+        self.path = ensure_outside_repo(hunt_library_path(path))
+        self.part = hunt_library_path(Path(path).with_name(Path(path).name.removesuffix(".json") + ".part.json"))
+        self.part.parent.mkdir(parents=True, exist_ok=True)
+        old = self.part.read_bytes() if self.part.is_file() else b""
+        if old and not old.startswith(hunt_line(header)):
+            other = hashlib.sha256(old.split(b"\n")[0]).hexdigest()[:16]
+            os.replace(self.part, self.part.with_name(self.path.name.removesuffix(".teams.jsonl") + f".part-{other}.teams.jsonl"))
+            old = b""
+        old = old[:old.rfind(b"\n") + 1]  # without a line that was cut
+        self.lines, self.kept = set(old.splitlines(keepends=True)), bool(old)
+        self.file = open(self.part, "r+b" if old else "wb", buffering=0)
+        self.file.truncate(len(old))
+        self.file.seek(len(old))
+        self.add(header)
+
+    def add(self, doc):
+        """Write `doc` as a line, unless the same line is there."""
+        line = hunt_line(doc)
+        if line not in self.lines:
+            self.file.write(line)
+            self.lines.add(line)
+
+    def drop(self):
+        """Close and remove what this run began; a part that was there stays."""
+        self.file.close()
+        if not self.kept:
+            self.part.unlink()
+
+    def finish(self):
+        """Give the file its name, in place of an earlier one; its number of lines."""
+        self.file.close()
+        os.replace(self.part, self.path)
+        return self.path.read_bytes().count(b"\n")
+
+
+def briefed_heroes():
+    """The hero ids with a brief (`tools.briefs`), from the MAIN work folder: this command points `work_dir` at the
+    hot-update pack, whose folder has none. ValueError when there is no brief at all: then nothing says who has none."""
+    from tools import capture_coverage
+    folder = capture_coverage.main_work() / briefs.BRIEFS
+    ids = briefs.briefed(folder)[0]
+    if not ids:
+        raise ValueError(f"none in {folder}")
+    return ids
+
+
+def hunt_load(files, week, seeds, label, inputs, out):
+    """({(field from 0, team): score} of this account state, the same of an older one, [{name, fresh, older}] per file) of
+    team libraries for `team_split.converge`. `label` is the run's `hunt_state` and `inputs` its `hunt_inputs`, which a
+    version 1 file is held against as a whole. A file of another week or seed list gives nothing. The first file named wins."""
+    ref, fresh, older, counts = {"state": label["state"], "label": label}, {}, {}, []
+    for f in files:
+        n = {"name": f["name"], "fresh": 0, "older": 0}
+        counts.append(n)
+        if f["week"] != week or f["seeds"] != tuple(seeds):
+            out(f"library {f['name']}: 0 teams, it is of another {'week' if f['week'] != week else 'seed list'}")
+            continue
+        whole = not f["label"] and f["state"] == inputs and _entry_code() == _ENTRY_CODE_1   # version 1: all of it or nothing
+        for field, team, entries in f["rows"]:
+            now = hunt_mix.fresh(f, team, ref) if f["label"] else whole
+            n["fresh" if now else "older"] += 1
+            (fresh if now else older).setdefault((field, team), tuple(tuple(e) for e in entries))
+        out(f"library {f['name']}: {n['fresh']} teams of this account state, {n['older']} of an older one")
+    return fresh, older, counts
+
+
 def hunt_validate(scorer, start, best, seeds, n):
     """Play `start` and `best` on the held-out `seeds` and return the `validation` block (`seeds`, `failed_seeds`,
     `battles`, `index`, `start`, `best`, `verdict`). Per seed: every field of the start through `scorer.play`, then
@@ -3679,9 +3822,14 @@ HUNT_SECONDS_PER_BATTLE = 0.55  # MEASURED earlier on this machine (plan, step 1
 def dream_hunt(args, out=print):
     """The `dream-hunt` command after its arguments are parsed; returns the exit code. `--back-test` reads no account
     argument; otherwise it resolves the week, builds the start (the newest own battle, or `--teams`), prints it, and
-    with `--budget` above 0 climbs from it (`tools.team_split.improve`) on one `HuntScorer`. `--show` stops after the
+    with `--budget` above 0 climbs from it (`tools.team_split.improve`, or `converge` with `--converge`) on one
+    `HuntScorer`. `--show` stops after the
     start and the size of one pass. Offline: local engine battles only."""
     from gamelab.sim import host, rng
+
+    def bad_use(text):
+        print(f"modes: {text}", file=sys.stderr)
+        sys.exit(2)
     lineup.need_hotupdate_pack("dream-hunt", lambda msg: sys.exit(f"modes: {msg}"))  # before any runtime
     if not host.available():
         sys.exit(f"no decoded pack in {host.igame_dir()}: run tools.decode_pkg (or set GAMELAB_WORK_DIR)")
@@ -3762,7 +3910,51 @@ def dream_hunt(args, out=print):
         out(f"seeds: {len(seeds)} from {args.teams}")
     else:
         seeds = list(args.seed) if args.seed else rng.battle_seeds(args.seeds or 3)
-    bench = hunt_bench(gs, roster, set(start_heroes), args.bench)
+    more, files = [], []   # the other starts and the team libraries of --converge
+    for path_ in args.starts or ():
+        try:
+            more.append((path_, hunt_read_teams(path_, n, roster, owned, [fields[f]["npc"] for f in sorted(fields)], hired)))
+        except ValueError as e:
+            bad_use(str(e).replace("--teams", "--starts", 1))
+    left = Counter()
+    for path_ in args.library or ():
+        found = hunt_mix.read_library(Path(path_), left) if Path(path_).is_file() else None
+        if found is None:
+            bad_use(f"--library {path_}: no such team library")
+        files.append(found)
+    for reason, count_ in left.items():
+        out(f"left out of the libraries: {count_} {reason}")
+    start_heroes = [*start_heroes, *(h for _, s in more for t in s for h in t[0])]
+    known = dict.fromkeys(h for f in files if (f["week"], f["seeds"]) == ((group, std, rule), tuple(seeds))
+                          for _, t, _ in f["rows"] for h in t[0] if h in roster and h not in start_heroes)
+    size, unread = 10 if args.bench is None else args.bench, []
+    if known or args.converge and not args.bench_heroes and size:   # AGENTS.md section 5: no search with a hero whose
+        try:                                                        # skills nobody has read
+            have = briefed_heroes()
+        except (OSError, ValueError) as e:
+            bad_use(f"the hero briefs: {e}")
+        unread = [h for h in known if h not in have]
+        start_heroes += [h for h in known if h in have]
+    for h in args.bench_heroes or ():
+        if h not in roster:
+            bad_use(f"--bench-heroes: hero {h} is " + ("a hired hero whose hire has expired" if h in hired else
+                                                       "not in the account's roster"))
+    if args.bench_heroes:
+        bench = [h for h in args.bench_heroes if h not in start_heroes][:args.bench]
+        unread = [h for h in unread if h not in bench]   # named, so fielded without a brief
+    else:
+        bench = hunt_bench(gs, roster, set(start_heroes), size)
+        if args.converge and size:
+            bench = hunt_bench(gs, [h for h in roster if h in have], set(start_heroes), size)
+            over = hunt_bench(gs, roster, set(start_heroes), len(roster))   # every hero down to the bench's last one
+            over = over[:over.index(bench[-1])] if len(bench) == size else over
+            unread += [h for h in over if h not in have and h not in unread]
+    if known:
+        lost = sum(h in unread for h in known)
+        out(f"library heroes outside the starts: {len(known) - lost} joined the bench, {lost} left out, without a hero brief")
+    if unread:
+        out("left out, without a hero brief, strongest first: "
+            + ",".join(map(str, sorted(unread, key=lambda h: (-gs.get(h, 0), h)))))
     heroes_all = list(dict.fromkeys(start_heroes + bench))
     try:
         try:
@@ -3818,6 +4010,14 @@ def dream_hunt(args, out=print):
     max_heroes = [min(hunt_max_heroes(fields[f]["limits"]) or HUNT_TEAM_MAX, HUNT_TEAM_MAX) for f in sorted(fields)]
     min_heroes = [hunt_min_heroes(fields[f]["limits"]) for f in sorted(fields)]
     subs = {h: len(scorer.templates[1]["subs"].get(h, ())) for h in heroes_all}
+    starts = [start]
+    for path_, spec in more:
+        starts.append(tuple((h, sq if sq is not None else lineup.default_slots(scorer.templates[i + 1], h), a)
+                            for i, (h, sq, a) in enumerate(spec)))
+        try:
+            team_split.check_start(starts[-1], free, subs, ok, max_heroes, (), (), min_heroes)
+        except ValueError as e:
+            bad_use(f"--starts {path_}: {e}")
     rank = team_split.best_rank(args.attempts)
     climb = team_split.best_reach(args.attempts) if args.climb == "reach" else rank
     pick = team_split.best_of_index(len(seeds), args.attempts)
@@ -3852,24 +4052,39 @@ def dream_hunt(args, out=print):
         except KeyboardInterrupt:
             flag["stop"] = True  # every later move scores None: the search ends at once with the best so far
             return None
+        library.add({"field": f + 1, **_team_json(team), "entries": s})
         seen[(f, team)] = s
         count[0] += 1
         if count[0] % 100 == 0:
             print(f"dream-hunt: {count[0]} evaluations, {scorer.battles} battles", file=sys.stderr)
         return s
+    label = hunt_state(scorer, state, acc["user_ms"])
+    fresh, older, loaded = hunt_load(files, (group, std, rule), seeds, label, hunt_inputs(scorer, state[1]) if files else None, out)
+    library = HuntLibrary(path, {"library": 2, "mode": "dream-hunt", "group": group, "std_level": std,
+                                 "attribute_rule": rule, "seeds": seeds, **label})
     try:
-        if ahead:
-            ahead(list(enumerate(start)))
-        res = team_split.improve(start, bench, spare, free, subs, score, ok, climb, rank, args.budget, len(seeds),
-                                 kinds, max_heroes, min_heroes, lambda: flag["stop"], ahead=ahead)
+        if args.converge:
+            res = team_split.converge(starts, heroes_all, [*spare, *sorted({t[2] for s in starts for t in s})], free, subs,
+                                      score, ok, climb, rank, args.budget, len(seeds), kinds, max_heroes, min_heroes,
+                                      lambda: flag["stop"], ahead,
+                                      args.patience, args.field_budget, cache=fresh, stale=older)
+            start, start_sc = res["start"]["teams"], res["start"]["scores"]
+        else:
+            if ahead:
+                ahead(list(enumerate(start)))
+            res = team_split.improve(start, bench, spare, free, subs, score, ok, climb, rank, args.budget, len(seeds),
+                                     kinds, max_heroes, min_heroes, lambda: flag["stop"], ahead=ahead)
+            start_sc = [seen[(f, start[f])] for f in range(n)]
     except (ValueError, KeyboardInterrupt) as e:
+        if (any((f, t) not in seen and (f, t) not in fresh for s in starts for f, t in enumerate(s)) if args.converge
+                else any(seen.get((f, t)) is None for f, t in enumerate(start))):
+            library.drop()  # else the scored teams stay, though there is no result
         if flag["stop"] or isinstance(e, KeyboardInterrupt):
             print("dream-hunt: interrupted before the start was scored: nothing written", file=sys.stderr)
             return 130
         sys.exit(f"modes: {e}")
     stop = "interrupted" if flag["stop"] else res["stop"]
 
-    start_sc = [seen[(f, start[f])] for f in range(n)]
     best_sc, final_sc = res["best"]["scores"], res["final"]["scores"]
 
     def field_line(tag, f, entries):
@@ -3907,9 +4122,17 @@ def dream_hunt(args, out=print):
             flag["stop"] = True
             stop = "interrupted during validation"
             note = "validation: interrupted, left null in the result"
+    stopped = stop
+    if args.converge:
+        out(f"converge: {res['restarts']} restarts, {len(res['optima'])} optima; freshened: {res['freshened']} teams, "
+            f"{res['freshened_changed']} changed; library teams that break a rule: {res['unusable']}; starts' teams that failed: "
+            f"{res['failed_starts']}")
+        what = f"{res['teams_scored']} teams scored; bound {res['bound']:.0f} ms"
+        stopped = (f"converged ({res['idle']} restarts without a better split; {what})" if stop == "converged"
+                   else f"{stop} (not converged; {what})")
     out(f"dream-hunt: best of {args.attempts} = attempt {pick + 1} of {len(seeds)} by rank: start "
         f"({b0['kills']} kills, {b0['cost_ms']} ms) -> best ({b1['kills']} kills, {b1['cost_ms']} ms); "
-        f"battles {res['battles']} of budget {args.budget}; stopped: {stop}; accepted {len(res['accepted'])}; "
+        f"battles {res['battles']} of budget {args.budget}; stopped: {stopped}; accepted {len(res['accepted'])}; "
         f"host failures {scorer.failures}" + ("" if args.validate else "; not validated"))
     if note:
         out(note)
@@ -3929,9 +4152,17 @@ def dream_hunt(args, out=print):
            "best_of": best_json["best_of"],
            "bench": list(res["best"]["bench"]), "spare": list(res["best"]["spare"]),
            "start": st_json, "final": _state_json(res["final"]["teams"], final_sc, seeds, args.attempts),
-           "accepted": res["accepted"], "validation": validation}
+           "accepted": res["accepted"], "validation": validation,
+           # without its name, which is the result's own: `tools.score_pool check` compares results of two names
+           "library": {"lines": library.finish(), "state": label["state"]}}
     if share_doc is not None:
         doc["share"] = share_doc
+    if args.converge:
+        doc.update({k: res[k] for k in ("restarts", "idle", "bound", "field_best", "proven", "teams_scored", "failed_starts",
+                                        "unusable", "freshened", "freshened_changed")},
+                   patience=args.patience, field_budget=args.field_budget, loaded=loaded,
+                   starts=[Path(p).name for p in ([args.teams] if args.teams else []) + (args.starts or [])],
+                   optima=[{"teams": [_team_json(t) for t in o["teams"]], "key": o["key"], "value": o["value"]} for o in res["optima"]])
     out(f"result: {hunt_write(path, doc)}")
     return args.pool.end(130 if flag["stop"] or stop == "interrupted" else 0, out)
 
@@ -4092,7 +4323,20 @@ def main(argv=None):
                          'field order, or share:K for the K-th usable entry of the newest Dream Hunt list in the history '
                          'store (the account\'s own heroes and artifacts kept, the rest filled by strength; default: the '
                          'newest own battle)')
-    hp.add_argument("--bench", type=int, default=10, metavar="N", help="bench size (default 10)")
+    hp.add_argument("--bench", type=int, default=None, metavar="N", help="bench size (default 10, or all of --bench-heroes)")
+    hp.add_argument("--bench-heroes", type=hero_ids, default=None, metavar="ID,ID,...",
+                    help="the bench, in this order, instead of the strongest heroes")
+    hp.add_argument("--converge", action="store_true",
+                    help="search until nothing helps: each field alone, the best join of all teams scored, a climb from it, "
+                         "restarts (tools.team_split.converge); --budget is the cap")
+    hp.add_argument("--starts", nargs="+", default=None, metavar="FILE", help="converge: more starts, files as --teams takes")
+    hp.add_argument("--library", nargs="+", default=None, metavar="FILE",
+                    help="converge: team libraries (x.teams.jsonl) of earlier runs of this week and these seeds; a team of an "
+                         "older account state is played again before it counts")
+    hp.add_argument("--patience", type=int, default=3, metavar="R",
+                    help="converge: stop after R restarts in a row without a better split (default 3)")
+    hp.add_argument("--field-budget", type=int, default=None, metavar="B",
+                    help="converge: battles per field and start in the first phase (default: an equal share of half --budget)")
     hp.add_argument("--artifacts", type=int, nargs="+", default=None, metavar="ID",
                     help="the spare artifacts (default: all owned and unused)")
     hp.add_argument("--seeds", type=int, default=None, metavar="S", help="seeds per evaluation (default 3)")
@@ -4282,8 +4526,14 @@ def main(argv=None):
             ap.error(str(e))
         if args.validate < 0:
             ap.error("--validate must be 0 or more")
-        if args.bench < 0:
+        if args.bench is not None and args.bench < 0:
             ap.error("--bench must be 0 or more")
+        if not args.converge and (args.starts or args.library or args.field_budget is not None or args.patience != 3):
+            ap.error("--starts, --library, --patience and --field-budget go with --converge")
+        if args.patience < 0 or (args.field_budget or 0) < 0:
+            ap.error("--patience and --field-budget must be 0 or more")
+        if any(s.startswith("share:") for s in args.starts or ()):
+            ap.error("--starts takes files; --teams takes share:K")
         args.moves = [x for x in args.moves.split(",")]
         if not args.moves or any(x not in team_split.KINDS for x in args.moves) or len(set(args.moves)) != len(args.moves):
             ap.error(f"--moves: names from {','.join(team_split.KINDS)}, each once")

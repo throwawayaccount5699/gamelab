@@ -274,22 +274,25 @@ def climbs(captures, acct, date, budget):
     acc = [*captures, "--acct", acct, "--date", date]
     who = [*acc, "--budget", str(budget), "--validate", "2"]
     return {"dream-realm": ["tools.modes", "dream-realm", *who, "--search", "climb"],
-            "dream-hunt": ["tools.modes", "dream-hunt", *who],
+            "dream-hunt": ["tools.modes", "dream-hunt", *who, "--converge"],   # with the climbs it is made of
             "primal": ["tools.primal", "climb", *who, "--start", "own"],   # `own` needs no history store
             "charms": ["tools.modes", "dream-realm", *acc, "--search", "charms", "--seeds", "1", "--fresh", "1"]}
 
 
 def one_climb(argv, workers, folder, name, run=subprocess.run):
-    """(exit code, result file's bytes or None, printed lines without the path of the result) of one climb; its output
-    is kept beside the file."""
+    """(exit code, result file's bytes or None, printed lines without the path of the result, its team library's bytes or
+    None) of one climb; its output is kept beside the file."""
     out = folder / f"{name}-w{workers}.json"
-    out.unlink(missing_ok=True)
+    library = out.with_suffix(".teams.jsonl")
+    for old in (out, library):
+        old.unlink(missing_ok=True)
     got = run([sys.executable, "-m", *argv, "--workers", str(workers), "--out", str(out)], capture_output=True,
               text=True, encoding="utf-8", cwd=Path(__file__).resolve().parent.parent)
     (folder / f"{name}-w{workers}.log").write_text(got.stdout + "---- stderr\n" + got.stderr, encoding="utf-8",
                                                     newline="\n")
     lines = [x.replace(str(out), "FILE") for x in got.stdout.splitlines()]
-    return got.returncode, out.read_bytes() if out.is_file() else None, lines
+    return (got.returncode, out.read_bytes() if out.is_file() else None, lines,
+            library.read_bytes() if library.is_file() else None)
 
 
 def check(args, run=subprocess.run, out=print):
@@ -311,7 +314,7 @@ def check(args, run=subprocess.run, out=print):
         same = a == b and a[0] == 0 and a[1] is not None
         equal += same
         if not same:
-            what = [w for w, x, y in zip(("exit code", "result file", "printed lines"), a, b) if x != y]
+            what = [w for w, x, y in zip(("exit code", "result file", "printed lines", "team library"), a, b) if x != y]
             out(f"{name}: " + (f"differs in {', '.join(what)}" if what else f"exit {a[0]}, no result to compare")
                 + f" ({folder}/{name}-w*.log)")
     out(f"climbs equal at 1 and {args.workers} workers: {equal} of {len(names)}")

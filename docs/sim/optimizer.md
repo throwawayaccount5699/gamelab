@@ -65,7 +65,7 @@ turns a timeout into a loss unless the mode's category has `RealFail` off or the
 | Supreme Arena (WzArena, 38) | Best of three rounds with three teams; rank swap; no time | Rule key `WzArena`. READ IN CONFIG | None | Three teams, one objective: rounds won |
 | Supreme League (Championship, 89 and 90) | Swiss stage: wins, then surviving heroes in won matches, **then the shortest total battle time in won matches**. Knockout: at a timeout the side with more survivors, then HP share | Rule keys `ChampionshipQualificationR2`, `ChampionshipKnockout`; the engine records survivors and seconds (module1 52316-52338). READ IN CODE and CONFIG | None | The one PvP mode where time counts, as the third key |
 | Union Campaign (MagicTalentTower, 96) | Clear the waves of a stage; guild ranking by progress and highest wave; no time. One borrowed ally hero a day | Rule key `MagicTalentTower`; rank board 110. READ IN CONFIG | `--score win`: (wins, lower battle time of the won seeds, damage) | Time earns nothing. The borrowed hero is not fielded (`shortcut:` in "Union Campaign") |
-| Dream Hunt (BossRace, 94) | Per boss: kill, time (the full limit when not killed), damage share. Rank: bosses killed, then total time, then damage share on the unkilled. The week's best record counts | Rule key `BossRace` items 2 to 4; rank board 108. READ IN CONFIG; kills before time is ASSUMED: rule order 4 names kills, total time, damage share, order 5 ranks by the week's shortest total time. An unkilled boss costs 90 s, so four fast kills can beat five slow ones on time | `rank` = (kills, lower total time, points), best of N attempts; the climb uses `reach` | The rank key matches order 4; that kills come before time is ASSUMED. The split search has no placement seeds for the twins (below) |
+| Dream Hunt (BossRace, 94) | Per boss: kill, time (the full limit when not killed), damage share. Rank: bosses killed, then total time, then damage share on the unkilled. The week's best record counts | Rule key `BossRace` items 2 to 4; rank board 108. READ IN CONFIG; kills before time is ASSUMED: rule order 4 names kills, total time, damage share, order 5 ranks by the week's shortest total time. An unkilled boss costs 90 s, so four fast kills can beat five slow ones on time | `rank` = (kills, lower total time, points), best of N attempts; the climb uses `reach`, and `--converge` adds joins of scored teams and restarts | The rank key matches order 4; that kills come before time is ASSUMED. The split search has no placement seeds for the twins (below) |
 | Dream Realm (DreamBoss, 14 and 28) | Every battle counts as a victory (`RealFail` off). Rank: highest difficulty, then highest damage. A kill on a normal level opens the next level. **The top level of every boss is endless: the boss cannot die** (66 of 66 bosses, MEASURED in config). The record holds damage only, no kill time | Rule key `DreamBoss`; rank boards 4 and 22; module1 51573-51594. READ IN CODE and CONFIG | `--score damage`: damage only, every battle forced to a win. `--search climb` (OPT-53): the same score summed over seeds. Full brief below the table | On the endless level the key is right and no tie on a kill exists. Below it, a kill is a step up in difficulty, not a tie; the faster kill is our own tie-break and is not in the key |
 | Primal Lord (MegaBoss, 36) | Every account of a district (older bosses: of a server) attacks one boss whose HP pool the server keeps. The pool comes in with each battle's data and the engine starts the boss from it (4 of 4 recorded battles, MEASURED). Rank: **the highest damage of one battle** (READ IN CONFIG; the reply's best is a maximum, not a sum, MEASURED). `RealFail` is off, so a wipe or a timeout keeps the damage. Rage: the group's pattern script gives the boss stacks for the damage it has taken in this battle, and the stacks raise its ATK, armour and resistance and divide the damage it takes (READ IN CODE; not measured). 3 free tries a day, none carried over (READ IN CONFIG; MEASURED in 4 panel replies); the server picks the seed (MEASURED 4 of 4). The server also cuts the pool daily (table `MegaBossAutoWeak`, which the client never reads; how it is applied is ASSUMED). Tie-break: none readable (ASSUMED) | Rule keys `MegaBoss` (server bosses) and `WzMegaBoss` (district bosses), item 4; rank boards 18 and 41; counter `MegaBossDailyTicket`; the pattern script; module1 134598-134697. READ IN CODE and CONFIG. | `tools.primal climb` (OPT-59): from a shared lineup or an own battle, one change at a time, keyed on the damage summed over the seeds (a mean), with the boss's pool in the battle input; then a pass over the pet's squares. `back-test` rebuilds the recorded battles from the login, 4 of 4 (MEASURED, 1 run). Details: ["Primal Lord (OPT-59)"](#primal-lord-opt-59) | The climb keys on the mean, the game ranks the best single battle: the report ranks finalists by the expected best of 3 tries on held-out seeds. Bought attempts and the tie-break are not modelled. The engine's parity with the server at high rage stacks is ASSUMED |
 | Titan Reaver (BossRush, 54) | Two bosses in a row, two teams; the damage on both is summed; three phases, ranked by damage per phase and in total | Rule key `BossRush`; module1 51802-51831. READ IN CODE and CONFIG | None | No adapter. Aim: the sum over both teams |
@@ -141,7 +141,7 @@ Config and Lua are of the hot-update pack (1 read each); the counts are over the
 | 5. Buffs and special rules | The week's standard level sets every hero to one level, raises lower qualities and never cuts a higher one, and fixes artifact level and charm quality; the rule text of one week says season spirits do not count. One boss leaves and one enters each week; the new one is the last field, the only one with a field effect (22 of 22 weeks). A few fields add an NPC on the player's side (10 of 110). Damage of one own hero to another is cut to 1. The boss: see field 8 and [rules.md](rules.md) "Dream Hunt boss" | rule key `BossRace` orders 7 and 8, `BossRaceSchedule`, `StdLv` (READ IN CONFIG); `BattleField.EffectList`, `NPCList` (MEASURED, 1 run); the script `commonbossraceevent` (READ IN CODE) |
 | 6. Which heroes are allowed | Every owned hero: no field has a race, job or count limit (110 of 110) | `tools.modes` `hunt_fields` (MEASURED, 1 run) |
 | 7. Top players | - | - |
-| 8. What our search optimises, and the gap | `rank`: kills, then lower total time, then points, over the best of N attempts; the climb steps by `reach`, a heuristic. Gaps: the split search has no placement seeds for the twins; the order of kills and time is ASSUMED (field 1). What the boss means for heroes: it is immune to control and to being moved and cannot be healed, and most bosses do not walk, so a hero whose value is a stun or a knock-up loses it here | `tools/modes.py` `HuntScorer` (READ IN CODE); [rules.md](rules.md) "Dream Hunt boss" |
+| 8. What our search optimises, and the gap | `rank`: kills, then lower total time, then points, over the best of N attempts; the climb steps by `reach`, a heuristic. `--converge` goes on until no move, no join of scored teams and no restart helps. Gaps: the split search has no placement seeds for the twins; the order of kills and time is ASSUMED (field 1). What the boss means for heroes: it is immune to control and to being moved and cannot be healed, and most bosses do not walk, so a hero whose value is a stun or a knock-up loses it here | `tools/modes.py` `HuntScorer` (READ IN CODE); [rules.md](rules.md) "Dream Hunt boss" |
 
 #### Stellar Ascent mode brief (OPT-60)
 
@@ -1634,6 +1634,21 @@ the server ranks the whole battle, so the search is over the split. Nothing is p
   battles, fewer for each field where the best keeps the start's team. It prints and writes the best-of-N attempt of each
   and a verdict: better, equal, worse, `same teams` or `not played`. It is skipped when the search was interrupted. The default budget 0 plays the
   start only. A move that scores nothing is rejected and counted. The same input writes the same bytes.
+- **Until nothing helps (OPT-64).** `--converge` runs `team_split.converge` in place of the one climb, with `--budget` as a
+  cap. Each field's team of each start climbs alone against everything usable, with at most `--field-budget` battles
+  (default: an equal share of half the cap); the best join of all teams scored ("Recombination" below) then climbs with every
+  move kind and is joined again until the join brings nothing; then it restarts from the best join that differs in two or
+  more fields from every optimum so far. `--patience R` restarts in a row (default 3) without a better `reach` end it with
+  stop `converged`; a search the cap ended says `budget (not converged; ...)`. `--starts FILE...` gives more starts beside
+  the usual one, and `--library FILE...` the team libraries of earlier runs of the same week and seeds: a team of this account state
+  enters with no battle, one of an older state is a candidate of a join only and is played again before the join is
+  used (`freshened`). A version 1 library counts as this state when its one digest is the run's own and the entry code is
+  that of the commit that wrote it. The bench of a climb is every hero of the starts and the bench that the split does not
+  hold, and the heroes of the libraries that have a hero brief (`tools.briefs`); the run prints how many joined and how many
+  were left out, and a team with one of those is not used. The strongest heroes that `--bench N` adds under
+  `--converge` have a brief too; the ones passed over are named, so that briefs can be written.
+  `--bench-heroes ID,...` names the bench, with or without `--converge`. The result gains
+  `restarts`, `idle`, `optima`, `bound`, `field_best`, `starts`, `loaded` and the counts.
 - **Result.** `WORK/modes/<account>/dream-hunt-<group>.json`, or `--out` (outside the repository). Its top-level
   `teams` is the best by `rank`, so the file is a valid `--teams` input; it also holds start, final, seeds, climb,
   budget, battles, stop reason, the accepted moves and no timestamp. New keys: `attempts` (N), `best_of_index`, and
@@ -1641,12 +1656,36 @@ the server ranks the whole battle, so the search is over the split. Nothing is p
   field of per-seed entries `kills`, `cost_ms`, `points`, `reach_ms`), `totals` (one object per seed, the attempt of
   that seed) and `best_of` (the `totals` object at the index by rank). A `--teams` file in the old shape is still read. Ctrl-C writes the best so far
   with stop reason `interrupted` and exits 130. Field numbers in every message count from 1.
+  Beside a result `x.json` lies the team library `x.teams.jsonl` (OPT-64), written while the search runs: a header (`library`
+  2, `mode`, `group`, `std_level`, `attribute_rule`, `seeds` and the account state), then one line per (field, team) scored:
+  `field`, `heroes`, `squares`, `artifact` and `entries`, per seed `[kills, cost_ms, points, reach_ms]`, or null for a score
+  that failed. Validation battles are not in it. The
+  state is what a battle reads of the account (READ IN CODE `lineup._battle`): `common`, a digest of the player-wide parts, the
+  pack and the code; `heroes`, a digest per roster hero; `artifacts`, their levels; `state`, a name for the three; `login_ms`
+  for the order of two states. A line is fresh for another state when `common`, the digests of its heroes and its artifact's
+  level are equal, so a level-up makes only that hero's teams stale. A version 1 file has one digest, `inputs`, for all of it.
+  The result's `library` holds its number of `lines`, the header included, and its `state`. While the run is on the file is
+  `x.part.teams.jsonl` and takes its name with the result, so an earlier result keeps its library until then; a killed run
+  leaves the part, and the next run with the same header and `--out` adds to that file (with another header it is put aside).
+  The search itself starts again; `--converge --library` with the part, copied to another name, spares its battles.
 - **Not done.** shortcut: no worker pool (the climb is sequential; a pool needs speculative batches and a budget rule of
   its own); no history rows are written. A nonzero `SystemBuffID`, a
   rule that fields a camp pet, an unread limit type and an NPC shape the tools refuses each stop by name.
 - **Checks.** MEASURED (hot-update pack): week rule 12 of 12; scorer 60 of 60
   fields in 12 of 12 battles; record 12 of 12; `share mapping: starts equal to the recorded start: 12 of 12`. A start
   replayed with `--budget 0` and the battle's seed equals the server's record, and two runs are byte-identical (2 of 2).
+- **Recombination (OPT-64).** A split scores as a sum over fields of a number of one field and one team, so the best split
+  over teams that are scored already is an exact selection, one team per field with no hero and no nonzero artifact twice,
+  and costs no battle (`team_split.recombine`, a branch and bound; `proven` unless its node cap cut it). `python -m
+  tools.hunt_mix best FILE...` runs it over result files and their team libraries. A team's value is its mean `reach_ms`
+  over the seeds. It prints the bound (the best team of each field, conflicts ignored), the best split, whether that beats
+  every split the files hold, and with `--top K --out-dir DIR` writes the K best as `mix-K.json`, `--teams` files. Re-score
+  each with `--budget 0`: every field must give the entries in its `source.scores`, else a field's score depends on the
+  other teams and the selection is unsound. Two weeks exit 2, and teams on another seed list are left out. Libraries of
+  different account states are joined: the state of the newest login is the reference (`--inputs STATE` names another), and a
+  team that is stale for it is a candidate only. Each split says how many of its teams are stale (`source.older_fields` in
+  its file names their fields), and needs a re-score when any is; `--fresh-only` leaves them out. A result without a library
+  counts only with `--undated`, and what is left out is counted by reason.
 
 ## Share picture (OPT-56)
 

@@ -367,6 +367,8 @@ is built and counts as missing until its file exists.
 | Day sheet: today's and tomorrow's targets, the saved team for each, the floors to sweep, what ends soon (writes the file `/today` draws) | `python -m tools.today sheet --acct NAME` |
 | Which heroes of a list have no hero brief yet, before every search (`--out FILE` writes them one a line) | `python -m tools.briefs covered --file FILE` |
 | Re-score a saved lineup | `python -m tools.modes dream-hunt --teams FILE --budget 0` |
+| The best Dream Hunt split over all teams scored so far, without a battle (after each climb; then re-score each `mix-K.json`) | `python -m tools.hunt_mix best FILE... --top 5 --out-dir DIR [--undated]` |
+| The week's Dream Hunt search, on until nothing helps (from every start and every team library of the week) | `python -m tools.modes dream-hunt <captures> --acct NAME --date DAY --converge --teams FILE --starts FILE... --library FILE... --budget B --validate 10 --workers N --out FILE` |
 | Dream Hunt starts with one to three allies between the twins, and without the twins (each week, before the climb) | `python -m tools.hunt_starts twins --teams FILE --group G --out-dir DIR --carry-hero H [--without A] [--keep H:SQUARE]` |
 | Record ladder (after a new login) | `python -m tools.ladder run --acct NAME` |
 | The stages ahead with the fewest lineup changes, from our own stored battles: `plan` plays nothing, `run` plays the plan (after a new login), `report` prints it, `extend` carries the lineups into stages without a winner of today's inputs, `played FOLDER` counts what a capture holds of it | `python -m tools.push plan\|run\|report\|extend\|played --acct NAME` |

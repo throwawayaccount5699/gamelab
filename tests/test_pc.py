@@ -2385,7 +2385,8 @@ RUN_TREE = {**FAKE_TREE, "docs/a.md": "a", "tools/raid.py": "import sys\nfrom pa
             + "root = Path.cwd().parents[3]\nwork = root / 'afk-work'\nif do.exists():\n    exec(do.read_text())\n" + SHOW,
             "tools/primal.py": "import json, sys\nfrom pathlib import Path\n" + DO
             + "root = Path.cwd().parents[3]\nwork = root / 'afk-work'\nif do.exists():\n    exec(do.read_text())\n" + SHOW,
-            "tools/score_pool.py": "import sys\nfrom pathlib import Path\n" + DO + "exec(do.read_text())\n",
+            "tools/team_split.py": "", "tools/charms.py": "", "tools/primal_starts.py": "", "gamelab/learn/order.py": "",
+            "gamelab/learn/ridge.py": "", "tools/score_pool.py": "import sys\nfrom pathlib import Path\n" + DO + "exec(do.read_text())\n",
             "tools/replay_all.py": "import os, sys\nfrom pathlib import Path\nhere = Path.cwd()\n"
                                    "root = here.parents[3]\nwork = root / 'afk-work'\n"
                                    "exec((root / 'do' / f'{here.name[4:]}.py').read_text())\n",
@@ -6889,14 +6890,40 @@ class DreamTest(ResultBase):
         for command in ([*self.command("charms"), "--teams", outside], self.command("climb", None, "--examples-file", outside)):
             self.refuse(6, *SEARCH, "--unchecked", command=command, word="(R10; --needs PATTERN)")
 
+    def test_dream_realm_record_is_of_the_search_code(self):
+        self.check()
+        for rel in ("tools/charms.py", "tools/team_split.py"):
+            self.commit(self.mac, {rel: "other = 1\n"})
+            for search in ("climb", "charms"):
+                self.refuse(6, *SEARCH, command=self.command(search),
+                            word="no record of tools.modes dream-realm for this state of the code")
+
+    def test_each_file_of_the_search_code_changes_the_key_of_the_record(self):
+        shared = ["tools/modes.py", "tools/score_pool.py", "tools/team_split.py"]
+        order = ["gamelab/learn/order.py", "gamelab/learn/ridge.py"]   # of `--order model`, which dream-hunt does not take
+        digests = {"code": "a", "engine": "b", "pack": "c"}
+        for row, files in (("tools.modes dream-hunt", shared),
+                           ("tools.modes dream-realm", [*shared, *order, "tools/charms.py"]),
+                           ("tools.primal climb", [*shared, *order, "tools/primal.py", "tools/primal_starts.py"])):
+            self.assertEqual(sorted(pc.MODULES[row]["code"]), sorted(files))
+            for rel in files:
+                before = pc.state_key(pc.row_digests(row, digests, self.mac))
+                with open(self.mac / rel, "a", encoding="utf-8") as f:
+                    f.write("other = 1\n")
+                self.assertNotEqual(pc.state_key(pc.row_digests(row, digests, self.mac)), before, f"{row}: {rel}")
+
     # Dream Hunt
 
     HUNT = ["dream-hunt", "x", "--acct", "acctx", *DATE]
 
     def test_dream_hunt_arguments(self):
         good = [*self.HUNT, "--out", "y"]
-        for fine in ([], ["--teams", "a"], ["--teams=a", "--budget", "9", "--validate", "10", "--workers", "4", "--attempts=5"]):
+        for fine in ([], ["--teams", "a"], ["--teams=a", "--budget", "9", "--validate", "10", "--workers", "4", "--attempts=5"],
+                     ["--converge", "--teams", "a", "--starts", "b", "c", "--library", "d", "--patience", "2", "--field-budget=9",
+                      "--bench-heroes", "1,2"]):
             self.assertEqual(self.kind(*good, *fine), "search")
+        for starts in (["--starts", "share:1"], ["--starts=share:1"], ["--starts", "b", "share:2"]):
+            self.refused(*good, "--converge", *starts, word="--starts takes FILEs")
         for teams in (["--teams", "share:1"], ["--teams=share:1"], ["--teams"], ["--teams="], ["--teams", ""],
                       ["--teams", "a", "--teams", "b"]):
             self.refused(*good, *teams, word="--teams takes one FILE")
@@ -6919,7 +6946,7 @@ class DreamTest(ResultBase):
     def test_dream_hunt_where_the_result_goes(self):
         def command(rel):
             return ["tools.modes", *self.HUNT, "--teams", self.team, "--out", str(self.near / rel)]
-        for rel in ("studies/acctx/a.json", "other/a.json", "modes/a.txt"):
+        for rel in ("studies/acctx/a.json", "other/a.json", "modes/a.txt", "modes/a.teams.jsonl"):
             self.refuse(4, *SEARCH, command=command(rel), word="--out is a .json file below modes/ of a work folder (R3)")
         self.refuse(4, *SEARCH, command=command("modes/team.json"), word="is there already")
 
@@ -6940,6 +6967,23 @@ class DreamTest(ResultBase):
         code, lines = self.fetch("smoke-1")
         self.assertEqual((code, lines[0]), (0, "fetch smoke-1: 1 of 1 files verified; adopted 1, same 0, held 0, broken 0"))
         self.assertTrue((self.near / "modes" / "acctx" / "h.json").is_file())
+
+    def test_dream_hunt_record_is_of_the_search_code(self):
+        command = ["tools.modes", *self.HUNT, "--teams", self.team, "--out", str(self.near / "modes" / "acctx" / "h.json")]
+        self.check(options=("--climb", "dream-hunt"))
+        self.commit(self.mac, {"tools/team_split.py": "other = 1\n"})
+        self.refuse(6, *SEARCH, command=command, word="no record of tools.modes dream-hunt for this state of the code")
+
+    def test_dream_hunt_brings_the_team_library_home(self):
+        self.check(options=("--climb", "dream-hunt"))
+        self.do("smoke-1", self.PLAY + "for name in ('h.teams.jsonl', 'h.log.jsonl'):\n"
+                                       "    (out.parent / name).write_text('{}\\n{}\\n')\n")
+        command = ["tools.modes", *self.HUNT, "--teams", self.team, "--out", str(self.near / "modes" / "acctx" / "h.json")]
+        self.assertEqual(self.start("smoke-1", *SEARCH, command=command)[0], 0)
+        self.wait("smoke-1")
+        code, lines = self.fetch("smoke-1")
+        self.assertIn("3 of 3 files verified; adopted 2, same 0, held 1, broken 0", lines[0])
+        self.assertEqual(sorted(p.name for p in (self.near / "modes" / "acctx").iterdir()), ["h.json", "h.teams.jsonl"])
 
     def test_dream_hunt_has_no_record_of_a_climb_that_differs(self):
         self.check(options=("--climb", "dream-hunt"), differs=("dream-hunt-w1",))
@@ -6975,6 +7019,13 @@ class DreamTest(ResultBase):
         for rel in ("studies/acctx/a.json", "other/a.json", "modes/a.txt"):
             self.refuse(4, *SEARCH, command=command(rel), word="--out is a .json file below modes/ of a work folder (R3)")
         self.refuse(4, *SEARCH, command=command("modes/team.json"), word="is there already")
+
+    def test_primal_climb_record_is_of_the_search_code(self):
+        command = ["tools.primal", *self.PRIMAL, "--start", self.team, "--out", str(self.near / "modes" / "acctx" / "p.json")]
+        self.check(options=("--climb", "primal"))
+        self.assertIn("tools.primal.climb", self.records())
+        self.commit(self.mac, {"gamelab/learn/ridge.py": "other = 1\n"})
+        self.refuse(6, *SEARCH, command=command, word="no record of tools.primal climb for this state of the code")
 
     def test_primal_climb_from_the_record_to_the_result(self):
         command = ["tools.primal", *self.PRIMAL, "--start", self.team, "--out", str(self.near / "modes" / "acctx" / "p.json")]

@@ -1,6 +1,10 @@
 """Tests of tools.team_split with synthetic teams and a fake scorer (no engine, no game data)."""
 
+import itertools
+import math
+import random
 import unittest
+import unittest.mock
 
 from tools import team_split as ts
 
@@ -458,6 +462,327 @@ class AheadArgTests(unittest.TestCase):
         r = ts.improve(two_teams(), (5,), (), FREE, {}, fake_score(), allow_all, ts.reach_key, ts.rank_key, 9, 1,
                        ahead=stop)
         self.assertEqual((r["stop"], r["battles"]), ("interrupted", 0))
+
+
+def team(*heroes, squares=(1, 2, 3, 4, 5), artifact=0):
+    return heroes, squares[:len(heroes)], artifact
+
+
+def brute(cands, top):
+    """The answer of `recombine` by trying everything: the values and the teams of the `top` best selections."""
+    fields = []
+    for rows in cands:
+        kept = {}
+        for t, s in rows:
+            if s is not None:
+                k = (frozenset(t[0]), t[2])
+                kept[k] = min(kept.get(k, (s, t)), (s, t))
+        fields.append(sorted(kept.values()))
+    found = []
+    for pick in itertools.product(*fields):
+        heroes = [h for _, t in pick for h in t[0]]
+        arts = [t[2] for _, t in pick if t[2]]
+        if len(set(heroes)) == len(heroes) and len(set(arts)) == len(arts):
+            found.append((math.fsum(s for s, _ in pick), pick))
+    return [(v, tuple(t for _, t in pick)) for v, pick in sorted(found)[:top]]
+
+
+class RecombineTests(unittest.TestCase):
+    def best(self, cands, **kw):
+        got = ts.recombine(cands, lambda s: s, **kw)
+        return [(b["value"], b["teams"]) for b in got["best"]], got
+
+    def test_equal_to_trying_everything(self):
+        none = some = 0
+        for seed in range(60):
+            r = random.Random(seed)
+            cands = [[(team(*r.sample(range(1, 31 if seed % 4 else 15), r.randint(2, 5)), squares=tuple(r.sample(range(1, 9), 5)),
+                            artifact=r.randint(0, 9)), r.choice((None, *range(5, 40), r.random() * 40)))
+                      for _ in range(r.randint(6, 11))] + [(team(100 + f), 45)] * (seed % 4 > 0) for f in range(5)]
+            want = brute(cands, 3)
+            for top in (1, 3):
+                with self.subTest(seed=seed, top=top):
+                    got, doc = self.best(cands, top=top)
+                    self.assertEqual(got, want[:top])
+                    self.assertTrue(doc["proven"])
+            none, some = none + (not want), some + bool(want)
+        self.assertGreaterEqual(some, 40)                       # and the libraries without a split are compared too
+        self.assertGreater(none, 0)
+
+    def test_an_empty_field_raises_by_number(self):
+        for rows in ([], [(team(3), None)]):
+            with self.assertRaisesRegex(ValueError, "field 2: no team with a score"):
+                self.best([[(team(1), 5)], rows])
+
+    def test_no_split_is_an_empty_list_and_proven(self):
+        got, doc = self.best([[(team(1, 2), 5)], [(team(2, 3), 5)]])
+        self.assertEqual((got, doc["proven"], doc["bound"]), ([], True, 10))
+
+    def test_artifact_zero_repeats_and_no_other_does(self):
+        self.assertEqual(self.best([[(team(1), 5)], [(team(2), 5)]])[0], [(10, (team(1), team(2)))])
+        self.assertEqual(self.best([[(team(1, artifact=7), 5)], [(team(2, artifact=7), 5)]])[0], [])
+        # an artifact and a hero of the same number are two things
+        self.assertEqual(len(self.best([[(team(7), 5)], [(team(2, artifact=7), 5)]])[0]), 1)
+
+    def test_a_hero_twice_in_a_team_raises(self):
+        with self.assertRaisesRegex(ValueError, "field 1: a hero twice"):
+            self.best([[(team(4, 4), 5)]])
+
+    def test_one_field_gives_its_best_team(self):
+        self.assertEqual(self.best([[(team(1), 5), (team(2), 4), (team(3), None)]])[0], [(4, (team(2),))])
+
+    def test_the_node_cap_gives_the_best_so_far(self):
+        cands = [[(team(1), 1), (team(2), 2)], [(team(1), 1), (team(3), 9)]]
+        got, doc = self.best(cands, max_nodes=2)                # 1 + 9 is found, 2 + 1 is not reached
+        self.assertEqual((got, doc["proven"], doc["nodes"]), ([(10, (team(1), team(3)))], False, 2))
+        self.assertEqual(self.best(cands)[0], [(3, (team(2), team(1)))])
+
+    def test_lists_and_tuples_of_a_team_are_one_and_the_best_squares_stay(self):
+        a, b = ((1, 2), (1, 2), 0), ([1, 2], [1, 2], 0)
+        self.assertEqual(self.best([[(b, 5), (a, 5)]], top=3)[0], [(5, (a,))])
+        self.assertEqual(self.best([[(((1, 2), (1, 2), 0), 5), (((2, 1), (4, 3), 0), 4)]], top=3)[0],
+                         [(4, (((2, 1), (4, 3), 0),))])
+
+    def test_a_tie_goes_to_the_earlier_team(self):
+        self.assertEqual(self.best([[(team(2), 5), (team(1), 5)]], top=2)[0], [(5, (team(1),)), (5, (team(2),))])
+
+    def test_skip_passes_selections_over(self):
+        rnd, most = random.Random(3), 0
+        for _ in range(20):
+            cands = [[(team(*rnd.sample(range(1, 16), 2), squares=(1, 2)), rnd.randint(1, 50)) for _ in range(8)] for _ in range(3)]
+            every = ts.recombine(cands, float, 10 ** 6)["best"]
+            skip = lambda teams: sum(t[0][0] for t in teams) % 3 > 0
+            left = [b for b in every if not skip(b["teams"])]
+            self.assertEqual([b["value"] for b in ts.recombine(cands, float, 2, skip=skip)["best"]], [b["value"] for b in left[:2]])
+            most = max(most, len(left))
+        self.assertGreater(most, 2)
+
+    def test_top_below_one_raises(self):
+        with self.assertRaises(ValueError):
+            self.best([[(team(1), 5)]], top=0)
+
+
+def world(seed, heroes=9, fields=3):
+    """A made-up score of one entry per team: each hero has a worth per field, and two pairs of heroes are worth much more
+    together, which a climb that changes one hero at a time does not see. `(score, usable)`; lower reach is better."""
+    rnd = random.Random(seed)
+    worth = {(f, h): rnd.randint(1, 40) for f in range(fields) for h in range(1, heroes + 1)}
+    pairs = {(f, *rnd.sample(range(1, heroes + 1), 2)): rnd.randint(40, 90) for f in range(fields)}
+
+    def score(f, team):
+        got = sum(worth[f, h] for h in team[0]) + sum(v for (g, a, b), v in pairs.items() if g == f and {a, b} <= set(team[0]))
+        return ((0, 1000 - got, got, 1000 - got),)
+    return score, tuple(range(1, heroes + 1))
+
+
+def total(state):
+    return sum(s[0][3] for s in state["scores"])
+
+
+class ConvergeTests(unittest.TestCase):
+    FREE = ((1, 2), (1, 2), (1, 2))
+    A = (((1, 2), (1, 2), 0), ((3, 4), (1, 2), 0), ((5, 6), (1, 2), 0))
+    B = (((7, 8), (1, 2), 0), ((9, 1), (1, 2), 0), ((2, 3), (1, 2), 0))
+
+    def go(self, score, starts=None, usable=range(1, 10), budget=100000, artifacts=(), free=None, allowed=allow_all, cost=1, **kw):
+        kw.setdefault("kinds", ("swap", "bench", "artifact"))
+        seen = []
+
+        def counted(f, team):
+            seen.append((f, team))
+            return score(f, team)
+        res = ts.converge(starts or [self.A], usable, artifacts, free or self.FREE, {}, counted, allowed, ts.best_reach(1),
+                          ts.best_rank(1), budget, cost, max_heroes=5, **kw)
+        self.seen = seen
+        self.assertEqual(len(seen), len(set(seen)))                        # no team is played twice
+        self.assertEqual([(f, t) for f, t, _ in res["evaluated"]], seen)
+        self.assertEqual(res["battles"] + res["start_battles"], len(seen) * cost)
+        self.assertLessEqual(res["battles"], budget)
+        for tag in ("best", "final"):                                      # and the scores are this run's
+            x = res[tag]
+            ts.check_start(x["teams"], free or self.FREE, {}, allowed, 5, x["bench"], x["spare"])
+            self.assertEqual(x["scores"], [score(f, t) for f, t in enumerate(x["teams"])])
+        return res
+
+    def test_two_starts_and_restarts_reach_the_best_split(self):
+        """20 instances with every split tried: `converge` against one `improve` climb from the first start."""
+        both = alone = 0
+        for seed in range(20):
+            score, usable = world(seed)
+            r = {(f, p): score(f, (p, (1, 2), 0))[0][3] for f in range(3) for p in itertools.combinations(usable, 2)}
+            best = min(r[0, a] + r[1, b] + r[2, c] for a, b, c in itertools.permutations(itertools.combinations(usable, 2), 3)
+                       if len({*a, *b, *c}) == 6)
+            res = self.go(score, [self.A, self.B])
+            self.assertEqual(res["stop"], "converged")
+            both += total(res["best"]) == best
+            alone += total(ts.improve(self.A, (7, 8, 9), (), self.FREE, {}, score, allow_all, ts.best_reach(1), ts.best_rank(1),
+                                      100000, 1, ("swap", "bench"), 5)["best"]) == best
+        self.assertEqual(both, 20)
+        self.assertLess(alone, 20)
+
+    def test_no_budget_recombines_the_starts(self):
+        want = {(0, (1, 2)): 10, (1, (9, 7)): 10, (2, (5, 6)): 10}
+
+        def score(f, team):
+            n = want.get((f, team[0]), 500)
+            return ((0, n, 0, n),)
+        b = (((3, 4), (1, 2), 0), ((9, 7), (1, 2), 0), ((1, 2), (1, 2), 0))
+        res = self.go(score, [self.A, b], budget=0)
+        self.assertEqual((res["stop"], res["battles"], res["start_battles"]), ("budget", 0, 6))
+        self.assertEqual([t[0] for t in res["best"]["teams"]], [(1, 2), (9, 7), (5, 6)])
+        self.assertEqual(res["accepted"][0]["move"], "recombine: fields 2")
+
+    def test_a_start_that_fails_on_a_field_gives_its_other_teams(self):
+        score, usable = world(3)
+        bad = self.B[1]
+        res = self.go(lambda f, t: None if t == bad else score(f, t), [self.B, self.A])
+        self.assertEqual((res["failed_starts"], res["stop"]), (1, "converged"))
+        with self.assertRaisesRegex(ValueError, "field 2"):
+            self.go(lambda f, t: None if f == 1 else score(f, t), [self.A, self.B])
+
+    def test_a_shared_team_is_scored_once(self):
+        b = (self.A[0], *(((h, h + 1), (1, 2), 0) for h in (6, 8)))
+        self.assertEqual(self.go(world(1)[0], [self.A, b, self.A], budget=0)["start_battles"], 5)
+
+    def test_a_restart_repeats_no_start_and_no_optimum(self):
+        for seed in range(6):
+            with unittest.mock.patch.object(ts, "improve", side_effect=ts.improve) as improve:
+                res = self.go(world(seed)[0], [self.A, self.B], patience=4)
+            begun = [c.args[0] for c in improve.call_args_list if len(c.args[0]) == 3]
+            units = [tuple((frozenset(t[0]), t[2]) for t in x) for x in begun]
+            self.assertEqual(len(units), len(set(units)))
+            self.assertEqual(len(begun), len(res["optima"]))
+            self.assertGreater(res["restarts"], 0)
+            self.assertEqual(sum(a["move"].startswith("restart ") for a in res["accepted"]), res["restarts"])
+            for args in improve.call_args_list:                            # every bench is what the climb does not hold
+                held = [h for t in args.args[0] for h in t[0]]
+                self.assertEqual(sorted(held + list(args.args[1])), list(range(1, 10)))
+
+    def test_patience_0_does_not_restart(self):
+        res = self.go(world(2)[0], patience=0)
+        self.assertEqual((res["restarts"], res["stop"]), (0, "converged"))
+
+    def test_a_stop_before_and_after_the_starts_are_scored(self):
+        with self.assertRaisesRegex(ValueError, "interrupted before"):
+            self.go(world(1)[0], should_stop=lambda: True)
+        score = world(1)[0]
+        for after in (3, 4, 30, 90):
+            n = [0]
+
+            def stop():
+                n[0] += 1
+                return n[0] > after
+            res = ts.converge([self.A], range(1, 10), (), self.FREE, {}, score, allow_all, ts.best_reach(1), ts.best_rank(1),
+                              10000, 1, should_stop=stop)
+            self.assertEqual(res["stop"], "interrupted")
+            self.assertLessEqual(total(res["best"]), sum(score(f, t)[0][3] for f, t in enumerate(self.A)))
+
+        def ctrl_c(f, team, calls=[0]):
+            calls[0] += 1
+            if calls[0] > 40:
+                raise KeyboardInterrupt
+            return score(f, team)
+        res = ts.converge([self.A], range(1, 10), (), self.FREE, {}, ctrl_c, allow_all, ts.best_reach(1), ts.best_rank(1), 10000, 1)
+        self.assertEqual(res["stop"], "interrupted")
+
+    def test_a_small_budget_is_kept_and_reported(self):
+        for budget in (1, 7, 20, 60, 100):
+            self.assertEqual(self.go(world(4)[0], [self.A, self.B], budget=budget, cost=3)["stop"], "budget")
+
+    def test_the_field_phase_uses_the_real_field_numbers(self):
+        """The hint names the pairs that are played, and each field has its own free squares and allowed heroes."""
+        free, hints = ((1, 2), (3, 4), (5, 6)), []
+        start = (((1, 2), (1, 2), 0), ((3, 4), (3, 4), 0), ((5, 6), (5, 6), 0))
+        score = world(5)[0]
+        self.go(score, [start], free=free, allowed=lambda f, h: (f, h) != (1, 9), ahead=hints.append)
+        self.assertEqual({f for f, _ in self.seen}, {0, 1, 2})
+        for f, team in [p for h in hints for p in h] + self.seen:
+            self.assertEqual(sorted(team[1]), list(free[f]))
+            self.assertFalse(f == 1 and 9 in team[0])
+        self.assertLessEqual(set(self.seen), {p for h in hints for p in h})
+        got = self.go(score, [start], free=free, allowed=lambda f, h: (f, h) != (1, 9))
+        self.assertEqual(got, self.go(score, [start], free=free, allowed=lambda f, h: (f, h) != (1, 9), ahead=hints.append))
+
+    def test_artifacts_go_to_one_field_each(self):
+        def score(f, team, base=world(6)[0]):
+            r = base(f, team)[0][3] - 50 * (team[2] == 70) - 20 * (team[2] == 71)
+            return ((0, r, 0, r),)
+        res = self.go(score, artifacts=(70, 71))
+        self.assertEqual(sorted(t[2] for t in res["best"]["teams"]), [0, 70, 71])
+
+    def test_one_field_climbs_its_starts(self):
+        """No recombination: the starts in order until `patience` of them bring nothing, or none is left."""
+        score = world(7)[0]
+        starts = [(((a, a + 1), (1, 2), 0),) for a in range(1, 9)]
+        for patience, most in ((0, 0), (1, 7), (3, 7), (50, 7)):
+            res = self.go(score, starts, free=((1, 2),), patience=patience)
+            self.assertEqual(res["stop"], "converged")
+            self.assertLessEqual(res["restarts"], most)
+        self.assertEqual(res["restarts"], 7)
+        self.assertEqual(total(res["best"]), min(score(0, (p, (1, 2), 0))[0][3] for p in itertools.combinations(range(1, 10), 2)))
+        self.assertEqual(self.go(score, starts, free=((1, 2),), budget=3)["stop"], "budget")
+
+    # ---- scores of an older account state ----
+
+    def stale_world(self):
+        score, _ = world(8)
+        old = {(f, (p, (1, 2), 0)): ((0, 1, 0, 1),) for f in range(3) for p in itertools.combinations(range(1, 10), 2)}
+        return score, old
+
+    def test_an_optimistic_old_score_falls_behind_when_scored_anew(self):
+        score, _ = self.stale_world()
+        old = {(0, ((8, 9), (1, 2), 0)): ((0, 1, 0, 1),)}
+        slow = lambda f, t: ((0, 5000, 0, 5000),) if t[0] == (8, 9) else score(f, t)
+        res = self.go(slow, stale=old)
+        self.assertEqual((res["freshened"], res["freshened_changed"], res["stop"]), (1, 1, "converged"))
+        self.assertNotIn((8, 9), [t[0] for t in res["best"]["teams"]])
+        same = {(0, ((8, 9), (1, 2), 0)): score(0, ((8, 9), (1, 2), 0))}
+        self.assertEqual(self.go(score, stale=same)["freshened_changed"], 0)
+
+    def test_a_team_in_both_uses_the_score_of_this_run(self):
+        score, old = self.stale_world()
+        res = self.go(score, cache={k: score(*k) for k in old}, stale=old, budget=0)
+        self.assertEqual((len(self.seen), res["freshened"]), (0, 0))
+        # and a start and every move of a full library cost nothing
+        res = self.go(score, cache={k: score(*k) for k in old}, kinds=("swap", "bench"))
+        self.assertLessEqual(len({(f, t) for f, t in self.seen if t[0][0] < t[0][1]}), 0)
+
+    def test_an_old_team_that_fails_now_is_dropped(self):
+        score, _ = self.stale_world()
+        bad = (0, ((8, 9), (1, 2), 0))
+        res = self.go(lambda f, t: None if (f, t) == bad else score(f, t), stale={bad: ((0, 1, 0, 1),)}, kinds=("squares",))
+        self.assertEqual((res["failed"], res["stop"]), (1, "converged"))
+        self.assertNotIn((8, 9), [t[0] for t in res["best"]["teams"]])
+
+    def test_the_budget_ends_while_old_teams_are_scored(self):
+        score, old = self.stale_world()
+        for budget in range(1, 12):
+            res = self.go(score, stale=old, budget=budget, field_budget=0)
+            self.assertEqual((res["stop"], res["battles"]), ("budget", budget))
+
+    def test_only_old_teams_and_one_start_end(self):
+        score, old = self.stale_world()
+        res = self.go(score, stale=old)
+        self.assertEqual(res["stop"], "converged")
+        self.assertGreater(res["freshened"], 0)
+        res = self.go(score, [self.A[:1]], free=((1, 2),), stale={k: v for k, v in old.items() if k[0] == 0})
+        self.assertEqual(res["stop"], "converged")
+
+    def test_a_library_team_that_breaks_a_rule_is_left_out(self):
+        score, _ = self.stale_world()
+        old = {(0, ((8, 99), (1, 2), 0)): 0, (0, ((8, 9), (1, 7), 0)): 0, (1, ((8, 9), (1, 2), 70)): 0, (1, ((8, 9), (1, 2), 0)): 0}
+        old = dict.fromkeys(old, ((0, 1, 0, 1),))
+        res = self.go(score, stale=old, cache=old, allowed=lambda f, h: (f, h) != (1, 9))
+        self.assertEqual((res["unusable"], res["freshened"]), (8, 0))
+
+    def test_bad_starts_raise(self):
+        for starts in ([], [self.A[:2]], [(self.A[0], self.A[0], self.A[2])], [(((1, 99), (1, 2), 0), *self.A[1:])],
+                       [(((1, 2), (1, 2), 70), *self.A[1:])]):
+            with self.assertRaises(ValueError):
+                ts.converge(starts, range(1, 10), (), self.FREE, {}, world(1)[0], allow_all, ts.best_reach(1), ts.best_rank(1), 10, 1)
+
+    def test_twice_is_equal(self):
+        self.assertEqual(self.go(world(9)[0], [self.A, self.B]), self.go(world(9)[0], [self.A, self.B]))
 
 
 if __name__ == "__main__":

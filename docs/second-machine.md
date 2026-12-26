@@ -295,7 +295,7 @@ The table is `MODULES` in `scripts/pc.py`; any other module is refused (R2).
 | `tools.modes dream-realm` | search | none: `tools.score_pool check` makes its record | hot-update | one `--search climb` or `--search charms` (`enumerate`, the default, has no row); one `--acct`; one `--date YYYY-MM-DD`; one `--out FILE`, a new name below `modes/` or, for the charm study, `studies/`; a climb with one `--teams FILE`; `--show`, or `--back-test`, which needs no account and no day, makes it a check | `test_dream_realm_plays_climb_and_charms_only`, `test_dream_realm_climb_needs_a_team_file`, `test_dream_realm_needs_an_account`, `test_dream_realm_needs_one_day_and_one_out`, `test_dream_realm_where_the_result_goes`, `test_dream_realm_show_and_back_test_are_checks`, `test_dream_realm_files_outside_the_inputs` |
 | `tools.modes legend-trial` | search | `spool` | hot-update | as `tools.modes dura`; also one `--tower T`; `--carry`, and `--searches N` only with it; `--report` is refused, because it plays nothing | `test_legend_needs_an_account_a_day_and_a_tower`, `test_legend_options_in_full_on_both_sides`, `test_legend_searches_go_with_carry`, `test_legend_checks_and_the_report`, `test_legend_a_state_outside_the_inputs` |
 | `tools.primal climb` | search | none: `tools.score_pool check` makes its record | hot-update | one `--acct`; one `--date YYYY-MM-DD`; one `--out FILE`, a new name below `modes/`; at most one `--start own` or `--start FILE`, not `share:K` | `test_primal_climb_arguments`, `test_primal_climb_where_the_result_goes`, `test_primal_climb_from_the_record_to_the_result` |
-| `tools.modes dream-hunt` | search | none: `tools.score_pool check` makes its record | hot-update | one `--acct`; one `--date YYYY-MM-DD`; one `--out FILE`, a new name below `modes/`; at most one `--teams FILE`, not `share:K`; `--show`, or `--back-test`, makes it a check | `test_dream_hunt_arguments`, `test_dream_hunt_checks`, `test_dream_hunt_where_the_result_goes`, `test_dream_hunt_from_the_record_to_the_result` |
+| `tools.modes dream-hunt` | search | none: `tools.score_pool check` makes its record | hot-update | one `--acct`; one `--date YYYY-MM-DD`; one `--out FILE`, a new name below `modes/`; at most one `--teams FILE`, not `share:K`, and no `share:K` in `--starts`; `--show`, or `--back-test`, makes it a check | `test_dream_hunt_arguments`, `test_dream_hunt_checks`, `test_dream_hunt_where_the_result_goes`, `test_dream_hunt_from_the_record_to_the_result` |
 | `tools.score_pool` | check | none | its own: each climb chooses the hot-update pack | `check` only; one `--acct`; one `--date YYYY-MM-DD` | `test_score_pool_arguments` |
 | `tools.verdict check` | check | none | its own: it sets the pack of each start's version | exactly `check --play`: without `--play` it plays nothing, `list` and `levels` neither, and `play` is its child. It connects to nothing, writes no file, logs no battle, names no machine and no capture in its rows, and follows no clock. `fetch` brings its log, which holds the rows; `python -m tools.verdict check --run NAME` on the Mac reads them there | `test_verdict_check_takes_play_alone`, `test_verdict_check_without_play`, `test_verdict_other_subcommands_have_no_row`, `test_verdict_from_the_start_to_the_log`, `test_verdict_with_a_wrong_start_is_fetched` |
 
@@ -364,9 +364,17 @@ The table is `MODULES` in `scripts/pc.py`; any other module is refused (R2).
   `--carry` may play nothing on a floor that has a file of the day, so a canary with `--carry` on such a floor is refused
   (R13). (`test_legend_a_canary_on_a_saved_floor`)
 - **`tools.modes dream-hunt`** searches the five teams of the week. Without `--teams` it starts from the newest own battle of
-  the captures. Its record comes from `tools.score_pool check --climb dream-hunt`, or from the check of all climbs.
+  the captures. Its record comes from `tools.score_pool check --climb dream-hunt` (a `--converge` search), or from the check
+  of all climbs, and is tied to `tools/modes.py`, `tools/team_split.py` and `tools/score_pool.py` too, which the three
+  digests do not cover: a change of one needs a new check (`test_dream_hunt_record_is_of_the_search_code`,
+  `test_each_file_of_the_search_code_changes_the_key_of_the_record`). The row and
+  the check also read the hero briefs, `afk-work/learn/briefs`, which are pushed with `--needs`. `fetch`
+  brings the team library `x.teams.jsonl` home with its result `x.json`; `live` brings the result alone.
+  (`test_dream_hunt_brings_the_team_library_home`)
 - **`tools.primal climb`** searches the team against the open Primal Lord. Its record comes from `tools.score_pool check
-  --climb primal`, or from the check of all climbs. The PC has no history store, so without `--bench-heroes` the bench is
+  --climb primal`, or from the check of all climbs, and is tied to `tools/primal.py`, `tools/primal_starts.py`,
+  `tools/modes.py`, `tools/score_pool.py`, `tools/team_split.py`, `gamelab/learn/order.py` and `gamelab/learn/ridge.py` too
+  (`test_primal_climb_record_is_of_the_search_code`). The PC has no history store, so without `--bench-heroes` the bench is
   the roster by power and not first the heroes of the shared lineups; the run's output says so. `show` and `back-test`
   have no row.
 - **`tools.modes dream-realm`** climbs to a better team for the day's boss, or plays the charm sets of one team. The other
@@ -459,6 +467,9 @@ A record holds for one state of the code: the three digests (code, engine, pack)
   them (`--climb` may leave others out) with at least the default budget, and says why when it does not. That the scorer gives the recorded damage is
   another check: `tools.modes dream-realm CAPTURES --back-test`, once for each pack. The result of a single climb is checked by
   nothing else, so give the climb `--validate V`, which plays its start and its best team again on V fresh seeds.
+  The record is tied to `tools/modes.py`, `tools/team_split.py`, `tools/score_pool.py`, `tools/charms.py` and, for
+  `--order model`, `gamelab/learn/order.py` and `gamelab/learn/ridge.py` too
+  (`test_dream_realm_record_is_of_the_search_code`).
   (`test_dream_realm_climb_and_study_from_the_record_to_the_result`, `test_score_pool_below_the_total`,
   `test_score_pool_with_another_exit_code`, `test_score_pool_with_a_budget_below_the_default`, `test_score_pool_that_leaves_a_climb_out`,
   `test_score_pool_with_an_output_that_is_cut`, `test_score_pool_in_a_tree_with_other_code`)
@@ -581,7 +592,7 @@ What a run wrote falls into the first class that names it (`CLASSES` in `scripts
 | spool | `afk-work/history/spool/*.jsonl` | stays, counted with its size; `spool NAME` brings it, and a spool canary's `fetch` does | `test_classes`, `test_spool`; real run |
 | local | `run_cost`, `logs`, `__pycache__` and `.pytest_cache` folders, `*.lock`, the `SPOOL_ONLY` marker, `history/outbox-*`, and `share/**/index.json` (it lists what this machine drew; the Mac writes its own) | stays, not counted | `test_classes`, `test_the_share_index_stays_on_the_pc`; real run |
 | never | anything in a `keys` folder, `*.db`, `*.db-wal`, `*.db-shm` | stays, named; exit 1 | `test_classes` |
-| adopt | the row's paths (`afk-work*/lineup/*.json` and `afk-work*/modes/*/*.json`; for `tools.raid`, `tools.primal climb` and `tools.modes dura`, `legend-trial` and `dream-hunt` `afk-work*/modes/**/*.json`; for `tools.modes dream-realm` these and `afk-work*/studies/**/*.json`; for `tools.frontier rank` `rank.json` and `rank-*.json` in `afk-work*/frontier/*/`) and each `--adopt GLOB` | to the same place on the Mac if nothing is there; `same` when the bytes are equal; a file that the row may replace (`tools.frontier rank`, `tools.modes legend-trial`) takes the place of the one that was there when the run began, which goes to `WORK/pc-runs/NAME/replaced/`; else held | `test_classes`; real run |
+| adopt | the row's paths (`afk-work*/lineup/*.json` and `afk-work*/modes/*/*.json`; for `tools.raid`, `tools.primal climb` and `tools.modes dura`, `legend-trial` and `dream-hunt` `afk-work*/modes/**/*.json`, for `dream-hunt` also `afk-work*/modes/**/*.teams.jsonl`; for `tools.modes dream-realm` the `.json` files and `afk-work*/studies/**/*.json`; for `tools.frontier rank` `rank.json` and `rank-*.json` in `afk-work*/frontier/*/`) and each `--adopt GLOB` | to the same place on the Mac if nothing is there; `same` when the bytes are equal; a file that the row may replace (`tools.frontier rank`, `tools.modes legend-trial`) takes the place of the one that was there when the run began, which goes to `WORK/pc-runs/NAME/replaced/`; else held | `test_classes`; real run |
 | held | everything else | to `WORK/pc-runs/NAME/inbox/`; exit 1 | `test_classes`, `test_the_share_index_stays_on_the_pc`; real run |
 
 - **`fetch` asks first how the run ended.** A search that did not end with exit 0 (another code, `died`, `stopped`) is not

@@ -42,7 +42,7 @@ def _classes():
     msg("Entry", ("a", U32, ONE))
     msg("Hero", ("tid", U32, ONE), ("level", U32, ONE))
     msg("BtPlayerSet", ("uid", I64, ONE), ("heroes", MSG, MANY, "Hero"), ("buffs", MSG, MANY, "Entry"),
-        ("jobEquips", MSG, MANY, "Entry"))
+        ("jobEquips", MSG, MANY, "Entry"), ("fairies", MSG, MANY, "Hero"))
     msg("BtSide", ("players", MSG, MANY, "BtPlayerSet"))
     msg("BtData", ("mode", U32, ONE), ("seed", U32, ONE), ("groupID", U32, ONE), ("self", MSG, ONE, "BtSide"),
         ("stdLvID", U32, ONE), ("influenceID", U32, ONE), ("attrRuleID", U32, ONE))
@@ -3084,6 +3084,7 @@ class FakeSearchScorer:
     def __init__(self, state, cfg, group, std, rule, heroes, seeds):
         self.state, self.group, self.seeds, self.heroes = state, group, tuple(seeds), heroes
         self.roster, self.owned = state[2], state[3]
+        self.std, self.rule, self.profile, self.ults = std, rule, b"", "backstage"
         self.templates = {f: {"subs": {}, "hero_slots": [1, 2, 3, 4, 5], "field": f} for f in (1, 2, 3)}
         self.battles = self.failures = 0
         FakeSearchScorer.made.append(self)
@@ -3114,7 +3115,7 @@ HUNT_ROUNDS = [([1, 2], {1: 1, 2: 2}, {}, [None, None], 50), ([3, 4], {3: 1, 4: 
 
 
 def run_hunt(argv, entries=None, rounds=None, battle=True, registry=None, owned=None, limits=None,
-             extra_patches=()):
+             extra_patches=(), roster=None):
     """main(["dream-hunt", "cap", *argv]) with the game and the account made up: (exit code, stdout, stderr). Three
     fields (field 2 has an NPC, hero 7, on square 13), heroes 1-12 (power 100 times the id), artifacts 50-52."""
     from types import SimpleNamespace as N
@@ -3142,9 +3143,10 @@ def run_hunt(argv, entries=None, rounds=None, battle=True, registry=None, owned=
                mock.patch.object(modes.accounts.registry, "load", return_value=registry or {}),
                mock.patch.object(modes.accounts, "read_account", return_value=acc),
                mock.patch.object(modes, "round_state", return_value=(
-                   None, {}, {h: b"" for h in range(1, 13)}, owned or {50: 1, 51: 1, 52: 1})),
+                   _classes()(), {}, {h: (roster or {}).get(h, b"") for h in range(1, 13)}, owned or {50: 1, 51: 1, 52: 1})),
                mock.patch.object(modes, "hunt_fields", return_value=fields),
                mock.patch.object(modes, "read_units", return_value={}),
+               mock.patch.object(modes, "briefed_heroes", return_value=set(range(1, 13))),
                mock.patch.object(modes, "HuntScorer", FakeSearchScorer),
                mock.patch.object(modes, "hunt_newest_battle", return_value=bt),
                mock.patch.object(modes, "recorded_team", side_effect=lambda o, k: rs[k]),
@@ -3166,6 +3168,8 @@ class HuntCommand(unittest.TestCase):
         self.td = tempfile.TemporaryDirectory()
         self.addCleanup(self.td.cleanup)
         self.out = str(Path(self.td.name) / "r.json")
+        from tools import modes
+        self.real_briefed = modes.briefed_heroes
 
     def run_to(self, *argv, **kw):
         return run_hunt(["--date", "2026-12-18", "--seeds", "2", "--out", self.out, *argv], **kw)
@@ -3486,6 +3490,446 @@ class HuntCommand(unittest.TestCase):
             sizes[kinds] = int(text.split("one pass: ")[1].split(" moves")[0])
         self.assertLess(sizes[("artifact",)], sizes[("swap", "bench", "artifact", "squares")])
         self.assertGreater(sizes[("swap",)], 0)
+
+    # ---- OPT-64: --converge ----
+
+    def start_file(self, name, *teams):
+        path = Path(self.td.name) / name
+        path.write_text(json.dumps({"teams": [{"heroes": list(h)} for h in teams]}), encoding="utf-8")
+        return str(path)
+
+    def test_converge_ends_converged_and_says_what_it_did(self):
+        other = self.start_file("s.json", (8,), (9,), (10,))
+        code, text, _ = self.run_to("--converge", "--starts", other, "--budget", "100000", "--patience", "2", "--validate", "3")
+        doc = self.result()
+        self.assertEqual((code, doc["stop"]), (0, "converged"))
+        self.assertRegex(text, r"stopped: converged \(2 restarts without a better split; \d+ teams scored; bound \d+ ms\)")
+        self.assertIn("freshened: 0 teams, 0 changed", text)
+        self.assertEqual((doc["starts"], doc["patience"], doc["idle"]), (["s.json"], 2, 2))
+        self.assertGreaterEqual(doc["restarts"], 2)
+        self.assertEqual(len(doc["optima"]), 1 + sum(a["move"].startswith(("restart", "recombine")) for a in doc["accepted"][1:]))
+        self.assertLessEqual(doc["bound"], sum(sum(e["reach_ms"] for e in f) / 2 for f in doc["scores"]))
+        self.assertEqual(self.battles(), doc["start_battles"] + doc["battles"] + doc["validation"]["battles"])
+        self.assertEqual(doc["library"]["lines"], doc["teams_scored"] + 1)
+
+    def test_converge_without_a_budget_joins_the_starts(self):
+        code, text, _ = self.run_to("--converge", "--starts", self.start_file("s.json", (8,), (9,), (10,)), "--validate", "2")
+        doc = self.result()
+        self.assertEqual((code, doc["stop"], doc["battles"], doc["start_battles"]), (0, "budget", 0, 2 * 3 * 2))
+        self.assertIn("stopped: budget (not converged; 6 teams scored", text)
+        self.assertEqual(doc["validation"]["start"]["totals"][0]["seed"], doc["validation"]["seeds"][0])
+
+    def test_converge_counts_the_teams_file_among_the_starts_once(self):
+        path = self.start_file("s.json", (8,), (9,), (10,))
+        self.assertEqual(self.run_to("--converge", "--teams", path, "--starts", path)[0], 0)
+        self.assertEqual(self.result()["start_battles"], 3 * 2)
+
+    def test_converge_refuses_bad_use_before_any_battle(self):
+        good = self.start_file("s.json", (8,), (9,), (10,))
+        lib = Path(self.td.name) / "none.teams.jsonl"
+        for word, *argv in (("hero 8 in field 1 and field 2", "--starts", self.start_file("a.json", (8,), (8,), (10,))),
+                            ("hero 99", "--starts", good, self.start_file("b.json", (8,), (9,), (99,))),
+                            ("takes files", "--starts", "share:1"),
+                            ("no such file", "--starts", "nowhere.json"),
+                            ("no such team library", "--library", str(lib)),
+                            ("no such team library", "--library", good),
+                            ("hero 77 is not in the account's roster", "--bench-heroes", "11,77"),
+                            ("each once", "--bench-heroes", "11,11"), ("each once", "--bench-heroes", "x"),
+                            ("0 or more", "--patience", "-1"), ("0 or more", "--field-budget", "-1")):
+            code, _, err = self.run_to("--converge", *argv)
+            self.assertEqual((code, self.battles()), (2, 0), argv)
+            self.assertIn(word, err)
+        for argv in (["--starts", good], ["--library", good], ["--patience", "2"], ["--field-budget", "5"]):
+            self.assertIn("go with --converge", self.run_to(*argv)[2])
+
+    def test_converge_refuses_an_expired_hire(self):
+        path = self.start_file("s.json", (8,), (9,), (10,))
+        from tools import modes
+        gone = mock.patch.object(modes.accounts, "leave_out_expired_hires", return_value={9: 1})
+        code, _, err = self.run_to("--converge", "--starts", path, extra_patches=[gone, mock.patch.object(modes, "report_hires")])
+        self.assertEqual((code, self.battles()), (2, 0))
+        self.assertIn("whose hire has expired", err)
+
+    def test_bench_heroes_are_the_bench(self):
+        self.assertEqual(self.run_to("--bench-heroes", "12,9,11,1")[0], 0)
+        self.assertEqual(self.result()["bench"], [12, 9, 11])              # hero 1 is in the start
+        self.run_to("--bench-heroes", "12,9,11", "--bench", "2")
+        self.assertEqual(self.result()["bench"], [12, 9])
+
+    def whole_library(self, *argv, **kw):
+        """The side file of a search, under a name of its own."""
+        self.assertEqual(self.run_to("--budget", "300", *argv, **kw)[0], 0)
+        path = Path(self.td.name) / "old.teams.jsonl"
+        os.replace(Path(self.td.name) / "r.teams.jsonl", path)
+        return path
+
+    @contextlib.contextmanager
+    def briefs(self, *ids):
+        """The real reading of a main work folder with briefs of `ids`, though the work folder in use is another one."""
+        from tools import capture_coverage, modes
+        folder = Path(self.td.name) / "main" / "learn" / "briefs"
+        folder.mkdir(parents=True, exist_ok=True)
+        for h in ids:
+            (folder / f"{h}.md").write_text(f"briefed hero ids: {h}\ntext\n", encoding="utf-8")
+        with mock.patch.dict(os.environ, {"GAMELAB_WORK_DIR": str(Path(self.td.name) / "hot")}), \
+                mock.patch.object(capture_coverage, "main_work", lambda: Path(self.td.name) / "main"), \
+                mock.patch.object(modes, "briefed_heroes", self.real_briefed):
+            yield
+
+    def test_converge_fields_a_library_hero_only_with_a_brief(self):
+        path = self.whole_library()
+        heroes = {h for x in path.read_text(encoding="utf-8").splitlines()[1:] for h in json.loads(x)["heroes"]}
+        self.assertLessEqual({8, 9}, heroes)
+        code, text, _ = self.run_to("--converge", "--library", str(path), "--bench-heroes", "11", "--budget", "600",
+                                    extra_patches=[self.briefs(8)])
+        self.assertEqual(code, 0)
+        self.assertIn(f"library heroes outside the starts: 2 joined the bench, {len(heroes - set(range(1, 7))) - 2} left out", text)
+        (_, *lines), _ = self.library()
+        doc = self.result()
+        held = {h for x in lines + doc["teams"] for h in x["heroes"]} | set(doc["bench"])
+        self.assertLessEqual(held, {1, 2, 3, 4, 5, 6, 8, 11})
+        self.assertGreater(doc["unusable"], 0)
+
+    def test_converge_default_bench_takes_no_library_hero_that_was_left_out(self):
+        path = self.whole_library()
+        heroes = {h for x in path.read_text(encoding="utf-8").splitlines()[1:] for h in json.loads(x)["heroes"]}
+        code, text, _ = self.run_to("--converge", "--library", str(path), "--budget", "600", extra_patches=[self.briefs(8)])
+        self.assertEqual(code, 0)
+        self.assertIn("1 joined the bench", text)
+        (_, *lines), _ = self.library()
+        doc = self.result()
+        held = {h for x in lines + doc["teams"] for h in x["heroes"]} | set(doc["bench"])
+        self.assertEqual(held & heroes, heroes & {1, 2, 3, 4, 5, 6, 8})
+        self.assertGreater(len(heroes - {1, 2, 3, 4, 5, 6, 8}), 0)
+
+    def test_converge_default_bench_has_briefs_and_names_who_has_none(self):
+        code, text, _ = self.run_to("--converge", "--bench", "2", extra_patches=[self.briefs(1, 8, 9, 10)])
+        self.assertEqual((code, self.result()["bench"]), (0, [10, 9]))
+        self.assertIn("left out, without a hero brief, strongest first: 12,11\n", text)
+        code, text, _ = self.run_to("--bench", "2", extra_patches=[self.briefs(8)])   # the plain search is as it was
+        self.assertEqual((code, self.result()["bench"]), (0, [12, 11]))
+        self.assertNotIn("brief", text)
+        none = Path(self.td.name) / "none"
+        from tools import capture_coverage, modes
+        gone = [mock.patch.object(capture_coverage, "main_work", lambda: none),
+                mock.patch.object(modes, "briefed_heroes", self.real_briefed)]
+        self.assertEqual(self.run_to("--converge", extra_patches=gone)[0], 2)
+        self.assertEqual(self.run_to("--converge", "--bench", "0", extra_patches=gone)[0], 0)
+
+    def test_converge_names_every_hero_passed_over_for_the_default_bench(self):
+        code, text, _ = self.run_to("--converge", "--bench", "2", extra_patches=[self.briefs(7, 9)])
+        self.assertEqual((code, self.result()["bench"]), (0, [9, 7]))
+        self.assertIn("left out, without a hero brief, strongest first: 12,11,10,8\n", text)
+
+    def test_converge_does_not_name_a_bench_hero_as_left_out(self):
+        path = self.whole_library()
+        heroes = {h for x in path.read_text(encoding="utf-8").splitlines()[1:] for h in json.loads(x)["heroes"]}
+        self.assertIn(12, heroes)
+        left = sorted(heroes - {1, 2, 3, 4, 5, 6, 8, 12}, reverse=True)
+        self.assertTrue(left)
+        code, text, _ = self.run_to("--converge", "--library", str(path), "--bench-heroes", "12", "--budget", "600",
+                                    extra_patches=[self.briefs(8)])
+        doc = self.result()
+        self.assertEqual(code, 0)
+        self.assertEqual({h for t in doc["teams"] for h in t["heroes"]} | set(doc["bench"]), {1, 2, 3, 4, 5, 6, 8, 12})
+        self.assertIn(f"library heroes outside the starts: 2 joined the bench, {len(left)} left out", text)
+        self.assertIn(f"left out, without a hero brief, strongest first: {','.join(map(str, left))}\n", text)
+
+    def test_converge_without_any_brief_refuses_a_library(self):
+        path = self.whole_library()
+        code, _, err = self.run_to("--converge", "--library", str(path), "--bench-heroes", "11", extra_patches=[self.briefs()])
+        self.assertEqual((code, self.battles()), (2, 0))
+        self.assertIn("the hero briefs: none in", err)
+
+    def test_converge_takes_a_fresh_library_without_a_battle(self):
+        path = self.whole_library()
+        n = len(path.read_text(encoding="utf-8").splitlines()) - 1
+        code, text, _ = self.run_to("--converge", "--library", str(path))
+        self.assertEqual((code, self.battles()), (0, 0))
+        self.assertIn(f"library old.teams.jsonl: {n} teams of this account state, 0 of an older one", text)
+        self.assertEqual(self.result()["loaded"], [{"name": "old.teams.jsonl", "fresh": n, "older": 0}])
+
+    def test_converge_plays_an_older_library_again_before_it_counts(self):
+        path = self.whole_library()
+        lines = path.read_text(encoding="utf-8").splitlines()
+        cheap = [json.dumps({**json.loads(x), "entries": [[1, 1, 1, 1]] * 2}) for x in lines[1:]]
+        path.write_text("\n".join([lines[0], *cheap]) + "\n", encoding="utf-8")
+        code, text, _ = self.run_to("--converge", "--library", str(path), "--budget", "3000",
+                                    roster={h: b"up" for h in range(1, 13)})
+        doc = self.result()
+        self.assertEqual(code, 0)
+        self.assertGreater(doc["freshened"], 0)
+        self.assertEqual(doc["freshened"], doc["freshened_changed"])
+        self.assertIn(f"freshened: {doc['freshened']} teams", text)
+        for tag in (doc, doc["start"], doc["final"]):
+            self.assertNotIn(1, [e["reach_ms"] for f in tag["scores"] for e in f])
+
+    def test_converge_library_of_another_week_or_seed_list_loads_nothing(self):
+        path = self.whole_library()
+        lines = path.read_text(encoding="utf-8").splitlines()
+        for change, word in (({"group": 1}, "week"), ({"seeds": [1, 2]}, "seed list")):
+            path.write_text("\n".join([json.dumps({**json.loads(lines[0]), **change}), *lines[1:]]) + "\n", encoding="utf-8")
+            code, text, _ = self.run_to("--converge", "--library", str(path))
+            self.assertEqual((code, self.battles()), (0, 6))
+            self.assertIn(f"library old.teams.jsonl: 0 teams, it is of another {word}", text)
+            self.run_to("--converge", "--library", str(path), "--bench-heroes", "11")
+            self.assertEqual(self.result()["bench"], [11])                 # nor do its heroes join the bench
+
+    def test_converge_uses_the_artifacts_of_every_start(self):
+        path = Path(self.td.name) / "s.json"
+        path.write_text(json.dumps({"teams": [{"heroes": [8], "artifact": 52}, {"heroes": [9]}, {"heroes": [10]}]}),
+                        encoding="utf-8")
+        code, _, err = self.run_to("--converge", "--teams", self.start_file("t.json", (8,), (9,), (11,)), "--starts", str(path),
+                                   "--artifacts", "51")
+        self.assertEqual(code, 0, err)
+
+    def test_converge_version_1_library_is_fresh_only_under_its_own_digest(self):
+        from tools import modes
+        path = self.whole_library()
+        lines = path.read_text(encoding="utf-8").splitlines()
+        head = {k: v for k, v in json.loads(lines[0]).items() if k in ("mode", "group", "std_level", "attribute_rule", "seeds")}
+        for inputs, code_, fresh in (("aa", "c", True), ("bb", "c", False), ("aa", "d", False)):
+            calls = []
+            path.write_text("\n".join([json.dumps({**head, "library": 1, "inputs": inputs}), *lines[1:]]) + "\n", encoding="utf-8")
+            self.assertEqual(self.run_to("--converge", "--library", str(path), extra_patches=[
+                mock.patch.object(modes, "hunt_inputs", return_value="aa"), mock.patch.object(modes, "_ENTRY_CODE_1", "c"),
+                mock.patch.object(modes, "_entry_code", side_effect=lambda: calls.append(1) or code_)])[0], 0)
+            self.assertLessEqual(len(calls), 2)                            # once for the header, once for the file
+            self.assertEqual(self.result()["loaded"][0]["older"] == 0, fresh)
+            self.assertEqual(self.battles() == 0, fresh)
+
+    def test_converge_interrupted_writes_the_best_so_far(self):
+        orig = FakeSearchScorer.play
+        for after, code in ((3, 130), (40, 130)):
+            def play(self_, field, team, seed):
+                if self_.battles >= after:
+                    raise KeyboardInterrupt
+                return orig(self_, field, team, seed)
+            got = self.run_to("--converge", "--budget", "4000",
+                              extra_patches=[mock.patch.object(FakeSearchScorer, "play", play)])
+            self.assertEqual(got[0], code)
+            self.assertEqual(Path(self.out).exists(), after == 40)
+        self.assertEqual(self.result()["stop"], "interrupted")
+
+    def test_converge_is_equal_with_the_pool(self):
+        from tests import test_score_pool as sp
+        from tools import modes
+        got = []
+        for workers in ("1", "4"):
+            patches = [mock.patch.object(modes, "HuntScorer", sp.served(FakeSearchScorer, modes.HuntScorer)),
+                       mock.patch.object(sp.score_pool, "ProcessPoolExecutor", sp.InProcess)]
+            code, text, err = self.run_to("--converge", "--budget", "1500", "--patience", "1", "--validate", "2", "--workers",
+                                          workers, extra_patches=patches)
+            self.assertEqual((code, "score ahead: " in err), (0, workers == "4"))
+            got.append((text, self.library()[1], Path(self.out).read_bytes()))
+        self.assertEqual(got[0], got[1])
+
+    # ---- OPT-64: the team library beside the result ----
+
+    def library(self, tag=""):
+        """(the parsed lines, the bytes) of the side file of the result; `tag` ".part" while the run is on."""
+        raw = Path(self.out.removesuffix(".json") + tag + ".teams.jsonl").read_bytes()
+        self.assertTrue(raw.endswith(b"\n"))
+        return [json.loads(x) for x in raw.decode("utf-8").splitlines()], raw
+
+    def test_library_of_the_start_is_a_header_and_a_line_per_field(self):
+        self.assertEqual(self.run_to("--validate", "3")[0], 0)             # and the validation battles are not in it
+        (head, *lines), _ = self.library()
+        doc = self.result()
+        self.assertEqual({k: v for k, v in head.items() if k not in ("common", "heroes", "artifacts", "state")}, {
+            "library": 2, "mode": "dream-hunt", "group": doc["group"], "std_level": doc["std_level"],
+            "attribute_rule": doc["attribute_rule"], "seeds": doc["seeds"]})
+        self.assertEqual((sorted(head["heroes"], key=int), head["artifacts"]),
+                         ([str(h) for h in range(1, 13)], {"50": 1, "51": 1, "52": 1}))
+        for digest in (head["common"], head["state"], *head["heroes"].values()):
+            self.assertRegex(digest, "^[0-9a-f]{16}$")
+        self.assertEqual([x["field"] for x in lines], [1, 2, 3])           # the made-up week has three fields
+        self.assertEqual([{k: x[k] for k in ("heroes", "squares", "artifact")} for x in lines], doc["teams"])
+        self.assertEqual([[dict(zip(("kills", "cost_ms", "points", "reach_ms"), e)) for e in x["entries"]] for x in lines],
+                         doc["scores"])
+        self.assertEqual(doc["library"], {"lines": 4, "state": head["state"]})
+        self.assertEqual(sorted(p.name for p in Path(self.td.name).iterdir()), ["r.json", "r.teams.jsonl"])
+
+    def test_library_holds_a_team_once_and_a_failed_score_as_null(self):
+        from tools import modes
+        none = mock.patch.object(FakeSearchScorer, "play", lambda self_, field, team, seed, orig=FakeSearchScorer.play:
+                                 None if 12 in team[0] else orig(self_, field, team, seed))
+        self.assertEqual(self.run_to("--budget", "400", extra_patches=[none])[0], 0)
+        (_, *lines), _ = self.library()
+        teams = [(x["field"], *map(tuple, (x["heroes"], x["squares"])), x["artifact"]) for x in lines]
+        self.assertEqual(len(teams), len(set(teams)))
+        doc = self.result()
+        self.assertEqual(len(teams) * 2, doc["start_battles"] + doc["battles"])
+        self.assertEqual(doc["library"]["lines"], len(teams) + 1)
+        self.assertGreater(len(doc["accepted"]), 0)
+        for x in lines:
+            self.assertEqual(x["entries"] is None, 12 in x["heroes"])
+        self.assertTrue(any(x["entries"] is None for x in lines))
+
+        def twice(start, bench, spare, free, subs, score, *a, orig=modes.team_split.improve, **k):
+            score(0, start[0])
+            return orig(start, bench, spare, free, subs, score, *a, **k)
+        self.assertEqual(self.run_to(extra_patches=[mock.patch.object(modes.team_split, "improve", twice)])[0], 0)
+        self.assertEqual(len(self.library()[0]), 4)                        # scored again by the caller: still one line
+
+    def test_library_of_a_stopped_run_has_whole_lines_only(self):
+        orig = FakeSearchScorer.play
+
+        def play(self_, field, team, seed):
+            if self_.battles >= 15:                                        # between the two seeds of a team
+                raise KeyboardInterrupt
+            return orig(self_, field, team, seed)
+        self.assertEqual(self.run_to("--budget", "400", extra_patches=[mock.patch.object(FakeSearchScorer, "play", play)])[0], 130)
+        self.assertEqual(len(self.library()[0]), 1 + 7)
+        self.assertEqual(self.result()["library"]["lines"], 8)
+
+    def test_library_is_on_disk_after_each_score(self):
+        seen, orig = [], FakeSearchScorer.score
+
+        def score(self_, field, team):
+            seen.append(len(self.library(".part")[0]))
+            return orig(self_, field, team)
+        self.run_to(extra_patches=[mock.patch.object(FakeSearchScorer, "score", score)])
+        self.assertEqual(seen, [1, 2, 3])
+
+    def test_library_twice_is_equal_and_replaces_the_old_file(self):
+        side = Path(self.td.name) / "r.teams.jsonl"
+        side.write_text("old\n" * 5000, encoding="utf-8")
+        self.run_to("--budget", "100")
+        first = self.library()[1]
+        self.assertNotIn(b"old", first)
+        self.run_to("--budget", "100")
+        self.assertEqual(self.library()[1], first)
+
+    def test_library_is_equal_with_the_pool(self):
+        from tests import test_score_pool as sp
+        from tools import modes
+        got = []
+        for workers in ("1", "4"):
+            patches = [mock.patch.object(modes, "HuntScorer", sp.served(FakeSearchScorer, modes.HuntScorer)),
+                       mock.patch.object(sp.score_pool, "ProcessPoolExecutor", sp.InProcess)]
+            code, _, err = self.run_to("--budget", "100", "--workers", workers, extra_patches=patches)
+            self.assertEqual((code, "score ahead: " in err), (0, workers == "4"))
+            got.append((self.library()[1], Path(self.out).read_bytes()))
+        self.assertEqual(got[0], got[1])
+
+    def test_library_state_is_of_the_account_and_not_of_the_start(self):
+        def head(*argv, **kw):
+            self.assertEqual(self.run_to(*argv, **kw)[0], 0)
+            return self.library()[0][0]
+        path = self.teams_file({"teams": [{"heroes": [8]}, {"heroes": [9]}, {"heroes": [10]}]})
+        one = head()
+        self.assertEqual(head("--teams", path, "--bench", "2"), one)
+        up = head(roster={3: b"up"})                                       # one hero one level higher
+        self.assertEqual({k for k in one if up[k] != one[k]}, {"heroes", "state"})
+        self.assertEqual([h for h in one["heroes"] if up["heroes"][h] != one["heroes"][h]], ["3"])
+        up = head(owned={50: 2, 51: 1, 52: 1})                             # and an artifact
+        self.assertEqual({k for k in one if up[k] != one[k]}, {"artifacts", "state"})
+
+    def test_library_common_is_what_every_battle_reads(self):
+        from tools import modes
+
+        def state(tpl_self=None, login=None, **data):
+            d = _classes()(**{"mode": 5, "seed": 1, "groupID": 7, "attrRuleID": 2, **data})
+            p = d.self.players.add(uid=987654321)
+            p.heroes.add(tid=self.hero, level=1)
+            p.jobEquips.add(a=self.equip)
+            p.fairies.add(tid=50, level=self.hero)
+            sc = SimpleNamespace(profile=d.SerializeToString(), ults="backstage", roster={1: b"x"}, owned={50: 1})
+            return modes.hunt_state(sc, (d, {"teamID": 1, **(tpl_self or {})}, {}, {}), login)
+        self.hero, self.equip = 1, 1
+        one = state()
+        self.hero = 2                                                      # another own battle is the template
+        self.assertEqual(state({"slotUnits": [1], "fairies": [2]}, seed=9, groupID=8, attrRuleID=3), one)
+        self.equip = 2
+        for other in (state(), state(stdLvID=4), state({"teamID": 2})):
+            self.assertNotEqual(other["common"], one["common"])
+        self.equip = 1
+        with mock.patch.object(modes, "_ENTRY_CODE", ("other",)):
+            self.assertNotEqual(state()["common"], one["common"])
+        self.assertEqual(state(login=77), {**one, "login_ms": 77})         # the order of two states, not a part of one
+        self.assertNotIn("987654321", json.dumps(one))
+
+    def test_library_is_written_by_a_run_with_a_result_only(self):
+        self.run_to("--show")
+        with mock.patch("tools.modes.hunt_back_test"):
+            run_hunt(["--back-test"])
+        with mock.patch.object(FakeSearchScorer, "score", side_effect=KeyboardInterrupt):
+            self.assertEqual(self.run_to()[0], 130)
+        self.assertEqual(list(Path(self.td.name).iterdir()), [])
+
+    def test_library_inside_the_repository_is_refused(self):
+        from gamelab.paths import REPO_ROOT, InsideRepoError
+        from tools import modes
+        with self.assertRaises(InsideRepoError):
+            modes.HuntLibrary(REPO_ROOT / "zz-hunt.json", {})
+        self.assertEqual(list(REPO_ROOT.glob("zz-hunt*")), [])
+
+    def killed(self, *argv, after=20):
+        """A run that ends hard on battle `after`; the bytes it leaves."""
+        orig = FakeSearchScorer.play
+
+        def play(self_, field, team, seed):
+            if self_.battles >= after:
+                raise SystemError("killed")
+            return orig(self_, field, team, seed)
+        with self.assertRaises(SystemError):
+            self.run_to("--budget", "400", *argv, extra_patches=[mock.patch.object(FakeSearchScorer, "play", play)])
+        return self.library(".part")[1]
+
+    def test_library_of_an_earlier_result_stays_until_the_next_result(self):
+        self.run_to()
+        before = self.library()[1], Path(self.out).read_bytes()
+        self.killed()
+        self.assertEqual((self.library()[1], Path(self.out).read_bytes()), before)
+
+    def test_library_of_a_killed_run_is_gone_on_from(self):
+        self.run_to("--budget", "400")
+        whole = self.library()[1]
+        part = Path(self.td.name) / "r.part.teams.jsonl"
+        left = self.killed()
+        self.assertEqual(len(left.splitlines()), 1 + 10)
+        part.write_bytes(left + b'{"artifact":0,"ent')                    # and the last line was cut
+        self.killed(after=8)                                              # shorter than the first: nothing is lost
+        self.assertEqual(part.read_bytes(), left)
+        self.run_to("--budget", "400")
+        self.assertEqual(self.library()[1], whole)
+        self.assertFalse(part.exists())
+
+    def test_library_part_of_another_state_is_put_aside(self):
+        left = self.killed()
+        self.run_to("--budget", "0", owned={50: 2, 51: 1, 52: 1})
+        lines, raw = self.library()
+        self.assertEqual(len(lines), 4)
+        self.assertNotEqual(raw.splitlines()[0], left.splitlines()[0])
+        aside = [p.read_bytes() for p in Path(self.td.name).glob("r.part-*")]
+        self.assertEqual(aside, [left])
+        self.killed()
+        self.killed("--seeds", "3")                                        # one state, two seed lists: both stay
+        self.run_to()
+        self.assertEqual(len(list(Path(self.td.name).glob("r.part-*"))), 2)
+        (Path(self.td.name) / "r.part.teams.jsonl").write_bytes(b"\xff{")   # no header at all
+        self.assertEqual(self.run_to()[0], 0)
+        self.assertIn(b"\xff{", [p.read_bytes() for p in Path(self.td.name).glob("r.part-*")])
+
+    def test_library_of_a_late_error_stays_and_of_an_unscored_start_goes(self):
+        from tools import modes
+
+        def late(start, bench, spare, free, subs, score, *a, **k):
+            for f, t in enumerate(start):
+                score(f, t)
+            raise ValueError("late")
+        self.assertIn("late", str(self.run_to(extra_patches=[mock.patch.object(modes.team_split, "improve", late)])[0]))
+        self.assertEqual(len(self.library(".part")[0]), 4)
+        part = Path(self.td.name) / "r.part.teams.jsonl"
+        kept = part.read_bytes()
+        none = mock.patch.object(FakeSearchScorer, "score", side_effect=KeyboardInterrupt)
+        self.assertEqual(self.run_to(extra_patches=[none])[0], 130)
+        self.assertEqual(part.read_bytes(), kept)                         # it was there before this run
+        part.unlink()
+        self.assertIn("scores None", str(self.run_to(extra_patches=[
+            mock.patch.object(FakeSearchScorer, "score", return_value=None)])[0]))
+        self.assertEqual(list(Path(self.td.name).iterdir()), [])
 
     # ---- OPT-47 best of N, step 4: held-out validation (--validate V) ----
 

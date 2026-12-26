@@ -35,9 +35,15 @@ Teams are `(heroes tuple, squares tuple, artifact int)`. Squares hold one per he
 hero order (`subs` is `{hero: number of subordinate units}`, missing means 0). Fields are indexed 0..n-1 in the
 order of `free`, `teams` and the `field` argument of `score` and `allowed`.
 
+`improve` is one climb by single moves from one start; `recombine` joins teams scored in any run with no battle; `converge`
+goes round both until neither helps (OPT-64).
+
 shortcut: a swap gives the incoming hero's subordinates the lowest free squares, not the best ones; the `squares`
 moves fix placement afterwards.
 """
+
+import bisect
+import math
 
 from tools.lineup import local_moves
 
@@ -105,6 +111,11 @@ def best_reach(n):
         r = sorted((x[1] for x in attempts(scores)), reverse=True)
         return r[best_of_index(len(r), n)]
     return key
+
+
+def mean_reach(entries):
+    """The mean `reach` of a score's per-seed entries: the number a split's fields add up, lower is better."""
+    return math.fsum(e[3] for e in entries) / len(entries)
 
 
 def _units(team, subs):
@@ -249,6 +260,78 @@ def moves(teams, bench, spare, free, subs, allowed, kinds):
                 yield (f"squares field {i + 1} {teams[i][1]} -> {tuple(c)}", tuple(nt), bench, spare, (i,))
 
 
+def recombine(cands, value, top=1, max_nodes=2000000, skip=None):
+    """The best splits over teams that are scored already, without a battle (OPT-64): a split's score is a sum over fields
+    of a number of one field and one team (module docstring), so this is an exact selection of one team per field with no
+    hero and no nonzero artifact twice.
+
+    `cands` is one list of (team, score) per field; a `None` score is skipped. `value(score)` is a number, lower is better.
+    Of the teams of a field with the same heroes and artifact only the best squares are kept. A selection for which
+    `skip(teams)` is true is passed over. Returns a dict: `best`, the
+    `top` best selections, best first (each `{teams, scores, value}`; at equal value the earlier team in (value, team) order,
+    field by field), `proven` (False when `max_nodes` ended the search), `nodes`, `field_best` (each field's best value)
+    and `bound`, their sum. ValueError: a hero twice in a team, a field without a scored team."""
+    if top < 1:
+        raise ValueError(f"top must be at least 1, got {top}")
+    bits, fields = {}, []
+    for f, rows in enumerate(cands):
+        kept = {}
+        for (heroes, squares, artifact), score in rows:
+            team = (tuple(heroes), tuple(squares), artifact)
+            same = frozenset(team[0])
+            if len(same) < len(team[0]):
+                raise ValueError(f"field {f + 1}: a hero twice in the team {list(team[0])}")
+            if score is None:
+                continue
+            row = (value(score), team, score)
+            if (same, artifact) not in kept or row[:2] < kept[same, artifact][:2]:
+                kept[same, artifact] = row
+        if not kept:
+            raise ValueError(f"field {f + 1}: no team with a score")
+        fields.append([(*row, sum(1 << bits.setdefault(x, len(bits)) for x in
+                                  [("hero", h) for h in row[1][0]] + [("artifact", a) for a in row[1][2:] if a]))
+                       for row in sorted(kept.values(), key=lambda r: r[:2])])
+    best, nodes, proven = [], 0, True
+
+    def go(chosen, fields):
+        """Branch on the first of `fields`, the rows that still fit the `chosen` ones, best team first: selections come in
+        tie order, so an equal one never displaces."""
+        nonlocal nodes, proven
+        if not fields:
+            if skip is not None and skip(tuple(r[1] for r in chosen)):
+                return
+            total = math.fsum(r[0] for r in chosen)
+            at = next((i for i, b in enumerate(best) if total < b["value"]), len(best))
+            best.insert(at, {"teams": tuple(r[1] for r in chosen), "scores": [r[2] for r in chosen], "value": total})
+            del best[top:]
+            return
+        rest = [rows[0][0] for rows in fields[1:]]
+        for row in fields[0]:
+            full = len(best) == top
+            low = math.fsum([*(r[0] for r in chosen), row[0], *rest])
+            if full and low >= best[-1]["value"]:
+                return
+            if nodes >= max_nodes:
+                proven = False
+                return
+            nodes += 1
+            left = []   # of each later field, without the rows that alone would lift the sum to the worst kept one
+            for rows, first in zip(fields[1:], rest):
+                if full:
+                    rows = rows[:bisect.bisect_right(rows, first + best[-1]["value"] - low + 1e-6, key=lambda r: r[0])]
+                rows = [r for r in rows if not r[3] & row[3]]
+                if not rows:
+                    break
+                left.append(rows)
+            else:
+                go([*chosen, row], left)
+            if not proven:
+                return
+    go([], fields)
+    low = [rows[0][0] for rows in fields]
+    return {"best": best, "proven": proven, "nodes": nodes, "field_best": low, "bound": math.fsum(low)}
+
+
 class _Interrupted(Exception):
     pass
 
@@ -266,7 +349,7 @@ def _next_misses(cands, cache, left, cost):
 
 
 def improve(start, bench, spare, free, subs, score, allowed, key, rank, budget, cost, kinds=KINDS, max_heroes=None,
-            min_heroes=None, should_stop=None, order=None, ahead=None):
+            min_heroes=None, should_stop=None, order=None, ahead=None, cache=None):
     """First-improvement climb from `start` (a tuple of teams).
 
     The start is scored first and is not counted in `budget`. The search takes the first move whose `key` is
@@ -291,11 +374,14 @@ def improve(start, bench, spare, free, subs, score, allowed, key, rank, budget, 
 
     `ahead` (default None) is a hint and changes nothing in the result: before each pass (so after each accepted move
     too) it is called with the list of (field, team) pairs the pass will score if no move is accepted, in that order
-    and cut at the budget (`_next_misses`), so that a caller can play them in parallel (`tools.score_pool`, ENV-12)."""
+    and cut at the budget (`_next_misses`), so that a caller can play them in parallel (`tools.score_pool`, ENV-12).
+
+    `cache` (default None, an empty one) is the caller's {(field, team): score}: a team in it costs nothing, the start
+    included, and each miss is stored in it; `evaluated` lists this call's misses only."""
     start = tuple((tuple(h), tuple(s), a) for h, s, a in start)
     bench, spare = tuple(bench), tuple(spare)
     check_start(start, free, subs, allowed, max_heroes, bench, spare, min_heroes)
-    cache = {}
+    cache = {} if cache is None else cache
     evaluated = []
     used = [0]
 
@@ -377,3 +463,268 @@ def improve(start, bench, spare, free, subs, score, allowed, key, rank, budget, 
 
     return {"final": state(cur), "best": state(best), "accepted": accepted, "battles": used[0],
             "start_battles": start_battles, "failed": failed, "stop": stop, "evaluated": evaluated}
+
+
+class _Spent(Exception):
+    pass
+
+
+class _OneField:
+    """The part of a (field, team) cache that belongs to field `f`, for a climb of that field alone (there field 0)."""
+    def __init__(self, cache, f):
+        self.cache, self.f = cache, f
+
+    def __contains__(self, pair):
+        return (self.f, pair[1]) in self.cache
+
+    def __getitem__(self, pair):
+        return self.cache[self.f, pair[1]]
+
+    def __setitem__(self, pair, s):
+        self.cache[self.f, pair[1]] = s
+
+
+def _same(a, b):
+    """Whether two teams hold the same heroes and artifact: the squares are left to the climb."""
+    return a[2] == b[2] and set(a[0]) == set(b[0])
+
+
+def converge(starts, usable, artifacts, free, subs, score, allowed, key, rank, budget, cost, kinds=KINDS, max_heroes=None,
+             min_heroes=None, should_stop=None, ahead=None, patience=3, field_budget=None, value=mean_reach, cache=None,
+             stale=None):
+    """Climb from several starts until nothing helps: no single move, no recombination of the teams scored, and no
+    `patience` restarts in a row. `usable` (heroes) and `artifacts` are all a climb may field, in a fixed order; what a split
+    does not hold is its bench and spare. The other arguments are `improve`'s; all climbs share one cache.
+
+    0. Every start is scored, as in `improve` outside the budget. A team that scores None is dropped (`failed_starts`).
+    1. Field phase: the team of each field and start climbs alone against everything usable, with at most `field_budget`
+       battles each (default: an equal share of half the budget), so each field gets a good team conflicts ignored.
+    2. The best recombination by `value` climbs with every move kind to a local optimum. While the recombination of what is
+       scored by then has a lower value and was not climbed from yet, that one climbs.
+    3. Restart from the best recombination that has other heroes or another artifact in two or more fields than every
+       optimum so far and was not climbed from. A restart whose optimum does not raise `key` counts against `patience`.
+    One field (Dream Realm, Primal Lord): the starts climb in order, until `patience` in a row bring nothing.
+
+    `cache` {(field, team): score} holds scores that count as this run's; it is copied. `stale` holds scores of an older
+    account state: such a team is a candidate of a recombination only, and each stale team of a selection is scored anew
+    before the selection is used (`freshened`, and `freshened_changed` of them scored otherwise). Teams of either that break
+    a rule of this run are left out (`unusable`).
+
+    Returns `improve`'s dict and `start`, the first start that scored on every field, else the first recombination
+    (`final` is the best optimum by `key`, `best` the best state by `rank`, `accepted` has the moves
+    of the climbs of whole splits, `recombine: fields a, b` and `restart k`), `restarts`, `idle` (the last ones in a row
+    that brought nothing), `optima`, `field_best` and
+    `bound` (the best values of the teams scored, conflicts ignored, and their sum), `proven` (False when a recombination hit
+    its node cap) and the counts. `stop`: `converged`, `budget` or `interrupted`. ValueError as `improve`, and for a field
+    without a scored team."""
+    starts = list(dict.fromkeys(tuple((tuple(h), tuple(s), a) for h, s, a in start) for start in starts))
+    usable, artifacts, n = tuple(dict.fromkeys(usable)), tuple(dict.fromkeys(a for a in artifacts if a)), len(free)
+    if not starts:
+        raise ValueError("no start")
+
+    def of(limit, f):
+        return [limit[f] if isinstance(limit, (list, tuple)) else limit] if limit is not None else None
+
+    def rest(teams):
+        held, arts = {h for t in teams for h in t[0]}, {t[2] for t in teams}
+        return tuple(h for h in usable if h not in held), tuple(a for a in artifacts if a not in arts)
+
+    def owned(team):
+        for h in team[0]:
+            if h not in usable:
+                raise ValueError(f"hero {h} is not usable")
+        if team[2] and team[2] not in artifacts:
+            raise ValueError(f"artifact {team[2]} is not usable")
+
+    def fits(f, team):
+        try:
+            owned(team)
+            check_start((team,), (free[f],), subs, lambda _, h: allowed(f, h), of(max_heroes, f), (), (), of(min_heroes, f))
+        except ValueError:
+            return False
+        return True
+    for start in starts:
+        check_start(start, free, subs, allowed, max_heroes, (), (), min_heroes)
+        for team in start:
+            owned(team)
+    given = [cache or {}, stale or {}]
+    cache, stale = ({k: s for k, s in part.items() if fits(*k)} for part in given)
+    n_unusable = sum(map(len, given)) - len(cache) - len(stale)
+    stale = {k: s for k, s in stale.items() if k not in cache and s is not None}
+    library = bool(cache or stale)
+    count = {"failed": 0, "failed_starts": 0, "unusable": n_unusable, "freshened": 0, "freshened_changed": 0, "restarts": 0,
+             "idle": 0}
+    used, evaluated, accepted, optima, begun, proven = 0, [], [], [], [], True
+    best = final = None
+
+    def stopping():
+        return should_stop is not None and should_stop()
+
+    def play(f, team):
+        s = score(f, team)
+        if (f, team) in stale and not stopping():
+            count["freshened"] += 1
+            count["freshened_changed"] += s != stale.pop((f, team))
+        return s
+
+    def get(f, team):
+        nonlocal used
+        if (f, team) not in cache:
+            s = play(f, team)
+            if stopping():
+                raise _Interrupted
+            cache[f, team] = s
+            evaluated.append((f, team, s))
+            used += cost
+        return cache[f, team]
+
+    def note(teams):
+        """Keep the split when it is the best by `rank` so far."""
+        nonlocal best
+        scores = [cache[f, t] for f, t in enumerate(teams)]
+        if best is None or rank(scores) > rank(best[1]):
+            best = (teams, scores)
+        return scores
+
+    def select(skip=None, old=True):
+        """The best recombination, all of it scored in this run, or None; `old`: with the stale teams as candidates."""
+        nonlocal proven
+        while True:
+            cands = [[] for _ in free]
+            for part in (cache, stale if old else {}):
+                for (f, team), s in part.items():
+                    cands[f].append((team, s))
+            got = recombine(cands, value, skip=skip)
+            proven = proven and got["proven"]
+            if not got["best"]:
+                return None
+            teams = got["best"][0]["teams"]
+            todo = [(f, t) for f, t in enumerate(teams) if (f, t) in stale and (f, t) not in cache]
+            if not todo:
+                note(teams)
+                return teams
+            if ahead is not None:
+                ahead(todo[:max(0, budget - used) // cost])
+            for f, t in todo:
+                if used + cost > budget:
+                    raise _Spent
+                count["failed"] += get(f, t) is None
+
+    def climb(teams, limit, f=None):
+        """`improve` from `teams` with at most `limit` battles, of field `f` alone when given."""
+        nonlocal used
+        res = improve(teams, *rest(teams), free if f is None else (free[f],), subs,
+                      play if f is None else lambda _, t: play(f, t), allowed if f is None else lambda _, h: allowed(f, h),
+                      key, rank, max(0, min(limit, budget - used)), cost, kinds,
+                      max_heroes if f is None else of(max_heroes, f), min_heroes if f is None else of(min_heroes, f),
+                      should_stop, ahead=ahead if f is None or ahead is None else lambda p: ahead([(f, t) for _, t in p]),
+                      cache=cache if f is None else _OneField(cache, f))
+        used += res["battles"]
+        evaluated.extend((i if f is None else f, t, s) for i, t, s in res["evaluated"])
+        count["failed"] += res["failed"]
+        if n == 1 or f is None:
+            accepted.extend(res["accepted"])
+            for x in ("best", "final"):
+                note(res[x]["teams"])
+        if res["stop"] == "interrupted":
+            raise _Interrupted
+        return res
+
+    def optimum(teams):
+        """Climb a whole split to its local optimum; whether that one raises the best `key` (it is `final` then)."""
+        nonlocal final
+        begun.append(teams)
+        res = climb(teams, budget if n > 1 or field_budget is None else field_budget)
+        better = final is None or key(res["final"]["scores"]) > key(final[1])
+        if better:
+            final = (res["final"]["teams"], res["final"]["scores"])
+        if res["stop"] == "budget":
+            raise _Spent
+        optima.append({"teams": res["final"]["teams"], "key": key(res["final"]["scores"]),
+                       "value": math.fsum(map(value, res["final"]["scores"]))})
+        return better
+
+    def step(text, a, b):
+        x, y = ([cache[f, t] for f, t in enumerate(teams)] for teams in (a, b))
+        accepted.append({"move": text, "key": [key(x), key(y)], "rank": [rank(x), rank(y)]})
+
+    def settle(teams):
+        """Climb, recombine and climb again until the recombination brings nothing; whether an optimum raised `key`."""
+        better = optimum(teams)
+        while True:
+            at, new = optima[-1], select()
+            if (new is None or math.fsum(value(cache[f, t]) for f, t in enumerate(new)) >= at["value"]
+                    or any(all(map(_same, new, b)) for b in begun)):
+                return better
+            step("recombine: fields " + ", ".join(str(f + 1) for f in range(n) if new[f] != at["teams"][f]), at["teams"], new)
+            better = optimum(new) or better
+
+    def seen_before(teams):
+        return (any(all(map(_same, teams, b)) for b in begun)
+                or any(sum(not _same(*p) for p in zip(teams, o["teams"])) < 2 for o in optima))
+
+    if ahead is not None:
+        ahead([p for p in dict.fromkeys((f, t) for start in starts for f, t in enumerate(start)) if p not in cache])
+    try:
+        for f, team in dict.fromkeys((f, t) for start in starts for f, t in enumerate(start)):
+            count["failed_starts"] += get(f, team) is None
+    except _Interrupted:
+        raise ValueError("interrupted before the start was scored") from None
+    start_battles, used = used, 0
+    whole = [s for s in starts if all(cache[f, t] is not None for f, t in enumerate(s))]
+    for start in whole:
+        note(start)
+    begin = whole[0] if whole else select(old=False)   # ValueError for a field without a scored team
+    if begin is None:
+        raise ValueError("no split of the teams of the starts that scored")
+    stop = "converged"
+    try:
+        if n == 1:
+            cut = False
+            for i, teams in enumerate(dict.fromkeys(([select()] if library else []) + whole)):
+                if i and count["idle"] >= patience:
+                    break
+                if i:
+                    count["restarts"] += 1
+                    step(f"restart {i}", final[0], teams)
+                try:
+                    count["idle"] = 0 if optimum(teams) else count["idle"] + 1
+                except _Spent:
+                    if field_budget is None or budget - used < field_budget:
+                        raise
+                    cut = True
+                    count["idle"] += 1
+            stop = "budget" if cut else stop
+        else:
+            jobs = [(f, t) for f in range(n) for t in dict.fromkeys(s[f] for s in starts) if cache[f, t] is not None]
+            share = budget // 2 // len(jobs) if field_budget is None else field_budget
+            for f, team in jobs:
+                climb((team,), share, f)
+            teams = select()
+            if teams != begin:
+                step("recombine: fields " + ", ".join(str(f + 1) for f in range(n) if teams[f] != begin[f]), begin, teams)
+            settle(teams)
+            while count["idle"] < patience:
+                teams = select(seen_before)
+                if teams is None:
+                    break
+                count["restarts"] += 1
+                step(f"restart {count['restarts']}", final[0], teams)
+                count["idle"] = 0 if settle(teams) else count["idle"] + 1
+    except _Spent:
+        stop = "budget"
+    except (_Interrupted, KeyboardInterrupt):
+        stop = "interrupted"
+    select(old=False)   # what a stopped climb scored last may join too
+    if final is None:
+        final = best
+    fresh = [[value(s) for (g, _), s in cache.items() if g == f and s is not None] for f in range(n)]
+    low = [min(v) for v in fresh]
+
+    def state(x):
+        bench, spare = rest(x[0])
+        return {"teams": x[0], "bench": bench, "spare": spare, "scores": x[1]}
+    return {"start": state((begin, [cache[f, t] for f, t in enumerate(begin)])), "final": state(final), "best": state(best),
+            "accepted": accepted, "battles": used, "start_battles": start_battles, "stop": stop,
+            "evaluated": evaluated, "optima": optima, "field_best": low, "bound": math.fsum(low),
+            "proven": proven, "teams_scored": sum(map(len, fresh)), **count}
