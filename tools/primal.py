@@ -41,6 +41,9 @@ the record's own `hpLeft` with the config's `hpMax`. It prints one line per batt
 `primal-lord: damage equal to the recorded battle: N of M; boss HP input equal to the recorded: K of M`, with
 `; not rebuilt: {reason: count}` for the battles it could not rebuild and the `unreadable stream`s. Exit 0 only when
 every battle is rebuilt with equal damage and an equal boss HP input, else 1. It reads no `--acct`.
+`back-test CAPTURES --records` takes the stored records of the account's own battles instead (`tools.fetch_records run
+--own`), with the login nearest in time from the folders and the fetch sessions (`tools.own_records.rebuild`); exit 0 only
+when each has the server's damage, at least with the record's own hero rows, and an equal boss HP input.
 
 `show` plays no battle. It prints the open boss (or `--boss`), its group, rule and ultimates, the fields and the team
 size, the window with the day number, the pool share with its source and time, the boss's state, the free attempts
@@ -638,6 +641,21 @@ def back_test(dirs, pool, key, cfg, out=print):
         f"{same_hp} of {played}" + (f"; host failures: {failed}" if failed else "")
         + (f"; not rebuilt: {dict(not_rebuilt)}" if not_rebuilt else ""))
     return equal, same_hp, played, failed, dict(not_rebuilt)
+
+
+def back_test_records(captures):
+    """`back-test --records`: the exit code. The store and the fetch sessions lie in the main work folder, so they are
+    found before the engine's pack is chosen."""
+    from tools import fetch_records, mode_smoke, own_records
+    db = own_records.open_db()
+    rows = own_records.stored(db, "megaBoss") if db else []
+    if not rows:
+        _fail("no own Primal Lord record stored; fetch them with tools.fetch_records run --own")
+    dirs = _unique([*captures, *fetch_records.session_roots()])
+    mode_smoke.use_hotupdate_pack()
+    _, pool, key, cfg = _engine()
+    n, _, same, same_hp = own_records.rebuild([r for _, _, r in own_records.parse(rows, pool)], dirs, pool, key, cfg)
+    return 0 if n == same == same_hp else 1
 
 
 # ---- the commands ----
@@ -1422,6 +1440,8 @@ def main(argv=None):
     bp = sub.add_parser("back-test", help="rebuild every own Primal Lord battle of the captures and compare the damage")
     bp.add_argument("captures", nargs="+", help="capture stream folders (tools.pcap_streams output): the battles, and "
                                                 "the logins and stage templates of their accounts")
+    bp.add_argument("--records", action="store_true", help="the battles are the stored records of the account's own "
+                                                           "battles, not those of the captures")
     sp = sub.add_parser("show", help="the open boss, its window, pool and attempts for the account, and the stored "
                                      "shared lineups as starts; plays nothing")
     _account_options(sp)
@@ -1456,6 +1476,8 @@ def main(argv=None):
     score_pool.add_argument(cp)
     args = ap.parse_args(argv)
     if args.cmd == "back-test":
+        if args.records:
+            return back_test_records(args.captures)
         _, pool, key, cfg = _engine()
         equal, same_hp, played, failed, not_rebuilt = back_test(args.captures, pool, key, cfg)
         return 1 if failed or not_rebuilt or equal != played or same_hp != played else 0

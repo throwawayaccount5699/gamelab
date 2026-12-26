@@ -5,12 +5,30 @@
     python -m tools.fetch_records run STAGE [STAGE ...] --acct NAME (--to 127.0.0.1:PORT | --live) [same options]
     python -m tools.fetch_records plan|run [--group G ...] --acct NAME ...        (groups, beside or instead of stages)
     python -m tools.fetch_records plan|run --share TYPE:ID [--share ...] [--per-id N] --acct NAME ...   (OPT-47 F1)
+    python -m tools.fetch_records plan|run --own [MODULE ...] --acct NAME ...     (the account's own battles, OPT-74)
+    python -m tools.fetch_records plan|run --board dream-hunt [--top N] [--own ...] --acct NAME ...   (OPT-74)
 
 `--group G` takes a battle group the client's records button would show (`BattleGroup.IsBtCheckEnabled` and
 `BattleMode.IsRecordRecommend` of its mode); any other exits 2 before a file or socket. `--share TYPE:ID` (type 1, 3
 or 6) fetches one shared-lineup list (`ShareSession`) and up to `--per-id` (0-20, default 10) records of it; a run is
 records (stages, groups) or shares, never both. A share item gets a `share_fetches` row (type, id, session, svr_ms,
 listed, queried, live) after the harvest kept the stream. The bound of `plan` is items x (1 + per_id) + 2 for shares.
+
+`--own` fetches the account's OWN recorded battles (`gamelab.client.own`: which panels name them, which are left out and
+why): after the logins the panel of each mode that is open in the login, the MODULEs given or megaBoss,
+dreamBoss, bossRush, disaster and guildCoopBoss (bossRace only by name: opening it can clear a red dot, and with that flag in the login the run stops, exit 17), and one `queryBtRecord` per listed id the store lacks. For
+megaBoss it asks for each boss that the login's push says is alive, and for a dead one while its schedule still runs;
+with neither the panel is not sent. Before the login the reviewed rows are held against the pack in use, and a stale row
+stops the command (exit 1). The records go to the store as every other one, and a record whose first player is this
+account gets an `own_records` row (record_id, uid, module, arg, session, svr_ms, expire_ts); one of another player is
+counted and gets none. A panel or record refused with a code of its own is counted and passed over, twice at most; the
+third, and any code of the server itself, stops the run. A budget stop keeps what came before it: run it again for the rest. It asks each time, with no
+`--max-age`.
+
+`--board dream-hunt` (`gamelab.client.board`) reads the leaderboard of the running week, ranks 1 to `--top` (default 50), then
+the lineups those players shared (`share_lineups`, where `tools.modes dream-hunt --teams share:K` finds them) and their
+records. A rank gets a `board_entries` row (board, param, session, rank, points, record_id, svr_ms), without the
+player's uid. With `--own` both go in one login, the own battles first.
 
 `--acct NAME` is required (ENV-2, docs/accounts.md): the template is that account's newest login pair, the fetch rows
 are its own (`record_fetch_accounts`, a table beside `record_fetches`; `plan` counts only its rows) and a `--live` run stops with exit 13 when the login
@@ -94,6 +112,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from gamelab import wire  # noqa: E402
+from gamelab.client import board, own  # noqa: E402
 from gamelab.client.hosted import hot_update_pool  # noqa: E402
 from gamelab.client.session import RECORDS_WIRE_IDS, SHARE_WIRE_IDS, RecordsSession, ShareSession  # noqa: E402
 from gamelab.framing import Framing  # noqa: E402
@@ -488,6 +507,12 @@ FETCHES = "CREATE TABLE IF NOT EXISTS record_fetches (grp, session, svr_ms, list
 # into that table and would fail on a 7th column.
 FETCH_ACCOUNTS = "CREATE TABLE IF NOT EXISTS record_fetch_accounts (session TEXT PRIMARY KEY, uid INTEGER)"
 SHARE_FETCHES = "CREATE TABLE IF NOT EXISTS share_fetches (type, id, session, svr_ms, listed, queried, live)"
+# The account's own battles (OPT-74): a `records` row of any session whose first player is `uid`.
+OWN_RECORDS = ("CREATE TABLE IF NOT EXISTS own_records (record_id TEXT PRIMARY KEY, uid INTEGER, module, arg, session, "
+               "svr_ms, expire_ts)")
+BOARD_ENTRIES = ("CREATE TABLE IF NOT EXISTS board_entries (board, param, session, rank, points, record_id, svr_ms, "
+                 "PRIMARY KEY (board, param, session, rank))")   # no uid column, as `share_lineups`
+BOARD_LINES = 20   # ranks a run prints; `board_entries` holds all
 SHARE_TYPES = (1, 3, 6)   # enumx.ShareLineupType: DreamBoss 1, MegaBoss 3, BossRace 6 (WORK/protos)
 PER_ID_MAX = 20
 LOOPBACK = ("127.0.0.1",)   # the client's GetHostData cannot parse "::1:PORT"; "localhost" is not tried
@@ -586,6 +611,8 @@ def open_store(sessions=None):
         store.db.execute("ALTER TABLE record_fetches ADD COLUMN live INTEGER DEFAULT 0")   # rows of older runs: not live
     store.db.execute(FETCH_ACCOUNTS)
     store.db.execute(SHARE_FETCHES)
+    store.db.execute(OWN_RECORDS)
+    store.db.execute(BOARD_ENTRIES)
     store.db.commit()
     migrate_uids(store.db, sessions)
     return store
@@ -699,6 +726,12 @@ def build_parser():
                        help="a battle group ID (repeatable), beside the stages; its mode must have records")
         p.add_argument("--share", action="append", default=[], metavar="TYPE:ID",
                        help="a shared-lineup list, type 1, 3 or 6 (repeatable); not with stages or groups")
+        p.add_argument("--own", nargs="*", default=None, metavar="MODULE", choices=tuple(own.BY_MODULE),
+                       help=f"the account's own recorded battles: of {', '.join(own.DEFAULT)}, or of the "
+                            f"modules named, which may also be {', '.join(own.ON_REQUEST)}")
+        p.add_argument("--board", choices=tuple(board.BOARDS), help="a leaderboard, the teams its players shared and their "
+                       "records; alone or in one login with --own")
+        p.add_argument("--top", type=int, default=50, metavar="N", help=f"with --board: ranks read, 1-{board.TOP_MAX}")
         p.add_argument("--per-id", type=int, default=10, metavar="N",
                        help=f"records queried per --share item, 0-{PER_ID_MAX} (default 10; a stage or group run "
                             "always queries up to 10)")
@@ -716,7 +749,13 @@ def validate(ap, args):
     """Argument errors exit 2 before any file or socket is touched; returns the (host, port) of --to or None."""
     if args.cmd == "check":
         return None
-    if not (args.stages or args.group or args.share):
+    if args.own is not None or args.board:
+        if args.stages or args.group or args.share:
+            ap.error("--own and --board do not go with stages, --group or --share")
+        args.own = [] if args.own is None else list(dict.fromkeys(args.own)) or list(own.DEFAULT)
+        if not 1 <= args.top <= board.TOP_MAX:
+            ap.error(f"--top is 1 to {board.TOP_MAX}")
+    elif not (args.stages or args.group or args.share):
         ap.error("no stage, group or share given")
     if args.share and (args.stages or args.group):
         ap.error("--share does not go with stages or --group: a run is records or shares")
@@ -863,9 +902,225 @@ def run(args, rk, sk, cfg, roots, groups, out=print, *, uid, pool=None, base=Non
             db.commit()
         out(f"requests sent: {outcome.requests} of {args.max_requests}; {'items' if share else 'groups'} finished: {len(outcome.groups)} of "
             f"{len(todo)}; records queried: {outcome.queried}; already stored: {outcome.skipped_stored}")
+        if outcome.gone:   # in the last line too: a run with gaps must not read as a complete one
+            name = lambda g: f"share {g[0]}:{g[1]}" if share else f"group {g}"  # noqa: E731
+            out(f"gone from the server, not stored: {outcome.gone} listed records ("
+                + ", ".join(f"{name(g)}: {n}" for g, n in outcome.gone_in.items()) + ")")
         out("stopped: " + (f"{outcome.stop} ({outcome.detail})" if outcome.stop and outcome.detail
-                           else outcome.stop or "no, finished"))
+                           else outcome.stop or "no, finished") + (f"; {outcome.gone} gone" if outcome.gone else ""))
         return code
+
+
+# ---- the account's own battles (OPT-74)
+
+def own_targets(modules, gates_of, mega_window, rush_params, clock=time.time):
+    """`targets(login, bosses)` of an `own.OwnSession`: the panels of `modules` that are open for the account, in the
+    order of `own.ROWS`. `mega_window(schedule entries, boss)` gives (schedule id, start, end) or None
+    (`tools.primal.boss_window`), `rush_params` {schedule id: ParamID} of the BossRush schedules."""
+    from tools import info, primal
+
+    def targets(login, bosses):
+        gates, now, out = gates_of(login), clock(), []
+        entries = {s.id: (s.openTs, s.closeTs) for s in login.user.schedules}
+
+        def running(boss):
+            w = mega_window(entries, boss)
+            return w is not None and w[1] <= now < w[2]
+        for m, row in own.BY_MODULE.items():
+            if m not in modules or not set(row.gate) <= gates:
+                continue
+            if m == "megaBoss":
+                alive = [b for b, state in bosses or () if primal.STATES.get(state) == "alive"]
+                args = alive + [b for b, state in bosses or () if state == primal.STATE_DEAD and running(b)]
+            elif m == "bossRush":   # one schedule of the type runs at a time; the client takes the first it finds
+                args = [rush_params[s.id] for s in login.user.schedules
+                        if s.id in rush_params and info.judge(s, now) == info.OPEN][:1]
+            else:
+                args = [{}]
+            out += [own.Target(m, {"openPanel": a}) for a in args]
+        return out
+    return targets
+
+
+def pack_targets(pack, modules):
+    """`own_targets` with the gates and the `Schedule` table of `pack` (`tools.snapshot.Pack`)."""
+    from tools import info, primal, snapshot
+    lua = pack.probe.lua
+    schedules = primal.read_config(lua)["schedules"]
+    types = info.schedule_types(lua, pack.pool)
+    param = lua.eval("function(id) return ed.lookupDataTable('Schedule', 'ParamID', id) end")
+    return own_targets(modules, snapshot.gate_reader(pack), lambda entries, boss: primal.boss_window(schedules, entries, boss),
+                       {i: int(param(i)) for i, t in types.items() if t == "BossRush"})
+
+
+def hunt_target(rows, weeks, shares, limit_of, clock=time.time):
+    """`target(login)` of the Dream Hunt board: the running week and its `BossRaceShare` key from the login's own schedules,
+    as `tools.modes fetch --share dream-hunt` finds them (`rows`, `weeks`: `read_hunt_config`, `shares`: `read_share_config`);
+    `limit_of(span)`: `hunt_time_limit`."""
+    from tools import modes
+
+    def target(login):
+        try:
+            _, span, week, group, _ = modes.hunt_battle(rows, weeks, modes.hunt_entries(login.user), clock())
+            return board.BoardTarget("dream-hunt", [week], modes.hunt_share_id(shares, group), login.user.uid,
+                                     limit_of(span))
+        except ValueError as e:   # no open hunt, no list for its battle, a week buff the tool does not know
+            print(f"dream-hunt: no board to ask for: {e}")
+            return None
+    return target
+
+
+def board_targets(pack, name, first):
+    """`first`'s targets (`own_targets`), then the board `name` when its mode is open for the account."""
+    from tools import modes, snapshot
+    lua = pack.probe.lua
+    find = {"dream-hunt": lambda: hunt_target(*modes.read_hunt_config(lua), modes.read_share_config(lua),
+                                             lambda span: modes.hunt_time_limit(lua, span))}[name]()
+    gates_of = snapshot.gate_reader(pack)
+
+    def targets(login, bosses):
+        t = find(login) if board.BOARDS[name].gate in gates_of(login) else None
+        return first(login, bosses) + ([t] if t else [])
+    return targets
+
+
+def store_boards(db, boards, session):
+    """Write the entries of `BoardSession.out.board`; a second write of the same session changes nothing."""
+    for name, b in boards.items():
+        db.executemany("INSERT OR IGNORE INTO board_entries VALUES (?, ?, ?, ?, ?, ?, ?)",
+                       [(name, json.dumps(b["params"]), session, e["rank"], json.dumps(e["points"]), e["bt"], b["svr_ms"])
+                        for e in b["entries"]])
+    db.commit()
+
+
+def mark_own(db, listed, uid, session, record_cls):
+    """Write an `own_records` row for each entry of `listed` (`own.OwnSession`) that is stored and whose first player is
+    `uid`; (own, of another player, not stored). A row that is there stays."""
+    n = [0, 0, 0]
+    for e in listed:
+        row = db.execute("SELECT b.data FROM records r JOIN blobs b ON b.sha256 = r.blob WHERE r.record_id = ?",
+                         (e["id"],)).fetchone()
+        if row is None:
+            n[2] += 1
+            continue
+        players = getattr(record_cls.FromString(row[0]).data, "self").players
+        if not players or players[0].uid != uid:
+            n[1] += 1
+            continue
+        n[0] += 1
+        db.execute("INSERT OR IGNORE INTO own_records VALUES (?, ?, ?, ?, ?, ?, ?)",
+                   (e["id"], uid, e["module"], e["arg"], session, e["svr_ms"], e["expire_ts"]))
+    db.commit()
+    return tuple(n)
+
+
+def run_own(args, rk, sk, cfg, roots, pool, targets, base, out=print, *, uid):
+    """`run --own` and `--board` after the arguments, the inputs and the pack are checked; returns the exit code."""
+    from google.protobuf import message_factory
+    try:
+        tpl = template(roots, rk, pool, uid=uid)
+    except Missing as e:
+        print(f"cannot run, missing: {e}", file=sys.stderr)
+        return 1
+    try:
+        store = open_store(base)
+    except Exception as e:  # as in `run`: say so, change nothing
+        print(f"cannot open the store: {type(e).__name__}", file=sys.stderr)   # its text can hold a local path
+        return 1
+    with store:
+        db = store.db
+        known = {r for r, in db.execute("SELECT record_id FROM records")}
+        gate = first_gate(cfg, rk, sk, pool) if args.live else args.to
+        cfg = {**cfg, "host": {**cfg["host"], "gate": [gate], "aoi": []}}
+        folder = session_folder(base)
+        kw = {"pool": pool, "pace": args.pace, "max_requests": args.max_requests, "expect_uid": uid if args.live else None}
+        ids = own.wire_ids(args.own) | (board.WIRE_IDS if args.board else frozenset())
+        transport = make_transport(folder, args.live, ids, rk)
+        session = (board.BoardSession(transport, rk, sk, cfg, tpl, targets, known, top=args.top, **kw) if args.board else
+                   own.OwnSession(transport, rk, sk, cfg, tpl, targets, known, **kw))
+        o = session.run()
+        code, marked = o.code, (0, 0, 0)
+        if any(folder.iterdir()):
+            try:
+                h = records.harvest(store, [folder], pool, rk)
+            except Exception as e:
+                out(f"harvest failed ({type(e).__name__}): no record is marked as own")
+                code = code or 1
+            else:
+                out(f"stored: records {h['records_new']} new, conflicts {h['records_conflicts']}")
+                if h["not_gate"] or h["bad_streams"]:
+                    out(f"harvest dropped the stream (not gate {h['not_gate']}, bad {h['bad_streams']})")
+                    code = code or 1
+                cls = message_factory.GetMessageClass(pool.FindMessageTypeByName("msg.BtRecord"))
+                marked = mark_own(db, o.listed, uid, folder.name, cls)
+                if args.board:
+                    store_boards(db, o.board, folder.name)
+        else:
+            folder.rmdir()
+        for g in o.groups:
+            out(f"{g['grp']}: battles listed {g['listed']}, fetched {g['queried']}")
+        if "megaBoss" in args.own and o.bosses is None and o.requests > 1:
+            out("megaBoss: the login brought no boss list")
+        for name, b in (o.board if args.board else {}).items():
+            out(f"{name} {b['params']}: {len(b['entries'])} ranks read of {b['cnt']}, "
+                f"{sum(e['bt'] is not None for e in b['entries'])} players shared a team (list {b['share_id']})")
+            for e in b["entries"][:BOARD_LINES]:
+                kills, rest = (e["points"] + [0, 0])[:2]
+                out(f"  {e['rank']}: {kills} kills, {max(0, b['limit'] - rest) / 1000:.1f} s"
+                    + ("" if e["bt"] is None else ", team shared" if e["same"] else
+                       f", another battle shared: {e['seen'][0]} kills, {max(0, b['limit'] - e['seen'][1]) / 1000:.1f} s"))
+        # a board is reached when it was read, and refused under the wire module's name
+        reached = {g["grp"] for g in o.groups} | set(o.refused_panels) | (set(o.board) if args.board else set())
+        silent = [m for m in [*args.own, *([args.board] if args.board and "rank" not in o.refused_panels else [])]
+                  if m not in reached]
+        if o.refused_panels:
+            out(f"refused panels: {', '.join(o.refused_panels)}")
+        if silent:
+            out(f"not open, or not reached: {', '.join(silent)}")
+        out(f"requests sent: {o.requests} of {args.max_requests}; records fetched {o.queried}, already stored "
+            f"{o.skipped_stored}, expired {o.expired}, not found {o.gone}"
+            + (f", refused {sum(o.refused.values())} (codes {', '.join(map(str, sorted(o.refused)))})" if o.refused else ""))
+        out(f"own battles in the store: {marked[0]} of {len(o.listed)} listed; of another player {marked[1]}, not stored "
+            f"{marked[2]}")
+        out("stopped: " + (f"{o.stop} ({o.detail})" if o.stop and o.detail else o.stop or "no, finished"))
+        return code
+
+
+def own_command(args, name, uid):
+    """`plan|run --own`: the inputs lie in the main work folder, so they are read before the hot-update pack is chosen."""
+    from gamelab.paths import InsideRepoError
+    from tools import mode_smoke, snapshot
+    try:
+        rk, sk, cfg, roots = inputs(need_keys=args.cmd == "run")
+        base = work_dir("records") / "sessions"
+        mode_smoke.use_hotupdate_pack()
+        pack = snapshot.open_pack()
+    except Missing as e:
+        print(f"cannot {args.cmd}, missing: {e}", file=sys.stderr)
+        return 1
+    except (InsideRepoError, snapshot.PackError) as e:
+        print(f"cannot {args.cmd}: {e}", file=sys.stderr)
+        return 1
+    print(f"pack {pack.number}")
+    bad = own.problems(pack.pool, pack.probe, args.own) + (board.problems(pack.pool, pack.probe) if args.board else [])
+    for p in bad:
+        print(f"{p.kind}: {'.'.join(p.key)}: {p.why}", file=sys.stderr)
+    if bad:
+        return 1
+    if args.cmd == "plan":
+        lists = 2 + math.ceil(args.top / board.PER_QUERY) if args.board else 0
+        left = max(0, args.max_requests - 2 - len(args.own) - lists)
+        if args.own:
+            print(f"panels: {len(args.own)} at most ({', '.join(args.own)}), as the login says what is open")
+        if args.board:
+            print(f"board: {args.board}, ranks 1-{args.top}: at most {lists} requests before the records")
+        print(f"requests: 2 logins, the open panels, one per battle not stored yet (up to {left}); budget {args.max_requests}, "
+              f"at {args.pace:g} s per request at most {args.max_requests * args.pace / 60:.1f} min")
+        return 0
+    targets = pack_targets(pack, args.own)
+    if args.board:
+        targets = board_targets(pack, args.board, targets)
+    return accounts.guarded(args.live, name, lambda: run_own(args, rk, sk, cfg, roots, pack.pool, targets, base, uid=uid))
 
 
 def main(argv=None):
@@ -875,6 +1130,8 @@ def main(argv=None):
     if args.cmd == "check":
         return check_command()
     name, uid = accounts.resolve(ap, args.acct)
+    if args.own is not None:
+        return own_command(args, name, uid)
     try:
         rk, sk, cfg, roots = inputs(need_keys=args.cmd == "run")
         smap = stage_groups() if args.stages else {}

@@ -102,8 +102,8 @@ ROWS = (
         code=("HeroGemProxy._send", "HeroGemModel.InitGems", "HeroGemModel._setHeroGemAmount"),
         digest="8e30afdfd5bf3a2b"),
     Row("localArena", "openPanel", "1032/1", EMPTY, {"openPanel": {}}, "unclear",
-        "The reply has a weeklyReport, which the server may hand over once (ASSUMED; the reason `ArenaSession` stops on "
-        "one). READ IN CODE: sender hu_game_module2.lua 64304-64356; gate at hu_game_module2.lua 65680",
+        "The reply has a weeklyReport, which the server hands over once and pays the weekly reward with (MEASURED, 1 "
+        "reply; the reason `ArenaSession` stops on one). READ IN CODE: sender hu_game_module2.lua 64304-64356; gate at hu_game_module2.lua 65680",
         sender="ArenaProxy.ReqOpenArenaMainView", gate=("Module_LocalArena",), digest="8620d6c56dde2cd7", others=True),
     Row("mail", "openPanel", "1001/1", EMPTY, {"openPanel": {}}, "read-only",
         "READ IN CODE: sent when the mail view opens or its list is refreshed (MailController._openMailView, "
@@ -150,7 +150,7 @@ ROWS = (
     Row("bossRace", "openPanel", "1040/1", EMPTY, {"openPanel": {}}, "unclear",
         "READ IN CODE: the handler stores (BossRaceModel.SetOpenPanelData) and the reply has no reward field, but both "
         "callers go on to BossRaceController.TryShowLastSettlePopup, which takes a waiting rank reward by a request of "
-        "its own (RewardHubManager.TryGetReward)",
+        "its own (RewardHubManager.TryGetReward). The reply can remove the flag BossRace_WeeklyEntry (MEASURED)",
         sender="BossRaceProxy.ReqOpenPanel", gate=("ScheduleType_BossRace",),
         code=("BossRaceController.EnterBossRace", "BossRaceController.RefreshOpenPanel",
               "BossRaceController.TryShowEnterPopups", "BossRaceController.TryShowLastSettlePopup",

@@ -2383,6 +2383,8 @@ RUN_TREE = {**FAKE_TREE, "docs/a.md": "a", "tools/raid.py": "import sys\nfrom pa
             + SHOW,
             "tools/modes.py": "import json, sys\nfrom pathlib import Path\n" + DO
             + "root = Path.cwd().parents[3]\nwork = root / 'afk-work'\nif do.exists():\n    exec(do.read_text())\n" + SHOW,
+            "tools/primal.py": "import json, sys\nfrom pathlib import Path\n" + DO
+            + "root = Path.cwd().parents[3]\nwork = root / 'afk-work'\nif do.exists():\n    exec(do.read_text())\n" + SHOW,
             "tools/score_pool.py": "import sys\nfrom pathlib import Path\n" + DO + "exec(do.read_text())\n",
             "tools/replay_all.py": "import os, sys\nfrom pathlib import Path\nhere = Path.cwd()\n"
                                    "root = here.parents[3]\nwork = root / 'afk-work'\n"
@@ -6926,6 +6928,7 @@ class DreamTest(ResultBase):
         self.refuse(6, *SEARCH, command=command, word="no record of tools.modes dream-hunt for this state of the code")
         code, lines = self.check(options=("--climb", "dream-hunt"))
         self.assertEqual((code, lines[1:]), (0, [
+            "no record of tools.primal climb: 1 of 1 climbs equal; not in it: primal",
             "record of tools.modes dream-hunt: 1 of 1 climbs equal",
             "no record of tools.modes dream-realm: 1 of 1 climbs equal; not in it: dream-realm, charms"]))
         self.assertIn("tools.modes.dream-hunt", self.records())
@@ -6941,6 +6944,53 @@ class DreamTest(ResultBase):
     def test_dream_hunt_has_no_record_of_a_climb_that_differs(self):
         self.check(options=("--climb", "dream-hunt"), differs=("dream-hunt-w1",))
         self.assertNotIn("tools.modes.dream-hunt", self.records())
+
+    # Primal Lord
+
+    PRIMAL = ["climb", "x", "--acct", "acctx", *DATE]
+
+    def test_primal_climb_arguments(self):
+        good, here = [*self.PRIMAL, "--out", "y"], {"module": "tools.primal"}
+        for fine in ([], ["--start", "own"], ["--start=a", "--budget", "9", "--validate", "10", "--workers", "4", "--no-pet-pass"],
+                     ["--bench-heroes", "1,2", "--artifacts", "3", "4", "--moves", "bench", "--boss", "5"]):
+            self.assertEqual(self.kind(*good, *fine, **here), "search")
+        for start in (["--start", "share:1"], ["--start=share:1"], ["--start"], ["--start="], ["--start", "a", "--start", "b"]):
+            self.refused(*good, *start, word="--start takes `own` or one FILE", **here)
+        for short in ("--star", "--", "--budg", "--show", "--teams"):
+            self.refused(*good, short, word=f"write options in full, without {short}", **here)
+        for who in ([], ["--uid", "5"], ["--acct", "a", "--acct", "b"]):
+            self.refused("climb", "x", *DATE, "--out", "y", *who, word="tools.primal climb needs one --acct", **here)
+        self.refused("climb", "x", "--acct", "a", "--out", "y", word="tools.primal climb needs --date", **here)
+        self.refused(*good, *DATE, word="takes one --date", **here)
+        for out in ([], ["--out", "a", "--out", "b"]):
+            self.refused(*self.PRIMAL, *out, word="tools.primal climb needs one --out FILE", **here)
+        for other in ("show", "back-test", "hit"):
+            self.refused(other, "x", word="only `climb` has", **here)
+        for canary in ("spool", "twice"):
+            self.refused(*good, canary=canary, word="--canary for tools.primal: none", **here)
+
+    def test_primal_climb_where_the_result_goes(self):
+        def command(rel):
+            return ["tools.primal", *self.PRIMAL, "--start", self.team, "--out", str(self.near / rel)]
+        for rel in ("studies/acctx/a.json", "other/a.json", "modes/a.txt"):
+            self.refuse(4, *SEARCH, command=command(rel), word="--out is a .json file below modes/ of a work folder (R3)")
+        self.refuse(4, *SEARCH, command=command("modes/team.json"), word="is there already")
+
+    def test_primal_climb_from_the_record_to_the_result(self):
+        command = ["tools.primal", *self.PRIMAL, "--start", self.team, "--out", str(self.near / "modes" / "acctx" / "p.json")]
+        self.refuse(6, *SEARCH, command=command, word="no record of tools.primal climb for this state of the code")
+        self.check(options=("--climb", "primal"), differs=("primal-w1",))
+        self.assertNotIn("tools.primal.climb", self.records())
+        code, lines = self.check("climbs-2", options=("--climb", "primal"))
+        self.assertEqual((code, lines[1]), (0, "record of tools.primal climb: 1 of 1 climbs equal"))
+        self.assertIn("tools.primal.climb", self.records())
+        self.assertNotIn("tools.modes.dream-hunt", self.records())
+        self.do("smoke-1", self.PLAY)
+        self.assertEqual(self.start("smoke-1", *SEARCH, command=command)[0], 0)
+        self.wait("smoke-1")
+        code, lines = self.fetch("smoke-1")
+        self.assertEqual((code, lines[0]), (0, "fetch smoke-1: 1 of 1 files verified; adopted 1, same 0, held 0, broken 0"))
+        self.assertTrue((self.near / "modes" / "acctx" / "p.json").is_file())
 
     def test_score_pool_arguments(self):
         good = CLIMBS[1:]
@@ -6961,6 +7011,7 @@ class DreamTest(ResultBase):
         self.assertTrue(line.endswith("or --unchecked (R13)"))
         code, lines = self.check()
         self.assertEqual((code, lines), (0, ["fetch climbs-1: log only; new files: 0, not fetched",
+                                             "record of tools.primal climb: 4 of 4 climbs equal",
                                              "record of tools.modes dream-hunt: 4 of 4 climbs equal",
                                              "record of tools.modes dream-realm: 4 of 4 climbs equal"]))
         self.assertIn("tools.modes.dream-realm", self.records())

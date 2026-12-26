@@ -489,6 +489,7 @@ class FetchArguments(unittest.TestCase):
             ("fetch", "run", *ok, "--what", "history", "--max-records", "5", "--max-requests", "8"),   # plan: 10
             ("fetch", "run", *ok, "--max-records", "-1"),
             ("fetch", "run", *ok, "--live"),                                   # both
+            ("fetch", "run", "--live"),                 # no --open-panel: the panel can collect the weekly reward
             ("fetch", "run"),                                                  # neither
             ("fetch", "run", "--to", "10.0.0.5:9"),                            # not loopback
             ("fetch", "run", "--to", "localhost:9"),
@@ -554,9 +555,9 @@ class FetchAccount(unittest.TestCase):
     def test_a_live_run_is_guarded_and_a_refusal_is_exit_14(self):
         def refuse(name):
             raise arena.accounts.GuardError(f"another live session of {name} holds its lock")
-        self.assertEqual(self.run_main(*("fetch", "run", "--live"), "--acct", "acct1", guard=refuse), 14)
+        self.assertEqual(self.run_main(*("fetch", "run", "--live", "--open-panel"), "--acct", "acct1", guard=refuse), 14)
         self.assertEqual(self.calls, [])
-        self.assertEqual(self.run_main(*("fetch", "run", "--live"), "--acct", "acct1"), 0)   # no serial, free lock: runs
+        self.assertEqual(self.run_main(*("fetch", "run", "--live", "--open-panel"), "--acct", "acct1"), 0)   # no serial, free lock: runs
         self.assertEqual(self.calls, [(True, self.U1)])
 
 
@@ -667,6 +668,14 @@ class FetchRun(unittest.TestCase):
                     contextlib.redirect_stderr(io.StringIO()) as err:
                 self.assertEqual(arena.fetch(args, b"k" * 16, b"s" * 16, {"host": {}}, [], ["oppos"], uid=1), 1)
         self.assertIn("hot-update", err.getvalue())
+
+    def test_a_login_with_the_report_flag_returns_17_and_opens_no_panel(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            code, text, t = self.run_fake(d, flags=("LocalArena_WeeklyReport",))
+            self.assertEqual(code, 17)
+            self.assertIn("weekly report: panel not opened\nstopped: mark (LocalArena_WeeklyReport)", text)
+            self.assertEqual([i for i, _ in t.seen], ["11/1", "11/12"])
 
     def test_a_weekly_report_stop_returns_12(self):
         import tempfile

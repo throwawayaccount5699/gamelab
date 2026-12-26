@@ -772,6 +772,18 @@ class CommandTests(unittest.TestCase):
         _FakeSession.script = outcome("refusal", groups=[])
         self.assertEqual(self.main("run", "--share", "6:5", "--to", "127.0.0.1:9")[0], 3)   # a stop: finished items only
 
+    def test_records_that_are_gone_are_named_by_list_and_in_the_last_line(self):
+        for argv, grp, name in ((("--share", "6:5"), (6, 5), "share 6:5"), (("--group", "10"), 10, "group 10")):
+            o = outcome(groups=[{"grp": grp, "svr_ms": 5, "listed": 3, "queried": 1}])
+            o.gone, o.gone_in = 2, {grp: 2}
+            _FakeSession.script = o
+            code, out, err = self.main("run", *argv, "--to", "127.0.0.1:9")
+            self.assertEqual(code, 0, err)
+            self.assertIn(f"gone from the server, not stored: 2 listed records ({name}: 2)\n", out)
+            self.assertEqual(out.splitlines()[-1], "stopped: no, finished; 2 gone")
+        _FakeSession.script = outcome(groups=[])
+        self.assertNotIn("gone", self.main("run", "--share", "6:6", "--to", "127.0.0.1:9")[1])
+
     def test_a_share_item_whose_list_reply_had_no_body_leaves_no_row_and_exits_nonzero(self):
         o = outcome(groups=[])
         o.failed = 1
@@ -867,7 +879,7 @@ class CommandTests(unittest.TestCase):
             with self.subTest(reason=reason):
                 _FakeSession.script = outcome(reason)
                 self.assertEqual(self.main("run", "1", "--to", "127.0.0.1:9")[0], want)
-        self.assertEqual(sorted(EXIT.values()), [*range(3, 14), 15])   # 14: live_guard
+        self.assertEqual(sorted(EXIT.values()), [*range(3, 14), 15, 17])   # 14: live_guard, 16: OPT-77
 
     def live_rows(self):
         st = fr.open_store()

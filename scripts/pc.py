@@ -230,8 +230,11 @@ MODULES = {
         "machine": ("inputs/captures", "inputs/cost"), "replace": ("afk-work*/modes/*/legend-trial-*.json",)},
     "tools.modes dream-hunt": {"kind": "search", "pack": "hot", "canary": (), "machine": (), "logs": False,
                                "adopt": ("afk-work*/modes/**/*.json",)},
+    "tools.primal climb": {"kind": "search", "pack": "hot", "canary": (), "machine": (), "logs": False,
+                           "adopt": ("afk-work*/modes/**/*.json",)},
     "tools.score_pool": {"kind": "check", "pack": None, "canary": (), "machine": (), "adopt": (),
-                         "shows": {"tools.modes dream-hunt": ("dream-hunt",),
+                         "shows": {"tools.primal climb": ("primal",),
+                                   "tools.modes dream-hunt": ("dream-hunt",),
                                    "tools.modes dream-realm": ("dream-realm", "charms")}}}
 FORMATION_ROWS = ("tools.stage_pngs", "tools.lineup")  # the rows that read the stored record formations (R16)
 # Why a subcommand of a module with named rows has none; "" is any other.
@@ -241,6 +244,7 @@ NO_ROW = {"tools.frontier": {
     "": "has no row in the table of what may run on the PC"},
     "tools.modes": {"fetch": "talks to the game's servers: run it on this machine",
                     "": "has no row in the table of what may run on the PC"},
+    "tools.primal": {"": "has no row in the table of what may run on the PC: only `climb` has"},
     "tools.verdict": {**dict.fromkeys(("list", "levels"), "plays nothing: run it on this machine"),
                       "play": "is the child of `tools.verdict check --play`: start that",
                       "": "has no row in the table of what may run on the PC"}}
@@ -267,6 +271,9 @@ DREAM_OPTIONS = (*ACCOUNT, *(f"--{o}" for o in (
     "state", "account-from", "date", "boss-group", "level", "std-level", "extra", "show", "search", "teams", "examples",
     "examples-file", "bench", "artifacts", "seeds", "seed", "fresh", "budget", "moves", "order", "validate", "out",
     "workers", "back-test")))  # all that tools.modes dream-realm takes
+PRIMAL_OPTIONS = (*ACCOUNT, *(f"--{o}" for o in (
+    "state", "account-from", "boss", "date", "pool-share", "hp-left", "start", "budget", "seeds", "seed", "bench",
+    "bench-heroes", "artifacts", "moves", "order", "validate", "attempts", "no-pet-pass", "out", "workers")))  # all that it takes
 TO_ROOT = "../../../../"  # from a run tree, the current folder of a run, to the folder that holds the work folders
 MAX_LOAD = 8
 MIN_DISK, MIN_MEMORY = 20 * 10**9, 12 * 10**9
@@ -1050,6 +1057,21 @@ def dream_rules(arguments, refuse):
     return False
 
 
+def primal_rules(arguments, refuse):
+    """R2 for `tools.primal climb`, which always plays."""
+    in_full(arguments, PRIMAL_OPTIONS, refuse)
+    if len(option(arguments, "--acct")) != 1:
+        refuse("tools.primal climb needs one --acct")
+    one_day("tools.primal climb", arguments, refuse)
+    starts = option(arguments, "--start")
+    if len(starts) > 1 or any(not s or s.startswith(("share:", "-")) for s in starts):
+        refuse("--start takes `own` or one FILE: the shared lineups come from the history store, which the PC does not have")
+    if len(option(arguments, "--out")) != 1:
+        refuse("tools.primal climb needs one --out FILE, a new name in the work folders: a result never takes the place of "
+               "another")
+    return False
+
+
 def score_rules(arguments, refuse):
     """R2 for `tools.score_pool`, which is a check."""
     if arguments[:1] != ["check"]:
@@ -1092,7 +1114,7 @@ def loses_a_win(old, new):
 KEEPS = {"tools.modes legend-trial": loses_a_win}  # by row: which file here is better than the one it may `replace`
 RULES = {"tools.frontier rank": rank_rules, "tools.modes dura": dura_rules, "tools.modes dream-realm": dream_rules,
          "tools.modes legend-trial": legend_rules, "tools.modes dream-hunt": hunt_rules,
-         "tools.score_pool": score_rules, "tools.verdict check": verdict_rules}  # the rows with a function of their own for R2
+         "tools.primal climb": primal_rules, "tools.score_pool": score_rules, "tools.verdict check": verdict_rules}  # the rows with a function of their own for R2
 
 
 def one_unit(module, arguments):
@@ -1578,7 +1600,7 @@ def do_start(pc, args, say):
     for a in args.adopt:
         if not pc_remote.safe(a.replace("*", "x")) or a.split("/")[0] not in pc_remote.WORK_FOLDERS:
             raise PcError("--adopt is a pattern below afk-work/ or afk-work-hotupdate/ (R3)", 4)
-    if row_name in ("tools.modes dream-realm", "tools.modes dream-hunt") and kind == "search":
+    if row_name in ("tools.modes dream-realm", "tools.modes dream-hunt", "tools.primal climb") and kind == "search":
         new_result(row_name, typed, base)
     if row_name == "tools.modes legend-trial" and canary:
         floor_to_play(base, typed)

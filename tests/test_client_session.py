@@ -34,6 +34,15 @@ class ParseListTests(unittest.TestCase):
         self.assertEqual(sess.parse_list(wire.f_varint(3, 5)), (5, []))
 
 
+OTHER_FLAGS = ("BossRace_WeeklyEntry",)   # any flag but the arena's: a real login always lists some
+
+
+def add_flags(login, names):
+    types = login.DESCRIPTOR.file.pool.FindEnumTypeByName("enumx.FlagType").values_by_name
+    for n in names:
+        login.user.flags.add().key.type = types["FlagType_" + n].number
+
+
 class FakeServer(MemoryTransport):
     """A MemoryTransport that answers each request; replies are delivered by `pump`, never inside `send`."""
 
@@ -68,6 +77,7 @@ class FakeServer(MemoryTransport):
                 return
             m = cls("conn.Dn_Login")(startCliSeq=500, needReportYiDunToken=o.get("yidun", False))
             m.user.uid = o.get("login_uid", LOGIN_UID)
+            add_flags(m, o.get("flags", OTHER_FLAGS))
             self.reply("11/12", m.SerializeToString(), req, ITOKEN)
         elif req["id"] == "1019/3":
             grp = next(v for n, w, v in wire.parse(req["payload"]) if n == 1)
@@ -75,7 +85,8 @@ class FakeServer(MemoryTransport):
                 return
             if o.get("refuse_list"):
                 self.svr += 1
-                self.queue.append(codec.encode_error(req["cliSeq"], self.svr, 1000, 1002))
+                self.queue.append(codec.encode_error(req["cliSeq"], self.svr, 1000,
+                                                     1002 if o["refuse_list"] is True else o["refuse_list"]))
                 return
             ids = self.lists.get(grp, [])
             recs = b"".join(wire.f_bytes(1, wire.f_bytes(2, wire.f_str(1, i))) for i in ids)
@@ -83,6 +94,9 @@ class FakeServer(MemoryTransport):
         elif req["id"] == "1019/1":
             if o.get("control"):
                 self.queue.append(bytes([0x0C]) + b"bye")
+            elif req["payload"].decode() in o.get("refuse_one", {}):   # {record id: code}
+                self.svr += 1
+                self.queue.append(codec.encode_error(req["cliSeq"], self.svr, 1000, o["refuse_one"][req["payload"].decode()]))
             elif o.get("refuse_query"):
                 self.svr += 1
                 self.queue.append(codec.encode_error(req["cliSeq"], self.svr, 1000, 1002))
@@ -148,6 +162,24 @@ class SessionTests(unittest.TestCase):
         self.assertEqual((out.stop, out.code), ("refusal", 3))
         out, t = self.run_session([10], lists={10: [A]}, refuse_query=True)
         self.assertEqual((out.stop, out.code, out.groups), ("refusal", 3, []))
+
+    def test_a_record_that_is_gone_is_counted_and_the_run_goes_on(self):
+        out, t = self.run_session([10, 20], lists={10: [A, B], 20: [C]}, refuse_one={A: sess.RECORD_GONE})
+        self.assertEqual((out.stop, out.code, out.gone, out.gone_in, out.queried), (None, 0, 1, {10: 1}, 2))
+        self.assertEqual(self.queried(t), [A, B, C])
+        self.assertEqual([(g["listed"], g["queried"]) for g in out.groups], [(2, 1), (1, 1)])
+
+    def test_another_code_of_a_record_and_a_gone_list_stop(self):
+        for code in (sess.RECORD_GONE - 1, sess.RECORD_GONE + 1, 5001, 1002):
+            with self.subTest(code=code):
+                out, t = self.run_session([10, 20], lists={10: [A, B], 20: [C]}, refuse_one={A: code})
+                self.assertEqual((out.stop, out.code, out.gone, self.queried(t)), ("refusal", 3, 0, [A]))
+        out, t = self.run_session([10, 20], refuse_list=sess.RECORD_GONE)     # the code answers a list, not a record
+        self.assertEqual((out.stop, out.gone, [i for i, _ in t.seen].count("1019/3")), ("refusal", 0, 1))
+
+    def test_a_kick_and_another_account_stop_as_before(self):
+        out, _ = self.run_session([10], lists={10: [A, B]}, control=True)
+        self.assertEqual((out.stop, out.gone), ("control", 0))
 
     def test_signature_failure(self):
         out, _ = self.run_session([10], sdk_token="x" * 32)
@@ -640,6 +672,13 @@ class ArenaSessionTests(unittest.TestCase):
         out, _ = self.run_arena(panels=[{"refresh": 1}, {"refresh": 2}])
         self.assertEqual(out.stop, "state")
 
+    def test_a_login_that_holds_the_report_flag_or_no_flag_stops_before_any_panel(self):
+        for flags in (("LocalArena_WeeklyReport",), ("BossRace_WeeklyEntry", "LocalArena_WeeklyReport"), ()):
+            with self.subTest(flags=flags):
+                out, t = self.run_arena(his=[A], flags=flags)
+                self.assertEqual((out.stop, out.code, out.detail), ("mark", 17, "LocalArena_WeeklyReport"))
+                self.assertEqual(self.ids(t), ["11/1", "11/12"])
+
     def test_a_weekly_report_on_the_first_panel_stops_right_after_it(self):
         out, t = self.run_arena(panels=[{"weekly": True}], his=[A])
         self.assertEqual((out.stop, out.code, out.weekly_report), ("weekly", 12, True))
@@ -749,6 +788,17 @@ class ShareSessionTests(unittest.TestCase):
         out, t = self.run_share(per_id=0, shares=shares)
         self.assertEqual(self.ids(t), ["11/1", "11/12", "1116/2"])
         self.assertEqual((out.groups[0]["listed"], out.groups[0]["queried"]), (3, 0))
+
+    def test_a_gone_record_is_counted_for_its_list_and_towards_per_id(self):
+        shares = {900001: [(A, 1), (B, 2), (C, 3)], 900002: [(C, 1)]}
+        gone = {A: sess.RECORD_GONE}
+        out, t = self.run_share(items=((6, 900001), (1, 900002)), shares=shares, refuse_one=gone)
+        self.assertEqual((out.stop, out.gone, out.gone_in, out.queried), (None, 1, {(6, 900001): 1}, 2))
+        self.assertEqual([g["queried"] for g in out.groups], [2, 0])
+        out, t = self.run_share(per_id=2, shares=shares, refuse_one=gone)
+        self.assertEqual([p.decode() for i, p in t.seen if i == "1019/1"], [A, B])
+        out, t = self.run_share(shares=shares, refuse_one={A: 5001})
+        self.assertEqual((out.stop, out.code, out.gone), ("refusal", 3, 0))
 
     def test_an_empty_list_and_a_reply_without_a_body(self):
         out, t = self.run_share()

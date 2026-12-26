@@ -17,12 +17,14 @@ Reply fields are read with `gamelab.wire` by field number, READ IN CODE (WORK/pr
 {1 records[]}; `BtRecordRec` {2 entry}; `msg.BtRecordEntry` {1 btID}. The reply body of a query is not read here: the
 transport's stream files hold it and `tools.records harvest` stores it.
 
-Stop rules (`EXIT`, one code each, no retry): refusal (an error reply), signature (the client's own check failed:
+Stop rules (`EXIT`, one code each, no retry): refusal (an error reply; not `RECORD_GONE` to the
+query of one record, which is counted and passed over in `RecordsSession` and `ShareSession`), signature (the client's own check failed:
 `errorx.Code.SignCheckFailed` = 1018, or its log line), disconnect, control frame (flag bit 0x08, the server closing),
 account (13, ENV-2: the login reply's uid is not `expect_uid`, checked before any other request; `expect_uid=None` is
 allowed only on a transport that is not `live`; also an sdk reply with `isNewAccount`, before the game login that would
 create a character), yidun (`needReportYiDunToken` in the login reply or in a push at any time: a captcha the client
-would show), server (15, `SnapshotSession` only: an error code that is not a feature's own), timeout (no reply in
+would show), mark (17, `stop_if_marked`: the login shows a flag that the panel about to be opened would use up),
+server (15, `SnapshotSession` only: an error code that is not a feature's own), timeout (no reply in
 `reply_timeout`), budget (`max_requests` sent, logins included), error (10: any other failure, with the exception class
 name in `Outcome.detail`: a transport `send` that raised, a protobuf stand-in (`encode`/`decode`) that raised (the client
 calls no callback after its own "proto decode failed", so this stop replaces a 15 s wait), a frame the transport called a ProtocolError (len 0 or above
@@ -44,7 +46,8 @@ from gamelab import wire
 from gamelab.client.hosted import HostedRpc
 
 EXIT = {"refusal": 3, "signature": 4, "disconnect": 5, "control": 6, "yidun": 7, "timeout": 8, "budget": 9,
-        "error": 10, "state": 11, "weekly": 12, "account": 13, "server": 15}   # 14: tools.accounts.live_guard
+        "error": 10, "state": 11, "weekly": 12, "account": 13, "server": 15,   # 14: tools.accounts.live_guard
+        "mark": 17}   # 16: OPT-77
 SIGN_CHECK_FAILED = 1018   # errorx.Code.SignCheckFailed (WORK/protos/errorx_errorx.proto)
 # The error codes that say one feature is closed to the account, and nothing about the session. READ IN CODE (names:
 # WORK/protos errorx_errorx.proto; `ed.RpcHelper:HandleErrorCode`, hu_game_base.lua, takes what to do from the `ErrorCode`
@@ -56,6 +59,10 @@ FEATURE_CODES = {1009: "ModuleSwitchNotOpen", 62033: "GuildNotIn", 82002: "Sched
 CONTROL = 0x08             # flag bit of a control (close) frame (docs/protocol/transport.md)
 
 
+RECORD_GONE = 11009   # errorx.Code.BattleRecordNotFound: the server no longer holds the record of a `queryBtRecord` (MEASURED,
+                      # 3 replies). It says nothing about the account or the session
+
+
 class Stop(Exception):
     def __init__(self, reason, detail=None):
         super().__init__(reason)
@@ -65,13 +72,16 @@ class Stop(Exception):
 class Outcome:
     """What a run did: `stop` (a key of EXIT, or None), `detail` (an exception class name for a disconnect or error
     stop that has one, the error code of a `server` stop), requests sent, and `groups` = [{grp, svr_ms, listed, queried}]
-    of the groups that finished (a group the run stopped inside is not in it)."""
+    of the groups that finished (a group the run stopped inside is not in it). `gone` counts the listed records that the
+    server no longer has (`RECORD_GONE`), `gone_in` {grp: count} says in which list."""
 
     def __init__(self):
         self.stop = None
         self.detail = None
         self.requests = 0
         self.queried = 0
+        self.gone = 0
+        self.gone_in = {}
         self.skipped_stored = 0
         self.failed = 0   # share items whose list reply had no share_lineup body (ShareSession): not in `groups`
         self.groups = []
@@ -98,6 +108,17 @@ def parse_list(dn):
                                         if n5 == 1 and w5 == 2 and bt:
                                             ids.append(bt.decode("utf-8", "replace"))
     return svr_ms, ids
+
+
+def stop_if_marked(login, name):
+    """Stop("mark") when the login reply `login` (`conn.Dn_Login`) holds the flag `name` of `enumx.FlagType`, before the
+    panel that removes it is sent. A login without any flag counts as holding it: every stored login lists some, so
+    an empty list means the reply was not understood. shortcut: a flag that a push sets after the login, as at the
+    weekly reset, is not seen. MEASURED: localArena.openPanel removed the flag 1 of 1 time the
+    state held it and 0 of 13 times it did not, bossRace.openPanel 1 of 1 and 0 of 18."""
+    want = login.DESCRIPTOR.file.pool.FindEnumTypeByName("enumx.FlagType").values_by_name["FlagType_" + name].number
+    if not login.user.flags or any(f.key.type == want for f in login.user.flags):
+        raise Stop("mark", name)
 
 
 LOGIN_IDS = frozenset({"11/1", "11/12", "11/11"})   # the logins and the client's own heartbeat
@@ -208,6 +229,22 @@ class RecordsSession:
     def _logged_in(self, login):
         """The login reply (`conn.Dn_Login`), before the first group; nothing to do here (`SnapshotSession` reads it)."""
 
+    def _record(self, grp, bt, ask):
+        """`ask()` sends the query of record `bt` of the list `grp`: True when the server gave it, False when it is gone
+        (`RECORD_GONE`, counted). Any other refusal stops the run as before. The store has no place for a record that is
+        gone, so a later run asks for it once more."""
+        try:
+            ask()
+        except Stop as s:
+            if s.reason != "refusal" or self.refusal_code != RECORD_GONE:
+                raise
+            self.out.gone += 1
+            self.out.gone_in[grp] = self.out.gone_in.get(grp, 0) + 1
+            return False
+        self.known.add(bt)
+        self.out.queried += 1
+        return True
+
     def _group(self, grp):
         dn = self._request(lambda cb: self.rpc.send(
             "btrecord", {"recommendBtRecord": {"btGroupID": grp, "checkOwnedLineup": True}}, cb))
@@ -221,10 +258,8 @@ class RecordsSession:
             if bt in self.known:
                 self.out.skipped_stored += 1
                 continue
-            self._request(lambda cb, bt=bt: self.rpc.send("btrecord", {"queryBtRecord": bt}, cb))
-            self.known.add(bt)
-            queried += 1
-            self.out.queried += 1
+            queried += self._record(grp, bt, lambda: self._request(
+                lambda cb, bt=bt: self.rpc.send("btrecord", {"queryBtRecord": bt}, cb)))
         self.out.groups.append({"grp": grp, "svr_ms": svr_ms, "listed": len(ids), "queried": queried})
 
 
@@ -336,10 +371,10 @@ class ArenaSession(RecordsSession):
     the panel says `isChallenging` (the client's own condition, READ IN CODE game_module2.lua 74512-74540) and `oppos`
     was asked for; with `history`, `queryHis` and one `queryBtRecord` per distinct non-empty `battleID` not in
     `known_ids`, at most `max_records`; then `openPanel` again. The run stops with `state` if `ticketCnt`,
-    `isChallenging`, `refreshCnt` or the presence of `weeklyReport` differ between the two panels, and with `weekly`
-    right after the first panel (nothing more is sent) if that panel carries a `weeklyReport`: `ArenaModel.InitData`
-    keeps a report it already has when a later panel has none (READ IN CODE game_module2.lua 65518-65527), which
-    suggests the server sends it once, so the maintainer's own client should be the one to take it (ASSUMED).
+    `isChallenging`, `refreshCnt` or the presence of `weeklyReport` differ between the two panels. The first panel of a
+    week carries the report, pays its reward and removes the flag `LocalArena_WeeklyReport` (MEASURED, 1 of 1), so the
+    game should be the one to open it: the run stops with `mark` before any panel when the login holds that flag
+    (`stop_if_marked`), and with `weekly` right after the first panel if that one carries a `weeklyReport` all the same.
 
     Every request goes through `_ask`, which refuses anything not on `ARENA_ALLOWED` before it is counted or queued
     (an allow list, so a new action cannot pass); `_send` checks again. A refusal of any request, a record included,
@@ -356,6 +391,9 @@ class ArenaSession(RecordsSession):
         o.open_challenge, o.users, o.robots, o.history_listed = False, 0, 0, 0
         o.fetched = o.skipped_known = 0
         o.weekly_report, o.state_after = False, None
+
+    def _logged_in(self, login):
+        stop_if_marked(login, "LocalArena_WeeklyReport")
 
     def _check(self, module, body):
         if not isinstance(body, dict) or len(body) != 1:
@@ -526,7 +564,8 @@ class ShareSession(RecordsSession):
     `share_body`), then one `queryBtRecord` per distinct non-empty record id of the list that is not in `known_ids`, at
     most `per_id`. Nothing else is sent: every request goes through `_ask`, which refuses anything not on
     `SHARE_ALLOWED`, or a body of more than one action, before it is counted or queued (`_send` checks again). A
-    refusal of any request, a record included, stops the run, as in `RecordsSession`. A finished item is
+    refusal of any request stops the run, except a record that is gone, as in `RecordsSession`; a gone record counts
+    towards `per_id`, so the number of requests keeps its bound. A finished item is
     `{"grp": (type, id), "svr_ms", "listed", "queried"}` in `Outcome.groups` (`listed` counts record ids as listed,
     `queried` those sent); an item the run stopped inside, or whose list reply had no body (`Outcome.failed`), is not in it."""
 
@@ -566,10 +605,7 @@ class ShareSession(RecordsSession):
             if bt in self.known:
                 self.out.skipped_stored += 1
                 continue
-            if queried >= self.per_id:
+            if queried + self.out.gone_in.get(item, 0) >= self.per_id:
                 break
-            self._ask("btrecord", {"queryBtRecord": bt})
-            self.known.add(bt)
-            queried += 1
-            self.out.queried += 1
+            queried += self._record(item, bt, lambda bt=bt: self._ask("btrecord", {"queryBtRecord": bt}))
         self.out.groups.append({"grp": (type_, id_), "svr_ms": svr_ms, "listed": len(ids), "queried": queried})

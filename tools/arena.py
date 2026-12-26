@@ -39,10 +39,12 @@ recorded (`records: R of N`). Counts and list positions only; `--show` adds name
 `openPanel`, `queryOppo` (when the panel says `isChallenging`), `queryHis` and `queryBtRecord`, never anything that
 spends a ticket (that `queryOppo` and `queryHis` change nothing is ASSUMED: neither is in a capture, and the client
 sends nothing after them). The transport itself refuses every other frame (`allowed_ids`: the logins, the heartbeat and
-these four), so the client's own Lua cannot send one on its own. If the first panel carries a `weeklyReport` the run
-stops after it (exit 12) and sends nothing more. That limits the damage but cannot prevent it: the first
-`openPanel` may already have taken the report (the client keeps one it has, so the server probably sends it once,
-ASSUMED). Operating rule: after the weekly reset, open the arena in the game first, then run the fetch. Options: `--what oppos history` (default both), `--max-records` (default 20), `--pace` (at
+these four), so the client's own Lua cannot send one on its own. The first `openPanel`
+of a week carries the report, pays its reward and removes the flag `LocalArena_WeeklyReport` (MEASURED, 1 of 1), so the
+game should be the one to open it. The run stops before any panel when the login holds that flag or lists no flag at all
+(exit 17), and right after the first panel if that one carries a `weeklyReport` all the same (exit 12). A live run also
+needs `--open-panel` (exit 2 without it): after the weekly reset, open the arena in the game first, then run the fetch.
+Options: `--what oppos history` (default both), `--max-records` (default 20), `--pace` (at
 least 2), `--max-requests` (default 30) and `--live` or `--to 127.0.0.1:PORT`. The request count is 2 logins + the
 panel + `queryOppo` (with `oppos`) + `queryHis` and one `queryBtRecord` per record (with `history`) + the second panel:
 26 at the defaults. `plan` touches no network. `run` reuses `tools.fetch_records` (template, first_gate,
@@ -669,6 +671,9 @@ def validate_fetch(ap, args):
         ap.error("--live and --to exclude each other")
     if not args.live and not args.to:
         ap.error("give --to 127.0.0.1:PORT or --live")
+    if args.live and not args.open_panel:
+        ap.error("this run opens the arena panel, and the first opening of a week collects the weekly reward and uses up its "
+                 "report: open the arena in the game first, then add --open-panel")
     if args.live:
         return what, None
     host_, _, port = args.to.rpartition(":")
@@ -753,7 +758,8 @@ def fetch(args, rk, sk, cfg, roots, what, out=print, *, uid):
     out(f"requests sent: {o.requests} of {args.max_requests}")
     out(f"open challenge: {'yes' if o.open_challenge else 'no'}; users {o.users}, robots {o.robots}")
     out(f"history listed {o.history_listed}, fetched {o.fetched}, already stored {o.skipped_known}")
-    out(f"state after: {o.state_after or 'not read'}; weekly report: {'yes' if o.weekly_report else 'no'}")
+    out(f"state after: {o.state_after or 'not read'}; weekly report: "
+        f"{'yes' if o.weekly_report else 'panel not opened' if o.stop == 'mark' else 'no'}")
     out("stopped: " + (f"{o.stop} ({o.detail})" if o.stop and o.detail else o.stop or "no, finished"))
     return o.code
 
@@ -773,6 +779,8 @@ def main(argv=None):
                    help="request budget, logins included; heartbeats are not counted (default 30)")
     f.add_argument("--to", help="a server on this machine, 127.0.0.1:PORT")
     f.add_argument("--live", action="store_true", help="the official server (the maintainer's decision)")
+    f.add_argument("--open-panel", action="store_true", help="needed with --live: the run opens the arena panel; "
+                   "it stops before that when the week's report still waits (exit 17)")
     accounts.add_argument(f)   # required for `fetch run`
     p = sub.add_parser("play", help="play the opponents of the captured lists against the saved attack formation")
     p.add_argument("dirs", nargs="*", metavar="DIR", help="folders with the lists (default: the folders of "

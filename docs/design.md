@@ -343,6 +343,7 @@ is built and counts as missing until its file exists.
 | Tests in parts | `scripts/pytest_parts.py` |
 | Find a command | `scripts/cmds.py WORD` |
 | Quiet run | `scripts/q.py` |
+| A live battle gave another damage than the search | `tools.fetch_records run --own`, then `tools.own_records` (the engine) and `tools.primal back-test CAPTURES --records` (our input) |
 | Issue row and claim | `scripts/issue_row.py` |
 | Publish a batch of finished items (or one) as one commit with its pull request; merge (`land PR`) and comment there (`comment PR FILE`) | `scripts/publish.py item BRANCH --message FILE --body-file FILE` |
 | Open, edit or comment a pull request of a private repository | `scripts/pr_open.py` |
