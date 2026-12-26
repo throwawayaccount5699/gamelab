@@ -357,9 +357,11 @@ class InfoTest(unittest.TestCase):
     def test_settle_of_a_run_that_died(self):
         gone = subprocess.Popen([sys.executable, "-c", "pass"])
         gone.wait()
-        folder = self.run_folder("smoke-1", {"pid": gone.pid, "start": "1", "began": time.time() - 5})
+        now = time.time()
+        folder = self.run_folder("smoke-1", {"pid": gone.pid, "start": "1", "began": now - 5})
         (folder / "ticket.json").write_text('{"kind": "search"}', encoding="utf-8")
-        self.assertEqual(pc_remote.settle(self.root, folder), "died")
+        with mock.patch.object(pc_remote.time, "time", return_value=now):  # the clock of WSL is set back now and then
+            self.assertEqual(pc_remote.settle(self.root, folder), "died")
         record = pc_remote.last_attempt(folder)[1]
         self.assertEqual((record["state"], "exit" in record, round(record["seconds"])), ("died", False, 5))
         self.assertEqual(pc_remote.settle(self.root, folder), "died")

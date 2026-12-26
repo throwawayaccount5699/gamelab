@@ -130,6 +130,13 @@ def _stage_ids(res):
     return out
 
 
+def group_level(doc, mode, stage):
+    """`level 2` of a Heroic Gauntlet battle group; `UNKNOWN` for one the cache does not have (its number is in Details) and
+    for Battle Drills, whose strongholds the cache does not name."""
+    level = (doc.get("gauntlet") or {}).get(str(stage)) if mode == "heroic-gauntlet" else None
+    return f"level {level}" if isinstance(level, int) else UNKNOWN
+
+
 def lord_boss(app, teams):
     """The Primal Lord boss's name, from the unit id its result file saved (`boss_unit`, in every team of the file); None
     for a file without it and for a unit the names table lacks. The cache has no table from this mode's boss id to a unit."""
@@ -152,6 +159,8 @@ def heading(app, doc, res, variant=None):
         text = f"{label}: {'; '.join(dict.fromkeys(got))}" if got else f"{label}: {UNKNOWN}"
     elif mode == "primal-lord":  # the ids are in Details
         text = f"{label}: {lord_boss(app, res['teams']) or UNKNOWN}"
+    elif mode == "stellar-ascent":
+        text = f"{label}: {'; '.join(t['place'] for t in res['teams']) or UNKNOWN}"
     elif mode in modes.TOWERS:
         found, miss = {}, False
         for sid in _stage_ids(res):
@@ -164,6 +173,8 @@ def heading(app, doc, res, variant=None):
         if miss or not parts:
             parts.append(UNKNOWN)
         text = f"{label}: {'; '.join(parts)}"
+    elif mode in modes.VALUED:
+        text = f"{label}: {', '.join(group_level(doc, mode, t.get('stage')) for t in res['teams'])}"
     else:
         text = label
     if variant is not None and mode in ("dream-hunt", "dream-realm", "primal-lord") and len(res["variants"]) > 1:
@@ -189,9 +200,13 @@ def _team_title(app, doc, res, team):
         return boss_label(app, doc, team.get("stage")) or f"{mode_label(doc, mode)}: {UNKNOWN}"
     if mode == "primal-lord":
         return f"{mode_label(doc, mode)}: {lord_boss(app, [team]) or UNKNOWN}"
+    if mode == "stellar-ascent":
+        return f"{mode_label(doc, mode)}: {team['place']}"
     if mode in modes.TOWERS:
         got = tower_floor(doc, mode, team.get("stage"))
         return f"{got[0]}, floor {got[1]}" if got else f"{mode_label(doc, mode)}: {UNKNOWN}"
+    if mode in modes.VALUED:
+        return f"{mode_label(doc, mode)}: {group_level(doc, mode, team.get('stage'))}"
     return mode_label(doc, mode)
 
 
@@ -271,10 +286,15 @@ def _who(app, ids):
 
 
 def _problem_text(app, plist):
+    text = {"crystal": modes.CRYSTAL_TEXT, "squares": modes.SQUARES_TEXT}
+    marks = [text[kind][0].upper() + text[kind][1:] + "." for kind, _ in plist if kind in text]
+    plist = [(kind, h) for kind, h in plist if kind not in text]
+    if not plist:
+        return " ".join(dict.fromkeys(marks))
     who = _who(app, [h for _, h in plist])
-    return "Can't be played: " + "; ".join(
+    return " ".join([*dict.fromkeys(marks), "Can't be played: " + "; ".join(
         f"{who[h]} is hired and the hire has run out" if kind == "expired" else f"{who[h]} is not on your roster"
-        for kind, h in plist) + "."
+        for kind, h in plist) + "."])
 
 
 def _why_text(app, obj):
@@ -297,9 +317,17 @@ def _why_text(app, obj):
     return "This file could not be read."
 
 
-def _hunt_href(entry):
-    file, which = entry["source"]
-    return f'/modes/{quote(entry["res"]["account"], safe="")}/{quote(file[:-5], safe="")}' + ("?team=start" if which == "start" else "")
+def _stages(res, which):
+    """The variants of one kind of a result; a file with several groups (or bosses) has one of a kind for each."""
+    return [v for v in res["variants"] if v["which"] == which]
+
+
+def _variant_href(res, var):
+    """The page that draws `var`: the kind of team when it is the start team, the group when the file has several."""
+    query = ["team=start"] if var["which"] == "start" else []
+    if len(_stages(res, var["which"])) > 1:
+        query.append(f"stage={var['teams'][0].get('stage')}")
+    return _link(res) + ("?" + "&".join(query) if query else "")
 
 
 def _entry_row(app, doc, entry, other, newest=None):
@@ -309,7 +337,7 @@ def _entry_row(app, doc, entry, other, newest=None):
         note.append("Made before your last level-up.")
     if len(entry["sources"]) > 1:
         note.append(f"The same team is in {len(entry['sources']) - 1} other saved result(s).")
-    return (f'<tr data-result="{e(file[:-5])}"><td><a href="{e(_hunt_href(entry))}">{e(_entry_heading(app, doc, entry))}</a>'
+    return (f'<tr data-result="{e(file[:-5])}"><td><a href="{e(_variant_href(entry["res"], entry["variant"]))}">{e(_entry_heading(app, doc, entry))}</a>'
             f'{_portraits(app, entry["variant"]["teams"])}</td>'
             f'<td>{e(entry["score_text"] or "no score")}</td><td>{e(" ".join(n for n in note if n))}</td>'
             f'<td>{e(_when(entry["res"]["mtime"]))}</td></tr>')
@@ -984,7 +1012,8 @@ def _subs(app):
 
 def result_page(app, account, name, query=None, loaded=None):
     """The page of one result, or None (no such account or no such file in the listing: the caller answers 404). A Dream
-    Hunt file holds up to two teams: `?team=start` draws the one it started from, anything else the improved one."""
+    Hunt file holds up to two teams: `?team=start` draws the one it started from, anything else the improved one. Of a file
+    with several groups `?stage=N` draws the team of group N, else the first one, and the page links to the others."""
     root = _root(app)
     if root is None or account not in modes.accounts(root):
         return None
@@ -1013,9 +1042,11 @@ def result_page(app, account, name, query=None, loaded=None):
     facts = [_account_label(account), f"saved {_when(res['mtime'])}"]
     if res["variants"]:
         want = "start" if (query or {}).get("team", [""])[0] == "start" else "teams"
-        var = next((v for v in res["variants"] if v["which"] == want), res["variants"][0])
+        of_kind = _stages(res, want) or _stages(res, res["variants"][0]["which"])
+        stage = (query or {}).get("stage", [""])[0]
+        var = next((v for v in of_kind if str(v["teams"][0].get("stage")) == stage), of_kind[0])
         teams, notes = var["teams"], list(var["notes"]) + [n for n in res["notes"] if "stopped early" in n]
-        ent = next((x for x in entries if (file, var["which"]) in [(a, b) for a, b, _ in x["sources"]]), None)
+        ent = next((x for x in entries if x["sig"] == var["sig"]), None)  # the signature holds the group too
         if ent:
             best, why_obj, score_text = ent["best"], ent, ent["score_text"] or "no score saved"
             if ent["problems"]:
@@ -1048,6 +1079,12 @@ def result_page(app, account, name, query=None, loaded=None):
     heroes = {r[0] for r in app.db.execute("SELECT id FROM heroes")}
     subs_of = _subs(app)
     sections, drawing, notes_html_extra = [], False, []
+    kind_of, others = (var["which"] if var else ""), ""
+    if var and len(of_kind) > 1:
+        kind_of += f"-{teams[0].get('stage')}"  # each group has its own picture
+        others = '<p data-others="1">Other teams of this result: ' + ", ".join(
+            f'<a href="{e(_variant_href(res, v))}">{n}. {e(heading(app, doc, dict(res, teams=v["teams"]), v))}</a>'
+            for n, v in enumerate(of_kind, 1) if v is not var) + ".</p>"
     same = same_team_note(app, doc, res, results, roster)
     if same:
         notes_html_extra.append(same)
@@ -1057,11 +1094,11 @@ def result_page(app, account, name, query=None, loaded=None):
         t, found = played(app, res, t)
         if found:
             notes_html_extra.append(found)
-        section, tech_html, busy = _team_section(app, doc, res, dict(t, variant=var["which"] if var else ""), i, subs_of, heroes)
+        section, tech_html, busy = _team_section(app, doc, res, dict(t, variant=kind_of), i, subs_of, heroes)
         sections.append(section)
         tech.append(tech_html)
         drawing = drawing or busy
-    title = heading(app, doc, res, var)
+    title = heading(app, doc, dict(res, teams=teams), var)
     words = result_words(app, res)
     if words:  # damage is not the score here: it moves to Details
         tech.append(f"<p>Damage: {e(score_text)}; each floor: {e('; '.join(t['result'] for t in teams if t.get('result')))}.</p>")
@@ -1071,5 +1108,5 @@ def result_page(app, account, name, query=None, loaded=None):
     notes_html = "".join(f'<p class="muted" data-note="1">{e(n)}</p>' for n in dict.fromkeys(notes + notes_html_extra))
     refreshing, busy = refresh_note(app, account)
     drawing = drawing or busy
-    body = back + head + refreshing + notes_html + "".join(sections) + _details("result-details", "".join(tech))
+    body = back + head + others + refreshing + notes_html + "".join(sections) + _details("result-details", "".join(tech))
     return pages.layout(mode_label(doc, res["mode"]), _live(body, 4 if drawing else REFRESH_SECONDS), app.banners)

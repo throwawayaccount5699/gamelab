@@ -6,13 +6,15 @@ import contextlib
 import io
 import json
 import re
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest import mock
 
-from gamelab.web import modes, pages, today
-from tests.test_web_modes import FORBIDDEN, HERO_A, HERO_B, MODE_NAMES, ModesCase, hunt, lineup, roster_file, visible
+from gamelab.web import modes, modes_pages, pages, today
+from tests import test_web_upgrades as tu
+from tests.test_web_modes import FORBIDDEN, HERO_A, HERO_B, MODE_NAMES, ModesCase, hunt, in_full, lineup, lord, roster_file, visible
 from tests.test_web_server import XSS
 
 DAY, HOUR = 86400, 3600
@@ -63,6 +65,7 @@ class Fx(ModesCase):
             self.db.execute("INSERT OR REPLACE INTO meta VALUES ('mode_names', ?)", (json.dumps(MODE_NAMES),))
             for i, n in enumerate(("Alpha Maw", "Beta Veil", "Gamma Shroom", "Delta Brute", "Epsilon Star"), 901):
                 self.db.execute("INSERT OR REPLACE INTO names VALUES ('unit', ?, ?, 'en', ?)", (i, n, f"c{i}"))
+        self.newest(LOGIN)
         self.today = self.root.parent / "today"
         self.today.mkdir()
         roster_file(self.root, ACCT, [HERO_A, HERO_B])
@@ -81,6 +84,11 @@ class Fx(ModesCase):
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
             return today.today_page(self.app), err.getvalue()
+
+    def newest(self, at, name=ACCT):
+        """The newest login the site's cache holds, in seconds."""
+        with self.db:
+            self.db.executemany("INSERT OR REPLACE INTO meta VALUES (?, ?)", [("account_login_ms", str(at * 1000)), ("account_name", name)])
 
     def words(self, doc=None):
         return visible(self.page(doc)[0])
@@ -108,9 +116,8 @@ class Nothing(Fx):
         self.refused("no sheet file")
         self.refused("another account's sheet", sheet(account="other"))
         self.refused("not a version 1 sheet", sheet(version=2))
-        self.refused("no counters", sheet(counters=None))
-        self.refused("a row without a mode", sheet([{"mode": "arena", "date": "2024-10-04"}]))
-        self.refused("cannot be drawn", sheet([{"mode": "dream-realm", "date": "2024-10-04"}]))
+        with mock.patch.object(today, "_banner", mock.Mock(side_effect=KeyError("x"))):  # what no guard of a part catches
+            self.refused("cannot be drawn", sheet())
         for raw in (b"", b"{", b"[]", b"\xff{}", b"[" * 200000):
             self.write(raw=raw)
             self.refused("")
@@ -126,13 +133,135 @@ class Nothing(Fx):
             self.app.site.name = name
             self.refused("the site has no account name")
 
-    def test_a_sheet_without_today(self):
-        self.app.modes_now = NOW + 2 * DAY
-        html_, err = self.page(sheet())
-        self.assertIn('data-old="1"', html_)
-        self.assertIn("This sheet has no row for today (6 Oct). Make a new one: <code>python -m tools.today sheet --acct acct1</code>.", html_)
-        self.assertNotIn("<section", html_)
+    def test_a_sheet_without_today_shows_its_last_day_below_a_banner(self):
+        self.teams()
+        self.app.modes_now = NOW + 3 * DAY
+        html_, err = self.page(sheet([realm(), tower(), realm("2024-10-05", attempts={"left": 7, "max": 10, "state": "seen"})]))
         self.assertEqual(err, "")
+        self.assertIn('data-stale="old">This sheet is from the login of 2024-10-04 02:00 UTC. This sheet has no row for today (7 Oct). What stands here is its plan for 5 Oct,', html_)
+        self.assertIn("Make a new one: <code>python -m tools.today sheet --acct acct1</code>.", html_)
+        play = part(html_, "play")
+        self.assertIn("<h2>Plan for 5 Oct</h2>", play)
+        self.assertEqual(re.findall(r'data-mode="([\w-]+)"', play), ["dream-realm"])
+        self.assertIn('href="/modes/acct1/realm-a"', play)
+        self.assertNotIn("Free attempts", play)  # their reset has passed
+        self.assertNotIn("Tomorrow", play)
+        self.assertNotIn("what the reset refills", html_)  # the counts of a past day are not shown
+        self.app.modes_now = NOW - 3 * DAY  # every day of it is still to come
+        self.assertIn("<h2>Plan for 4 Oct</h2>", part(self.page(sheet())[0], "play"))
+
+    def test_a_sheet_without_any_day(self):
+        html_, err = self.page(sheet([]))
+        self.assertEqual(err, "")
+        self.assertIn("This sheet has no row for today (4 Oct). Make a new one:", html_)
+        self.assertIn("The sheet has no day to show.", part(html_, "play"))
+
+    def test_rows_that_cannot_be_drawn_are_counted_and_the_others_stand(self):
+        bad = [{"mode": "dura", "date": "2024-10-04"}, realm("someday"), {"mode": "arena", "date": "2024-10-04"}, 7, {**week(), "week": None, "weeks": {}}]
+        del bad[4]["week"]  # joined, but its card has no title
+        for now, stale in ((NOW + 3 * DAY, "old rows"), (NOW, "rows")):
+            self.app.modes_now = now
+            for rows, said in ((bad[:1], "1 row of it"), (bad[1:2], "1 row of it"), (bad[2:4], "2 rows of it"), (bad[4:], "1 row of it"),
+                               (bad, "5 rows of it")):
+                with self.subTest((stale, rows)):
+                    html_, err = self.page(sheet([realm(), *rows]))
+                    self.assertEqual(re.findall('class="banner" data-stale="([a-z ]+)"', html_), [stale])
+                    self.assertIn(f"{said} could not be drawn. Make a new one: <code>", html_)
+                    self.assertEqual(re.findall(r'data-mode="([\w-]+)"', part(html_, "play")), ["dream-realm"])
+                    self.assertEqual(err, f"web: {len(rows)} of {len(rows) + 1} rows of the day sheet cannot be drawn\n")
+        html_ = self.page(sheet(bad[4:]))[0]
+        self.assertIn("Nothing of this day can be drawn.", part(html_, "play"))
+
+    def broken(self, doc, ident, name, what):
+        """The page of `doc` is the good sheet's but for the banner and the part `ident`."""
+        good = self.page(sheet(counters=[counter("boxes", 2)]))[0]
+        html_, err = self.page(doc)
+        self.assertEqual(re.findall('class="banner" data-stale="([a-z ]+)"', html_), ["part"])
+        self.assertIn(f"Its {name} could not be read. Make a new one: <code>", html_)
+        self.assertRegex(err, rf"\Aweb: the {what} of the day sheet cannot be drawn \(\w+\)\n\Z")
+        for other in ("play", "ends", "upgrade", "resets"):
+            if other == ident:
+                self.assertIn("This part of the sheet cannot be drawn.", part(html_, other))
+            else:
+                self.assertEqual(part(html_, other), part(good, other))
+        self.assertIn('<details class="tech"', html_)
+
+    def test_broken_events_leave_the_other_parts(self):
+        for events in (None, [], {"read": True}, {"read": True, "days": 7, "rows": [{}]},
+                       {"read": True, "days": 7, "rows": [{"kind": "other", "type": "T", "id": 1, "time": NOW}]}):  # Details alone reads its text
+            with self.subTest(events):
+                self.broken(sheet(counters=[counter("boxes", 2)], events=events), "ends", "events", "events")
+
+    def test_broken_counters_leave_the_other_parts(self):
+        for counters in (None, {"a": 1}, [{}], [counter("boxes", 2), counter("gifts", 2, max=None)], [counter("gifts", "x")]):
+            with self.subTest(counters):
+                self.broken(sheet(counters=counters), "resets", "counts left to claim", "counters")
+        html_ = self.page(sheet(counters=None, events=None))[0]
+        self.assertIn("Its events and counts left to claim could not be read.", html_)
+
+    def test_a_broken_reset_time_is_midnight_utc_and_named(self):
+        good = self.page(sheet())[0]
+        for at in ("x", [], 1.5):
+            with self.subTest(at):
+                html_, err = self.page(sheet(next_daily=at))
+                self.assertEqual(err, "")
+                self.assertIn('data-stale="part"', html_)
+                self.assertIn("Its time of the next reset could not be read.", html_)
+                self.assertEqual([part(html_, x) for x in ("play", "resets")], [part(good, x) for x in ("play", "resets")])
+        self.assertIn("Resets in 14 h 0 min", html_)
+
+    def test_a_wrong_type_under_any_key_never_hides_the_page(self):
+        good = self.page(sheet())[0]
+        shown = {"rows": ("list of battles", {"play"}), "newest_login": ("login", {"play"}), "counters": ("counts left to claim", {"resets"}),
+                 "events": ("events", {"ends"}), "next_daily": ("time of the next reset", set())}
+        for key in sheet():
+            if key in ("version", "account"):
+                continue  # not a sheet, or not this account's: `test_no_file_another_accounts_or_a_bad_one`
+            for value in ("x", None, [7], {"a": 1}, 1.5, -10 ** 30, 10 ** 30):
+                with self.subTest(key=key, value=value):
+                    html_ = self.page({**sheet(), key: value})[0]
+                    self.assertNotIn("There is no sheet for today", html_)
+                    name, parts = shown.get(key, ("", set()))
+                    if key == "next_daily" and isinstance(value, int):
+                        parts = {"play", "resets"}  # a time, though a strange one
+                    for ident in {"play", "ends", "upgrade", "resets"} - parts:
+                        self.assertEqual(part(html_, ident), part(good, ident), ident)
+                    if value == "x" and name:
+                        self.assertIn(f"Its {name} could not be read.", html_)
+                    if not name:
+                        self.assertNotIn('class="banner"', html_)
+
+    def test_no_count_of_an_old_sheet_is_exact(self):
+        doc = sheet(counters=[counter("boxes", 2, kind="weekly", reset=DAY0 + 6 * DAY)])
+        self.assertIn("Boxes (this week): <b>2 of 5</b>", self.page(doc)[0])
+        self.app.modes_now = NOW + 3 * DAY
+        self.assertIn("Boxes (this week): <b>at most 2 of 5</b>", self.page(doc)[0])
+
+    def test_a_newer_login_than_the_sheets_is_in_the_one_banner_and_no_count_is_exact(self):
+        doc = sheet(counters=[counter("boxes", 2)])
+        fresh = self.page(doc)[0]
+        self.assertNotIn('class="banner"', fresh)
+        self.assertIn("today: <b>7 of 10</b>", fresh)
+        self.assertIn("Boxes: <b>2 of 5</b>", fresh)
+        self.newest(LOGIN + HOUR)
+        html_ = self.page(doc)[0]
+        self.assertEqual(html_.count('class="banner"'), 1)
+        self.assertIn('data-stale="login">This sheet is from the login of 2024-10-04 02:00 UTC. You have logged in since it was made '
+                      "(2024-10-04 03:00 UTC), so bosses, floors and counts may have changed. Make a new one: <code>python -m tools.today "
+                      "sheet --acct acct1</code>.", html_)
+        self.assertIn("today: <b>at most 7 of 10</b>", html_)
+        self.assertIn("Boxes: <b>at most 2 of 5</b>", html_)
+        self.newest(LOGIN)
+        with mock.patch.object(today.upgrades, "_roster_login", lambda app, name: (LOGIN + HOUR) * 1000):  # before the cache is rebuilt
+            self.assertIn('data-stale="login"', self.page(doc)[0])
+        self.newest(LOGIN, "other")
+        self.assertIn("The site does not know the newest login of acct1", self.page(doc)[0])
+
+    def test_every_reason_is_in_one_banner(self):
+        self.newest(DAY0 + 2 * HOUR)
+        html_ = self.page(sheet([realm(), {"mode": "dura", "date": "2024-10-04"}], newest_login=DAY0 - HOUR))[0]
+        self.assertEqual(re.findall('class="banner" data-stale="([a-z ]+)"', html_), ["reset login rows"])
+        self.assertEqual(html_.count('class="banner"'), 1)
 
 
 class Page(Fx):
@@ -171,7 +300,19 @@ class Page(Fx):
         self.assertEqual(text.count("No saved team yet."), 2)
         self.assertIn("Bosses: Alpha Maw, Beta Veil", text)
         self.put(ACCT, "other.json", lineup("dream-realm", 4001, 9e11, std=STD + 1))
-        self.assertIn("tested at another one", self.words())
+        html_ = self.page()[0]
+        self.assertIn("tested at another one", visible(html_))
+        self.assertIn('<a href="/modes/acct1/other">Saved team at another strength</a>', html_)  # shown, and not as the best team
+        self.assertNotIn("Best saved team", html_)
+        self.put(ACCT, "h.json", hunt(group=1, std=HUNT_STD + 1, kills=0))
+        self.assertNotIn("/modes/acct1/h", self.page()[0])  # a try without a kill is no team
+        self.put(ACCT, "h2.json", hunt(group=1, std=HUNT_STD + 2))
+        self.assertIn('<a href="/modes/acct1/h2">Saved team at another strength</a>', self.page()[0])
+        details = self.page()[0].split('<details class="tech"')[1]
+        self.assertIn("saved at another standard level only (1): other.json", details)
+        self.assertIn(": h2.json", details)
+        for name in ("h.json", "h2.json"):
+            (self.root / ACCT / name).unlink()
         self.put(ACCT, "a.json", lineup("dream-realm", 4001, 9e11, std=STD))
         roster_file(self.root, ACCT, [HERO_A], {HERO_B: 1})
         self.assertIn("a hired hero whose hire has run out", self.words())
@@ -291,6 +432,302 @@ class Page(Fx):
     def test_the_assumed_cycle_is_said(self):
         self.assertIn("We assume that it starts again", self.words(sheet([realm(note="ASSUMED: cycle")])))
 
+    def legend(self, floors=((60, 4259), (61, 4260)), **kw):
+        return {"mode": "legend-trial", "date": "2024-10-04", "tower": 1, "season": 7, "unit": "legend-1", "done": 59, "cap": 61, "last": 200,
+                "group": 4258, "source": "login", "source_ms": LOGIN * 1000, "sweep": None, "next_unlock": None, "by": "server",
+                "floors": [list(f) for f in floors], **kw}
+
+    def test_a_tower_of_legend_trial(self):
+        html_, err = self.page(sheet([self.legend(), realm()]))
+        text = visible(html_)
+        self.assertEqual(err, "")
+        for want in ("Legend Trial: Test Tower of Dawn, floors 60 to 61", "Floor 60 has no sure team yet.", "Finished: floor 59, from your login of",
+                     "python -m tools.today at --acct acct1 legend-1=FLOOR", "Today: 0 of 2 ready, 2 none yet. None yet: Legend Trial: Test Tower of Dawn, "
+                     "floors 60 to 61; Dream Realm: ", "Not counted yet: the other open modes."):
+            self.assertIn(want, text)
+        login = (LOGIN + 9) * 1000
+        self.put(ACCT, "a.json", lineup("legend-trial", 4259, 8e9, login=login))
+        self.assertIn("Sure teams for floor 60. Floor 61 has no sure team yet: the tests ended before it.", self.words())
+        self.assertIn("1 not finished, 1 none yet. Not finished: Legend Trial", self.words())
+        self.put(ACCT, "b.json", lineup("legend-trial", 4260, 8e9, wins=2, login=(LOGIN - 9) * 1000))
+        self.assertIn("Floor 61 has no sure team: closest try won 2 of 3 test battles, before your last login.", self.words())
+        self.put(ACCT, "b.json", lineup("legend-trial", 4260, 8e9, wins=2, login=login))
+        self.assertIn("closest try won 2 of 3 test battles. It was not a full round of tests.", self.words())
+        self.put(ACCT, "b.json", in_full(lineup("legend-trial", 4260, 8e9, wins=2, login=login)))
+        text = self.words()
+        self.assertIn("Floor 61 has no sure team: a full round of tests found none (closest try won 2 of 3 test battles).", text)
+        self.assertIn("Today: 0 of 2 ready, 1 blocked, 1 none yet. Blocked: Legend Trial", text)
+        self.put(ACCT, "b.json", lineup("legend-trial", 4260, 8e9, login=login))
+        text = self.words()
+        self.assertIn("A sure team for every open floor.", text)
+        self.assertRegex(text, "one team, 3 of 3 test battles on every floor")
+        for pat in FORBIDDEN:
+            self.assertIsNone(re.search(pat, text, re.I), pat)
+
+    def ascent_file(self, floor, date="2024-10-04", **kw):
+        doc = lineup("stellar-ascent", 6200 + floor, 8e9, std=920, login=(LOGIN + 9) * 1000, **kw)
+        doc["inputs"]["raid"] = {"raid": 9, "phase": 3, "floor": floor, "date": date, "squares": {"1": [-3, 0], "7": [0, 0], "8": [3, 3]},
+                                 "phase_floors": [[1, 1000, 0], [2, 1010, 0], [3, 1100, 1.5]]}
+        self.put(ACCT, f"stellar-ascent-{date}-p3-f{floor:02d}.json", doc)
+
+    def test_stellar_ascent(self):
+        row = {"mode": "stellar-ascent", "date": "2024-10-04", "unit": "ascent-9-3", "raid": 9, "phase": 3, "day": 20, "schedule": 800123,
+               "done": 0, "source": "", "source_ms": 0, "cap": 3, "last": 3, "closes": DAY0 + DAY, "sweep": None, "next_unlock": None,
+               "floors": [[1, 6201], [2, 6202], [3, 6203]]}
+        self.ascent_file(1, date="2024-10-03")
+        text = self.words(sheet([row]))
+        for want in ("Stellar Ascent: raid 9, phase 3, floors 1 to 3", "Open until 5 Oct, 00:00 UTC.", "Floor 1 has no sure team yet.",
+                     "Your floor is not known, so this starts at floor 1. Tell it: python -m tools.today at --acct acct1 ascent-9-3=FLOOR"):
+            self.assertIn(want, text)
+        self.assertNotIn("won 3 of 3", text)  # the file is of another day
+        self.ascent_file(1)
+        self.ascent_file(2)
+        self.put(ACCT, "stellar-ascent-2024-10-04-p3-f03.json", '{"inputs"')
+        html_, err = self.page()
+        text = visible(html_)
+        self.assertEqual(err, "")
+        self.assertIn("Floor 2 is the highest with a sure team, and beating it also clears the floors below it. Sure teams for floors 1 to 2. Floor 3 has no sure team: no team of yours can do damage here", text)
+        self.assertIn("Stellar Ascent: raid 9, phase 3, floor 2", text)
+        self.assertIn("Today: 0 of 1 ready, 1 blocked. Blocked: Stellar Ascent", text)
+        self.assertIn("None of these results could be compared with a real battle of this mode yet", text)
+        self.assertNotIn("was read from the game on", text)  # nobody said the progress
+        self.assertIn("Result files that cannot be read: stellar-ascent-2024-10-04-p3-f03.json.", html_)
+        for pat in FORBIDDEN:
+            self.assertIsNone(re.search(pat, text, re.I), pat)
+        for path in ("/modes", "/modes/acct1/stellar-ascent-2024-10-04-p3-f02"):
+            status, _, body = self.get(path)
+            self.assertEqual(status, 200)
+            self.assertIn("Stellar Ascent: raid 9, phase 3, floor 2", visible(body))
+        self.assertIn("won 3 of 3 test battles", visible(body))
+        self.assertNotIn("board is not drawn", visible(body))
+
+    def test_the_other_open_modes(self):
+        rows = [{"name": "Test Maze", "closes": DAY0 + 3 * DAY, "why": "none"}, {"name": "", "closes": DAY0 + 4 * DAY, "why": "new"},
+                {"name": "Over", "closes": NOW, "why": "none"}, {"name": "Arena" + XSS, "closes": 0, "why": "people"},
+                {"name": "Far", "closes": DAY0 + 900 * DAY, "why": "unsure"}, {"name": "Night Maze", "opens": NOW + 3600, "closes": 0, "why": "card"},
+                {"name": "Begun Maze", "opens": NOW, "closes": 0, "why": "a new word"}]
+        html_, err = self.page(sheet(others={"rows": rows, "quiet": 4}))
+        self.assertEqual(err, "")
+        self.assertNotIn(XSS, html_)
+        text = visible(html_).split("Other open modes")[1].split("Ends soon")[0]
+        for want in ("Test Maze : no simulation yet. Open until 7 Oct, 00:00 UTC.", "An event : a new event that has not been read yet, so no simulation. "
+                     "Open until 8 Oct, 00:00 UTC.", "no team can be tested ahead of them.", "Far : no simulation yet; whether it is open now was not read.",
+                     "Night Maze : it gets a card here with the next sheet. It opens on 4 Oct, 11:00 UTC.", "Begun Maze : no card for it yet. Not listed",
+                     "Not listed: 4 open shops, quests, passes, notices, gifts, votes, recruitment pools and other events without battles."):
+            self.assertIn(want, text)
+        self.assertNotIn("Over", text)
+        self.assertEqual(text.count("Open until"), 2)
+        for pat in FORBIDDEN:
+            self.assertIsNone(re.search(pat, text, re.I), pat)
+        self.assertNotIn('id="others"', self.page(sheet())[0])  # a sheet of an older version
+        for bad in (5, {"rows": [{}], "quiet": 0}):
+            html_, _ = self.page(sheet(others=bad))
+            self.assertIn("Its list of other modes could not be read.", visible(html_))
+            self.assertEqual(html_.count('data-mode="'), 4)
+
+    def test_a_stage_line(self):
+        row = {"mode": "stage-line", "date": "2024-10-04", "unit": "line-2", "season": 7, "line": 2, "kind": "AFK", "first": 501, "done": 2, "cap": 40,
+               "source": "login", "source_ms": LOGIN * 1000}
+        entries = []
+
+        def tested(n, wins, login=LOGIN * 1000):
+            doc = lineup("x", 500 + n, 5e9, wins=wins, login=login)
+            entries.append({"file": f"{n}.json", "stage": 500 + n, "inputs": doc["inputs"], "doc": doc["stages"][str(500 + n)]})
+        self.app.site.saved = lambda stages: [x for x in entries if x["stage"] in stages]
+        self.assertIn("AFK stages, stage 3 Finished: stage 2, from your login of", self.words(sheet([row])))
+        tested(3, 2)
+        tested(4, 3)
+        tested(5, 0)
+        html_, err = self.page()
+        text = visible(html_)
+        self.assertEqual(err, "")
+        for want in ("Teams up to stage 4, without a gap. Stage 5: no winning team found yet.",
+                     "Team for stage 3 : team found, won 2 of 3 test battles, not sure.", "The next 10 stages: Stage 3: team found, won 2 of 3 test battles, not sure "
+                     "Stage 4: won 3 of 3 test battles Stage 5: no winning team found yet Stages 6 to 12: not tested yet", "Every stage of this line", "line-2=STAGE", "1 not finished. Not finished: AFK stages, stage 3."):
+            self.assertIn(want, text)
+        self.assertIn('href="/line/2"', html_)
+        self.assertIn('href="/stage/503"', html_)
+        for pat in FORBIDDEN:
+            self.assertIsNone(re.search(pat, text, re.I), pat)
+        for x in entries:
+            x["inputs"]["account"]["login_ms"] -= 9
+        self.assertIn("Stage 4: won 3 of 3 test battles, from your login of", self.words())
+        tested(4, 0)
+        self.assertIn("won 3 of 3 test battles; the tests with your newest login found no winning team, from your login of", self.words())
+        entries.clear()
+        for n in range(3, 20):
+            tested(n, 3, LOGIN * 1000 - 5)
+        text = self.words()
+        self.assertIn("Teams up to stage 19, without a gap. Stage 20: not tested yet.", text)
+        self.assertIn("Stages 3 to 12: won 3 of 3 test battles, from your login of", text)
+        self.assertIn("You have passed every open stage.", self.words(sheet([{**row, "done": 40}])))
+        lacking = {"mode": "stage-line", "date": "2024-10-04", "kind": "AFK", "step": "line", "why": "x"}
+        self.assertIn("AFK stages Your login does not list these stages", self.words(sheet([lacking])))
+
+    def test_primal_lord(self):
+        row = {"mode": "primal-lord", "date": "2024-10-04", "boss": 22, "boss_unit": 901, "group": 8022, "schedule": 700, "closes": DAY0 + 2 * DAY,
+               "source_ms": LOGIN * 1000, "attempts": {"left": 2, "max": 3, "state": "seen"}}
+        text = self.words(sheet([row]))
+        for want in ("Primal Lord: Alpha Maw", "Free attempts left today: 2 of 3", "The fighting days end on 6 Oct, 00:00 UTC, if they are counted from "
+                     "the opening day, as we assume.", "New teams for this boss are not tested by themselves yet (OPT-74).", "No saved team yet.",
+                     "Today: 0 of 1 ready, 1 none yet. None yet: Primal Lord: Alpha Maw."):
+            self.assertIn(want, text)
+        self.put(ACCT, "old.json", {**lord(best=9e11, boss=22, share=0.6), "login_ms": LOGIN * 1000 - 1, "stop": "local optimum"})
+        self.put(ACCT, "other.json", lord(best=95e10, boss=23))
+        text = self.words(sheet([row]))
+        self.assertIn("900 billion damage as the typical best of 3 tries", text)
+        self.assertIn("with the boss at 60% of its health.", text)
+        self.assertIn("This team is from your login of", text)
+        self.assertIn("Today: 0 of 1 ready, 1 from an older login.", text)
+        self.put(ACCT, "new.json", {**lord(best=4e11, boss=22, share=0.4), "login_ms": LOGIN * 1000, "stop": "budget"})
+        html_, err = self.page()
+        text = visible(html_)
+        self.assertEqual(err, "")
+        self.assertIn("400 billion damage", text)  # of the newest login, though the older one made more
+        self.assertNotIn("900 billion damage", text)
+        self.assertIn("Today: 0 of 1 ready, 1 not finished.", text)
+        self.put(ACCT, "new.json", {**lord(best=4e11, boss=22, share=0.4), "login_ms": LOGIN * 1000, "stop": "local optimum"})
+        self.assertIn("Today: 1 of 1 ready.", self.words())
+        for pat in FORBIDDEN:
+            self.assertIsNone(re.search(pat, text, re.I), pat)
+        self.assertIn(f"Primal Lord: {modes_pages.UNKNOWN}", self.words(sheet([{**row, "boss_unit": None}])))
+
+    def test_a_stated_floor_and_a_tower_at_its_cap(self):
+        (self.today / f"{ACCT}-progress.json").write_text(json.dumps({"version": 1, "units": {"legend-1": {"ms": NOW * 1000, "floor": 60, "season": 7}}}))
+        text = self.words(sheet([self.legend()]))
+        self.assertIn("Test Tower of Dawn, floor 61", text)
+        self.assertIn("Finished: floor 60, as you said on", text)
+        (self.today / f"{ACCT}-progress.json").write_text("{")
+        html_, _ = self.page()
+        self.assertIn("floors 60 to 61", visible(html_))
+        self.assertIn("the file of stated floors cannot be read", html_)
+        text = self.words(sheet([self.legend(floors=())]))
+        self.assertIn("Legend Trial: Test Tower of Dawn Finished", text)
+        self.assertIn("You have passed every open floor.", text)
+
+    def test_the_boss_level_after_the_kill(self):
+        self.teams()
+        row = realm(boss=4002, next={"boss": 4001, "std_level": STD, "level": 6})
+        html_, _ = self.page(sheet([row]))
+        text = visible(html_)
+        self.assertIn("Test Harvester, level 5 No saved team yet. After the kill: Test Harvester, Endless Best saved team", text)
+        self.assertIn('data-state="missing"', html_)
+
+    def test_a_boss_team_from_before_the_login_is_shown_with_a_note(self):
+        self.put(ACCT, "a.json", lineup("dream-realm", 4001, 9e11, std=STD, login=(LOGIN - 1) * 1000))
+        text = self.words(sheet([realm()]))
+        self.assertIn("This team is from your login of 2024-10-04 01:59 UTC, not rechecked since; it may still work.", text)
+        self.assertIn("Best saved team", text)
+        self.assertNotIn("Best team of your newest login", text)
+        self.put(ACCT, "b.json", lineup("dream-realm", 4001, 1e11, std=STD, login=(LOGIN + 9) * 1000, slots=(2, 7, 8)))
+        text = self.words()
+        self.assertRegex(text, "Best saved team.*not rechecked since.*Best team of your newest login ?: 33.3 billion damage")
+
+    def test_a_file_that_names_no_login_says_so(self):
+        self.put(ACCT, "a.json", {"boss": 4001, "std_level": STD, "battles": 5, "seeds": [1], "damage": [3e11], "stop": "budget",
+                                  "teams": [{"artifact": 8001, "heroes": [HERO_A, HERO_B], "squares": [1, 7, 8]}]})
+        self.assertIn("(login not known), not rechecked since; it may still work", self.words(sheet([realm()])))
+
+    def test_a_search_that_ended_on_its_limit(self):
+        self.put(ACCT, "a.json", lineup("dream-realm", 4001, 9e11, std=STD, login=(LOGIN + 9) * 1000))
+        text = self.words(sheet([realm()]))
+        self.assertIn("The tests ended on their limit of battles", text)
+        self.assertIn("Not finished: Dream Realm", text)
+
+    def test_a_team_that_cannot_be_played_is_no_blocker(self):
+        self.put(ACCT, "a.json", in_full(lineup("legend-trial", 4259, 8e9, login=(LOGIN + 9) * 1000)))
+        roster_file(self.root, ACCT, [HERO_A])
+        html_, _ = self.page(sheet([self.legend()]))
+        self.assertIn("Floor 60 has no sure team that you can play. The saved team has a hero that is not on your roster.", visible(html_))
+        self.assertIn('data-state="missing"', html_)
+
+    def test_a_row_of_a_mode_this_page_does_not_know_is_counted(self):
+        html_, err = self.page(sheet([{"mode": "moon-walk", "date": "2024-10-04"}, realm()]))
+        self.assertEqual((err, re.findall(r'data-mode="([\w-]+)"', html_)), ("web: 1 of 2 rows of the day sheet cannot be drawn\n", ["dream-realm"]))
+        self.assertIn("1 row of it could not be drawn.", visible(html_))
+        rows = [tower(), self.legend(), week(), {**tower(), "mode": "stellar-ascent", "raid": 9, "phase": 2, "unit": "ascent-9-2", "season": 9, "source": ""},
+                {"mode": "primal-lord", "date": "2024-10-04", "boss": 22, "boss_unit": 901, "closes": DAY0 + DAY, "source_ms": 1},
+                {"mode": "stage-line", "date": "2024-10-04", "kind": "", "step": "config", "why": "x"}, realm()]
+        html_, err = self.page(sheet(rows))
+        self.assertEqual((err, len(re.findall(r'data-mode="', html_))), ("", len(rows)))  # every mode of `KNOWN` has a card
+        self.assertEqual({r["mode"] for r in rows}, set(today.KNOWN))
+
+    def test_what_closed_since_the_sheet_is_not_shown_or_counted(self):
+        raid = {**tower(), "mode": "stellar-ascent", "raid": 9, "phase": 2, "unit": "ascent-9-2", "season": 9, "source": ""}
+        for closes, shown in ((NOW + 1, 2), (NOW, 1), (0, 2)):
+            html_, _ = self.page(sheet([realm(), {**raid, "closes": closes}]))
+            self.assertEqual((html_.count('data-mode="stellar-ascent"'), f"Today: 0 of {shown} ready" in visible(html_)), (shown - 1, True))
+        self.assertNotIn("could not be drawn", html_)
+
+    def test_a_value_of_the_file_that_the_page_uses_itself_is_no_team(self):
+        html_, err = self.page(sheet([realm(), {"mode": "dura", "date": "2024-10-04", "step": "tower", "why": "x", "near": 5, "team": 6}]))
+        self.assertEqual((err, html_.count('data-mode="')), ("", 2))
+
+    def test_the_attempts_of_another_day_are_at_most(self):
+        for date, want in (("2024-10-04", "Free attempts left today: 7 of 10"), ("2024-10-03", "Free attempts left today: at most 7 of 10")):
+            self.assertIn(want, self.words(sheet([realm(date, attempts={"left": 7, "max": 10, "state": "seen"})])))
+
+    def crystals(self, **squares):
+        path = self.root.parent / "web" / modes.STARTS_FILE
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(json.dumps({"version": 1, "files": {}, "crystals": {k[1:]: v for k, v in squares.items()}}), encoding="utf-8")
+
+    def test_a_team_on_the_crystals_square_stays_visible_and_never_counts(self):
+        self.crystals(g4132=7, g4001=7)
+        login = LOGIN * 1000
+        self.put(ACCT, "floor.json", in_full(lineup("dura", 4132, 8e9, login=login)))
+        self.put(ACCT, "realm.json", lineup("dream-realm", 4001, 9e11, std=STD, login=login))
+        for doc, link in ((tower(floors=[(33, 4132)]), "floor"), (realm(), "realm")):
+            html_, err = self.page(sheet([doc]))
+            text = visible(html_)
+            self.assertEqual(err, "")
+            self.assertIn("The saved team stands on the crystal's square, so its result is wrong. Do not use it; it has to be run again.", text)
+            self.assertIn("Today: 0 of 1 ready, 1 none yet.", text)
+            self.assertIn(f'href="/modes/{ACCT}/{link}', html_)
+            self.assertNotIn("not on your roster", text)
+            self.assertNotIn("Best saved team", text)
+        doc = lineup("dura", 4132, 8e9, login=login, placed_=False)  # it names no squares
+        self.put(ACCT, "floor.json", doc)
+        text = self.words(sheet([tower(floors=[(33, 4132)])]))
+        self.assertIn("The squares of the saved team are not known, and one square of this battle is the crystal's, so its result may be wrong.", text)
+        self.assertIn("Today: 0 of 1 ready", text)
+        self.put(ACCT, "good.json", lineup("dura", 4132, 1e9, login=login, slots=(1, 6, 8)))  # another team beside it that may be used
+        self.assertIn("Today: 1 of 1 ready", self.words())
+
+    def test_a_stage_team_that_must_not_be_used(self):
+        row = {"mode": "stage-line", "date": "2024-10-04", "unit": "line-2", "season": 7, "line": 2, "kind": "AFK", "first": 501, "done": 2, "cap": 3,
+               "source": "login", "source_ms": LOGIN * 1000}
+        doc = lineup("x", 503, 5e9, login=LOGIN * 1000)
+        self.app.site.saved = lambda stages: [{"file": "a.json", "stage": 503, "inputs": doc["inputs"], "doc": doc["stages"]["503"]}]
+        self.assertIn("Today: 1 of 1 ready", self.words(sheet([row])))
+        self.crystals(g503=7)
+        text = self.words()
+        self.assertIn("Saved team for stage 3 that does not count : won 3 of 3 test battles, but not a team to use: the saved team stands on the crystal's square", text)
+        self.assertIn("Today: 0 of 1 ready, 1 none yet.", text)
+        self.crystals()
+        roster_file(self.root, ACCT, [HERO_A], {HERO_B: DAY0 + 20 * HOUR - 30 * DAY})  # the hire ends tonight
+        text = self.words(sheet([row, {**row, "date": "2024-10-05"}]))
+        self.assertIn("Today: 1 of 1 ready", text)
+        self.assertIn("Tomorrow: 0 of 1 ready, 1 none yet.", text)
+        self.assertIn("not a team to use: the saved team has a hired hero whose hire has run out", text)
+        roster_file(self.root, ACCT, [HERO_A])
+        self.assertIn("not a team to use: the saved team has a hero that is not on your roster", self.words(sheet([row])))
+
+    def test_every_text_of_the_new_parts_is_escaped(self):
+        html_, _ = self.page(sheet([self.legend(unit=XSS, source_ms=LOGIN * 1000, floors=())]))
+        self.assertNotIn(XSS, html_)
+        self.assertIn(pages.html.escape(XSS), html_)
+
+    def test_many_floors_and_files_draw_in_a_second(self):
+        rows = [self.legend(floors=[(n, 4199 + n) for n in range(k, k + 60)], unit=f"legend-{k}") for k in (1, 41, 81, 121)]
+        for n in range(300):
+            self.put(ACCT, f"f{n}.json", lineup("legend-trial", 4200 + n % 180, 8e9, wins=n % 4))
+        self.write(sheet(rows))
+        self.page()
+        start = time.perf_counter()
+        self.assertIn(" ready", self.page()[0])
+        self.assertLess(time.perf_counter() - start, 1)
+
     def test_tomorrow_is_a_closed_fold(self):
         html_, _ = self.page(sheet())
         fold = re.search(r'<details class="tomorrow" data-key="today-tomorrow">.*?</details>', html_, re.S).group(0)
@@ -315,13 +752,23 @@ class Page(Fx):
         self.assertIn("before the last daily reset", text)
 
     def test_a_login_before_the_last_reset_has_a_banner(self):
-        self.assertIn('data-login="old"', self.page(sheet(newest_login=DAY0 - 1))[0])
-        self.assertNotIn('data-login="old"', self.page(sheet(newest_login=DAY0))[0])
+        for at in (DAY0 - 1, DAY0):
+            self.newest(at)
+            self.assertEqual('data-stale="reset"' in self.page(sheet(newest_login=at))[0], at < DAY0)
+
+    def test_an_unchecked_hunt_team_with_kills_at_another_level_is_not_missed_behind_a_checked_one_without(self):
+        none = {"best": {"best_of": {"kills": 0, "cost_ms": 1}}, "seeds": [4]}
+        self.put(ACCT, "checked.json", hunt(group=1, std=HUNT_STD + 1, kills=0, val=none))
+        self.put(ACCT, "kills.json", hunt(group=1, std=HUNT_STD + 1, kills=4, slots=[2, 7, 8]))
+        entries = modes.classify(modes.read_all(self.root, ACCT), None, NOW)
+        self.assertEqual([x["source"][0] for x in entries if x["best"]], ["checked.json"])  # why `best` alone misses it
+        self.assertIn('<a href="/modes/acct1/kills">Saved team at another strength</a>', self.page(sheet([week()]))[0])
 
     def test_a_result_made_before_the_newest_login_is_flagged(self):
         self.put(ACCT, "a.json", lineup("dream-realm", 4001, 9e11, std=STD, login=(LOGIN - 1) * 1000))
         self.put(ACCT, "f.json", lineup("dura", 4132, 8e9, login=(LOGIN - 1) * 1000))
-        self.assertEqual(self.words(sheet([realm(), tower()])).count("Made before your last level-up."), 2)
+        text = self.words(sheet([realm(), tower()]))
+        self.assertEqual((text.count("Made before your last level-up."), text.count("not rechecked since; it may still work.")), (1, 2))  # a floor's table has the first
         self.put(ACCT, "a.json", lineup("dream-realm", 4001, 9e11, std=STD, login=LOGIN * 1000))
         self.assertEqual(self.words().count("Made before your last level-up."), 1)
 
@@ -405,10 +852,10 @@ class Upgrade(Fx):
     PLAN = {"timeline": []}
     LIST = '<section class="up" id="now"><h2>Buy now</h2><ol>' + "".join(f"<li><b>Step {n}</b></li>" for n in range(5)) + "</ol></section>"
 
-    def part(self, plan=PLAN, refusal=None, now=LIST):
+    def part(self, plan=PLAN, reasons=(), now=LIST):
+        broken = isinstance(reasons, Exception)
         with mock.patch.object(today.upgrades, "load", lambda root, name: (plan, None if plan else "x")), \
-                mock.patch.object(today.upgrades, "_refusal", mock.Mock(side_effect=refusal if isinstance(refusal, Exception) else None,
-                                                                         return_value=refusal)), \
+                mock.patch.object(today.upgrades, "_reasons", mock.Mock(side_effect=reasons if broken else None, return_value=reasons)), \
                 mock.patch.object(today.upgrades, "_Words", lambda app, plan: None), \
                 mock.patch.object(today.upgrades, "_now", lambda w, plan: now):
             return part(self.page(sheet())[0], "upgrade")
@@ -417,33 +864,55 @@ class Upgrade(Fx):
         got = self.part()
         self.assertEqual(re.findall("Step ([0-9])", got), ["0", "1", "2"])
         self.assertIn('<a href="/upgrades">', got)
+        self.assertNotIn("banner", got)
 
-    def test_a_refused_plan_shows_its_sentence_and_no_step(self):
-        got = self.part(refusal=("season", "The season of this plan is not running now."))
-        self.assertIn('data-refused="season">The season of this plan is not running now.', got)
-        self.assertNotIn("Step", got)
+    def real(self, plan, ms=None, now=None, pack="p"):
+        """The part with the real functions of `/upgrades`; the site's newest login is `ms`, else the plan's."""
+        self.app.modes_now = now or tu.NOW
+        self.app.site._pack = pack
+        with self.db:
+            self.db.executemany("INSERT OR REPLACE INTO meta VALUES (?, ?)", [
+                ("account_login_ms", str(ms or plan["stamp"]["login_ms"])), ("account_name", ACCT)])
+        with mock.patch.object(today.upgrades, "load", lambda root, name: (plan, None)), \
+                mock.patch.object(today.upgrades, "_roster_login", lambda app, name: 0):
+            return part(self.page(sheet())[0], "upgrade")
 
-    def test_a_plan_of_an_older_login_says_so_in_plain_words(self):
-        """With the real refusal, whose text this depends on."""
-        from tests import test_web_upgrades as tu
+    def test_every_reason_shows_its_banner_above_the_first_steps(self):
         plan = tu.undecided()
         made = plan["stamp"]["login_ms"]
-        with self.db:
-            self.db.executemany("INSERT OR REPLACE INTO meta VALUES (?, ?)", [("account_login_ms", str(made + 60000)), ("account_name", ACCT)])
-        with mock.patch.object(today.upgrades, "load", lambda root, name: (plan, None)):
-            got = part(self.page(sheet())[0], "upgrade")
-        self.assertIn(f'data-refused="login">This plan is from an older login ({today.levels.ms_text(made)}). '
-                      "It will be made again after the next upgrade run.</p>", got)
-        self.assertNotIn("<code>", got)
-        self.assertNotIn("<li>", got)
+        fresh = self.real(plan)
+        self.assertNotIn("banner", fresh)
+        self.assertEqual(fresh.count("<li>"), 3)
+        newer = {**plan, "newer_pack": "x"}
+        for about, want, got in (
+                ("check", "failed its own check", self.real({**plan, "checked": {}})),
+                ("login", "You have logged in since this plan was made", self.real(plan, ms=made + 60000)),
+                ("login", "does not know the newest login", self.real(plan, ms="x")),
+                ("season", "season of this plan is not running", self.real(plan, now=tu.NOW + 10 * tu.DAY)),
+                ("pack", "made with another game version", self.real(plan, pack="q")),
+                ("pack", "it changes the costs", self.real({**newer, "newer_tables": "differ"})),
+                ("pack", "could not be compared", self.real({**newer, "newer_tables": "unknown"}))):
+            with self.subTest(want):
+                self.assertEqual(re.findall('class="banner" data-stale="([a-z ]+)"', got), [about])
+                self.assertIn(want, got)
+                self.assertIn(f"This plan is from the login of {today.levels.ms_text(made)}.", got)
+                self.assertIn("<code>python -m tools.upgrades all --acct", got)
+                self.assertEqual(re.findall("<li>.*?</li>", got, re.S), re.findall("<li>.*?</li>", fresh, re.S))
+                self.assertLess(got.index("banner"), got.index("<ol>"))
+
+    def test_an_old_plan_whose_steps_cannot_be_drawn_keeps_its_banner(self):
+        plan = tu.undecided()
+        plan["timeline"] = [{"kind": "buy"}]
+        got = self.real(plan)
+        self.assertIn('data-stale="check"', got)
+        self.assertIn("The upgrade plan could not be read.", got)
 
     def test_no_plan_a_broken_one_and_nothing_to_buy(self):
         self.assertIn("There is no upgrade plan yet.", self.part(plan=None))
-        self.assertIn("could not be read", self.part(refusal=KeyError("x")))
+        self.assertIn("could not be read", self.part(reasons=KeyError("x")))
         self.assertIn("Nothing to buy now.", self.part(now="<section><p>Nothing.</p></section>"))
 
     def test_the_real_functions_on_a_made_up_plan(self):
-        from tests import test_web_upgrades as tu
         plan = tu.undecided()
         w = today.upgrades._Words(self.app, plan)
         steps = re.findall("<li>(.*?)</li>", today.upgrades._now(w, plan), re.S)

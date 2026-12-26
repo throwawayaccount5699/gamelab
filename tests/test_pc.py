@@ -2411,6 +2411,17 @@ DURA = ["tools.modes", "dura", "--acct", "acctx", *DATE, "--tower", "2", "--from
 CLIMBS = ["tools.score_pool", "check", "--acct", "acctx", *DATE]
 
 
+def later(root, path):
+    """Stamp `path` as written after everything that the runs below `root` did. The clock of WSL is set back now and then,
+    so a file written after the end of a run can have a stamp from before it, and would count as the run's."""
+    os.utime(path, (pc_remote.clock(root, pc_remote.snapshot(root)),) * 2)
+
+
+# `later(path)` for the script of a run, which has `work`.
+LATER = (f"import os, sys\nsys.path.insert(0, {str(ROOT / 'scripts')!r})\nimport pc_remote\n"
+         "def later(path): os.utime(path, (pc_remote.clock(work.parent, pc_remote.snapshot(work.parent)),) * 2)\n")
+
+
 class RunBase(CodeBase):
     def setUp(self):
         super().setUp()
@@ -2675,6 +2686,22 @@ class RefusalTest(RunBase):
         mine = self.finished(doc)
         self.refuse(4, "--canary", f"overlap={mine}", word="--battle: not GROUP or GROUP:RULE",
                     command=["tools.lineup", *run[:3], "700:9:1", *run[4:]])
+
+    def test_an_overlap_of_a_value_score(self):
+        """OPT-76: each value score places always, and a file of one score covers no run of another."""
+        run = ["x/cap-a", "x/cap-b", "--battle", "700:9", "--battle-kind", "k", "--ults", "backstage", *self.SETTINGS]
+        scores = ("damage", "kills", "survival")
+        for score in scores:
+            doc = json.loads(json.dumps(self.STAGE_DOC))
+            doc["inputs"].update(battle={"kind": "k", "std_level": 0, "mode": 20}, score=score, place_when="always")
+            del doc["inputs"]["records"]
+            for asked in scores:
+                off = self.judged("tools.lineup", run, doc, score=asked)
+                self.assertEqual(off, "" if asked == score else "--score", (score, asked))
+            self.assertIn("--score", self.judged("tools.lineup", run, doc))  # the default, wins
+            needed = json.loads(json.dumps(doc))
+            needed["inputs"]["place_when"] = "needed"
+            self.assertEqual(self.judged("tools.lineup", run, needed, score=score), "--place-when (of the effort)")
 
     def test_an_overlap_of_a_floor(self):
         def judged(change=None, **swap):
@@ -3135,7 +3162,9 @@ class ReserveTest(RunBase):
         super().setUp()
         self.begin("first", "import time\nif not (work / 'go').exists(): sys.exit(3)\ntime.sleep(60)")
         self.wait("first", 11)
-        (self.root / "afk-work" / "go").touch()
+        go = self.root / "afk-work" / "go"
+        go.touch()
+        later(self.root, go)
         self.folder = self.root / "runs" / "first"
 
     def reserve(self, n=2):
@@ -3958,7 +3987,8 @@ class FetchTest(ResultBase):
         self.assertIn("1 of 1 files verified; adopted 1,", self.fetch("first")[1][0])
 
     def test_a_run_resumed_after_another_without_files(self):
-        self.ended_with_3("first", "(work / 'modes' / 'first.json').write_text('{}')")
+        self.ended_with_3("first", LATER + "(work / 'modes' / 'first.json').write_text('{}')\n"
+                                           "later(work / 'modes' / 'first.json')")
         self.search("second", "")
         self.assertEqual(self.pcpy("resume", "first")[0], 0)
         self.wait("first")
@@ -4092,6 +4122,14 @@ class FetchTest(ResultBase):
         self.assertEqual(self.fetch("smoke-2"),
                          (1, ["fetch smoke-2: 1 of 1 files verified; adopted 0, same 0, held 1, broken 0"]))
 
+    def test_a_lineup_result_is_adopted_from_an_accounts_modes_folder(self):
+        """OPT-76: where /modes reads; any other place is held."""
+        for path, want in (("afk-work-hotupdate/lineup/a.json", "adopt"), ("afk-work/modes/a1/event.json", "adopt"),
+                           ("afk-work-hotupdate/modes/a1/event.json", "adopt"), ("afk-work/modes/a.json", "held"),
+                           ("afk-work/modes/a1/b/c.json", "held"), ("afk-work/modes/a1/a.png", "held"),
+                           ("afk-work/studies/a1/a.json", "held")):
+            self.assertEqual(pc_remote.classify(path, pc.MODULES["tools.lineup"]["adopt"]), want, path)
+
     def test_drop_leaves_the_share_index(self):
         self.search("smoke-1", self.PUT + self.INDEX)
         self.assertEqual(self.pcpy("drop", "smoke-1"), (0, ["smoke-1: dropped; 2 files moved to trash/1"]))
@@ -4100,6 +4138,7 @@ class FetchTest(ResultBase):
     def test_drop_keeps_what_changed_since(self):
         self.search("smoke-1", self.PUT + "put('modes/a.json')\nput('modes/b.json')")
         (self.far / "modes" / "b.json").write_text("[1]", encoding="utf-8")
+        later(self.root, self.far / "modes" / "b.json")
         self.assertEqual(self.pcpy("drop", "smoke-1"),
                          (0, ["smoke-1: dropped; 1 files moved to trash/1; 1 kept: changed since"]))
         self.assertEqual((self.trash(), (self.far / "modes" / "b.json").exists()), ({"afk-work/modes/a.json"}, True))
@@ -4151,7 +4190,8 @@ class OwnTest(ResultBase):
     """Which files are a run's own: those of the last attempt that really ran, and of the ones before it."""
     # The attempt's number `n`, counted outside the work folders, and a way to write a result.
     HEAD = ("c = work.parent / (Path.cwd().name + '.n')\nn = int(c.read_text()) + 1 if c.exists() else 1\n"
-            "c.write_text(str(n))\ndef put(name): (work / 'modes' / (name + '.json')).write_text('{}')\n")
+            "c.write_text(str(n))\n" + LATER +
+            "def put(name):\n    p = work / 'modes' / (name + '.json')\n    p.write_text('{}')\n    later(p)\n")
 
     def run_one(self, name, script, code=0):
         self.search(name, self.HEAD + script, wait=False)
@@ -4447,7 +4487,8 @@ class LiveTest(ResultBase):
     def test_live_until_the_end_and_the_fetch(self):
         self.going("put('a', '[1]')\nhold('x')\nput('b', '[2]')\nput('last', '[3]', 0)")
         threading.Timer(1, self.go).start()
-        code, lines = self.live()
+        with mock.patch.object(pc_remote, "SETTLED", pc_remote.SETTLED + 3):  # only how long pc.py waits before its last look:
+            code, lines = self.live()                                 # the clock of the PC may be set back meanwhile
         self.assertEqual((code, lines[0], lines[-1]), (0, "live smoke-1: attempt 1: 1 new; 1 files here",
                          "live smoke-1: ended with exit 0; 3 files here; scripts/pc.py fetch smoke-1 proves the whole run"))
         self.assertEqual(set(self.sent), {"live"})
@@ -6940,8 +6981,10 @@ class GateTest(RunBase):
 
     def live(self, name="first"):
         """A search that goes on until the file `go` is there, and then writes one more result."""
-        self.do(name, "import time\n(work / 'modes').mkdir(exist_ok=True)\n(work / 'modes' / 'early.json').write_text('{}')\n"
-                      "while not (work / 'go').exists(): time.sleep(0.05)\n(work / 'modes' / 'late.json').write_text('{}')")
+        self.do(name, LATER + "import time\n(work / 'modes').mkdir(exist_ok=True)\n"
+                              "(work / 'modes' / 'early.json').write_text('{}')\n"
+                              "while not (work / 'go').exists(): time.sleep(0.05)\n"
+                              "(work / 'modes' / 'late.json').write_text('{}')\nlater(work / 'modes' / 'late.json')")
         self.assertEqual(self.start(name, *SEARCH, command=["tools.raid", "search", *DATE])[0], 0)
         self.until((self.root / "afk-work" / "modes" / "early.json").exists)
 
@@ -7562,6 +7605,7 @@ class GateTest(RunBase):
         self.assertEqual(self.gate(found + THREE + "lines()", "--beside")[0], 0)
         self.assertIn("; new files: 2", self.pcpy("look", "first")[1][1])
         (self.root / "afk-work" / "go").touch()
+        later(self.root, self.root / "afk-work" / "go")
         self.wait("first")
         self.assertIn("; new files: 4", self.pcpy("look", "first")[1][1])  # go and late.json came after the gate
         self.assertIn("; new files: 1", self.pcpy("look", "gate-1")[1][1])

@@ -71,6 +71,8 @@ class FakeLua:
     fail = False
 
     def eval(self, code):
+        if "PatternParam" in code:  # OPT-76: no group is of pattern Defend; tests that want one patch lineup.defend_squares
+            return lambda group: None
         if "NPCList" in code:  # OPT-47 step 9c: no field has NPC units; tests that want some patch lineup.field_npcs
             return lambda *a: None
         if "TWIN_RATIOS end" in code:

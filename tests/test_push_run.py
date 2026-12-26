@@ -90,7 +90,10 @@ class Base(tlc.LadderBase):
                 rc = push.main([command, "--acct", "acct1", *extra, *argv])
             except SystemExit as e:
                 rc = e.code
-        big = [n for n in re.findall(r"\d+", out.getvalue() + err.getvalue()) if int(n) >= 1000]
+        text = out.getvalue() + err.getvalue()
+        for folder in (REPO_ROOT, self.root):  # a folder's name may hold a number of its own
+            text = text.replace(str(folder), "")
+        big = [n for n in re.findall(r"\d+", text) if int(n) >= 1000]
         self.assertEqual(big, [], "an id was printed")
         return rc, out.getvalue(), err.getvalue()
 

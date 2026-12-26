@@ -349,6 +349,12 @@ class Site:
                 self._reset_layers(True)
         return self._saved
 
+    def saved(self, stages):
+        """The saved entries (`saved_entries`) of these stages of the account."""
+        with self._lock:
+            by = self._index()["by_stage"]
+            return [x for s in stages for x in by.get(s, ())]
+
     def _reset_layers(self, saved):
         """Drop what is computed from the saved files (`saved`) and from the reports and replays."""
         self._gen += 1

@@ -600,8 +600,8 @@ The login list. `tools.web account CAPTURES...` stores every login of the accoun
 folders as meta key `account_levels` (JSON, no uid; the rosters are stored once each) in the same transaction as the account
 rows, and prints `levels:` (how often the engine played the login's level, season level and quality) and `logins:`
 (counts). Account rows are now version 2: `level`, `epLevel` and `quality` are the login's and `played` holds what the
-unit had. `/account` refuses rows of another version and names the command; the hero page leaves its account section out for
-such rows and names nothing. Pass every capture folder on each run: the stored list is replaced, not added to, so a run with
+unit had. `/account` refuses rows of another version and names the command; the hero page says
+the same in place of its account section. Pass every capture folder on each run: the stored list is replaced, not added to, so a run with
 fewer folders drops the logins of the others, and a team whose file lists a folder with no login then resolves to `newest`
 (with the reason on the page) instead of showing another folder's values. Run it again after every new capture. A cache that still holds version 1 rows makes the check's `roster:` line fail until it is run once; a cache with
 no `account_levels` key makes `levels:` print `no login list in the cache` and pass as long as no tile shows a level or a
@@ -810,6 +810,7 @@ The stage page is a header, a card column and folding panels. Everything is buil
 - **Extra units.** The first squares of a team are its heroes'; the rest are the heroes' subordinates in hero order (`heroes.subs` in the cache; ASSUMED order) and the pets (each pet carries its own slot). A square with no known unit is drawn as "extra unit" with a sentence.
 - **Safety.** GET and HEAD only, the loopback host check, the site's CSP. The URL never reaches the file system: account and result are looked up in the folder listing, and only a listed name is opened from the listing's own path (`../`, `%2f`, a name with `.json`, an unlisted name: 404). The pages refresh every 30 s through `static/live.js` (a same-origin `fetch` and `<script src>`, allowed by `default-src 'self'; script-src 'self'`): it swaps `#live` when it changed and keeps the scroll position and the open `<details>`. A `<meta refresh>` would lose the scroll position.
 - **Roster refresh by itself.** When the saved sessions (`captures/streams/*`, `modes/state/fetch-*`, `records/sessions/*`) hold material newer than an account's roster file and than the last try, `serve` runs `tools.web roster --acct NAME` in a background child (`gamelab/web/refresh.py`, one child chain at a time for all accounts), and `tools.web account --acct NAME ... --account-from <fetch folders>` after it when the roster's login changed and the site cache is that account's. Local files only: no login, no adb. The page says "Updating your heroes from your latest login" and refreshes every 4 s while it runs; a failure is said in plain words and its stamp is kept in `modes/state/refresh-NAME.json`, so it is not retried until newer material arrives. The server loads no lupa. `tools.web roster` also reads the fetch folders of the work folder by default (`--account-from` overrides), minus offline-server runs.
+- **The crystal's square (OPT-76).** In a battle of pattern Defend the engine puts the crystal on one of the player's squares, and the battle ends when a unit of that square dies (`tools.lineup.defend_squares`). `tools.starts` writes the square of every such group of the config into `mode_starts.json` (`crystals`); `modes.read_all` holds every saved team against it. A result with a unit there is listed with the warning "wrong: a hero stands on the crystal's square; do not use this formation", one whose squares no file gives with "squares not known, may be wrong", and neither is ever the best team. A side file from before this key checks nothing: run `tools.starts` once.
 - **Stored battles (battle times, recovered squares).** `gamelab/web/battle_facts.py` (evidence in its docstring) asks the history store, read only, through the index `battles_by_uid (uid, grp, rule, result)`: one query per floor, in a background thread, when a result file names a floor not asked about; the answer is folded per team (sorted hero ids) and account state into `WORK/web/battle_facts.json`, which the pages read (no page queries the store). A tower or Union Campaign row says "average winning battle X s" (the mean `battle_secs` of the stored winning battles of that team: more than the file's own test battles, so the number is a different sample; where damage is not the score the fastest win is the best team, but the ranking key in `tools/lineup.py` is unchanged). A result saved without squares gets its squares, pet and artifact back only when every stored winning battle of that team on that floor agrees on one arrangement and one artifact; the page says so, otherwise the answer of `tools.starts` is next (above). A floor is asked again when its result file is newer than the time it was last asked, so a rerun shows by itself.
 - **The list (WEB-14).** Every row, also of one floor, of an "Other results" fold and of a multi-field entry, shows the portraits of its team: one line per distinct hero list. `tools.web cards` counts it on the rendered page: `mode rows: N of N result rows with a team show its portraits`, exit 1 when one does not. A folder of `WORK/modes` is an account when `WORK/keys/<name>.uid` is a regular file (`gamelab/accounts.py`: one file per account; only the names are read, never a content), so `state` and folders of start teams are not listed; without a `keys` folder there are no accounts and the page says so. Under Dura's table each of its towers in `mode_names` that has no saved result reads "<name>: not simulated yet", and one whose results are all under "Other results" reads "<name>: no saved result that can be played now; see Other results".
 - **Floors of one tower in one row.** In Dura's Trials and Legend Trial, neighbouring floors of one tower won by the same team (same heroes and artifact) are one row, with the team's portraits and a link to the first floor's page. Floors at or below the account's finished floor (`progress` of the roster file, read by `tools.web roster` the way `tools.modes` reads it: the newest `tower` panel reply's `towerEntries`, Dura's `maxFinishedFloor`) go in a closed "Floors you've passed" fold; a run is cut where the finished floor falls; with no progress nothing is folded. The tower id of a range is the `tid` of the `mode_names` towers.
@@ -829,18 +830,21 @@ work folder, which `python -m tools.upgrades all --acct NAME` writes after a log
   would cost, what-if battles, what to wait with, what is short and of what, rewards not counted, the records beside your own
   levels, days left.
 - **Only "Buy now" is a numbered list.** What is undecided, held or short stands in sections with a dashed edge that say so.
-- **When there is a list.** Only for a plan whose check passed on every step, that is of the account's newest login (the later of
-  the site's `account_login_ms` and the roster file's `login_ms`; the page starts the roster refresh as `/modes` does) and of the season that runs at the request, and that was made with the site's pack. Else the page says why
-  in one sentence, names the command that makes a new plan, and shows no list, because some of it may be bought already.
+- **An old plan is shown with a banner, never hidden.** The banner names the login the plan is from, every reason why it may be
+  off, and the command that makes a new one. The reasons: the plan failed its own check on a step (a warning not to buy from
+  it), it is not of the account's newest login (the later of the site's `account_login_ms` and the roster file's `login_ms`; the
+  page starts the roster refresh as `/modes` does), so some steps may already be bought, its season is not running at the
+  request, or it was made with another pack than the site's. What the plan does not
+  say (its login, season or pack) is a reason too. A part that cannot be drawn is a sentence in its place; the others stand.
 - **A newer downloaded pack** is a line at the top when the rows a plan reads (costs, income, gates, phases) are the same in it;
-  when they differ, or the pack is not decoded, there is no list. The tool compares them when it makes the plan
+  when they differ, or the pack is not decoded, it is one of the reasons above. The tool compares them when it makes the plan
   (`newer_tables`), so this covers packs downloaded before the plan was made, not one downloaded after it.
 - **Days left** are counted at the request, from the season's end in the plan (`season_span`).
 - **What if.** The rows of a value round are battles with upgrades the account does not have. Each shows its answer. A
   confirmed upgrade that cannot be paid whole is named there with what is short, and is not bought in part; one that
   can be paid but waits behind a better one says that.
-- **No plan.** No root, no file, a file `check_doc` refuses, another account's file, or one that cannot be drawn: the page holds
-  only the command, and stderr gets one line with the reason.
+- **No plan.** No root, no file, a file `check_doc` refuses, or another account's file: the page
+  holds only the command, and stderr gets one line with the reason.
 - **Names** are the game's own, from the language table, written into the plan by the tool. A name with a Chinese character is
   replaced by "an unnamed Phantom", "an unnamed artifact" or "an unnamed item".
 - At 40rem and below the records are one block per row, with nothing to scroll sideways.
@@ -852,13 +856,57 @@ which `python -m tools.today sheet --acct NAME` writes. `tools.web serve` sets `
 again (`gamelab/web/refresh.py`) after a new login and when its first day is not today (UTC).
 
 - **Order.** Play today (a card per open mode, tomorrow in a closed fold), ends soon, upgrade now (the first steps of
-  `/upgrades`, or why there are none), what is left to claim before the reset.
+  `/upgrades`, below its banner when the plan may be off), what is left to claim before the reset.
 - **A team is for exactly that battle.** The file holds ids only; the teams are joined at the request, by the same boss or
   group and standard level, and only when the account can play them on that day. A floor needs one won battle and Dream Hunt
   one beaten boss; until then the closest try is in Details. In Dream Realm the damage is the score.
+- **Old is shown as old.** A sheet without a row for today shows the rows of its last day before today, or of its first day when
+  all its days are still to come. One banner names the sheet's login, that day, every other reason why the sheet may be off (a
+  login from before the last reset, a newer login since, rows or other parts that could not be read) and the command. After a newer login, and on
+  a sheet of another day, a count is "at most"; of another day only the counts that a week holds are shown. A boss or week whose saved teams were tested at another standard level only shows the newest of them, labelled so.
+- **Legend Trial (OPT-75).** A card per season tower that is open that day, with every open floor above the finished one. The
+  server's flag tells today's towers; for a day it was not asked on, the weekdays in the tower's own rule text do.
+- **Stellar Ascent (OPT-75).** One card for the open phase of the raid, with every floor above the finished one and the date it
+  closes. The enemies' standard level changes daily, so only results made for that date count. The finished floor is not in a
+  login: it comes from the raid's screen or a stated floor, and until one is there the card says so and holds the command. The card names
+  the highest floor with a sure team first, because it also clears the floors below it, and says that no real battle of the mode was
+  there to compare with. The search takes a part of the roster, so a lost floor is "not finished", unless the level rule leaves no damage.
+- **Primal Lord (OPT-75).** One card for the boss that is open, with the best team over every share of its health it was tested at (one
+  of the newest login first) and that share. Its last fighting day comes from the schedule (ASSUMED: counted from the opening day), and
+  the card says that it is assumed and that the health left now is not shown.
+- **Stage lines (OPT-75).** A card per line in progress: up to which stage there are teams without a gap, the team of the next stage, and
+  the next 10 stages one by one with the battles won. A stage is sure by the rule of the towers: every one of at least 3 test battles won.
+  Any other winning team is shown as "team found, won x of y, not sure". A line is one target, and ready when the next 10 stages (ASSUMED, a
+  day's play) have a sure team of the newest login. An older team stays visible with its login, also when the newest login found none.
+  `tools.today at --acct NAME line-N=STAGE` states the last stage finished. A line that was not started is no target.
+- **Other open modes (OPT-75).** Every other open entry of the login's schedule by its name, with why it has no card, until when it is
+  open, and from when for one that opens before the last day of the sheet ends. Only the types whose own screens and requests start no battle are just
+  counted (`tools.today_sheet.QUIET`, READ IN CODE there but for `WebPay`, which is ASSUMED from its name): shops, passes, notices, gifts, votes, pools and most quests. Side stories, the guild vault
+  and a page of quests with a hero's trial stages do start battles, so they are listed, as is a type that is not known. An event that the pack in use does not know gets its name from the newest pack in `WORK/packscope/`; without one
+  it is "a new event that has not been read yet". Lines of the phase that were not started, lines of an earlier phase, lines the pack does not know, Arena and Union Campaign are named too; no
+  schedule entry opens the last two, so the page does not claim that Union Campaign is open.
+- **Judged at the time (OPT-75).** The sheet judges every mode at the time it is made, and what has closed since is neither drawn nor counted.
+- **A team that must not be used** (a unit on the crystal's square, squares that are not known in such a battle, a hire that ended, a hero that is not
+  on the roster) is still shown, with that reason, and is never ready, sure or best; on floors, bosses and stage lines alike.
+- **Two levels of a boss.** When the Dream Realm level is not the last, the card also holds the level that a kill opens.
+- **Today: N of M ready.** One card is one target, and every other target is named with its state; the numbers are never added up.
+  *Ready*: a playable team tested with the newest login, for a tower one per open floor that won every one of at least 3 test battles,
+  for a boss one whose search ended by itself; no battle left or needed counts too. *Not finished*: the search ended on its limit of
+  battles or before a floor, or it was not a full one. *Blocked*: a full search with the newest login found no sure team (for a stage line: no winning team at all; one that won some of its
+  test battles is *not finished*). *From
+  an older login*: shown in full with its login and that it may still work, and the best team of the newest login beside it. *None yet*: none, or none that can be played.
+  Known limit: a full search whose search over the squares ran into its own limit is not told apart, because the file does not say so.
+  Dream Hunt has standard levels, so its teams do not age. The newest login is the later of the sheet's and the result files'. A climb file names
+  no login: it gets that of the second machine's run that wrote it, else the card says that the login is not known. `tools.today sheet` prints the
+  same as `open targets ready`. The open modes that are not on the page yet are named below the count.
+- **Progress.** A tower's finished floor is the newest of the login, the tower's screen and what the maintainer states with
+  `python -m tools.today at --acct NAME UNIT=FLOOR`; the card names the source, its time and the command. A stated floor holds for its season
+  and until a newer login. A higher stated floor
+  takes the passed floors off at the next load. A sheet's row of a mode the page does not know is
+  left out, and the banner counts it as one that could not be drawn.
 - **Sweeps.** Dura's floors that can be swept are named first and need no team ([sim/rules.md](../sim/rules.md), "Dura's sweep").
-- **What is not known is said.** A count that was not seen since its reset is "up to". A banner tells a login from before the last
-  reset, and one a roster that was not read. A target read before the newest login says when.
+- **What is not known is said.** A count that was not seen since its reset is "up to". A second banner tells a
+  roster that was not read. A target read before the newest login says when.
 - **Ends soon** leaves out an event whose next round opens at the same moment.
 - **No sheet.** No root, no file, one `check_doc` refuses, or another account's: the page holds only the command, and stderr gets
   one line with the reason.

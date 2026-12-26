@@ -1761,6 +1761,22 @@ Legend Trial 2026-12-07: tower 1 (Human) floors 1-2: 1 of 2 floors have a team t
         self.assertEqual((code, self.played()), (0, [self.team(self.TEAM), self.team(self.LOW), self.FULL]))
         self.assertIn("(0 saved before, 0 carried, 1 searched)", text)
 
+    def test_a_carried_team_on_the_crystals_square_is_a_loss_and_the_run_goes_on(self):   # OPT-76
+        self.save(1, self.LOW)
+        self.save(2, self.TEAM)
+        self.wins = {(2, self.team(self.LOW)): 3}
+        real = self.lineup_main
+
+        def main(argv):
+            if argv[argv.index("--pool") + 1] == self.team(self.TEAM):
+                raise lineup.CrystalSquare("square 5 of the crystal is also a square of the team")
+            return real(argv)
+        with mock.patch.object(self, "lineup_main", side_effect=main):
+            code, text = self.play("--tower", "1", "--from-floor", "2", "--to-floor", "2", "--carry")
+        self.assertEqual((code, self.played()), (0, [self.team(self.LOW)]))
+        self.assertIn("floor 2: the carried team counts as lost, square 5 of the crystal", text)
+        self.assertIn("(0 saved before, 1 carried, 0 searched)", text)
+
     def test_a_search_in_which_no_team_fits_is_the_towers_blocker(self):
         with self.no_fit(self.FULL):
             code, text = self.play("--tower", "1", "--carry", "--searches", "1")

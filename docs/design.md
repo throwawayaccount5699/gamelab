@@ -362,6 +362,7 @@ is built and counts as missing until its file exists.
 | Boss names | `python -m tools.info bosses --acct NAME` |
 | What is open today | `python -m tools.today list --acct NAME` |
 | Counter rule check | `python -m tools.today check --acct NAME` |
+| State how far the account is in a tower, for the hours since its newest saved login (`/today` drops the passed floors) | `python -m tools.today at --acct NAME legend-1=5` |
 | Day sheet: today's and tomorrow's targets, the saved team for each, the floors to sweep, what ends soon (writes the file `/today` draws) | `python -m tools.today sheet --acct NAME` |
 | Which heroes of a list have no hero brief yet, before every search (`--out FILE` writes them one a line) | `python -m tools.briefs covered --file FILE` |
 | Re-score a saved lineup | `python -m tools.modes dream-hunt --teams FILE --budget 0` |

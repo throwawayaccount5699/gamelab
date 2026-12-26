@@ -198,7 +198,7 @@ LINEUP_INPUTS = {*SHARED_INPUTS, *LINEUP_FIELDS.values(), "stages", "effort", "f
 # this check makes, each with the climbs that must be equal. A row of one subcommand is named "MODULE SUBCOMMAND"
 # (row_of()). A module gets a row after its source was read for what it connects to, writes and logs, and which pack it
 # plays with GAMELAB_WORK_DIR unset and on the hot-update folder.
-LINEUP = {"kind": "search", "pack": "hot", "canary": ("spool", "overlap"), "adopt": ("afk-work*/lineup/*.json",),
+LINEUP = {"kind": "search", "pack": "hot", "canary": ("spool", "overlap"), "adopt": ("afk-work*/lineup/*.json", "afk-work*/modes/*/*.json"),
           "machine": ("inputs/captures", "inputs/cost")}
 MODULES = {
     "tools.replay_all": {"kind": "check", "pack": None, "canary": (), "adopt": (), "machine": ()},
@@ -1268,7 +1268,7 @@ def not_covered(module, arguments, file, pack):
     if effort not in lineup.EFFORTS:
         return [*off, "--effort"]
     default.update(lineup.EFFORTS[effort])
-    if score == "damage":
+    if score in lineup.VALUE_SCORES:
         default["place_when"] = "always"
     if battle is not None and "--ults" not in given:
         off.append("--ults: name it, a battle's default is its group's")

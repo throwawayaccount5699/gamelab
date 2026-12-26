@@ -108,10 +108,7 @@ class Nothing(Fx):
         good = undecided()
         for what, raw in {"version": json.dumps({**good, "version": 2}).encode(), "cut": json.dumps(good).encode()[:-9],
                           "empty": b"", "not UTF-8": b"\xff{}", "list": b"[]", "deep": b"[" * 200000,
-                          "no timeline": json.dumps({**good, "timeline": None}).encode(),
-                          "a step without a level": json.dumps({**good, "timeline": [{"kind": "buy"}],
-                                                                 "checked": {"buys": 1, "ok": 1, "fails": []}}).encode(),
-                          "a stamp without a login": json.dumps({**good, "stamp": {}}).encode()}.items():
+                          "no timeline": json.dumps({**good, "timeline": None}).encode()}.items():
             with self.subTest(what):
                 self.write(raw=raw)
                 self.refused(self.get())
@@ -230,36 +227,99 @@ class Page(Fx):
             self.clock(NOW + passed)
             self.assertRegex(said(section(self.get(undecided())[0], "days")), rf"{want}\b(?!s)")
 
-    def refused(self, about, d, app=None):
-        """The one sentence and the command stand there, and no list or advice."""
+    def flagged(self, about, d, app=None):
+        """The text of the page: one banner with the reasons `about`, the login and the command, and the whole plan below it."""
         got, err = self.get(d, app)
         self.assertEqual(err, "")
-        self.assertEqual(re.findall('data-refused="(\\w+)"', got), [about])
-        self.assertLessEqual(set(re.findall(r'<section [^>]*id="(\w+)"', got)), {"days"})
-        self.assertNotIn("<ol", got)
-        self.assertIn(f"<code>python -m tools.upgrades all --acct {ACCT}</code>", got)
+        self.assertEqual(re.findall('data-stale="([a-z ]+)"', got), [about])
+        note = re.search('<p class="banner" data-stale.*?</p>', got).group(0)
+        self.assertIn(f"This plan is from the login of {page.levels.ms_text(d['stamp']['login_ms'])}.", note)
+        self.assertIn(f"<code>python -m tools.upgrades all --acct {ACCT}</code>", note)
+        self.assertLess(got.index(note), got.index("<section"))
+        w = page._Words(app or self.app(), d)
+        for part in (page._now(w, d), page._trade(w, d), page._held(w, d, ACCT), page._records(w, d)):
+            self.assertIn("<section", part)
+            self.assertIn(part, got)
         return said(got)
 
-    def test_only_a_plan_that_passed_on_every_step_shows_its_list(self):
+    def test_a_plan_that_failed_its_check_is_shown_with_a_warning(self):
         d = undecided()
         n = d["checked"]["buys"]
         self.assertGreater(n, 0)
-        self.assertNotIn("data-refused", self.get(d)[0])
+        self.assertNotIn('class="banner"', self.get(d)[0])
         for change in ({"fails": ["x"]}, {"ok": n - 1}, {"ok": n - 1, "buys": n - 1}, {"fails": None}, {"ok": None, "buys": None}):
-            self.assertIn("failed its own check", self.refused("check", {**d, "checked": {**d["checked"], **change}}))
-        self.refused("check", {**d, "timeline": [*d["timeline"], d["timeline"][-1]]})
+            got = self.flagged("check", {**d, "checked": {**d["checked"], **change}})
+            self.assertIn("Warning: this plan failed its own check", got)
+            self.assertIn("Do not buy from it", got)
+        self.flagged("check", {**d, "timeline": [*d["timeline"], d["timeline"][-1]]})
 
-    def test_only_a_plan_of_the_newest_login_shows_its_list(self):
+    def test_every_reason_is_named_not_the_first_only(self):
         self.login(LOGIN + 60000)
-        self.assertIn("You have logged in since this plan was made", self.refused("login", undecided()))
-        later = undecided(stamp={"login_ms": LOGIN + 60000, "pack_hash": "p"})
-        self.assertNotIn("data-refused", self.get(later)[0])
-        self.login(name="other")
-        self.assertIn("does not know the newest login", self.refused("login", undecided()))
-        self.db.execute("DELETE FROM meta WHERE key LIKE 'account_%'")
-        self.refused("login", undecided())
+        self.clock(NOW + 10 * DAY)
+        got = self.flagged("check login season pack", undecided(checked={}, newer_pack="x", newer_tables="differ"), self.app(pack="q"))
+        for want in ("failed its own check", "it changes the costs", "You have logged in since", "season of this plan is not running", "another game version"):
+            self.assertIn(want, got)
 
-    def test_a_newer_login_in_the_roster_file_hides_the_list_before_the_cache_is_rebuilt(self):
+    def test_two_pack_reasons_are_both_named_and_never_contradict(self):
+        app = self.app(pack="q")
+        for tables, want in (("differ", "it changes the costs"), ("unknown", "could not be compared")):
+            got = self.flagged("pack", undecided(newer_pack="x", newer_tables=tables), app)
+            self.assertIn("made with another game version than the site holds", got)
+            self.assertIn(want, got)
+        got = self.flagged("pack", undecided(newer_pack="x", newer_tables="equal"), app)
+        self.assertIn("made with another game version than the site holds", got)
+        self.assertNotIn("the same there", got)
+
+    def test_a_part_that_cannot_be_drawn_leaves_the_others_and_is_said(self):
+        whole = undecided()
+        parts = {i: section(self.get(whole)[0], i) for i in ORDER}
+        for change, title, gone in (({"earlier": [{}]}, "Rewards not counted", ()), ({"fronts": [{"name": "x"}]}, "Your teams and the records", ("records",)),
+                                    ({"held_back": [{}]}, "Wait with these", ("wait",)),
+                                    ({"timeline": [{"kind": "buy"}], "checked": {"buys": 1, "ok": 1, "fails": []}}, "Buy now", ("now",))):
+            with self.subTest(title):
+                got, err = self.get({**whole, **change})
+                self.assertEqual(re.findall('data-stale="([a-z ]+)"', got), ["part"])
+                self.assertIn("A part of it cannot be drawn.", got)
+                self.assertIn(f'The part "{title}" of this plan cannot be drawn.', got)
+                self.assertRegex(err, rf"\Aweb: a part of the upgrade plan cannot be drawn: {title} \(\w+\)\n\Z")
+                if title == "Rewards not counted":  # the one sentence of another part that reads the same rows is left out
+                    self.assertIn("Level 7 also needs 5 Red Dust: you have 2.</li>", section(got, "trade"))
+                    parts["trade"] = parts["trade"].replace(" Stages and floors you won with an earlier login would pay 0, not counted.", "")
+                    self.assertEqual(section(got, "trade"), parts.pop("trade"))
+                for ident, body in parts.items():
+                    self.assertEqual(section(got, ident), None if ident in gone else body, ident)
+
+    def test_what_an_old_plan_does_not_say_is_a_reason_and_its_list_stands(self):
+        d = undecided()
+        for change, about, want in (({"season_span": []}, "season", "does not say which season"),
+                                    ({"season_span": [None, "x"]}, "season", "does not say which season"),
+                                    ({"stamp": {}}, "login pack", "does not say which login"),
+                                    ({"stamp": {"login_ms": LOGIN}}, "pack", "does not say which game version")):
+            with self.subTest(change):
+                self.write({**d, **change})
+                got, err = self.get()
+                self.assertEqual((re.findall('data-stale="([a-z ]+)"', got), err), ([about], ""))
+                self.assertIn(want, got)
+                self.assertIn("Make a new plan: <code>", got)
+                self.assertEqual(section(got, "now"), page._now(page._Words(self.app(), d), d))
+        got = self.get({**d, "timeline": [{}]})[0]
+        self.assertEqual(re.findall('data-stale="([a-z ]+)"', got), ["check part"])
+        self.assertIsNotNone(section(got, "trade"))
+        self.assertIsNotNone(section(got, "records"))
+
+    def test_a_plan_of_an_older_login_is_shown_with_a_banner(self):
+        self.login(LOGIN + 60000)
+        got = self.flagged("login", undecided())
+        self.assertIn("You have logged in since this plan was made", got)
+        self.assertIn("some steps may already be bought", got)
+        later = undecided(stamp={"login_ms": LOGIN + 60000, "pack_hash": "p"})
+        self.assertNotIn("data-stale", self.get(later)[0])
+        self.login(name="other")
+        self.assertIn("does not know the newest login", self.flagged("login", undecided()))
+        self.db.execute("DELETE FROM meta WHERE key LIKE 'account_%'")
+        self.flagged("login", undecided())
+
+    def test_a_newer_login_in_the_roster_file_counts_before_the_cache_is_rebuilt(self):
         app = self.app()
         app.modes_root = Path(self._tmp.name) / "modes"
         path = app.modes_root / "state" / f"roster-{ACCT}.json"
@@ -267,18 +327,18 @@ class Page(Fx):
 
         def roster(ms):
             path.write_text(json.dumps({"heroes": [1], "login_ms": ms}), encoding="utf-8")
-        self.assertNotIn("data-refused", self.get(undecided(), app)[0])  # no file: the site's login
+        self.assertNotIn("data-stale", self.get(undecided(), app)[0])  # no file: the site's login
         for ms in (LOGIN - 60000, LOGIN, None, "x"):
             roster(ms)
-            self.assertNotIn("data-refused", self.get(undecided(), app)[0], ms)
+            self.assertNotIn("data-stale", self.get(undecided(), app)[0], ms)
         for raw in ("{", "[]", "[" * 200000):
             path.write_text(raw, encoding="utf-8")
             got, err = self.get(undecided(), app)
-            self.assertEqual((err, "data-refused" in got, 'id="now"' in got), ("", False, True))
+            self.assertEqual((err, "data-stale" in got, 'id="now"' in got), ("", False, True))
         roster(LOGIN + 60000)
-        self.assertIn(page.levels.ms_text(LOGIN + 60000), self.refused("login", undecided(), app))
+        self.assertIn(page.levels.ms_text(LOGIN + 60000), self.flagged("login", undecided(), app))
         self.login(LOGIN + 120000)  # the later of the two, whichever it is
-        self.assertIn(page.levels.ms_text(LOGIN + 120000), self.refused("login", undecided(), app))
+        self.assertIn(page.levels.ms_text(LOGIN + 120000), self.flagged("login", undecided(), app))
 
     def test_opening_the_page_starts_the_roster_refresh(self):
         asked, state = [], {"state": "running", "error": None}
@@ -294,17 +354,17 @@ class Page(Fx):
         self.assertNotIn("Updating your heroes", got)
         self.assertIn('id="live" data-refresh="30"', got)  # an open page sees the new login by itself
 
-    def test_only_a_plan_of_the_running_season_shows_its_list(self):
+    def test_a_plan_of_another_season_is_shown_with_a_banner(self):
         for now in (NOW + 10 * DAY, NOW - 51 * DAY):
             self.clock(now)
-            self.assertNotIn("Days left", self.refused("season", undecided()))
+            self.assertNotIn("Days left", self.flagged("season", undecided()))
 
-    def test_another_pack_and_a_newer_pack_whose_tables_differ_show_no_list(self):
-        self.refused("pack", undecided(), self.app(pack="q"))
+    def test_another_pack_and_a_newer_pack_whose_tables_differ_are_named(self):
+        self.flagged("pack", undecided(), self.app(pack="q"))
         newer = "NEWER PACK: text"
-        self.assertIn("it changes the costs", self.refused("pack", undecided(newer_pack=newer, newer_tables="differ")))
+        self.assertIn("it changes the costs", self.flagged("pack", undecided(newer_pack=newer, newer_tables="differ")))
         for unknown in ("unknown", None):
-            self.assertIn("could not be compared", self.refused("pack", undecided(newer_pack=newer, newer_tables=unknown)))
+            self.assertIn("could not be compared", self.flagged("pack", undecided(newer_pack=newer, newer_tables=unknown)))
         got = self.get(undecided(newer_pack=newer, newer_tables="equal"))[0]
         self.assertIn('data-stale="newer"', got)
         self.assertIn('id="now"', got)
@@ -378,6 +438,9 @@ class Page(Fx):
 
 
 class Wiring(Fx):
+    def test_no_line_of_the_module_ends_in_a_space(self):
+        self.assertNotRegex(Path(page.__file__).read_text(encoding="utf-8"), r"(?m)[ \t]$")
+
     def test_the_route_and_the_link(self):
         self.write(undecided())
         app = self.app()
@@ -448,8 +511,13 @@ class RealData(Fx):
             app.upgrades_root = root
             got, err = self.get(app=app)
             self.assertEqual(err, "")
-            self.assertRegex(got, 'id="now"|data-refused')
+            self.assertIn('id="now"', got)
             self.assertNotRegex(got, CJK)
+            self.login(d["stamp"]["login_ms"] + 60000, name)  # a later login: the same plan below a banner
+            old, err = self.get(app=app)
+            self.assertEqual(err, "")
+            self.assertIn("login", re.search('data-stale="([a-z ]+)"', old).group(1))
+            self.assertEqual(re.findall("<section.*?</section>", old, re.S), re.findall("<section.*?</section>", got, re.S))
 
 
 if __name__ == "__main__":

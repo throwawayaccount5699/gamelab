@@ -1848,6 +1848,9 @@ def legend_carry(run, tower, a, b, lineup_args, out=print):
             except lineup.NoTeamFits as e:
                 out(f"  floor {fl}: the carried team is not played, {e}")
                 continue
+            except lineup.CrystalSquare as e:   # OPT-76: a loss, not the end of the run
+                out(f"  floor {fl}: the carried team counts as lost, {e}")
+                continue
             finally:
                 tmp.unlink(missing_ok=True)
             out(f"  floor {fl}: the carried team wins {new['result'][1]} of {new['result'][2]}")

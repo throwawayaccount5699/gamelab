@@ -208,13 +208,13 @@ def score_init(work, data_bytes, team, roster_bytes, ults="backstage", log=None,
     lineup._W["score"] = score
 
 
-def run_score(*extra):
+def run_score(*extra, patch=()):
     patches = ((lineup, "group_info", lambda lua, g: INFO.get(g, (None, 0))),
                (lineup, "group_cells", lambda lua, g, f=1: dict(CELLS)),
                (host, "default_ults", lambda lua, g: (ULTS[g], INFO[g][0])),
                (lineup, "battle_profile", lambda data, mode, std: _strip(data)), (lineup, "_init", score_init),
                (host, "run", losing_run), (tm, "base_argv", battle_argv),
-               (lineup, "need_hotupdate_pack", lambda what, fail: None))
+               (lineup, "need_hotupdate_pack", lambda what, fail: None), *patch)
     err = io.StringIO()
     with contextlib.redirect_stderr(err):
         try:
@@ -272,6 +272,118 @@ class Score(unittest.TestCase):
         rc, _, err, doc = run_score("--pool", "4,5")
         self.assertEqual(rc, 0, err)
         self.assertEqual([r["team"] for r in doc["stages"]["10"]["ranking"]], [[4, 5]])
+
+
+CATEGORY = {}  # mode -> (its output counts kills, `RealFail`), for `ScoreLua`
+
+
+class ScoreLua(tm.FakeLua):
+    def eval(self, code):
+        return CATEGORY.__getitem__ if "RealFail" in code else super().eval(code)
+
+
+def value_run(lua, msg, ults=None):
+    """Three teams of two of heroes 1 to 3: the one that loses has the most kills, the slowest the least damage."""
+    out = losing_run(lua, msg, ults)
+    heroes = frozenset(u["unitKey"]["player"]["hid"] for u in msg["input"]["rounds"][0]["self"]["slotUnits"]
+                       if "player" in u["unitKey"])
+    kill, ms = {frozenset((1, 2)): (0, 90000), frozenset((1, 3)): (9, 1000)}.get(heroes, (4, 30000))
+    return {**out, "rounds": [{"battleMs": ms}], "ext": {"eliteChallenge": {"kill": kill}}}
+
+
+class ValueScore(unittest.TestCase):
+    """OPT-76: `--score kills` and `--score survival`, one number of the battle each."""
+    def setUp(self):
+        self.enterContext(mock.patch.dict(CATEGORY, {MODE: (True, False)}, clear=True))
+        self.played = []
+
+    def go(self, *argv, run=value_run):
+        def play(lua, msg, ults=None):
+            self.played.append(msg)
+            return run(lua, msg, ults)
+        return run_score("--pool", "1,2,3", *argv,
+                         patch=((host, "new_runtime", lambda: ScoreLua()), (host, "run", play)))
+
+    def test_each_ranks_by_its_own_number(self):
+        for score, want in (("kills", [([1, 3], 9), ([2, 3], 4), ([1, 2], 0)]),  # a kill count of 0 is a result
+                            ("survival", [([1, 2], 90000), ([2, 3], 30000), ([1, 3], 1000)])):
+            rc, _, err, doc = self.go("--score", score)
+            self.assertEqual(rc, 0, err)
+            rows = doc["stages"]["10"]["ranking"]
+            self.assertEqual([(r["team"], r["damage"] / r["seeds"]) for r in rows], want)
+            self.assertTrue(all(r["wins"] == r["seeds"] for r in rows))
+            self.assertEqual(doc["inputs"]["score"], score)
+
+    def test_the_lines_name_the_number(self):
+        for score, unit in (("kills", "9.0 kills"), ("survival", "90.0 s survived")):
+            rc, out, err, _ = self.go("--score", score, "--place", "1", "--place-search", "all")
+            self.assertEqual(rc, 0, err)
+            self.assertRegex(out, rf"  \d of \d wins, {unit}: \[")
+            self.assertRegex(out, rf"placed .* wins, {unit} \(pool order \d, {unit}\)")
+            self.assertNotRegex(out, r"damage \d|\d\.\dB")
+        self.assertRegex(self.go("--score", "damage")[1], r"wins, damage 0\.0B: \[")
+
+    def test_several_groups_of_one_mode(self):
+        for score, first in (("kills", [1, 3]), ("survival", [1, 2])):
+            rc, _, err, doc = self.go("--battle", "11", "--score", score)
+            self.assertEqual(rc, 0, err)
+            self.assertEqual({s: d["ranking"][0]["team"] for s, d in doc["stages"].items()}, {"10": first, "11": first})
+
+    def test_place_when_resolves_to_always(self):
+        for score in ("kills", "survival"):
+            rc, out, err, _ = self.go("--score", score, "--effort", "quick")
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(out.count(f"--score {score}: --place-when resolves to always"), 1)
+
+    def test_fit_plan(self):
+        real = tm.run
+        own = ("--place", "--place-top", "--place-moves", "--pet-top", "--artifacts")  # --fit sets these itself
+
+        def without(argv):
+            return [a for i, a in enumerate(argv) if a not in own and (not i or argv[i - 1] not in own)]
+
+        def run(argv, patches):
+            return real(without(argv), patches=(*patches, (tm, "base_argv", lambda out: without(battle_argv(out)))))
+        for score in ("kills", "survival"):
+            with mock.patch.object(tm, "run", run):
+                rc, out, err, _ = self.go("--score", score, "--fit", "60", "--plan")
+            self.assertEqual(rc, 0, err)
+            self.assertIn(f"--score {score}: --place-when resolves to always", out)
+            self.assertEqual(self.played, [])
+
+    def test_refused_before_any_battle(self):
+        facts = {"plain": (False, False), "lost": (True, True)}
+        for score, cat, argv, text in (
+                ("kills", "plain", (), "no kill count"), ("survival", "lost", (), "won or lost"),
+                ("kills", None, ("--place-when", "needed"), "--place-when needed"),
+                ("survival", None, ("--place-when", "needed"), "--place-when needed")):
+            with self.subTest(score=score, argv=argv):
+                CATEGORY[MODE] = facts.get(cat, (True, False))
+                rc, _, err, _ = self.go("--score", score, *argv)
+                self.assertEqual(rc, 2)
+                self.assertIn(text, err)
+        CATEGORY[MODE] = facts["plain"]
+        self.assertEqual(self.go("--score", "survival")[0], 0)  # survival needs no kill count, only no loss
+        CATEGORY[MODE] = facts["lost"]
+        self.played.clear()
+        self.assertEqual(self.go("--score", "kills")[0], 0)
+        self.assertTrue(self.played)
+
+    def test_refused_with_a_stage(self):
+        for score in ("kills", "survival"):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err), mock.patch.object(host, "run", side_effect=AssertionError), \
+                    self.assertRaises(SystemExit) as e:
+                tm.run(("--score", score))
+            self.assertEqual(e.exception.code, 2)
+            self.assertIn(f"--score {score} goes with --battle", err.getvalue())
+
+    def test_the_kill_count_of_an_output(self):
+        for out, want in (({"ext": {"eliteChallenge": {"kill": 0}}}, 0), ({"ext": {"gymChallenge": {"kill": 7}}}, 7)):
+            self.assertEqual(lineup.kills(out), want)
+        for out in ({}, {"ext": None}, {"ext": {"eliteChallenge": {}}}, {"ext": {"eliteChallenge": None}}):
+            with self.assertRaisesRegex(ValueError, "no kill count"):
+                lineup.kills(out)
 
 
 class TimedBattle(Base):
@@ -343,6 +455,29 @@ class TimedBattle(Base):
         self.host.fail = False
         self.engine(self.OUT)
         self.assertEqual(lineup._battle(self.task())[3:], (1, 107, 41100))
+
+    def test_a_value_score_is_a_win_with_its_number_and_the_log_keeps_the_battle(self):
+        self.open()
+        out = {**self.OUT, "result": 2, "ext": {"eliteChallenge": {"kill": 0}}}
+        self.engine(out)
+        for score, value in (("kills", 0), ("survival", 41100)):
+            lineup._W["score"] = score
+            self.assertEqual(lineup._battle(self.task())[3:], (1, value, 0), score)
+        self.assertEqual([(b["result"], b["damage"]) for b in self.battles()], [(2, 107)] * 2)
+        self.host.fail = True
+        self.host.run = type(self.host).run.__get__(self.host)
+        for score in ("kills", "survival"):
+            lineup._W["score"] = score
+            self.assertEqual(lineup._battle(self.task())[3:], (None, 0, 0), score)
+
+    def test_an_output_without_a_kill_count_is_one_failed_battle(self):
+        self.open()
+        self.engine(self.OUT)
+        lineup._W["score"] = "kills"
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(lineup._battle(self.task())[3:], (None, 0, 0))
+        self.assertEqual(len(self.battles()), 1)
+        self.assertIsNone(self.battles()[0]["result"])
 
     def test_the_site_wrappers_carry_the_time(self):
         self.engine(self.OUT)
@@ -592,6 +727,43 @@ class NpcRun(unittest.TestCase):
         self.assertEqual(ran, [])
         self.assertNotIn("teams x", out)
 
+    def test_the_crystals_square_is_kept_free_of_every_unit(self):
+        """OPT-76: heroes, pets and the template's own units stay off it; the crystal is no NPC of the run's JSON."""
+        all_, teams = [], []
+        crystal = (lineup, "defend_squares", lambda lua, g: (8,))
+        rc, out, err, doc, _ = go_npc("--battle", "10", table={}, free_all=all_, teams=teams, more=[crystal])
+        self.assertEqual(rc, 0, err)
+        self.assertIn("crystal, group 10: on square 8", out)
+        self.assertEqual(teams[0]["hero_slots"], [1, 10, 4, 5, 12])
+        self.assertTrue(all_ and all(8 not in f for d in all_ for f in d.values()))
+        placed = [q for p in doc["stages"]["10"]["placed"] for q in p["slots"]]
+        self.assertTrue(placed)
+        self.assertNotIn(8, placed)
+        self.assertIn("moved off the square of an NPC or the crystal: hero slot", out)
+        self.assertNotIn("npcs", doc["inputs"]["battle"])
+        self.assertEqual(doc["inputs"]["battle"]["crystals"], {"10": 8})
+
+    def test_the_crystals_square_and_an_npcs_are_both_kept_free(self):
+        rc, out, err, _, _ = go_npc("--battle", "10", more=[(lineup, "defend_squares", lambda lua, g: (4,))])
+        self.assertEqual(rc, 0, err)
+        free = eval(next(x for x in out.splitlines() if x.startswith("squares, stage 10")).split("front to back ")[1].split(";")[0])
+        self.assertFalse({4, 8} & set(free))
+
+    def test_team_slots_on_the_crystals_square_exit_before_any_battle(self):
+        from tools import what_if
+        more = [(what_if, "load_rules", lambda lua, t: {}), (what_if, "account_context", lambda u: mock.Mock(floor=0, knight_ep=0, balances={})),
+                (lineup, "defend_squares", lambda lua, g: (8,)), (lineup, "run_flips", mock.Mock(side_effect=AssertionError("played")))]
+        rc, _, err, _, _ = go_npc("--battle", "10", "--flip", "--team", "1,2,3,4,5", "--slots", "8,2,3,4,5", table={}, more=more)
+        self.assertIn("square 8", str(rc) + err)
+
+    def test_a_defend_group_without_its_square_exits_2(self):
+        def refuse(lua, g):
+            raise ValueError("BattleGroup 10: pattern Defend without the square")
+        rc, out, err, _, _ = go("--battle", "10", patch=[(lineup, "defend_squares", refuse)])
+        self.assertEqual(rc, 2)
+        self.assertIn("pattern Defend", err)
+        self.assertNotIn("teams x", out)
+
     def test_plan_prints_the_npc_line_and_plays_nothing(self):
         ran = []
         rc, out, err, _, _ = go_npc("--battle", "10", "--plan", free_all=ran)
@@ -605,6 +777,7 @@ class NpcRun(unittest.TestCase):
         self.assertEqual(doc["inputs"]["battle"]["npcs"], {"10": [[20, 7020, 8]]})  # group 11 has none
         _, _, _, doc, _ = go_npc("--battle", "10", table={})
         self.assertNotIn("npcs", doc["inputs"]["battle"])
+        self.assertNotIn("crystals", doc["inputs"]["battle"])  # no Defend group: the file is the one before OPT-76
 
     def test_a_hero_with_the_npc_unit_id_leaves_the_pool(self):
         table = {10: ((20, 3, 8),)}

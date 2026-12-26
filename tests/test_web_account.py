@@ -954,7 +954,9 @@ class Pages(Base):
             self.assertIn("tools.web account CAPTURES...", page)
             self.assertNotIn("data-hero", page)
             self.assertNotIn("<table", page)
-            self.assertEqual(account_pages.account_section(self.app, h), "")
+            section = account_pages.account_section(self.app, h)
+            self.assertIn("account rows are of another version than this code reads: run", section)
+            self.assertNotIn("<table", section)
             code, _, body = server.route(SimpleNamespace(db=self.db, banners=[], site=None), "/account", {})
             self.assertEqual(code, 200)
 

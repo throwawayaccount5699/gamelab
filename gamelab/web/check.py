@@ -1717,7 +1717,8 @@ def _board_pets(app, best):
                                 "pet_search" in inputs)
         rest, pets = [u for u in units if u[0] != "pet"], [u for u in units if u[0] == "pet"]
         want = card_rules.camp_pets(tables, rule, [u[1] for u in rest])
-        moved = (inputs.get("battle") or {}).get("npcs") and not (own and len(own) == len(units))
+        battle = inputs.get("battle") or {}
+        moved = (battle.get("npcs") or battle.get("crystals")) and not (own and len(own) == len(units))
         if (moved or sorted(u[1] for u in pets) != sorted(want) or {u[2] for u in pets} & {u[2] for u in rest}
                 or any(str(u[2]) not in app.squares for u in pets)):
             return None

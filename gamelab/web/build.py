@@ -296,7 +296,18 @@ MODE_NAMES_LUA = """function()
   end
   local dura_mode = ''
   if type(IF) == 'table' and IF[1] and IF[1][1] then dura_mode = cn(IF[1][1].BattleGroupID) end
-  return {realm, hunt, towers, dura_mode, cn(hunt[1] and hunt[1][1] or 0)}
+  local gauntlet = {}
+  local EC = ed.getDataTable('EliteChallenge')
+  if type(EC) == 'table' then
+    for span in pairs(EC) do
+      for level = 1, 99 do
+        local r = ed.lookupDataTable('EliteChallenge', nil, span, level)
+        if not r then break end
+        gauntlet[#gauntlet + 1] = {r.BattleGroupID, level}
+      end
+    end
+  end
+  return {realm, hunt, towers, dura_mode, cn(hunt[1] and hunt[1][1] or 0), gauntlet}
 end"""
 
 
@@ -309,7 +320,7 @@ def read_mode_names(lua):
     group, the Han name of `BattleGroupName`, the first monster of its field), Dream Hunt weeks (`BossRaceSchedule`: group id,
     name, the monster of each of its five fields), the tower ranges (`TowerFloor` with `Tower`, `IdolTowerFloor` with
     `IdolTower`: first and last group id, the floor level of the first, name, `DisplayRule`) and the Han names of the Dura's
-    Trials and Dream Hunt modes (`BattleGroupName`). READ IN CODE (config): a tower floor's group id is its range's first id plus
+    Trials and Dream Hunt modes (`BattleGroupName`), and the level of each Heroic Gauntlet group (`EliteChallenge`). READ IN CODE (config): a tower floor's group id is its range's first id plus
     the floor offset. None when the tables do not load."""
     try:
         got = lua.eval(MODE_NAMES_LUA)()
@@ -322,13 +333,14 @@ def read_mode_names(lua):
             "hunt": [{"group": int(r[0]), "cn": str(r[1]), "units": [int(u) for u in _rows(r[2])]} for r in map(_rows, hunt)],
             "towers": [{"kind": str(r[0]), "lo": int(r[1]), "hi": int(r[2]), "floor0": int(r[3]), "cn": str(r[4]),
                         "rule": str(r[5]), "tid": int(r[7]), "season": int(r[6]) if str(r[0]) == "legend-trial" else None} for r in map(_rows, towers) if int(r[1])],
-            "dura_cn": str(got[4]), "hunt_cn": str(got[5])}
+            "dura_cn": str(got[4]), "hunt_cn": str(got[5]),
+            "gauntlet": [[int(r[0]), int(r[1])] for r in map(_rows, _rows(got[6]))]}
 
 
 def mode_names_meta(raw, text):
     """The JSON of the `mode_names` meta key: English names only (status en, split or plain, no Han text), by what the pages
     look up: `realm` {boss id: {name, level, endless, unit}}, `hunt` {group id: [monster ids]}, `towers` [{kind, lo, hi,
-    floor0, name, open}], `modes` {mode key: name}. `text` is `names.Text` (None: no language table, every Han name is empty)."""
+    floor0, name, open}], `gauntlet` {group id: level}, `modes` {mode key: name}. `text` is `names.Text` (None: no language table, every Han name is empty)."""
     from gamelab.names import CJK
 
     def en(cn):
@@ -349,7 +361,8 @@ def mode_names_meta(raw, text):
                        "open": rule.replace("/", ", ") if re.fullmatch(r"[A-Za-z]{3,5}(/[A-Za-z]{3,5})*", rule) else ""})
     modes = {"dream-hunt": en(raw["hunt_cn"]), "dura": en(raw["dura_cn"])}
     return json.dumps({"version": MODE_NAMES_VERSION, "modes": {k: v for k, v in modes.items() if v},
-                       "realm": realm, "hunt": {str(h["group"]): h["units"] for h in raw["hunt"]}, "towers": towers},
+                       "realm": realm, "hunt": {str(h["group"]): h["units"] for h in raw["hunt"]}, "towers": towers,
+                       "gauntlet": {str(g): level for g, level in raw.get("gauntlet") or ()}},
                       sort_keys=True)
 
 

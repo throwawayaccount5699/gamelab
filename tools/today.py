@@ -3,6 +3,7 @@
     .venv/bin/python -m tools.today check --acct NAME [FOLDER ...]
     .venv/bin/python -m tools.today list --acct NAME [--at TIME] [--out FILE] [FOLDER ...]
     .venv/bin/python -m tools.today sheet --acct NAME [--days 2] [--at TIME] [--out FILE] [--verify] [FOLDER ...]
+    .venv/bin/python -m tools.today at --acct NAME UNIT=FLOOR [UNIT=FLOOR ...] [--lower]
 
 Why: a list of what is left to do today is only worth reading when its numbers are the client's. `check` tests that on
 every counter state on disk; `list` prints the open free counters. Both read the work folder only and send nothing.
@@ -54,21 +55,28 @@ The login (schedules, account effects) is the newest at or before now. The detai
 `sheet` prints what there is to play and with which saved team, in at most 30 lines, and writes the file that the site's
 `/today` page draws:
 1. the first two lines of `list`
-2. a line per mode and day for `--days` days (1 to 7) from the clock's, resolved by `tools/today_sheet.py` from the newest
+2. a line per mode (per open tower of Legend Trial; Stellar Ascent while a raid is open) and day for `--days` days (1 to 7) from the clock's, resolved by `tools/today_sheet.py` from the newest
    login at or before the clock and the newest panel replies, joined to the results of `WORK/modes/NAME`
    (`gamelab/web/today.py`). A target that cannot be read (no panel reply, a date the calendar does not hold, a
    standard-level row the client does not display) is `not resolved`, with the reason. The panel replies have no time
    limit: with `--at` in the past a reply may be newer than the time asked for
 3. up to 8 of the events that end within 7 days, and `events closing within 7 days: E`. They come from a child,
    `tools.almanac list --days 7`, which also writes its own detail file; one that fails is `not read (exit C)`
-4. `battle rows: R of M modes resolved; with a saved team for the day's target: T of R`, over the first day. A mode of
+4. `battle rows: R of M resolved; with a saved team for the day's target: T of R`, over the first day. A mode of
    floors counts by the next floor, and one at its cap has no target, so it has no team
-5. `detail: <file>`: `--out`, else `<main work>/today/<name>-sheet.json`, or `<name>-sheet-at.json` with `--at`, which the
+5. `open targets ready: N of M today, N of M tomorrow`, then the others by their state (`gamelab/web/today.py`, "The state of a row")
+6. `detail: <file>`: `--out`, else `<main work>/today/<name>-sheet.json`, or `<name>-sheet-at.json` with `--at`, which the
    site does not read (`tools.today_sheet.sheet_doc`): ids, listed
    counters, reset times and events. It names no team, because the page joins them when it is asked for
-`--verify` then runs `tools.modes dream-realm`, `dura` and `dream-hunt` with `--show` for the first day (which plays nothing)
+Progress in a tower is the newest of the login's, the panel reply's and the floor stated with `at`; stated floors that are
+older or of another season, and a file of them that cannot be read, are named on stderr and not used.
+`--verify` then runs `tools.modes dream-realm`, `dura`, `dream-hunt` and `legend-trial` with `--show`, and `tools.raid show`, for the first day (which plays nothing)
 and prints `targets equal to the mode commands' own: K of M`; both sides use the newest login and 00:00 UTC of that day.
-The battle groups of Dura's floors are not in what `--show` prints, so those are not compared.
+Stated floors are left out of both sides. The battle groups of the floors are not in what `--show` prints, so those are not compared.
+
+`at` keeps floors the maintainer states (`<main work>/today/<name>-progress.json`), for the hours since the newest login. It reads the
+sheet file and no reply. A unit is a tower (`legend-N`, `dura-N`) or a phase of a raid (`ascent-RAID-PHASE`); the card on `/today` names it. A floor above the last open one is
+refused, one below the known one without `--lower` too, and then nothing is written. `/today` leaves the passed floors out at once.
 
 Every time printed is UTC.
 
@@ -95,9 +103,10 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from gamelab import accounts as registry  # noqa: E402
 from gamelab.paths import InsideRepoError, ensure_outside_repo  # noqa: E402
+from gamelab.web import data  # noqa: E402
 from gamelab.web import modes as saved  # noqa: E402
 from gamelab.web import today as web_today  # noqa: E402
-from tools import accounts, capture_coverage, info, lineup, modes, today_rows, today_sheet  # noqa: E402
+from tools import accounts, capture_coverage, frontier, info, lineup, modes, today_rows, today_sheet  # noqa: E402
 from tools.today_rows import Eval, Sighting  # noqa: E402
 
 EXIT_NONE, EXIT_SHORT = 1, 25
@@ -325,7 +334,9 @@ def _panel_replies(got, user):
     with modes.quiet(), contextlib.redirect_stdout(io.StringIO()):  # it prints a line about the folders it leaves out
         return {"dream-realm": modes.newest_reply(dirs, "dreamBoss", "openPanel", got.pool, got.key,
                                                   usable=lambda r: len(r.bossCalendars) > 0, uid=user.uid),
-                "dura": modes.newest_reply(dirs, "idolTower", "openPanel", got.pool, got.key, uid=user.uid)}
+                "dura": modes.newest_reply(dirs, "idolTower", "openPanel", got.pool, got.key, uid=user.uid),
+                "legend-trial": modes.newest_reply(dirs, "tower", "openPanel", got.pool, got.key, uid=user.uid),
+                "stellar-ascent": modes.newest_reply(dirs, "towerRaid", "openPanel", got.pool, got.key, uid=user.uid)}
 
 
 def _targets(*args):
@@ -333,14 +344,37 @@ def _targets(*args):
         return today_sheet.targets(*args)
 
 
-def _saved_teams(name):
-    """(results, roster) of the account's saved teams, not ranked yet, and the roster file the site checks them by."""
+def _saved_teams(name, login):
+    """(results, roster, newest login in ms) of the account's saved teams, not ranked yet, the roster file the site checks them
+    by, and the later of `login` (seconds) and the results' own."""
     root = capture_coverage.main_work() / "modes"
     roster = saved.read_roster(root, name)
     if roster is None:
         print("today: no roster file (python -m tools.web roster), so a team is not checked against the account's heroes",
               file=sys.stderr)
-    return saved.read_all(root, name), roster
+    results, newest = web_today.read_results(root, name, login)
+    return results, roster, newest
+
+
+def _others(got, user, now, days):
+    with modes.quiet():
+        try:
+            season = modes.read_legend_config(got.cfg)[0]
+        except ValueError:
+            season = frontier.SEASON
+        lines = today_sheet.line_notes(user, today_sheet.read_or_why(today_sheet.read_lines, got.cfg, season), season, now)
+        starts = today_sheet.battle_starts(got.cfg, user)
+        names = today_sheet.schedule_names(got.cfg, got.pool)
+    return today_sheet.others(user, names, lambda: today_sheet.newer_names(capture_coverage.main_work()), now, lines, days, starts)
+
+
+def _line_tries(user):
+    """`gamelab.web.today.line_tries` of the account's stage results, in the folders `tools.frontier report` reads."""
+    unlabelled = next((registry.load().get(n) for n, e in registry.settings().items() if e.get("unlabelled")), None)
+    entries = [x for d in frontier.lineup_dirs(capture_coverage.main_work()) for x in data.saved_entries(d)[0]]
+    return web_today.line_tries([x for x in entries if registry.result_is_of(
+        (x["inputs"] if isinstance(x["inputs"], dict) else {}).get("account"), user.uid, unlabelled)],
+                                saved.read_crystals(capture_coverage.main_work() / "web" / saved.STARTS_FILE))
 
 
 def cmd_sheet(args, got, machine, out=print):
@@ -358,7 +392,11 @@ def cmd_sheet(args, got, machine, out=print):
             return EXIT_NONE
         ms, user = logins[-1]
         replies = _panel_replies(got, user)
-        rows = _targets(got, logins[-1], replies, clock.now, args.days)
+        stated, why = _stated(got.name, clock.now)
+        rows = _targets(got, logins[-1], replies, clock.now, args.days, stated)
+        with modes.quiet():
+            units = today_sheet.units(got, logins[-1], replies, clock.now, stated)
+        others = _others(got, user, clock.now, args.days)
         kept = [s for s in sightings if s.ms // 1000 <= clock.now]
         board = _board(got, user, kept, sightings, client_evaluator(got.cfg, user, got.pool), clock.now)
     except ValueError as e:  # the clock, or a runtime that cannot take the effects
@@ -368,12 +406,18 @@ def cmd_sheet(args, got, machine, out=print):
     counters = today_rows.detail_doc(got.name, board, *facts)
     events = today_sheet.read_events(args.folders, args.acct, args.at,
                                      capture_coverage.main_work() / "almanac" / f"list-{_file_name(got.name)}")
-    doc = today_sheet.sheet_doc(got.name, rows, counters, events, args.days)
+    doc = today_sheet.sheet_doc(got.name, rows, counters, events, args.days, units, others)
     today_sheet.write(path, doc)
-    joined = web_today.join(doc["rows"], *_saved_teams(got.name), clock.now)
+    results, roster, newest = _saved_teams(got.name, ms // 1000)
+    joined = web_today.join(doc["rows"], results, roster, clock.now, newest, tries=_line_tries(user))
     head = today_rows.list_lines(got.name, board, *facts, "")[:2]
     for line in today_sheet.sheet_lines(head, joined, events, _shown(path), clock.now, ms // 1000):
         out(line)
+    unused = [f"{unit} ({floor}, {_minute(at)})" for unit, (at, floor, _season) in sorted(stated.items())
+              if (units.get(unit, {}).get("source"), units.get(unit, {}).get("source_ms")) != ("stated", at)]
+    for text in (why, f"stated floors not used, older than the game's own or of another season: {', '.join(unused)}" if unused else ""):
+        if text:
+            print(f"today: {text}", file=sys.stderr)
     good = events["read"]
     if args.verify:
         midnight = clock.now // today_rows.DAY * today_rows.DAY
@@ -382,6 +426,74 @@ def cmd_sheet(args, got, machine, out=print):
             out(line)
         good = good and equal
     return 0 if good else EXIT_NONE
+
+
+def _today_root():
+    return capture_coverage.main_work() / "today"
+
+
+def _stated(name, now):
+    """({unit: (ms, floor, season)}, why) of the floors stated up to `now` (`gamelab.web.today.read_progress`)."""
+    units, why = web_today.read_progress(_today_root(), name)
+    return {k: v for k, v in units.items() if v[0] // 1000 <= now}, why
+
+
+def _minute(ms):
+    return f"{datetime.fromtimestamp(ms // 1000, timezone.utc):%Y-%m-%d %H:%M} UTC"
+
+
+def _stated_floors(items, units, lower):
+    """{unit: floor} of the `UNIT=FLOOR` arguments; ValueError for one that cannot be taken, and then none is."""
+    got = {}
+    for item in items:
+        unit, _, text = item.partition("=")
+        if unit not in units:
+            raise ValueError(f"{unit!r} is not one of: {', '.join(sorted(units))}")
+        if unit in got:
+            raise ValueError(f"{unit} is given twice")
+        if not re.fullmatch(r"-?[0-9]{1,6}", text):
+            raise ValueError(f"{item!r} is not UNIT=FLOOR")
+        floor, have = int(text), units[unit]
+        if not 0 <= floor <= have["cap"]:
+            raise ValueError(f"{unit}: floor {floor} is not one of 0 to {have['cap']}, the last open one")
+        if have["done"] is not None and floor < have["done"] and not lower:
+            raise ValueError(f"{unit}: floor {floor} is below the finished floor {have['done']} ({have['source']}, "
+                             f"{_minute(have['source_ms'])}); --lower if that is meant")
+        got[unit] = floor
+    return got
+
+
+def cmd_at(args, now, out=print):
+    """`at`: keep the floors the maintainer states. Reads the account's sheet file and no reply, so it answers at once."""
+    try:
+        if args.acct not in registry.load():
+            raise registry.AccountError(f"{args.acct} is not registered: python -m tools.accounts list")
+    except registry.AccountError as e:
+        print(f"today: {e}", file=sys.stderr)
+        return 2
+    root = _today_root()
+    doc, why = web_today.load(root, args.acct)
+    if doc is None or not doc.get("units") or any("season" not in v for v in doc["units"].values()):
+        print(f"today: {why or 'a sheet without towers, or of an older version'}: python -m tools.today sheet --acct {args.acct}", file=sys.stderr)
+        return EXIT_NONE
+    kept, why = web_today.read_progress(root, args.acct)
+    if why:
+        print(f"today: {why}: it is written anew", file=sys.stderr)
+    units = {k: {**v, **({"done": kept[k][1], "source": "stated", "source_ms": kept[k][0]}
+                         if k in kept and kept[k][2] == v["season"] and kept[k][0] > v["source_ms"] else {})} for k, v in doc["units"].items()}
+    try:
+        floors = _stated_floors(args.units, units, args.lower)
+    except ValueError as e:
+        print(f"today: {e}", file=sys.stderr)
+        return 2
+    kept.update({unit: (now * 1000, floor, units[unit]["season"]) for unit, floor in floors.items()})
+    today_sheet.write(root / f"{args.acct}-progress.json",
+                      {"version": 1, "units": {k: {"ms": ms, "floor": floor, "season": season} for k, (ms, floor, season) in kept.items()}})
+    for unit, floor in floors.items():
+        out(f"{unit}: finished floor {floor} (was {units[unit]['done']})")
+    if any(floor < (doc["units"][unit]["done"] or 0) for unit, floor in floors.items()):
+        out(f"/today shows a lower floor after: python -m tools.today sheet --acct {args.acct}")
+    return 0
 
 
 def default_folders():
@@ -429,12 +541,21 @@ def build_parser():
     p.add_argument("--out", metavar="FILE", type=info._work_arg,
                    help="the sheet file (default: WORK/today/NAME-sheet.json, with --at NAME-sheet-at.json)")
     p.add_argument("--verify", action="store_true", help="compare the first day's targets with those of tools.modes")
+    text = "state how far the account is in a tower, when it has played on since its newest saved login"
+    p = sub.add_parser("at", help=text, description=text)
+    accounts.add_argument(p)
+    p.add_argument("units", metavar="UNIT=FLOOR", nargs="+", help="the last finished floor of a tower, such as legend-1=5 (its card on /today names it)")
+    p.add_argument("--lower", action="store_true", help="take a floor below the one that is known")
     return ap
 
 
 def main(argv=None, now=None):
     ap = build_parser()
     args = ap.parse_args(argv)
+    if args.command == "at":
+        if args.acct is None:
+            ap.error("at needs --acct NAME")
+        return cmd_at(args, int(time.time()) if now is None else now)
     if not 1 <= getattr(args, "days", 1) <= 7:
         ap.error("--days must be 1 to 7")
     for d in args.folders:

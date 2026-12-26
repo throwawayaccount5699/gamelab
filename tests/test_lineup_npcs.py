@@ -45,6 +45,11 @@ local data = {
   },
   BattleStaticUnit = {[20] = {UnitID = 7020}, [21] = {UnitID = 7021}},
 }
+ed.EBattlePattern = {Defend = 1}
+data.BattleGroup[20] = {PatternType = 1, PatternParam = {5032341, 3, 5}}
+data.BattleGroup[21] = {PatternType = 1, PatternParam = {5032341, 3}}
+data.BattleGroup[22] = {PatternType = 1}
+data.BattleGroup[23] = {PatternType = 7, PatternParam = {9, 9, 5}}
 ed.lookupBattleConfig = function(t, f, id) local r = data[t][id]; return r and r[f] end
 """
 
@@ -77,6 +82,23 @@ class FieldNpcs(unittest.TestCase):
                     lineup.field_npcs(lua, group)
                 self.assertIn(cause, str(cm.exception))
                 self.assertIn(f"BattleGroup {group} field 1", str(cm.exception))
+
+
+class DefendSquares(unittest.TestCase):
+    """OPT-76: the square the engine puts a Defend group's crystal on."""
+
+    def test_a_defend_group_holds_its_square(self):
+        self.assertEqual(lineup.defend_squares(lua_stub(), 20), (5,))
+
+    def test_another_pattern_or_none_holds_nothing(self):
+        lua = lua_stub()
+        self.assertEqual(lineup.defend_squares(lua, 23), ())  # its PatternParam[3] is something else
+        self.assertEqual(lineup.defend_squares(lua, 1), ())
+
+    def test_a_defend_group_without_the_parameter_is_refused_by_name(self):
+        for group in (21, 22):
+            with self.subTest(group=group), self.assertRaisesRegex(ValueError, f"BattleGroup {group}.*PatternParam"):
+                lineup.defend_squares(lua_stub(), group)
 
 
 class Play(Base):
@@ -123,6 +145,18 @@ class Play(Base):
         sub = {"slotID": 13, "unitKey": {"subordinate": {"uid": 1, "tid": 77, "superior": {"player": {"uid": 1, "hid": 1}}}}}
         self.set_w(subs={1: [sub]})
         self.refused(((20, 7020, 13),))
+
+    def test_a_unit_on_the_crystals_square_raises_before_any_battle(self):
+        sub = {"slotID": 13, "unitKey": {"subordinate": {"uid": 1, "tid": 77, "superior": {"player": {"uid": 1, "hid": 1}}}}}
+        self.set_w(subs={1: [sub]})
+        for square in (8, 7, 13):  # the first hero's, the pet's, the second unit's
+            with self.subTest(square=square), mock.patch.object(lineup, "defend_squares", return_value=(square,)):
+                self.refused(())
+
+    def test_the_crystal_is_not_sent_as_a_unit(self):
+        plain = self.play()
+        with mock.patch.object(lineup, "defend_squares", return_value=(6,)):
+            self.assertEqual(self.play(), plain)  # the engine adds it itself
 
     def test_a_failed_npc_lookup_is_a_failed_battle_not_a_raise(self):
         ran = []

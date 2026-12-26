@@ -230,8 +230,9 @@ class Picture(unittest.TestCase):
         self.unknown(ctx(pets=(12,)), "another unit", m=match("no run"), w=winner(slots=[9, 6]))
 
     def test_a_field_with_units_of_its_own_is_a_skip_unless_the_pets_squares_are_saved(self):
-        kw = {"m": match("no run"), "e": entry(battle={"npcs": {"7": [[1, 2, 13]]}}, **self.NEW)}
-        self.unknown(ctx(pets=(12,)), "units of its own", **kw)
+        for battle in ({"crystals": {"7": 13}}, {"npcs": {"7": [[1, 2, 13]]}}):  # OPT-76: the crystal moves them too
+            kw = {"m": match("no run"), "e": entry(battle=battle, **self.NEW)}
+            self.unknown(ctx(pets=(12,)), "units of its own", **kw)
         self.assertEqual(self.pets_of(ctx(pets=(12,)), w=winner(slots=[4, 6, 2]), **kw)[0], "result")
         self.assertEqual(self.pets_of(ctx(), **kw), ("none", []))
 

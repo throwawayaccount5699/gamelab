@@ -9,7 +9,7 @@ import time
 import unittest
 from pathlib import Path
 
-from gamelab.web import check, modes
+from gamelab.web import check, modes, modes_pages
 from tests.test_web_server import SQUARES, Served, XSS
 
 HERO_A, HERO_B, SUB = 1, 2, 55  # hero 1 gets the subordinate 55 (its name is the XSS string) in `setUp`
@@ -37,6 +37,14 @@ def lineup(kind, stage, damage, wins=3, login=1000, slots=(1, 7, 8), pets=(), st
     return {"inputs": {"battle": {"kind": kind, "std_level": std}, "account": {"login_ms": login}, "pets": rule_pets},
             "stages": {str(stage): {"group": stage, "ranking": [{"team": team, "wins": wins, "seeds": 3, "damage": damage}],
                                     "placed": [placed] if placed_ else [], "artifacts": arts if placed_ else []}}}
+
+
+def in_full(doc, **kw):
+    """`doc` of `lineup` as a full search of a pool of 6 heroes by teams of 2 (15 teams) writes it."""
+    doc["inputs"].update({"effort": "standard", "pool": "1,2,3,4,5,6", "size": 2, "what_if": [], **kw})
+    for stage in doc["stages"].values():
+        stage.update(phase1={"battles": 15, "wins": 0, "host_errors": 0}, place_skipped=False)
+    return doc
 
 
 # the fields of these made-up groups have the squares of a stage (`build.read_stage_fields`); Dura's 41xx and boss 4099 do not
@@ -356,6 +364,169 @@ class Rules(ModesCase):
         self.assertIn("standard level 700", page[2])  # inside Details
 
 
+class ValueScores(ModesCase):
+    """OPT-76: results of Heroic Gauntlet and Battle Drills, ranked by the one number `inputs.score` names."""
+    def add(self, name, kind, value, score=None, group=4001, **more):
+        doc = lineup(kind, group, value * 3, **more)
+        if score:
+            doc["inputs"]["score"] = score
+        self.put("a1", name, doc)
+
+    def test_ranked_by_the_value_within_a_group_and_level(self):
+        self.add("k1.json", "heroic-gauntlet", 12, "kills", wins=3)
+        self.add("k2.json", "heroic-gauntlet", 14.5, "kills", wins=2, slots=(2, 7, 8))  # wins do not count
+        self.add("k3.json", "heroic-gauntlet", 1, "kills", std=5)  # another level
+        self.add("k4.json", "heroic-gauntlet", 0, "kills", group=4002)  # another group; 0 kills is a result
+        self.add("s1.json", "heroic-gauntlet", 41100, "survival")  # seconds are not held against kills
+        self.add("d1.json", "battle-drills", 5e9, "damage")
+        self.add("d2.json", "battle-drills", 4e9, "damage", slots=(2, 7, 8))
+        self.add("d3.json", "battle-drills", 6e9, group=4002)  # written before `inputs.score`: damage
+        res, ents = modes.load_account(self.root, "a1")
+        self.assertEqual([r["error"] for r in res if r["error"]], [])
+        self.assertEqual({e["source"][0] for e in ents if e["best"]},
+                         {"k2.json", "k3.json", "k4.json", "s1.json", "d1.json", "d3.json"})
+        text = {e["source"][0]: e["score_text"] for e in ents}
+        for name, want in (("k1.json", "12 kills (average of 3 test battles"), ("k2.json", "14.5 kills (average"),
+                           ("k4.json", "0 kills ("), ("s1.json", "41.1 seconds survived ("), ("d1.json", "5 billion damage ("),
+                           ("d3.json", "6 billion damage (")):
+            self.assertTrue(text[name].startswith(want), text[name])
+
+    def test_the_pages(self):
+        self.add("k1.json", "heroic-gauntlet", 12, "kills")
+        self.add("d1.json", "battle-drills", 5e9, "damage")
+        _, _, body = self.begin().get("/modes")
+        for want in ("Heroic Gauntlet", "Battle Drills", "12 kills", "5 billion damage"):
+            self.assertIn(want, body)
+        self.assertNotIn("unknown mode", body)
+        code, _, page = self.get("/modes/a1/k1")
+        self.assertEqual(code, 200)
+        self.assertIn("12 kills on average", page)
+        self.assertNotIn("12 damage", page)
+
+    def two(self, name, *kills, **more):
+        """A file of the groups 4001 and 4002 with these kill counts."""
+        doc = lineup("heroic-gauntlet", 4001, kills[0] * 3, **more)
+        doc["stages"].update(lineup("heroic-gauntlet", 4002, kills[1] * 3, slots=(3, 7, 8))["stages"])
+        doc["inputs"]["score"] = "kills"
+        self.put("a1", name, doc)
+
+    def names(self):
+        with self.db:
+            self.db.execute("INSERT OR REPLACE INTO meta VALUES ('mode_names', ?)", (json.dumps(MODE_NAMES),))
+
+    def test_a_file_of_two_groups_shows_each_team_under_its_own_number(self):
+        self.names()
+        self.two("old.json", 20, 8)
+        self.two("new.json", 23, 8, slots=(2, 7, 8))
+        self.begin()
+        for name, query, level, kills, square in (("old", "", 1, 20, 1), ("old", "?stage=4001", 1, 20, 1), ("old", "?stage=4002", 2, 8, 3),
+                                                  ("new", "", 1, 23, 2), ("new", "?stage=4002", 2, 8, 3), ("new", "?stage=9", 1, 23, 2)):
+            with self.subTest(name=name, query=query):
+                text = visible(page := self.get(f"/modes/a1/{name}{query}")[2])
+                self.assertIn(f"Heroic Gauntlet: level {level} {kills} kills (average", text)
+                self.assertIn(f"Other teams of this result: {3 - level}. Heroic Gauntlet: level {3 - level} .", text)
+                self.assertIn(f"?stage={4003 - level}", page)
+                self.assertEqual(re.findall(rf'data-tid="{HERO_A}">[^<]*square (\d+)', page), [str(square)])
+                self.assertIn("not the best saved result" if (name, level) == ("old", 1) else "the best saved result", text)
+        body = self.get("/modes")[2]
+        for want in ("/modes/a1/old?stage=4001", "/modes/a1/new?stage=4001", "?stage=4002"):
+            self.assertIn(want, body)
+
+    def test_the_level_is_in_the_title_and_no_wins_are_said(self):
+        self.add("k1.json", "heroic-gauntlet", 12, "kills")
+        self.add("k2.json", "heroic-gauntlet", 9, "kills", group=4002)
+        self.add("d1.json", "battle-drills", 5e9, "damage")
+        self.begin()  # once: a second server would keep the first one's thread
+        for named in (False, True):
+            if named:
+                self.names()
+            for name, level in (("k1", 1), ("k2", 2), ("d1", None)):
+                text = visible(self.get(f"/modes/a1/{name}")[2])
+                label = "Battle Drills" if level is None else "Heroic Gauntlet"
+                self.assertIn(f"{label}: level {level}" if named and level else f"{label}: {modes_pages.UNKNOWN}", text)
+                self.assertNotRegex(text, r"won \d+ of")
+                self.assertNotRegex(self.get(f"/modes/a1/{name}")[2], r"won \d+ of")
+                for bad in FORBIDDEN:
+                    self.assertIsNone(re.search(bad, text), (bad, text))
+
+    def test_a_dream_realm_file_reads_the_same_with_and_without_its_score(self):
+        self.add("old.json", "dream-realm", 5e9, std=7)
+        self.add("new.json", "dream-realm", 4e9, "damage", std=7, slots=(2, 7, 8))
+        _, ents = modes.load_account(self.root, "a1")
+        self.assertEqual({e["source"][0]: e["best"] for e in ents}, {"old.json": True, "new.json": False})
+        self.assertTrue(all("billion damage (average of 3 test battles" in e["score_text"] for e in ents))
+
+
+class CrystalMark(unittest.TestCase):
+    def test_every_answer(self):
+        for group, slots, pets, want in ((75, [1, 4], (), ("crystal", 4)), ("75", [1, 2], [4], ("crystal", 4)), (75, [1, 2], [3], None),
+                                         (75, None, (), ("squares", 4)), (76, [1, 4], (), None), (76, None, (), None), (None, None, (), None)):
+            self.assertEqual(modes.crystal_mark({"75": 4}, group, slots, pets), want, (group, slots, pets))
+
+
+class CrystalSquare(ModesCase):
+    """OPT-76: a saved team with a unit on the square of a Defend group's crystal is shown, warned about and never best."""
+
+    def side(self, files=None, crystals=None):
+        path = self.root.parent / "web" / modes.STARTS_FILE
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(json.dumps({"version": 1, "files": files or {}, "crystals": {"4101": 7} if crystals is None else crystals}),
+                        encoding="utf-8")
+
+    def load(self):
+        return {r["file"]: r for r in modes.load_account(self.root, "a1", None, NOW)[0]}
+
+    def test_a_hero_a_second_unit_or_a_pet_on_the_square_is_never_best_and_shown_with_the_warning(self):
+        self.side()
+        self.put("a1", "good.json", lineup("dura", 4101, 1e9, wins=1, slots=(1, 2, 3)))
+        for name, slots, pets in (("hero", (1, 7, 8), ()), ("sub", (1, 2, 7), ()), ("pet", (1, 2, 3, 7), ((55, 7),))):
+            self.put("a1", name + ".json", lineup("dura", 4101, 5e9, slots=slots, pets=pets))
+        got = self.load()
+        self.assertTrue(got["good.json"]["best"])
+        for name in ("hero", "sub", "pet"):
+            with self.subTest(name=name):
+                self.assertFalse(got[name + ".json"]["best"])
+                self.assertEqual(got[name + ".json"]["problem_list"], [("crystal", 7)])
+        self.begin()
+        self.assertIn(modes.CRYSTAL_TEXT[1:].replace("'", "&#x27;"), self.get("/modes")[2])
+        self.assertIn(modes.CRYSTAL_TEXT[1:].replace("'", "&#x27;"), self.get("/modes/a1/hero")[2])
+        self.assertNotIn("crystal", self.get("/modes/a1/good")[2])
+
+    def test_alone_it_is_still_not_best(self):
+        self.side()
+        self.put("a1", "hero.json", lineup("dura", 4101, 5e9))
+        self.assertFalse(self.load()["hero.json"]["best"])
+        self.begin()
+        self.assertIn('data-result="hero"', self.get("/modes")[2])
+
+    def test_squares_the_file_does_not_say_come_from_the_side_file_or_are_not_known(self):
+        path = self.put("a1", "old.json", lineup("dura", 4101, 5e9, placed_=False))
+        self.side()
+        self.assertEqual(self.load()["old.json"]["problem_list"], [("squares", 7)])
+        self.assertIn("may be wrong", self.load()["old.json"]["reason"])
+        for slots, want in (([1, 7], [("crystal", 7)]), ([1, 2], [])):
+            self.side({"a1/old.json": {"mtime_ns": path.stat().st_mtime_ns, "stages": {"4101": {
+                "cells": None, "artifact": None, "teams": {f"{HERO_A}-{HERO_B}": {"slots": slots, "pets": []}}}}}})
+            self.assertEqual(self.load()["old.json"]["problem_list"], want)
+
+    def test_another_group_or_a_side_file_without_squares_changes_nothing(self):
+        self.put("a1", "hero.json", lineup("dura", 4101, 5e9))
+        for crystals in ({"4102": 7}, {}, {"4101": None}, []):
+            self.side(crystals=crystals)
+            self.assertTrue(self.load()["hero.json"]["best"], crystals)
+        (self.root.parent / "web" / modes.STARTS_FILE).unlink()
+        self.assertTrue(self.load()["hero.json"]["best"])
+
+    def test_a_hero_not_owned_is_named_beside_the_warning(self):
+        self.side()
+        self.put("a1", "hero.json", lineup("dura", 4101, 5e9))
+        roster_file(self.root, "a1", [HERO_A])
+        self.begin()
+        body = self.get("/modes/a1/hero")[2]
+        self.assertIn("do not use this formation", body)
+        self.assertIn("is not on your roster", body)
+
+
 class ResultKeys(ModesCase):
     def test_a_dream_realm_climb_file_with_order_and_evaluated_keeps_its_two_variants(self):
         team = {"artifact": 8001, "heroes": [HERO_A, HERO_B], "squares": [1, 7, 8]}
@@ -618,7 +789,7 @@ FORBIDDEN = (r"\bseeds?\b", r"\bgroup\b", r"\brules?\b", r"\bslots?\b", r"\bstd\
 MODE_NAMES = {"version": 1, "modes": {"dream-hunt": "Dream Hunt", "dura": "Dura's Trials"},
               "realm": {"4001": {"name": "Test Harvester", "level": 6, "endless": True, "unit": 3135},
                         "4002": {"name": "Test Harvester", "level": 5, "endless": False, "unit": 3135}},
-              "hunt": {"1": [901, 902, 903, 904, 905]},
+              "hunt": {"1": [901, 902, 903, 904, 905]}, "gauntlet": {"4001": 1, "4002": 2},
               "towers": [{"kind": "legend-trial", "lo": 4200, "hi": 4400, "floor0": 1, "name": "Test Tower of Dawn", "open": "Mon, Fri", "tid": 1, "season": 7},
                          {"kind": "dura", "lo": 4100, "hi": 4160, "floor0": 1, "name": "Test Treasure", "open": "", "tid": 4}]}
 
@@ -628,6 +799,19 @@ def visible(body):
     live = body[body.index('<div id="live"'):body.index('<script src="/static/live.js"')]
     live = re.sub(r'<details class="tech".*?</details>', "", live, flags=re.S)
     return re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", live)))
+
+
+class Ascent(ModesCase):
+    def test_a_file_without_a_readable_raid_is_named_and_not_used(self):
+        for n, raid in enumerate((None, [], {"raid": 9}, {"raid": 9, "phase": "x", "floor": 1, "date": "2024-10-04"}, {"raid": 9, "phase": 1, "floor": 1, "date": 5})):
+            doc = lineup("stellar-ascent", 6201, 5e9)
+            doc["inputs"]["raid"] = raid
+            self.put("acct1", f"a{n}.json", doc)
+            self.assertEqual(modes.read(self.root, "acct1", f"a{n}.json")["error"], "no readable `inputs.raid`")
+        doc["inputs"]["raid"] = {"raid": 9, "phase": 1, "floor": 2, "date": "2024-10-04", "squares": [], "phase_floors": [[1, 2], [1, 5, "x"], [2, 5, 1.5]]}
+        self.put("acct1", "b.json", doc)
+        res = modes.read(self.root, "acct1", "b.json")
+        self.assertEqual((res["error"], res["raid"]["cuts"], res["key"]), (None, {2: 1.5}, ("stellar-ascent", ("6201",), "2024-10-04")))
 
 
 class Words(ModesCase):
@@ -708,13 +892,14 @@ class Words(ModesCase):
                "hunt": [{"group": 1, "cn": "猎", "units": [901, 902]}],
                "towers": [{"kind": "legend-trial", "lo": 4200, "hi": 4400, "floor0": 1, "cn": "塔", "rule": "周一/周五", "tid": 2},
                           {"kind": "dura", "lo": 4100, "hi": 4160, "floor0": 1, "cn": "宝", "rule": "", "tid": 4}],
-               "dura_cn": "宝", "hunt_cn": "猎"}
+               "dura_cn": "宝", "hunt_cn": "猎", "gauntlet": [[4001, 1], [4002, 2]]}
         doc = json.loads(build.mode_names_meta(raw, Text()))
         self.assertEqual(doc["towers"][0], {"kind": "legend-trial", "lo": 4200, "hi": 4400, "floor0": 1, "name": "Test Tower", "open": "Mon, Fri", "tid": 2, "season": None})
         self.assertEqual(doc["realm"]["4001"]["name"], "")  # a name with no English stays empty; the page says "not known yet"
         self.assertTrue(doc["realm"]["4001"]["endless"])
         self.assertFalse(doc["realm"]["4002"]["endless"])
         self.assertEqual(doc["hunt"], {"1": [901, 902]})
+        self.assertEqual(doc["gauntlet"], {"4001": 1, "4002": 2})
         self.assertEqual(doc["modes"], {"dream-hunt": "Dream Hunt", "dura": "Test Treasure"})
         self.assertIsNone(re.search(r"[\u4e00-\u9fff]", json.dumps(doc, ensure_ascii=False)))
 

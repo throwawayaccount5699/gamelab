@@ -133,6 +133,9 @@ def account_page(app, query):
 def account_section(app, h):
     """The "My account" section of the hero page of profile `h`: '' when the hero has no account row."""
     state, rows, meta = account.read_rows(app.db)  # a version 5 file has no account table; rows of another version are not shown
+    if state == "old":
+        return (f'<h2>On my account</h2><p class="muted">The cache\'s account rows are of another version than this code reads: run '
+                f"{e(COMMAND)}.</p>")
     r = rows.get(h["id"]) if state == "ok" else None
     if r is None:
         return ""

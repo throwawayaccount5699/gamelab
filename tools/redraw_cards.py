@@ -130,7 +130,8 @@ def _pet_rows(want, inputs, own, n, tpl):
         return "none", []
     if own is not None and len(own) == n + len(want):  # `lineup.full_slots`: the pet squares come last
         return "result", list(zip(want, own[n:]))
-    if (inputs.get("battle") or {}).get("npcs"):  # `lineup.clear_npc_squares` moved the template's units
+    battle = inputs.get("battle") or {}
+    if battle.get("npcs") or battle.get("crystals"):  # `lineup.clear_npc_squares` moved the template's units
         raise Skip("pets_unknown", "the field has units of its own, which move the pet's starting square")
     if "pet_search" in inputs:
         if len(tpl.get("pet_start") or ()) < len(want):

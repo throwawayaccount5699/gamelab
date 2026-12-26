@@ -61,7 +61,7 @@ battle speed (1x-4x) is view only; the engine runs without a view.
 
 Phase 1 plays every team on `--phase1-seeds` seeds (default 1: the captured battle's); phase 2 replays the `--top`
 best on `--seeds` seeds. Score (OPT-65, gamelab.sim.search_key.Score): wins, then the lower battle time of the won
-seeds (the engine's `rounds[].battleMs`), then damage; `--score damage` plays every battle as a win with no time, so
+seeds (the engine's `rounds[].battleMs`), then damage; `--score damage` (or `kills`, `survival`, OPT-76) plays every battle as a win with no time, so
 its order is by damage. A team can lose the capture's seed and win
 most others (SIM-6), so one
 phase-1 seed can drop it before phase 2; `--phase1-seeds 3` plays every team on all three.
@@ -144,6 +144,7 @@ shortcut: the slot order is searched with the template's artifact only; another 
 """
 import argparse
 import contextlib
+import functools
 import hashlib
 import itertools
 import json
@@ -819,7 +820,7 @@ class TemplateError(ValueError):
 def run_templates(lua, tpl_self, rows, heroes, pets, npc_squares, cells, field=None):
     """(team, fits, lines): the templates a run plays its teams on (WEB-14; `main` and whoever asks later on which squares
     a saved run played). `team` is `template_team` of the template's `self` with the subordinates of `heroes` from the
-    config, off the NPCs' squares; `fits` {stage: its own template} holds the stages whose field lacks a square of it
+    config, off the squares of the NPCs and the crystal; `fits` {stage: its own template} holds the stages whose field lacks a square of it
     (OPT-70, `fit_to_field`); `lines` is what `main` prints about the units it moved. `rows` {stage: (group, ...)}, `pets`
     whether the rule plays camp pets, `npc_squares` {stage: [square]}, `cells` {stage: `group_cells`}, `field` the
     `--battle-field` of the run or None. TemplateError when a unit has no square; so a field with fewer than 7 free squares
@@ -833,7 +834,7 @@ def run_templates(lua, tpl_self, rows, heroes, pets, npc_squares, cells, field=N
     except ValueError as e:
         raise TemplateError(str(e), code=2) from None
     if moved:
-        lines.append("template units moved off an NPC's square: " + "; ".join(f"{w} {a} -> {b}" for w, a, b in moved))
+        lines.append("template units moved off the square of an NPC or the crystal: " + "; ".join(f"{w} {a} -> {b}" for w, a, b in moved))
     for s, r in rows.items():
         try:
             fit, moved = fit_to_field(team, lua, r[0], cells[s], npc_squares[s], field or 1)
@@ -1003,6 +1004,31 @@ def field_npcs(lua, group, field=1):
     return tuple(out)
 
 
+class CrystalSquare(ValueError):
+    """A unit of a team stands on the square of a Defend group's crystal (`defend_squares`): the battle is not played."""
+
+
+def defend_squares(lua, group):
+    """(square,) where the engine itself puts the unit a Defend group protects (its crystal), or () for a group of another
+    pattern (OPT-76). READ IN CODE hu_game_module1 33903-34047: pattern Defend adds an NPC with id `PatternParam[1]` on
+    slot `PatternParam[3]`, and BattleLimit 15 ends the battle when a unit of that slot dies; another pattern keeps other
+    things in `PatternParam`. No caller adds the unit, and none may put its own there: the engine takes both, and the
+    death of either ends the battle. The recorded battles agree: 300 of 300 of mode 75, on 30 groups, hold no hero, second
+    unit or pet on it (MEASURED). ASSUMED: the formation screen refuses the square.
+    ValueError for a Defend group without that parameter (none of the 635 in the config)."""
+    got = lua.eval("""function(g)
+      local L = ed.lookupBattleConfig
+      if L('BattleGroup', 'PatternType', g) ~= ed.EBattlePattern.Defend then return nil end
+      local p = L('BattleGroup', 'PatternParam', g)
+      return p and p[3] or 0
+    end""")(group)
+    if got is None:
+        return ()
+    if got < 1:
+        raise ValueError(f"BattleGroup {group}: pattern Defend without the square of its crystal (PatternParam[3])")
+    return (int(got),)
+
+
 def squares(lua, stage, reserved=(), cells_of=None):
     """Slot IDs a hero of `stage` can stand on, ascending: the map design's squares (square_cells) minus `reserved`
     (the squares of the template's pet units when the stage plays pets). OPT-18. `cells_of(lua, key)` reads the map
@@ -1163,6 +1189,14 @@ def pet_search_json(info, timed):
     start = search_key.row(info["start"], 0, timed)
     del start["seeds"]
     return {"start": start, "from": info["from"], "placements": info["placements"], "battles": info["battles"]}
+
+
+def mean_text(sc, n, score):
+    """The mean a battle of the number a printed Score `sc` over `n` battles holds under `--score score`: kills, seconds
+    survived, or damage in billions."""
+    if score == "kills":
+        return f"{sc.damage / n:,.1f} kills"
+    return f"{sc.damage / n / 1000:,.1f} s survived" if score == "survival" else f"{sc.damage / n / 1e9:,.1f}B"
 
 
 def secs_text(score, timed):
@@ -1426,11 +1460,44 @@ def _log(stage, group, rule, seed, heroes, slots, d, self_team, msg, ults, swap,
         spool.close()
 
 
+# The scores that rank by one number of the battle (OPT-76): every played battle counts as a win with no time, and the
+# number stands in the place of the damage.
+VALUE_SCORES = ("damage", "kills", "survival")
+
+
+def kills(out):
+    """The battle's kill count, which the engine puts in the output of a Heroic Gauntlet and a Relentless Rumble battle
+    (READ IN CODE hu_game_module1 51925-51941 and 51701-51724). ValueError for the output of another mode."""
+    ext = out.get("ext") or {}
+    for part in ("eliteChallenge", "gymChallenge"):
+        count = (ext.get(part) or {}).get("kill")
+        if isinstance(count, int):
+            return count
+    raise ValueError("--score kills: the battle's output has no kill count")
+
+
+def score_refusal(lua, score, mode):
+    """Why battles of `mode` cannot be ranked by `score`, or None. Kills need a mode whose output counts them; survival one
+    whose battles do not end as a loss (`BattleModeCategory.RealFail` off), where the time a team lasts is what is sought."""
+    if score not in ("kills", "survival"):
+        return None
+    names, real_fail = lua.eval("""function(mode)
+      local c = ed.GetBattleModeCategory(mode)
+      local E, r = enum.BattleModeCategory, ed.lookupDataTable('BattleModeCategory', nil, c)
+      return c == E.EliteChallenge or c == E.GymChallenge, not r or r.RealFail
+    end""")(mode)
+    if score == "kills" and not names:
+        return f"--score kills: battles of mode {mode} have no kill count (only the Heroic Gauntlet's and Relentless Rumble's do)"
+    if score == "survival" and real_fail:
+        return f"--score survival: a battle of mode {mode} is won or lost, so a longer one is not a better one"
+    return None
+
+
 def _battle(task):
     """(stage, group, rule, team, seed[, (artifact id, level)[, slots]]) -> (stage, team, seed, result, damage, ms);
     result None when the host fails. Without an artifact the template's is played; `slots` (one square per hero, OPT-18)
     replaces the template's hero slots. `ms` (OPT-65) is the battle's time, the engine's `rounds[].battleMs` summed:
-    0 on a host error, and 0 under `--score damage` (no time in that score). The engine's output of this battle stays
+    0 on a host error, and 0 under a score of `VALUE_SCORES` (no time in it, and `damage` is that score's value). The engine's output of this battle stays
     in `_W["out"]`: None while the battle runs and after a host error."""
     _W["out"] = None
     stage, group, rule, heroes, seed, *artifact = task
@@ -1454,7 +1521,7 @@ def _battle(task):
     npcs = _W.setdefault("npcs", {})
     if (group, k) not in npcs:
         try:
-            npcs[group, k] = field_npcs(lua, group, k)
+            npcs[group, k] = field_npcs(lua, group, k), defend_squares(lua, group)
         except Exception as e:  # a config miss or a refused field shape fails this battle as any host failure does
             _W["lua"] = host.new_runtime()
             host.load(_W["lua"])
@@ -1462,11 +1529,15 @@ def _battle(task):
                  bool(artifact and artifact[0]), None, f"{type(e).__name__}: {e}"[:500])
             return stage, tuple(heroes), seed, None, 0, 0
     taken = {u["slotID"]: u for u in self_team["slotUnits"]}
-    for sid, _, sq in npcs[group, k]:  # before any battle: the client keeps heroes off an NPC's square (OPT-47 step 9c)
+    units, held = npcs[group, k]
+    for sq in held:
+        if sq in taken:
+            raise CrystalSquare(f"square {sq} of the crystal is also a square of the team (BattleGroup {group})")
+    for sid, _, sq in units:  # before any battle: the client keeps heroes off an NPC's square (OPT-47 step 9c)
         if sq in taken:
             raise ValueError(f"square {sq} of NPC {sid} is also a square of the team (BattleGroup {group} field {k})")
     self_team["slotUnits"] = self_team["slotUnits"] + [
-        {"slotID": sq, "unitKey": {"staticUnitID": sid}} for sid, _, sq in npcs[group, k]]
+        {"slotID": sq, "unitKey": {"staticUnitID": sid}} for sid, _, sq in units]
     swap = bool(artifact and artifact[0])
     if swap:
         fid, level = artifact[0]
@@ -1491,15 +1562,19 @@ def _battle(task):
             "roundID": k, "fieldTid": field, "sceneID": scene, "self": self_team,
             "oppo": {"monster": {"teamID": k, "monsterWaveIDs": [waves[i] for i in range(1, len(waves) + 1)]}}}]}}
         out = host.run(lua, msg, ults=ults)
+        score = _W.get("score")
+        value = kills(out) if score == "kills" else out.get("damage", 0)  # before the log: a missing count is a failed battle
         _log(stage, group, rule, seed, heroes, slots, d, self_team, msg, ults, swap, out, None)
         res = out.get("result", 0)
         ms = sum(r.get("battleMs") or 0 for r in out.get("rounds") or ())
-        if _W.get("score") == "damage":
-            # shortcut: Dream Realm battles have no loss that matters, the score is damage; every played battle counts
-            # as a win with no time, so ranking by (wins, time, damage) ranks by damage (the history row above keeps
-            # the true result)
+        if score in VALUE_SCORES:
+            # shortcut: these battles have no loss that matters, the score is one number; every played battle counts
+            # as a win with no time, so ranking by (wins, time, damage) ranks by that number (the history row above
+            # keeps the true result and damage)
+            if score == "survival":
+                value = ms
             res, ms = 1, 0
-        done = stage, tuple(heroes), seed, res, out.get("damage", 0), ms
+        done = stage, tuple(heroes), seed, res, value, ms
         _W["out"] = out
         return done
     except Exception as e:  # a Lua error leaves the runtime mid-battle: start a new one
@@ -2022,11 +2097,11 @@ def resolve_effort(ns):
 
 
 def damage_place_when(ns, after_fit=False):
-    """`--score damage` with `--place-when` left unset: `always` (under damage every battle counts as a win, so
+    """A score of `VALUE_SCORES` with `--place-when` left unset: `always` (every battle counts as a win, so
     `needed` would place nothing). With --fit the chosen effort sets it: called again after `set_effort`."""
-    if ns.score == "damage" and (ns.fit is None or after_fit) and (ns.place_when is None or after_fit):
+    if ns.score in VALUE_SCORES and (ns.fit is None or after_fit) and (ns.place_when is None or after_fit):
         ns.place_when = "always"
-        print("--score damage: --place-when resolves to always")
+        print(f"--score {ns.score}: --place-when resolves to always")
 
 
 def check_fit(ap, ns):
@@ -2174,10 +2249,11 @@ def add_run_options(ap):
                          "(OPT-47 step 9). K of 2 or more always runs on the hot-update pack (the runtime pack is chosen "
                          "before the group's mode is known); mode 94 (Dream Hunt) is only correct there, other "
                          "multi-field modes are untested on the default pack. K of 1 is the same as no option")
-    ap.add_argument("--score", choices=("win", "damage"), default="win",
+    ap.add_argument("--score", choices=("win", *VALUE_SCORES), default="win",
                     help="win (default): rank by wins, then the lower battle time of the won seeds, then damage"
                          " (OPT-65); damage: every played battle counts as a win with no time, so the ranking is by"
-                         " damage (Dream Realm); --place-when then defaults to always")
+                         " damage (Dream Realm); kills and survival: the same by the kill count or the battle's"
+                         " milliseconds (Heroic Gauntlet; with --battle only); --place-when then defaults to always")
     ap.add_argument("--pool", default=None, metavar="T1,T2,...",
                     help="the hero pool is exactly these heroes (tids of the roster) in this order; not with --extra")
     ap.add_argument("--place-when", choices=("always", "needed"), default=None,
@@ -2484,8 +2560,10 @@ def _main(argv, on_plan, stack):
             ap.error("--pool: a hero is given twice")
         if len(pool_tids) < args.size:
             ap.error(f"--pool: {len(pool_tids)} heroes, fewer than --size {args.size}")
-    if args.score == "damage" and args.place_when == "needed":
-        ap.error("--score damage does not go with --place-when needed: every team wins, so nothing would be placed")
+    if args.score in ("kills", "survival") and not args.battle:
+        ap.error(f"--score {args.score} goes with --battle: a stage is won or lost")
+    if args.score in VALUE_SCORES and args.place_when == "needed":
+        ap.error(f"--score {args.score} does not go with --place-when needed: every team wins, so nothing would be placed")
     check_fit(ap, args)
     damage_place_when(args)
     resolve_effort(args)  # with --fit: the default effort, only to run the checks; the choice is made before the plan
@@ -2562,6 +2640,9 @@ def _main(argv, on_plan, stack):
         rows, battle_mode = battle_rows(lua, args.battle, args.battle_kind, args.battle_field)
         if args.battle_field == 1:  # field 1 is what no option plays: one battle, one set of inputs (kept to here so a
             args.battle_field = None  # multi-field group still accepts K of 1 in `battle_rows`)
+        no_score = score_refusal(lua, args.score, battle_mode)
+        if no_score:
+            ap.error(no_score)
         if battle_mode == DREAM_HUNT_MODE:
             need_hotupdate_pack(f"mode {DREAM_HUNT_MODE} (Dream Hunt)", lambda m: (print(m, file=sys.stderr), sys.exit(2)))
         if args.ults is None:
@@ -2585,11 +2666,14 @@ def _main(argv, on_plan, stack):
     pets = any(k[1] for k in kinds.values())
     try:  # OPT-47 step 9d: before the history run starts and any battle is played
         npcs_of = {s_: field_npcs(lua, r_[0], args.battle_field or 1) for s_, r_ in rows.items()}
+        held_of = {s_: defend_squares(lua, r_[0]) for s_, r_ in rows.items()}
     except ValueError as e:
         print(e, file=sys.stderr)
         sys.exit(2)
-    npc_sq = {s_: sorted({q for _, _, q in n_}) for s_, n_ in npcs_of.items()}
+    npc_sq = {s_: sorted({q for _, _, q in n_} | set(held_of[s_])) for s_, n_ in npcs_of.items()}
     for s_, r_ in rows.items():
+        for q in held_of[s_]:
+            print(f"crystal, group {r_[0]}: on square {q}, which no unit of the team may take")
         for sid, unit, q in npcs_of[s_]:
             print(f"NPC, group {r_[0]}: static unit {sid} (unit {unit}) on square {q}, not counted in the team")
     npc_units = {unit: (r_[0], sid) for s_, r_ in rows.items() for sid, unit, _ in npcs_of[s_]}
@@ -2784,7 +2868,7 @@ def _main(argv, on_plan, stack):
                                               args.ults, played, args, seeds),
                         {s_: r_[2] for s_, r_ in rows.items()})  # the stage's StageLineType (a battle run: its kind)
         more = (args.score, {rows[s_][0]: t_ for s_, t_ in fits.items()}) if fits else (
-            ("damage",) if args.score == "damage" else ())
+            (args.score,) if args.score in VALUE_SCORES else ())
         return r, init + (r.log if r else None,) + more
 
     if args.team:  # OPT-20: no search, flip the given team
@@ -2798,7 +2882,7 @@ def _main(argv, on_plan, stack):
             for s_ in rows:
                 on = sorted(set(slots) & set(npc_sq[s_]))
                 if on:
-                    sys.exit(f"--slots: square {on[0]} is an NPC's square in {s_} (BattleGroup {rows[s_][0]})")
+                    sys.exit(f"--slots: square {on[0]} is an NPC's or the crystal's square in {s_} (BattleGroup {rows[s_][0]})")
             n_u = len(team_units(team, order))
             bad = slots_error(slots, n_u, flip_pets)
             if bad:
@@ -2945,6 +3029,11 @@ def _main(argv, on_plan, stack):
     if cands is not None:
         for line in lineup_seeds.summary_lines(rec_info, len(seeds), rec_secs):
             print(line)
+    mean = functools.partial(mean_text, n=len(seeds), score=args.score)
+
+    def named(sc):
+        return mean(sc) if args.score in ("kills", "survival") else f"damage {mean(sc)}"
+
     for s, (group, rule, line, name) in rows.items():
         if args.place_when == "needed" and args.place > 0:
             print(f"stage {s} placement: " + (
@@ -2955,7 +3044,7 @@ def _main(argv, on_plan, stack):
         print(f"stage {s} (line {line}, {name}; group {group}, rule {rule}): phase 1 ({args.phase1_seeds} seeds)"
               f" wins {wins1} of {len(p1)} battles ({sum(r[3] is None for r in p1)} host errors)")
         for t, sc in ranked2[s][:10]:
-            print(f"  {sc.wins} of {len(seeds)} wins, damage {sc.damage / len(seeds) / 1e9:,.1f}B"
+            print(f"  {sc.wins} of {len(seeds)} wins, {named(sc)}"
                   f"{secs_text(sc, timed)}: {list(t)}")
         before = dict(ranked2[s])
         tpl_ = fits.get(s, team)
@@ -2991,9 +3080,9 @@ def _main(argv, on_plan, stack):
             saved[s]["flip"] = flips[s]
         for _, t, order, sc, n, sl, b in (p for p in placed if p[0] == s):
             print(f"  placed ({n} {'placements' if args.place_search == 'squares' else 'orders'}, {b} battles):"
-                  f" {sc.wins} of {len(seeds)} wins, damage"
-                  f" {sc.damage / len(seeds) / 1e9:,.1f}B{secs_text(sc, timed)} (pool order {before[t].wins},"
-                  f" {before[t].damage / len(seeds) / 1e9:,.1f}B{secs_text(before[t], timed)}):"
+                  f" {sc.wins} of {len(seeds)} wins,"
+                  f" {named(sc)}{secs_text(sc, timed)} (pool order {before[t].wins},"
+                  f" {mean(before[t])}{secs_text(before[t], timed)}):"
                   f" {list(order)}")
             if args.place_search == "squares":
                 print(f"    squares {list(sl)} (row 1 = front, row {max(row_of(grid[s], z) for z in grid[s])} = back): "
@@ -3008,9 +3097,9 @@ def _main(argv, on_plan, stack):
                     print("    pet squares: " + ", ".join(
                         f"pet {t}@{q} row {row_of(grid[s], q)}" for t, q in zip(pets_of[(s, order)], ps))
                           + f" (start squares {list(tpl_['pet_start'][:len(ps)])}, score {pi['start'].wins} of"
-                          f" {len(seeds)} wins, {pi['start'].damage / len(seeds) / 1e9:,.1f}B"
+                          f" {len(seeds)} wins, {mean(pi['start'])}"
                           f"{secs_text(pi['start'], timed)}; final {sc.wins} of"
-                          f" {len(seeds)} wins, {sc.damage / len(seeds) / 1e9:,.1f}B{secs_text(sc, timed)} from {won};"
+                          f" {len(seeds)} wins, {mean(sc)}{secs_text(sc, timed)} from {won};"
                           f" {pi['placements']} placements, {pi['battles']} battles)")
                 elif (s, order) in from_rec and len(sl) > len(team_units(team, order)):
                     n_u = len(team_units(team, order))
@@ -3031,12 +3120,12 @@ def _main(argv, on_plan, stack):
             ranked = by_art[(s, order)]
             best, top, _ = ranked[0]
             print(f"  artifact for {list(order)} (template's: {sc.wins} of {len(seeds)} wins,"
-                  f" {sc.damage / len(seeds) / 1e9:,.1f}B{secs_text(sc, timed)}): best {best[0]} lv {best[1]}"
+                  f" {mean(sc)}{secs_text(sc, timed)}): best {best[0]} lv {best[1]}"
                   f" ({art_info.get(best[0], (0, ''))[1]}) {top.wins} of {len(seeds)} wins,"
-                  f" {top.damage / len(seeds) / 1e9:,.1f}B{secs_text(top, timed)}")
+                  f" {mean(top)}{secs_text(top, timed)}")
             for (a, lv), asc, err in ranked:
                 print(f"    {a} lv {lv} ({art_info.get(a, (0, ''))[1]}): {asc.wins} of {len(seeds)} wins,"
-                      f" {asc.damage / len(seeds) / 1e9:,.1f}B{secs_text(asc, timed)}"
+                      f" {mean(asc)}{secs_text(asc, timed)}"
                       + (f" ({err} host errors: not a result)" if err else ""))
     if args.json:
         doc = {"inputs": {"stages": list(args.stage or ()), "captures": [str(c) for c in args.captures],
@@ -3054,7 +3143,10 @@ def _main(argv, on_plan, stack):
                                          **({"field": args.battle_field} if args.battle_field else {}),
                                          **({"npcs": {str(rows[s_][0]): [list(n) for n in n_]
                                                       for s_, n_ in npcs_of.items() if n_}}
-                                            if any(npcs_of.values()) else {})},
+                                            if any(npcs_of.values()) else {}),
+                                         # OPT-76: a Defend group without its entry was searched before the square was kept free
+                                         **({"crystals": {str(rows[s_][0]): q_[0] for s_, q_ in held_of.items() if q_}}
+                                            if any(held_of.values()) else {})},
                               "stages": list(rows)} if args.battle else {}),
                           "buff": {"mode": mode, "id": buff.id if buff else None, "level": buff.param if buff else None,
                                    "phase": buff.phase if buff else None, "day": buff.day if buff else None,

@@ -3773,8 +3773,9 @@ class ExplicitLevers(unittest.TestCase):
         self.buff = (97, 4, "computed")
         self.save(111, 112)
         t0 = int(time.time())
-        self.rank("--lever", " pet:2=+3", "--lever", "gear:1=max", "--held-out", "10", "--blockers", "2", "--horizon",
-                  "9", "--max-formations", "8", "--when", "2026-12-20")
+        with mock.patch.object(time, "time", return_value=t0):  # the clock of WSL is set back now and then
+            self.rank("--lever", " pet:2=+3", "--lever", "gear:1=max", "--held-out", "10", "--blockers", "2", "--horizon",
+                      "9", "--max-formations", "8", "--when", "2026-12-20")
         got = self.doc[1]["inputs"]
         digest = lambda m: hashlib.sha256(Path(m.__file__).read_bytes()).hexdigest()[:16]  # noqa: E731
         self.assertEqual({k: v for k, v in got.items() if k not in (*TODAY, "engine", "code")}, {
@@ -3782,7 +3783,7 @@ class ExplicitLevers(unittest.TestCase):
             "phase": 3, "buffs": {s: {"id": 97, "level": 4, "mode": "computed"} for s in ("111", "112")},
             "levers": ["pet:2=+3", "gear:tank=max"], "seeds": 3, "min_wins": 1, "held_out": 10, "blockers": 2,
             "horizon": 9, "max_formations": 8, "results": [str(self.dir)]})
-        self.assertTrue(t0 <= self.doc[1]["run_at"] <= time.time())
+        self.assertEqual(self.doc[1]["run_at"], t0)
         self.now, self.phase, self.buff = 2000, 2, (97, 5, "computed")
         self.rank("--lever", "pet:2=+3")
         later = self.doc[1]["inputs"]

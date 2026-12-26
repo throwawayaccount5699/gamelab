@@ -81,6 +81,7 @@ class Starts(unittest.TestCase):
         self.patch(host, "new_runtime", side_effect=lambda: world.FakeLua())
         self.patch(host, "load")
         self.patch(lineup, "pack_hash", return_value="p")
+        self.patch(starts, "crystals", return_value={"75": 4})
         self.patch(lineup, "scan_captures", side_effect=scan)
         self.patch(lineup, "group_cells", side_effect=lambda lua, g, field=1: dict(CELLS))
         st.enter_context(mock.patch.dict(os.environ, {"GAMELAB_WORK_DIR": str(self.work),
@@ -223,6 +224,22 @@ class Starts(unittest.TestCase):
         self.assertNotIn("why", answer)
         self.assertTrue(all(max(t["slots"]) <= 10 for t in answer["teams"].values()))
 
+    def test_the_crystals_square_as_the_run_had_it(self):
+        """OPT-76: a file from before the square was kept free was played on it; a later one was not."""
+        q = squares()[0]
+        self.patch(lineup, "defend_squares", side_effect=lambda lua, g: (q,))
+        moved = new_doc()  # written after the square was kept free and before the entry was: its own squares
+        for r in moved["stages"]["1"]["ranking"]:
+            r["slots"] = [14 if s == q else s for s in r["slots"]]
+        named = old_doc()
+        named["inputs"]["battle"]["crystals"] = {"1": q}
+        for doc, on in ((old_doc(), True), (new_doc(), True), (named, False), (moved, False)):
+            answer = starts.derive(world.FakeLua(), doc, {doc["inputs"]["template_hash"]: (
+                world._Up().fields[0].self, world.make_data())}, "p")["1"]
+            self.assertNotIn("why", answer)
+            for t in answer["teams"].values():
+                self.assertEqual(q in t["slots"], on)
+
     def test_refuses_stages_of_different_pet_rules(self):
         doc = old_doc()
         doc["stages"]["2"] = {**copy.deepcopy(doc["stages"]["1"]), "rule": 3}
@@ -272,7 +289,7 @@ class Starts(unittest.TestCase):
         rc, out = self.run_main()
         self.assertEqual(rc, 0)
         self.assertIn("mode files that cannot be read: 1, first acct1/half.json", out)
-        self.assertEqual(json.loads(self.side.read_text(encoding="utf-8")), {"version": 1, "files": {}})
+        self.assertEqual(json.loads(self.side.read_text(encoding="utf-8")), {"version": 1, "files": {}, "crystals": {"75": 4}})
 
     def test_a_file_of_odd_values_is_named_and_the_others_are_written(self):
         self.save(old_doc())
@@ -432,7 +449,7 @@ class Starts(unittest.TestCase):
 
     def test_never_writes_inside_the_repository(self):
         with self.assertRaises(InsideRepoError):
-            starts.write(REPO_ROOT / "web" / starts.FILE, {})
+            starts.write(REPO_ROOT / "web" / starts.FILE, {}, {})
 
     def test_no_pack_or_no_modes_folder(self):
         with mock.patch.object(host, "available", return_value=False), contextlib.redirect_stderr(io.StringIO()) as err:

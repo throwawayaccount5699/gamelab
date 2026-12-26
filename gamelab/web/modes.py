@@ -10,7 +10,7 @@ The shapes (READ IN CODE tools/modes.py `dream_hunt` doc, tools/lineup.py `stage
   `scores` (per field, per seed), `best_of` ({kills, cost_ms, points, seed}), `battles` (0 for a re-score), `validation`
   (a held-out run, or null), `start`, `final`. A file with only `teams` is a bare team list.
 - A lineup file (`inputs` and `stages`): `inputs.battle.kind` names the mode (`dream-realm`, `dura`, `legend-trial`,
-  `union-campaign`), `inputs.account.login_ms` the login whose roster it was played with, and each stage holds `ranking`,
+  `union-campaign`, `heroic-gauntlet`, `battle-drills`), `inputs.account.login_ms` the login whose roster it was played with, and each stage holds `ranking`,
   `placed` (order, `slots`, `pets`) and `artifacts`. A file saved since WEB-14 has `slots` and `pets` on its `ranking`
   rows too (the squares the team was played on before any placement) and, per stage, `start`: {`artifact`: [id, level] or
   null, `cells`: {square: [x, y]}} of the field. For an older file the side file of `tools.starts` holds the same
@@ -19,6 +19,9 @@ The shapes (READ IN CODE tools/modes.py `dream_hunt` doc, tools/lineup.py `stage
 - Slots: the first `len(heroes)` entries are the heroes' squares in order; the rest are the extra units of heroes that have
   them (subordinates, in hero order) and the pets (each pet carries its own slot). ASSUMED for the order of subordinates;
   `python -m tools.web check` counts how many files agree (`modes:` line).
+- A Stellar Ascent file (OPT-60; READ IN CODE tools/raid.py `floor_doc`) is a lineup file of one floor with `inputs.raid`: `raid`,
+  `date`, `phase`, `floor`, `squares` ({square: [x, y]} of the field) and `phase_floors` ([floor, enemy level, least level cut of
+  the roster] per floor). The standard level changes every day, so a result is of its date alone: the date is in its `key`.
 - A Primal Lord file (`mode` is `primal-lord`, OPT-59): `boss`, `boss_unit` (the boss's unit id, which the names table can
   name; absent in a file written before `tools.primal climb` saved it), `pool_share` (the share of its health the boss starts each
   battle with, 0 to 1), `hp_left`, `hp_max`, `attempts` (the tries of a day), `teams` (one team: `heroes`, `squares` for the
@@ -34,7 +37,8 @@ expired (`team_problems`), is never best; a lineup result played with an older l
 is not best either. They are listed under "other results" with the reason. Every file is read defensively: a half-written
 or unreadable one is listed with its reason and never raises. Primal Lord (OPT-59) ranks by the typical best of the day's
 tries (`stats.expected_best`; the mean of `damage` when the file has none) within one boss at one pool share, under the same
-never-best rule.
+never-best rule. Heroic Gauntlet and Battle Drills (OPT-76) rank by the mean of `inputs.score` (kills, milliseconds survived,
+else damage; it stands in the file's `damage`) within one battle group and standard level.
 """
 import json
 import math
@@ -45,9 +49,12 @@ from pathlib import Path
 from gamelab.web import data
 
 MODES = (("dream-hunt", "Dream Hunt"), ("dream-realm", "Dream Realm"), ("dura", "Dura's Trials"),
-         ("legend-trial", "Legend Trial"), ("union-campaign", "Union Campaign"), ("primal-lord", "Primal Lord"))
+         ("legend-trial", "Legend Trial"), ("union-campaign", "Union Campaign"), ("primal-lord", "Primal Lord"),
+         ("heroic-gauntlet", "Heroic Gauntlet"), ("battle-drills", "Battle Drills"),
+         ("stellar-ascent", "Stellar Ascent"))
 LABEL = dict(MODES)
-TOWERS = ("dura", "legend-trial", "union-campaign")
+TOWERS = ("dura", "legend-trial", "union-campaign", "stellar-ascent")
+VALUED = ("dream-realm", "heroic-gauntlet", "battle-drills")  # lineup files ranked by one number, `inputs.score`, not by wins
 ACCOUNT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$")
 STEM = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,100}$")
 MAX_BYTES = 16 * 1024 * 1024
@@ -166,6 +173,51 @@ def derived_start(files, res, team):
     return out
 
 
+# ---- the crystal's square (OPT-76): in a battle of pattern Defend the engine puts the crystal on one of the player's squares,
+# and the battle ends when a unit of that square dies (`tools.lineup.defend_squares`), so a result with a unit there is wrong
+CRYSTAL_TEXT = "wrong: a hero stands on the crystal's square; do not use this formation"
+SQUARES_TEXT = "squares not known, may be wrong"
+
+
+def read_crystals(path):
+    """{battle group, as text: square} of the side file `tools.starts` writes; {} when it does not have them."""
+    try:
+        got = json.loads(Path(path).read_text(encoding="utf-8"))["crystals"]
+        return {g: q for g, q in got.items() if one_int(q) is not None}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        return {}
+
+
+def crystal_mark(crystals, group, slots, pet_squares=()):
+    """What a saved team on battle group `group` is worth beside the crystal's square (`read_crystals`), for a tower, a stage or
+    any other result: ("crystal", square) when a unit stands on it, ("squares", square) when `slots`, the squares of the
+    team's units, is None (the file names none), else None. A group that is not of pattern Defend always gives None."""
+    square = crystals.get(str(group))
+    if square is None:
+        return None
+    if slots is None:
+        return "squares", square
+    return ("crystal", square) if square in (*slots, *pet_squares) else None
+
+
+def mark_crystals(results, files, crystals):
+    """Set `crystal` (`crystal_mark`) on every team of `results`; the squares are the file's, else those of `files`
+    (`read_starts`)."""
+    for res in results:
+        for team in res["teams"] + [t for v in res["variants"] for t in v["teams"]]:
+            slots, pets = team["slots"], team["pets"]
+            if slots is None and str(team.get("group")) in crystals:
+                side = derived_start(files, res, team)
+                slots, pets = side.get("slots"), side.get("pets") or pets
+            team["crystal"] = crystal_mark(crystals, team.get("group"), slots, [q for _tid, q in pets])
+    return results
+
+
+def crystal_problems(teams):
+    """The marks of `mark_crystals` on `teams`, in the shape of `team_problem_list` (the number is the square)."""
+    return [t["crystal"] for t in teams if t.get("crystal")]
+
+
 def _pet_rows(pets):
     return [(p["tid"], p["slot"]) for p in pets if isinstance(p, dict)
             and one_int(p.get("tid")) is not None and one_int(p.get("slot")) is not None]
@@ -176,7 +228,8 @@ def _blank(account, file):
     return {"account": account, "file": file, "name": stem if STEM.match(stem) else None, "mtime": None, "mtime_ns": None, "size": None,
             "error": None, "mode": None, "role": None, "key": None, "score": None, "score_text": "", "login_ms": None,
             "std_level": None, "group": None, "teams": [], "notes": [], "reason": None, "best": False, "variants": [],
-            "problems": [], "problem_list": [], "why": None, "tech": [], "uid": None, "state": None, "score_plain": None, "seed_list": []}
+            "problems": [], "problem_list": [], "why": None, "tech": [], "uid": None, "state": None, "score_plain": None, "seed_list": [],
+            "full": False, "stop": None}
 
 
 def read(root, account, file):
@@ -276,9 +329,16 @@ def _numbers(best, n, fields, tries=None):
     return None
 
 
-def _damage_numbers(mean, n):
-    """The same for a damage mean (Dream Realm: ranked by damage)."""
-    return ({"score": (mean,), "n": n, "kind": "damage", "short": f"{damage_text(mean)} damage"}
+def value_text(v, score=None):
+    """The mean value of a lineup file ranked by `score` (its `inputs.score`): kills, seconds or damage."""
+    if score == "kills":
+        return f"{v:.1f}".removesuffix(".0") + " kills"
+    return f"{v / 1000:.1f} seconds survived" if score == "survival" else f"{damage_text(v)} damage"
+
+
+def _damage_numbers(mean, n, score=None):
+    """The same for a mean that ranks by itself: damage (Dream Realm), or what `score` names (`value_text`)."""
+    return ({"score": (mean,), "n": n, "kind": "damage", "short": value_text(mean, score)}
             if num(mean) is not None else None)
 
 
@@ -334,7 +394,7 @@ def _climb(res, doc):
     if boss is None:
         res["error"] = "the boss id is not a usable number"
         return
-    res["group"] = boss
+    res["group"], res["stop"] = boss, doc.get("stop")
     val = doc.get("validation") if isinstance(doc.get("validation"), dict) else None
     vn = played(val.get("seeds"), val.get("failed_seeds")) if val else 0
     out = []
@@ -393,7 +453,8 @@ def _lord(res, doc):
     if boss is None:
         res["error"] = "the boss id is not a usable number"
         return
-    res["group"] = boss
+    res["group"], res["stop"] = boss, doc.get("stop")
+    res["login_ms"] = int(doc["login_ms"]) if num(doc.get("login_ms")) is not None else None
     share = num(doc.get("pool_share"))
     share = round(share, 3) if share is not None and 0 <= share <= 1 else None
     gtext = f"boss {boss} at {share * 100:g}% of its health" if share is not None else f"boss {boss}"
@@ -463,11 +524,39 @@ def _hunt(res, doc):
         res["role"] = "validation"
     else:
         res["role"] = "start"
+    res["stop"] = doc.get("stop")
     if doc.get("stop") == "interrupted":
         res["notes"].append("The run was stopped early: this is the best team it had found.")
 
 
 # ---- lineup files (Dream Realm, the towers)
+def full_search(inputs, stage):
+    """Whether a lineup file's stage was searched in full: the standard or thorough effort, every team of a pool with a choice
+    played once in the first pass (battles that failed in the host do not count), and the squares searched unless a team won
+    without that. A replay of one carried team is not. shortcut: a square search that ran into its own limit is not told apart."""
+    try:
+        pool, size, first = {x for x in str(inputs.get("pool") or "").split(",") if x}, inputs["size"], stage["phase1"]
+        return (inputs["effort"] in ("standard", "thorough") and not inputs.get("what_if") and len(pool) > size
+                and first["battles"] - first["host_errors"] >= math.comb(len(pool), size)
+                and bool(stage["placed"] or stage["place_skipped"]))
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return False
+
+
+def _raid_of(res, inputs):
+    """`inputs.raid` of a Stellar Ascent file as {`raid`, `date`, `phase`, `floor`, `place` (in words), `squares`, `cuts` {floor: least
+    level cut}}, also kept in `res["raid"]`; None when it is not one."""
+    doc = inputs.get("raid")
+    if not isinstance(doc, dict) or not isinstance(doc.get("date"), str) or any(one_int(doc.get(k)) is None for k in ("raid", "phase", "floor")):
+        return None
+    rows = doc.get("phase_floors") if isinstance(doc.get("phase_floors"), list) else []
+    out = {k: doc[k] for k in ("raid", "date", "phase", "floor")}
+    out.update(squares=doc.get("squares"), place=f"raid {doc['raid']}, phase {doc['phase']}, floor {doc['floor']}",
+               cuts={r[0]: r[2] for r in rows if isinstance(r, list) and len(r) == 3 and one_int(r[0]) is not None and num(r[2]) is not None})
+    res["raid"] = out
+    return out
+
+
 def _lineup(res, doc):
     inputs = doc["inputs"]
     battle = inputs.get("battle") if isinstance(inputs.get("battle"), dict) else {}
@@ -476,6 +565,7 @@ def _lineup(res, doc):
         res["error"] = f"unknown mode {kind!r}" if isinstance(kind, str) else "no battle kind in `inputs.battle`"
         return
     res["mode"] = kind
+    score = inputs.get("score") if inputs.get("score") in ("kills", "survival") else None
     std = num(battle.get("std_level"))
     res["std_level"] = int(std) if std else None
     acct = inputs.get("account") if isinstance(inputs.get("account"), dict) else {}
@@ -484,6 +574,10 @@ def _lineup(res, doc):
     res["seed_list"] = [x for x in sl if isinstance(x, int) and not isinstance(x, bool) and abs(x) < 2 ** 63][:64] if isinstance(sl, list) else []
     res["uid"] = one_int(acct.get("uid"))  # the history store's key of the account (never shown)
     res["state"] = acct["state"] if isinstance(acct.get("state"), str) and len(acct["state"]) < 64 else None
+    raid = _raid_of(res, inputs) if kind == "stellar-ascent" else None
+    if kind == "stellar-ascent" and raid is None:
+        res["error"] = "no readable `inputs.raid`"
+        return
     pets_rule = inputs.get("pets") is True  # READ IN CODE tools/lineup.py `_play`: the rule adds the camp pet and its subordinate
     ids, wins, damage, seeds, stage_teams = [], 0, 0, 0, []
     for sid in sorted(doc["stages"], key=lambda s: (0, int(s)) if str(s).isdigit() and len(str(s)) < 12 else (1, str(s))):
@@ -497,7 +591,7 @@ def _lineup(res, doc):
         if not cands:
             res["tech"].append(f"stage {sid} has no result")
             continue
-        if kind == "dream-realm":
+        if kind in VALUED:
             cands.sort(key=lambda w: -w["damage"])
         w = cands[0]
         heroes, slots = ints(w["order"]), ints(w["slots"]) if w["slots"] is not None else None
@@ -507,41 +601,51 @@ def _lineup(res, doc):
             continue
         ids.append(str(sid))
         wins, damage, seeds = wins + w["wins"], damage + w["damage"], seeds + w["seeds"]
-        title = {"dream-realm": "Boss", "dura": "Floor", "legend-trial": "Floor", "union-campaign": "Stage"}[kind] + f" {sid}"
+        title = {"dream-realm": "Boss", "dura": "Floor", "legend-trial": "Floor", "union-campaign": "Stage",
+                 "stellar-ascent": "Floor"}.get(kind, "Group") + f" {sid}"
         if kind in TOWERS:
             m = re.search(r"-t(\d+)-f(\d+)$", res["name"] or "")
             if m:
                 title += f" (tower {m.group(1)}, floor {m.group(2)} by the file name)"
         mean = w["damage"] / w["seeds"]
+        won = f"won {w['wins']:g} of {w['seeds']:g} test battles"
+        words = f"{won}, {value_text(mean, score)} on average"
+        if inputs.get("score") in ("damage", "kills", "survival"):  # every played battle counts as a win there
+            words = won = f"{value_text(mean, score)} on average of {w['seeds']:g} test battles"
         stage_teams.append((sid, {"title": title, "heroes": heroes, "slots": slots, "pets": pets, "artifact": w["artifact"],
                                   "artifact_level": w["level"], "template_artifact": w["artifact"] is None,
-                                  "pets_rule": pets_rule and not pets, "start": start_of(sdoc.get("start")),
-                                  "result": f"won {w['wins']:g} of {w['seeds']:g} test battles, {damage_text(mean)} damage on average",
+                                  "pets_rule": pets_rule and not pets, "start": start_of({"cells": raid["squares"]} if raid else sdoc.get("start")),
+                                  **({"place": raid["place"]} if raid else {}),
+                                  "result": words,
                                   "stage": int(sid) if str(sid).isdigit() and len(str(sid)) < 12 else None,
                                   "group": one_int(sdoc.get("group")), "rule": one_int(sdoc.get("rule")),
-                                  "wins": w["wins"], "seeds": w["seeds"], "plain": f"won {w['wins']:g} of {w['seeds']:g} test battles",
+                                  "wins": w["wins"], "seeds": w["seeds"], "plain": won,
                                   "damage": w["damage"]}, w))
     res["teams"] = [t for _, t, _ in stage_teams]
+    # a raid file searched a part of the roster (`tools.raid search --pool-size`), so it proves no floor impossible
+    res["full"] = not raid and all(full_search(inputs, sdoc) for sdoc in doc["stages"].values())
     if not res["teams"]:
         res["role"] = "empty"
         return
     res["role"] = "result"
     res["group"] = ", ".join(ids)
-    if kind == "dream-realm":  # a boss is one group whatever the file: these join the entries of the climb files
+    if kind in VALUED:  # a boss is one group whatever the file: these join the entries of the climb files
         res["variants"] = []
         for sid, team, w in stage_teams:
             boss = int(sid) if str(sid).isdigit() and len(str(sid)) < 12 else None
             if boss is None:
                 res["tech"].append(f"stage {sid} is not a boss id")
                 continue
-            own = _damage_numbers(w["damage"] / w["seeds"], int(w["seeds"]))
-            v = _finish("teams", [team], [], own, None, "dream-realm", dream_key(boss, res["std_level"]),
-                        dream_text(boss, res["std_level"]))
+            own = _damage_numbers(w["damage"] / w["seeds"], int(w["seeds"]), score)
+            key, text = dream_key(boss, res["std_level"]), dream_text(boss, res["std_level"])
+            if kind != "dream-realm":  # kills, seconds and damage are never held against each other
+                key, text = (score or "damage", boss, res["std_level"]), f"group {boss}, standard level {res['std_level']}"
+            v = _finish("teams", [team], [], own, None, kind, key, text)
             v["wins"] = w["wins"]
             res["variants"].append(v)
         res["role"] = "search"
         return
-    res["key"] = (kind, tuple(ids), None)
+    res["key"] = (kind, tuple(ids), raid["date"] if raid else None)
     mean = damage / seeds
     res["score"] = (wins, mean)
     res["score_text"] = f"won {wins:g} of {seeds:g} test battles, {damage_text(mean)} damage on average"
@@ -604,10 +708,17 @@ def team_problems(heroes, roster, now):
 
 
 # ---- best and other
+def _set_problems(obj, teams, heroes, roster, now):
+    """`problems` and `problem_list` of a result or an entry: why its teams cannot be used, the crystal's square first."""
+    marks = crystal_problems(teams)
+    obj["problems"] = [{"crystal": CRYSTAL_TEXT, "squares": SQUARES_TEXT}[kind] for kind, _ in marks] + team_problems(heroes, roster, now)
+    obj["problem_list"] = marks + team_problem_list(heroes, roster, now)
+
+
 def _basis_text(e):
     """What the entry's number was made from, in words a player reads."""
-    n, kind = e["basis_n"], ("average" if e["mode"] == "dream-realm" else "best")
-    tries = (e["held"] if e["basis"] == "held" else e["own"] or {}).get("tries") if e["mode"] != "dream-realm" else None
+    n, kind = e["basis_n"], ("average" if e["mode"] in VALUED else "best")
+    tries = (e["held"] if e["basis"] == "held" else e["own"] or {}).get("tries") if e["mode"] not in VALUED else None
     if tries and tries > 1:  # a Dream Hunt or Primal Lord number is the typical best of `tries` tries, measured over `n` test battles
         unit = ("fresh " if e["basis"] == "held" else "") + ("test battle" if n == 1 else "test battles")
         return f"typical best of {tries} tries, measured over {n} {unit}" + ("" if e["basis"] == "held" else ", not yet checked on fresh ones")
@@ -655,8 +766,7 @@ def _hunt_entries(results, roster, now):
         e["login"] = e["res"]["login_ms"] or 0
         e["group_key"] = (e["mode"], e["variant"]["gkey"])
         heroes_of = [h for f in e["sig"][2:] for h in f[1]]
-        e["problems"] = team_problems(heroes_of, roster, now)
-        e["problem_list"] = team_problem_list(heroes_of, roster, now)
+        _set_problems(e, e["variant"]["teams"], heroes_of, roster, now)
         e["best"], e["reason"], e["why"] = False, None, None
         entries.append(e)
     by_group = {}
@@ -697,8 +807,7 @@ def classify(results, roster=None, now=0):
             r["reason"] = None
         elif r["role"] == "result":
             heroes_of = [h for t in r["teams"] for h in t["heroes"]]
-            r["problems"] = team_problems(heroes_of, roster, now)
-            r["problem_list"] = team_problem_list(heroes_of, roster, now)
+            _set_problems(r, r["teams"], heroes_of, roster, now)
             if r["problems"]:
                 r["reason"], r["why"] = "never best: " + "; ".join(r["problems"]), ("problems",)
             else:
@@ -721,8 +830,9 @@ def stale(res, newest_login):
 
 
 def read_all(root, account):
-    """Every file of one account folder, read now (not yet classified)."""
-    return [read(root, account, f) for f in files(root, account)]
+    """Every file of one account folder, read now (not yet classified), its teams held against the crystals' squares."""
+    side = Path(root).parent / "web" / STARTS_FILE
+    return mark_crystals([read(root, account, f) for f in files(root, account)], read_starts(side), read_crystals(side))
 
 
 def load_account(root, account, roster=None, now=0):

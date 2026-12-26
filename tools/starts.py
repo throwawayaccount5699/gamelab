@@ -8,7 +8,8 @@ squares follow from the run's own inputs: the template it names, its hero pool, 
 `tools.lineup.run_templates`, the function `tools.lineup.main` itself uses, and plays no battle. Per file of
 `WORK/modes/<account>/` whose ranking rows have no squares it writes to `WORK/web/mode_starts.json`:
 
-    {"version": 1, "files": {"<account>/<file>": {"mtime_ns": N, "stages": {"<stage>": {
+    {"version": 1, "crystals": {"<battle group>": square},     where a Defend battle has its crystal (OPT-76)
+     "files": {"<account>/<file>": {"mtime_ns": N, "stages": {"<stage>": {
         "cells": {square: [x, y]} or null,         always asked for, from the pack in use
         "artifact": [id, level or null] or null,   level null: the run took it from a login; `artifact_why` says so
         "teams": {"<hero>-<hero>-...": {"slots": [...], "pets": [{tid, slot, row}]}},   heroes in the row's own order
@@ -97,6 +98,18 @@ def artifact_of(tpl_self, bt_data, parts):
     return [tid, None], "the artifact's level came from the login, and the file does not hold it"
 
 
+def kept_free(lua, inputs, group, stage):
+    """The crystal's square of a Defend group when the run kept its units off it, as a set (OPT-76). `tools.lineup` did not
+    always: a file says so in `inputs.battle.crystals`, or by its own squares when it has them and none is the crystal's."""
+    kept = ((inputs.get("battle") or {}).get("crystals") or {}).get(str(group))
+    if kept is not None:
+        return {kept}
+    if "start" not in stage:
+        return set()
+    used = {q for r in stage["ranking"] for q in [*(r.get("slots") or ()), *(p["slot"] for p in r.get("pets") or ())]}
+    return set(lineup.defend_squares(lua, group)) - used
+
+
 def derive(lua, doc, templates, pack):
     """{stage: answer} for one file: `cells`, and either `why` or `artifact`, `teams` and (for the proof, `strip` takes it
     out) `hero_slots`. `templates` {hash: (the template's `self`, its BtData)}. No battle."""
@@ -120,10 +133,11 @@ def derive(lua, doc, templates, pack):
     if not why:
         try:
             npcs = {s: lineup.field_npcs(lua, group, field or 1) for s, (group, _) in rows.items()}
+            held = {s: kept_free(lua, inputs, group, stages[s]) for s, (group, _) in rows.items()}
             units = {unit for n in npcs.values() for _, unit, _ in n}
             heroes = [h for h in pool_of(inputs) if h not in units]  # as `lineup.main` drops them
             team, fits, _ = lineup.run_templates(lua, tpl[0], rows, heroes, rules.pop(),
-                                                 {s: sorted({q for _, _, q in n}) for s, n in npcs.items()},
+                                                 {s: sorted({q for _, _, q in n} | held[s]) for s, n in npcs.items()},
                                                  {s: a["cells"] for s, a in out.items()}, field)
         except ValueError as e:  # TemplateError too
             why = str(e)
@@ -297,14 +311,26 @@ def reasons(prefix, counter):
     return [f"{prefix}: {why}: {n:,}" for why, n in counter.most_common()]
 
 
-def write(path, files):
+def crystals(lua):
+    """{group, as text: square} of every Defend group of the config (`lineup.defend_squares`), for the check of saved teams."""
+    groups = lua.eval("""function()
+      local out = {}
+      for g in pairs(ed.GetBattleSplitIndexMap('BattleGroup')) do
+        if ed.lookupBattleConfig('BattleGroup', 'PatternType', g) == ed.EBattlePattern.Defend then out[#out + 1] = g end
+      end
+      return out
+    end""")()
+    return {str(g): lineup.defend_squares(lua, g)[0] for g in groups.values()}
+
+
+def write(path, files, squares):
     """Write the side file whole: a temporary file, then a rename, so a reader never sees half of it."""
     from gamelab.paths import ensure_outside_repo
     path = ensure_outside_repo(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
     with open(tmp, "w", encoding="utf-8", newline="\n") as f:
-        json.dump({"version": VERSION, "files": files}, f, sort_keys=True)
+        json.dump({"version": VERSION, "files": files, "crystals": squares}, f, sort_keys=True)
     os.replace(tmp, path)
     return path
 
@@ -354,6 +380,7 @@ def main(argv=None):
     templates = find_templates(want, [d for d in streams.iterdir() if d.is_dir()] if streams.is_dir() else [])
     lua = host.new_runtime()
     host.load(lua)
+    squares = crystals(lua)
     store = history.history_dir(cli=True) / "battles.db"
     db = sqlite3.connect(f"{store.as_uri()}?mode=ro", uri=True) if store.is_file() else None
     try:
@@ -404,7 +431,7 @@ def main(argv=None):
         print("\n".join(f"differs: {b}" for b in proof.bad[:SHOW]))
         print("nothing written")
     else:
-        print(f"saved {write(base / 'web' / FILE, files)} ({len(files)} files)")
+        print(f"saved {write(base / 'web' / FILE, files, squares)} ({len(files)} files, {len(squares)} squares of a crystal)")
     print(f"{proof.line()}; derived {n_old - sum(no.values()):,}, not derived {sum(no.values()):,}")
     return 1 if proof.bad else 0
 

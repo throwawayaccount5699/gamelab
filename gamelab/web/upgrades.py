@@ -6,12 +6,14 @@ reader who knows the game and not the tool. It computes nothing about the game a
 
 - **When there is a plan.** `app.upgrades_root` is set (`tools.web serve` sets it), the file is one `check_doc` passes and
   it is the site's account's. Else the page holds only the command that makes one, and stderr gets one line with the
-  reason. The same when something in the file cannot be drawn.
+  reason.
 - **Only the list "Buy now" is numbered.** What waits, what is short and what is not decided stand in sections of their own,
   each opening with what it is, so none of them reads as advice.
-- **When there is a list** (`_refusal`): the plan passed its own check on every step, it is of the account's newest login (the
-  later of the site cache's and the roster file's, which a new login renews first) and of the season that runs now, and the tables it reads are the same in any newer pack. Else the page says why in one sentence and
-  names the command: some of the list may be bought already.
+- **An old plan is shown, never hidden.** `_reasons` says why a plan
+  may be off: it failed its own check on a step, it is not of the account's newest login (the later of the site cache's and
+  the roster file's, which a new login renews first) or season, or the tables it reads are another pack's. Each reason is a
+  sentence in one banner above the plan, with the login the plan is from and the command that makes a new one. A
+  part that cannot be drawn is a sentence in its place and a reason in the banner; the other parts stand.
 - **Income of an earlier login** is in the section "Not counted" and never in the list of what to do.
 - **What-if battles** (`valued.json`, copied into the plan) are labelled so: the account does not have those upgrades.
 - **Names** are the game's own, which the tool took from the language table into the file's `called`. A text with a Chinese
@@ -238,9 +240,11 @@ def _facts(w, doc, run, t):
     spent = {k for r in run["runs"] for k in r["cost"]}
     for k, need in sorted((chain or {"needs": {}})["needs"].items()):
         if k not in spent:
-            later = sum(p["pays"].get(k, 0) for p in doc["earlier"])
-            facts.append(f"Level {int(t['cap'])} also needs {need:,} {w.asset(k)}: you have {doc['balance'].get(k, 0):,}. Stages and floors you "
-                         f"won with an earlier login would pay {later:,}, not counted.")
+            text = f"Level {int(t['cap'])} also needs {need:,} {w.asset(k)}: you have {doc['balance'].get(k, 0):,}."
+            if all("pays" in p for p in doc["earlier"]):  # else "Rewards not counted" says that it cannot be drawn
+                later = sum(p["pays"].get(k, 0) for p in doc["earlier"])
+                text += f" Stages and floors you won with an earlier login would pay {later:,}, not counted."
+            facts.append(text)
     return facts
 
 
@@ -374,45 +378,86 @@ def _roster_login(app, name):
         return 0
 
 
-def _refusal(app, name, doc, now):
-    """(what it is about, one sentence) when the plan's list must not be followed, else None."""
-    c, buys = doc["checked"], sum(s["kind"] == "buy" for s in doc["timeline"])
-    if c.get("fails") != [] or not c.get("ok") == c.get("buys") == buys:
-        return "check", "This plan failed its own check."
+def latest_login(app, name):
+    """The newest login of the account in ms, the later of the site cache's and the roster file's; None when the cache is not its."""
     meta = dict(app.db.execute("SELECT key, value FROM meta WHERE key IN ('account_name', 'account_login_ms')"))
     ms = str(meta.get("account_login_ms"))
-    if meta.get("account_name") != name or not ms.isdigit():
-        return "login", f"The site does not know the newest login of {name}, so it cannot tell whether this plan is of it."
-    newest = max(int(ms), _roster_login(app, name))
-    if doc["stamp"]["login_ms"] < newest:
-        return "login", f"You have logged in since this plan was made ({levels.ms_text(newest)})."
-    start, end = doc["season_span"]
-    if not start <= now < end:
-        return "season", "The season of this plan is not running now."
-    if app.site.pack and doc["stamp"]["pack_hash"] != app.site.pack:
-        return "pack", "This plan was made with another game version than the site holds."
+    return max(int(ms), _roster_login(app, name)) if meta.get("account_name") == name and ms.isdigit() else None
+
+
+def _season(doc):
+    """(start, end) of the plan's season in seconds, or None when the plan does not say."""
+    span = doc["season_span"]
+    return tuple(span) if len(span) == 2 and all(isinstance(x, (int, float)) for x in span) else None
+
+
+def _reasons(app, name, doc, now):
+    """[(what it is about, one sentence)] of why the plan may be off, the gravest first; [] for a plan to follow as it is.
+    What an old plan lacks is a reason too."""
+    out = []
+    c, buys = doc["checked"], sum(isinstance(s, dict) and s.get("kind") == "buy" for s in doc["timeline"])
+    if c.get("fails") != [] or not c.get("ok") == c.get("buys") == buys:
+        out.append(("check", "Warning: this plan failed its own check, so a step in it can be wrong. Do not buy from it before you "
+                             "have made a new one."))
+    newest, made, bought = latest_login(app, name), doc["stamp"].get("login_ms"), "so some steps may already be bought."
+    if newest is None:
+        out.append(("login", f"The site does not know the newest login of {name}, {bought}"))
+    elif not isinstance(made, int):
+        out.append(("login", f"This plan does not say which login it is from, {bought}"))
+    elif made < newest:
+        out.append(("login", f"You have logged in since this plan was made ({levels.ms_text(newest)}), {bought}"))
+    season = _season(doc)
+    if season is None:
+        out.append(("season", "This plan does not say which season it is for, so its levels, costs and rewards may not hold."))
+    elif not season[0] <= now < season[1]:
+        out.append(("season", "The season of this plan is not running now, so its levels, costs and rewards may not hold."))
+    pack = doc["stamp"].get("pack_hash")
+    if not pack:
+        out.append(("pack", "This plan does not say which game version it was made with, so its costs and rewards may differ."))
+    elif app.site.pack and pack != app.site.pack:
+        out.append(("pack", "This plan was made with another game version than the site holds, so its costs and rewards may differ."))
     if doc.get("newer_pack") and doc.get("newer_tables") != "equal":
-        return "pack", ("A newer game version is downloaded, and it changes the costs, rewards or rules this plan reads."
-                        if doc.get("newer_tables") == "differ" else
-                        "A newer game version is downloaded, and its costs and rewards could not be compared with this plan.")
-    return None
+        out.append(("pack", "A newer game version is downloaded, and it changes the costs, rewards or rules this plan reads."
+                    if doc.get("newer_tables") == "differ" else
+                    "A newer game version is downloaded, and its costs and rewards could not be compared with this plan."))
+    return out
+
+
+def banner(name, doc, reasons):
+    """The note above a plan that may be off: what it is from, every reason and the command; "" without a reason."""
+    if not reasons:
+        return ""
+    return (f'<p class="banner" data-stale="{" ".join(dict(reasons))}">'
+            f'This plan is from the login of {e(levels.ms_text(doc["stamp"].get("login_ms")))}. {e(" ".join(said for _, said in reasons))} '
+            f"Make a new plan: <code>python -m tools.upgrades all --acct {e(name)}</code>.</p>")
+
+
+def _days(doc, now):
+    start, end = _season(doc) or (0, 0)
+    days = int((end - now) // 86400)
+    return _section("days", "Days left", f"<p>The season ends in <b>{days} day{'' if days == 1 else 's'}</b>. We assume that "
+                    "materials you have not used by then are lost.</p>") if start <= now < end else ""
 
 
 def _body(app, name, doc):
     w, now = _Words(app, doc), time.time()
-    top = f'<p>For {e(name)} as of the login of <b>{e(levels.ms_text(doc["stamp"]["login_ms"]))}</b>.</p>'
-    start, end = doc["season_span"]
-    days = int((end - now) // 86400)
-    left = _section("days", "Days left", f"<p>The season ends in <b>{days} day{'' if days == 1 else 's'}</b>. We assume that "
-                    "materials you have not used by then are lost.</p>") if start <= now < end else ""
-    no = _refusal(app, name, doc, now)
-    if no:
-        return (f'<p class="banner" data-refused="{no[0]}">{e(no[1])} The list is not shown, because some of it may be bought already or '
-                f"be wrong. Make a new plan: <code>python -m tools.upgrades all --acct {e(name)}</code>.</p>" + top + left)
+    top = f'<p>For {e(name)} as of the login of <b>{e(levels.ms_text(doc["stamp"].get("login_ms")))}</b>.</p>'
+    reasons = _reasons(app, name, doc, now)
     newer = ('<p class="banner" data-stale="newer">A newer game version is downloaded than the one this plan was made with. The costs '
-             "and rewards it uses are the same there.</p>" if doc.get("newer_pack") else "")
-    return (newer + top + _claim(w, doc) + _now(w, doc) + _trade(w, doc) + _what_if(w, doc) + _held(w, doc, name) + _blocked(w, doc)
-            + _income(w, doc) + _records(w, doc) + left)
+             "and rewards it uses are the same there.</p>" if doc.get("newer_pack") and "pack" not in dict(reasons) else "")
+    plan, lost = "", False
+    for title, draw, args in (("Claim first", _claim, (w, doc)), ("Buy now", _now, (w, doc)), ("Not decided", _trade, (w, doc)),
+                              ("What if", _what_if, (w, doc)), ("Wait with these", _held, (w, doc, name)),
+                              ("Not possible yet", _blocked, (w, doc)), ("Rewards not counted", _income, (w, doc)),
+                              ("Your teams and the records", _records, (w, doc)), ("Days left", _days, (doc, now))):
+        try:
+            plan += draw(*args)
+        except Exception as err:  # noqa: BLE001 - whatever a plan file can cause: the other parts stand
+            print(f"web: a part of the upgrade plan cannot be drawn: {title} ({type(err).__name__})", file=sys.stderr)
+            plan, lost = plan + f'<p class="muted">The part "{title}" of this plan cannot be drawn.</p>', True
+    if lost:
+        reasons.append(("part", "A part of it cannot be drawn."))
+    return banner(name, doc, reasons) + newer + top + plan
 
 
 def upgrades_page(app):
