@@ -1043,32 +1043,43 @@ class SeedKey(unittest.TestCase):
         other = self.F + [form("n", hero_units(1, 2, 3, 4, 7), grp=4)]  # another group's formation
         self.assertEqual(self.k(sp.seed_key(self.args(), 9, other)), self.k(k9))
 
+    def context(self, **load):
+        """`_context` of a run with record seeds, everything but the read of the formations faked; its printed lines."""
+        args = argparse.Namespace(seed_from="records", seed_max=3, captures=[Path("c")], uid=None, account="newest",
+                                  buff_date="x")
+        out = io.StringIO()
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(sp.lineup_seeds, "load_formations", **load))
+            stack.enter_context(mock.patch("gamelab.sim.host.available", return_value=True))
+            stack.enter_context(mock.patch("gamelab.sim.host.pool", return_value=[]))
+            stack.enter_context(mock.patch("gamelab.server.codec.request_key", return_value=b""))
+            stack.enter_context(mock.patch.object(lineup, "resolve_account_folders", return_value=["auto"]))
+            stack.enter_context(mock.patch.object(sp.accounts, "read_account", return_value={
+                    "data": mock.MagicMock(), "user": 0, "up": 0, "deployed": 0, "note": "",
+                    "name": "a", "uid": 1}))
+            stack.enter_context(mock.patch("gamelab.accounts.require_adopted"))
+            stack.enter_context(mock.patch("gamelab.accounts.load", return_value={}))
+            stack.enter_context(mock.patch.object(lineup, "play_account", return_value=(None, None)))
+            stack.enter_context(mock.patch.object(lineup, "account_info"))
+            stack.enter_context(mock.patch.object(lineup, "print_account"))
+            stack.enter_context(mock.patch.object(lineup, "template_hash", return_value="t"))
+            stack.enter_context(mock.patch.object(lineup, "captures_digest", return_value="d"))
+            stack.enter_context(mock.patch.object(lineup, "pack_hash", return_value="p"))
+            stack.enter_context(mock.patch.object(sp, "code_digest", return_value="c"))
+            stack.enter_context(mock.patch.object(sp, "_opts", return_value={}))
+            stack.enter_context(mock.patch("tools.phase_buff.template_buff"))
+            stack.enter_context(mock.patch.object(sp, "stage_infos", side_effect=AssertionError("searched")))
+            stack.enter_context(contextlib.redirect_stdout(out))
+            self.assertIs(sp._context(args)["record_forms"], load["return_value"])
+        return out.getvalue().splitlines()
+
     def test_store_error_exits_before_any_search(self):
         for exc in (InsideRepoError("inside"), RuntimeError("bad store")):
-            args = argparse.Namespace(seed_from="records", seed_max=3, captures=[Path("c")], uid=None, account="newest",
-                                      buff_date="x")
-            with contextlib.ExitStack() as stack:
-                stack.enter_context(mock.patch.object(sp.lineup_seeds, "load_formations", side_effect=exc))
-                stack.enter_context(mock.patch("gamelab.sim.host.available", return_value=True))
-                stack.enter_context(mock.patch("gamelab.sim.host.pool", return_value=[]))
-                stack.enter_context(mock.patch("gamelab.server.codec.request_key", return_value=b""))
-                stack.enter_context(mock.patch.object(lineup, "resolve_account_folders", return_value=["auto"]))
-                stack.enter_context(mock.patch.object(sp.accounts, "read_account", return_value={
-                        "data": mock.MagicMock(), "user": 0, "up": 0, "deployed": 0, "note": "",
-                        "name": "a", "uid": 1}))
-                stack.enter_context(mock.patch("gamelab.accounts.require_adopted"))
-                stack.enter_context(mock.patch("gamelab.accounts.load", return_value={}))
-                stack.enter_context(mock.patch.object(lineup, "play_account", return_value=(None, None)))
-                stack.enter_context(mock.patch.object(lineup, "account_info"))
-                stack.enter_context(mock.patch.object(lineup, "print_account"))
-                stack.enter_context(mock.patch.object(lineup, "template_hash", return_value="t"))
-                stack.enter_context(mock.patch.object(lineup, "captures_digest", return_value="d"))
-                stack.enter_context(mock.patch.object(lineup, "pack_hash", return_value="p"))
-                stack.enter_context(mock.patch.object(sp, "code_digest", return_value="c"))
-                stack.enter_context(mock.patch.object(sp, "_opts", return_value={}))
-                stack.enter_context(mock.patch("tools.phase_buff.template_buff"))
-                stack.enter_context(mock.patch.object(sp, "stage_infos", side_effect=AssertionError("searched")))
-                stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
-                with self.assertRaises(SystemExit) as cm:
-                    sp._context(args)
-                self.assertEqual(str(cm.exception), str(exc))
+            with self.assertRaises(SystemExit) as cm:
+                self.context(side_effect=exc)
+            self.assertEqual(str(cm.exception), str(exc))
+
+    def test_one_line_says_what_was_read(self):
+        with tempfile.TemporaryDirectory() as t, mock.patch.dict(os.environ, {"GAMELAB_HISTORY_DIR": t}):
+            lines = [x for x in self.context(return_value=self.F) if x.startswith("record formations")]
+        self.assertEqual(lines, ["record formations: 2 groups, 3 formations, newest fetch none"])

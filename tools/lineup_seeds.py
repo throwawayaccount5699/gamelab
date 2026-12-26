@@ -45,13 +45,18 @@ def load_formations(groups, path=None):
     is an empty iterable or the folder has no battles.db; then nothing is created (`records.open_store` would create
     the folder). battles.db is opened read-only (sqlite URI `mode=ro`): nothing is created, altered or migrated, so
     `--plan` and `--history off` leave the store untouched. A store missing the `lineups` or `records` table (never
-    written by a records run) gives []. Raises gamelab.paths.InsideRepoError for a path inside the repository
-    (history.history_dir)."""
+    written by a records run) gives []. A spool-only folder (`history._spool_only`, the PC) gives the rows of the file of
+    tools.record_file, never those of a battles.db there: RuntimeError when it cannot be used. Raises
+    gamelab.paths.InsideRepoError for a path inside the repository (history.history_dir)."""
     base = history.history_dir(path, cli=True)
     if groups is not None:
         groups = list(groups)
         if not groups:
             return []
+    if history._spool_only(base):
+        from tools import record_file
+        have = record_file.load(base)
+        return [f for g in sorted(have if groups is None else have.keys() & set(groups)) for f in have[g]["forms"]]
     db = base / "battles.db"
     if not db.is_file():
         return []
@@ -70,10 +75,14 @@ def fetched_groups(groups, uid, path=None):
     """The set of `groups` with a live (`live` = 1, a `--live` run) `record_fetches` row (tools.fetch_records) of
     account `uid` in the history store (the account of a session is in `record_fetch_accounts`: the recommend list is
     personal to the asking account, ENV-2). Opened read-only
-    (`mode=ro`); empty when the folder, the store or either table is absent."""
+    (`mode=ro`); empty when the folder, the store or either table is absent. A spool-only folder is read as
+    `load_formations` reads it."""
     base = history.history_dir(path, cli=True)
     db = base / "battles.db"
     groups = set(groups)
+    if groups and history._spool_only(base):
+        from tools import record_file
+        return {g for g, got in record_file.load(base).items() if g in groups and uid in got["accounts"]}
     if not groups or not db.is_file():
         return set()
     con = sqlite3.connect(f"file:{quote(str(db))}?mode=ro", uri=True, timeout=60)

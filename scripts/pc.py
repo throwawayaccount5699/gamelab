@@ -23,8 +23,8 @@ by this file; docs/second-machine.md holds the machine's setup and rules.
     .venv/bin/python scripts/pc.py drop NAME [--keep|--withdraw]  # done with it; what it wrote goes to the PC's trash
     .venv/bin/python scripts/pc.py runs [--local]  # every run; --local: the ones not fetched, without asking the PC
 
-`start` checks the rules R1 to R13 of docs/second-machine.md before anything is written, each with its own line. What
-may run is MODULES. A search is the maintainer's decision: --decided holds their words and --decided-on the day.
+`start` checks the rules R1 to R13 and R16 of docs/second-machine.md before anything is written, each with its own line.
+What may run is MODULES. A search is the maintainer's decision: --decided holds their words and --decided-on the day.
 
 Equality (R13). WORK/pc-runs/records/ says for one state of the code (state_key()) what was shown: `parity` writes
 parity-<key>.json when tools.replay_all on the PC finds every recorded battle exact (the outcomes that the game's server
@@ -76,6 +76,11 @@ the inputs goes on (R15), nor while a file or link of another name holds a strea
 searches what travels for the tokens, then the whole run root of the PC, and each --root there, for full captures; an
 archive it cannot look into counts too. It only reads.
 
+Record formations (ENV-13). A stage search there reads the stored formations from the file of tools.record_file, for the
+store never travels. `inputs --push` brings the file in line with the store before it compares what to send, and a start
+of a row in FORMATION_ROWS is refused while the file is not what the store gives (R16). A machine without the store does
+neither.
+
 Config, WORK/pc-sync/pc.json (GAMELAB_PC_CONFIG names another file): `ssh` (the destination), `distro`, `user`,
 `wsl_root` (the run root inside WSL, absolute), and optionally `wsl_python`, `uv` and `tests_root` (the root of `test`,
 default `<wsl_root>-tests`). Other keys are ignored. With a cap on the processors (`threads`), `wsl_python` is
@@ -113,6 +118,7 @@ import posixpath
 import re
 import shlex
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tarfile
@@ -227,6 +233,7 @@ MODULES = {
     "tools.score_pool": {"kind": "check", "pack": None, "canary": (), "machine": (), "adopt": (),
                          "shows": {"tools.modes dream-hunt": ("dream-hunt",),
                                    "tools.modes dream-realm": ("dream-realm", "charms")}}}
+FORMATION_ROWS = ("tools.stage_pngs", "tools.lineup")  # the rows that read the stored record formations (R16)
 # Why a subcommand of a module with named rows has none; "" is any other.
 NO_ROW = {"tools.frontier": {
     **dict.fromkeys(("report", "levers", "check"), "plays nothing: run it on this machine"),
@@ -781,6 +788,20 @@ class Inputs:
         return out.getvalue()
 
 
+def formations_file(verb):
+    """`write` or `stale` of tools.record_file for the store and the file of the work folder in use. Refused when only the
+    variable says spool-only: the store is here, and both would pass over it."""
+    from tools import record_file  # only here: it brings the whole search with it
+    base = paths.work_dir("history")
+    if os.environ.get("GAMELAB_HISTORY_SPOOL_ONLY") == "1" and (base / "battles.db").exists() \
+            and not (base / "SPOOL_ONLY").exists():
+        raise PcError("GAMELAB_HISTORY_SPOOL_ONLY is set on the machine with the history store: unset it (R16)", 6)
+    try:
+        return getattr(record_file, verb)(base)
+    except sqlite3.Error as e:
+        raise PcError("the history store cannot be read for the file of the record formations (R16)", 6, repr(e)) from None
+
+
 def do_inputs(pc, args, say):
     patterns = [*SCOPES[args.scope], *args.needs]
     inputs = Inputs(pc, patterns, args.rehash)
@@ -791,6 +812,9 @@ def do_inputs(pc, args, say):
     if args.push or args.prune:
         if any(inputs.runs.values()):
             raise PcError("a run is queued, live or not fetched yet: its inputs stay as they are", 5)
+        if args.push and formations_file("write"):
+            say("record formations: the file was written anew from the store")
+            inputs = Inputs(pc, patterns)
         if args.prune and not inputs.files:
             raise PcError("this machine has no file of the scope: nothing to compare the PC with", 6)
         if args.push and inputs.size > args.limit * 1e6:
@@ -1575,6 +1599,9 @@ def do_start(pc, args, say):
     if loose:
         raise PcError(f"{len(loose)} arguments name files of the work folders that are not kept in step with the PC "
                       "(R10; --needs PATTERN)", 6, "\n".join(loose))
+    if row_name in FORMATION_ROWS and formations_file("stale"):
+        raise PcError("the file of the stored record formations is not what the history store gives now (R16; "
+                      "scripts/pc.py inputs --push)", 6)
     inputs = in_step(pc, scope, "".join(f" --needs {shlex.quote(n)}" for n in scope[len(SIM_INPUTS):]))
     able(facts)
     digests = mac_digests(top)

@@ -28,7 +28,8 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import pc  # noqa: E402
 import pc_remote  # noqa: E402
 from tests import test_clean_streams as frames  # noqa: E402
-from tools import clean_streams, history, raid, score_pool  # noqa: E402
+from tests.test_records import hero_units, put_record  # noqa: E402
+from tools import clean_streams, history, lineup_seeds, raid, record_file, records, score_pool  # noqa: E402
 
 CONFIG = {"ssh": "someone@pc.example", "distro": "Distro-1", "user": "worker", "wsl_root": "/srv/root"}
 
@@ -1754,8 +1755,8 @@ class InputsTest(Base):
             files, _ = pc_remote.manifest(self.tmp, patterns)
             self.assertEqual({f.rsplit("/", 1)[1] for f in files}, {"request.key", "one.uid"}, files)
         code, lines = self.inputs("--needs", "afk-work/captures/*.pcap", "--push")
-        self.assertEqual((code, lines[-1]), (0, self.step(2)))
-        self.assertFalse([name for name in self.far() if ".pcap" in name.lower()])
+        self.assertEqual((code, lines[-1]), (0, self.step(3)))  # the made-up store counts as an empty one: R16's file
+        self.assertEqual({name.rsplit("/", 1)[1] for name in self.far()}, {"request.key", "one.uid", "record-formations.json"})
 
     # Streams (ENV-9). The frames and tokens are those of tests/test_clean_streams.py.
 
@@ -3641,6 +3642,130 @@ class ResultBase(RunBase):
         there, here = (not (f / name / "fetched").exists() for f in (self.root / "runs", self.work / "pc-runs"))
         self.assertEqual(there, here)
         return there
+
+
+class FormationsTest(ResultBase):
+    """The file of the stored record formations (ENV-13): what `inputs --push` and `start` do with it (R16)."""
+    WRITTEN = "record formations: the file was written anew from the store"
+    REL = "modes/state/record-formations.json"
+
+    def stored(self, bt_id, *heroes):
+        with records.open_store(self.work / "history") as st:
+            put_record(st.db, bt_id, 9, hero_units(*heroes))
+            st.db.commit()
+
+    def ids(self, base):
+        return [f[0] for f in lineup_seeds.load_formations(None, base / "history")]
+
+    def ready(self):
+        self.stored("a", 1, 2, 3, 4, 5)
+        self.assertEqual(self.pcpy("inputs", "--push")[0], 0)
+        for stem in ("tools.stage_pngs", "tools.lineup", "tools.modes.dura"):
+            self.give_record(stem)
+
+    def test_a_push_writes_the_record_formations_first(self):
+        self.stored("a", 1, 2, 3, 4, 5)
+        code, lines = self.pcpy("inputs")
+        self.assertEqual((code, (self.near / "modes").exists()), (0, False), lines)  # without --push nothing is written
+        self.assertEqual(self.pcpy("inputs", "--prune")[0], 0)
+        self.assertFalse((self.near / "modes").exists())
+        for scope in pc.SCOPES:
+            self.stored(scope, 2, 3, 4, 5, 6)
+            code, lines = self.pcpy("inputs", "--push", "--scope", scope)
+            self.assertEqual((code, lines[0]), (0, self.WRITTEN), lines)
+            self.assertEqual((self.far / self.REL).read_bytes(), (self.near / self.REL).read_bytes())
+        self.assertEqual(self.ids(self.far), ["a", *sorted(pc.SCOPES)])  # as the PC reads it, whose folder is spool-only
+        before = (self.near / self.REL).stat().st_mtime_ns
+        self.sent.clear()
+        code, lines = self.pcpy("inputs", "--push")
+        self.assertEqual((code, len(lines), (self.near / self.REL).stat().st_mtime_ns), (0, 1, before), lines)
+        self.assertNotIn("apply", self.sent)
+
+    def test_a_machine_without_a_store_writes_no_file(self):
+        self.assertEqual(self.pcpy("inputs", "--push")[0], 0)
+        self.assertFalse((self.near / "modes").exists())
+
+    def test_a_push_refused_for_a_run_writes_no_file(self):
+        self.ready()
+        self.search("smoke-1")
+        self.stored("b", 2, 3, 4, 5, 6)
+        before = (self.near / self.REL).read_bytes()
+        self.assertEqual(self.pcpy("inputs", "--push")[0], 5)
+        self.assertEqual((self.near / self.REL).read_bytes(), before)
+
+    def test_a_store_that_cannot_be_read(self):
+        (self.work / "history").mkdir()
+        (self.work / "history" / "battles.db").write_bytes(b"no database, but long enough to be read as one" * 30)
+        code, lines = self.pcpy("inputs", "--push")
+        self.assertEqual((code, len(lines)), (6, 1), lines)
+        self.assertIn("the history store cannot be read", lines[0])
+        self.refuse(6, *SEARCH, "--canary", "spool", command=STAGE, word="the history store cannot be read")
+
+    def test_r16_a_start_after_new_record_formations(self):
+        self.stored("a", 1, 2, 3, 4, 5)
+        lineup = ["tools.lineup", "--stage", "1", "--acct", "nobody", "--buff-date", "auto@2026-12-20"]
+        plan = [*STAGE[:4], "--plan", *STAGE[6:]]
+        runs = (("smoke-1", STAGE, SEARCH), ("smoke-2", lineup, SEARCH), ("smoke-3", plan, []))
+        for stem in ("tools.stage_pngs", "tools.lineup"):
+            self.give_record(stem)
+        for name, command, words in runs:  # there is no file yet
+            self.refuse(6, *words, name=name, command=command, word="(R16; scripts/pc.py inputs --push)")
+        self.assertNotIn("receive", self.sent)
+        self.assertEqual(self.pcpy("inputs", "--push")[0], 0)
+        self.stored("b", 2, 3, 4, 5, 6)
+        for name, command, words in runs:
+            self.refuse(6, *words, name=name, command=command, word="(R16; scripts/pc.py inputs --push)")
+        self.assertEqual(self.pcpy("inputs", "--push")[0], 0)
+        for name, command, words in runs:
+            code, lines = self.start(name, *words, command=command)
+            self.assertEqual(code, 0, lines)
+            self.wait(name)
+
+    def test_r16_the_variable_on_the_machine_with_the_store(self):
+        self.ready()
+        self.stored("b", 2, 3, 4, 5, 6)
+        before = (self.near / self.REL).read_bytes()
+        said = "GAMELAB_HISTORY_SPOOL_ONLY is set on the machine with the history store"
+        with mock.patch.dict(os.environ, {"GAMELAB_HISTORY_SPOOL_ONLY": "1"}):
+            self.refuse(6, *SEARCH, command=STAGE, word=said)
+            code, lines = self.pcpy("inputs", "--push")
+            self.assertEqual((code, len(lines)), (6, 1), lines)
+            self.assertIn(said, lines[0])
+            self.assertEqual((self.near / self.REL).read_bytes(), before)
+            (self.work / "history" / "SPOOL_ONLY").touch()  # a machine that really has a copy at most
+            self.assertFalse(pc.formations_file("stale"))
+
+    def test_r16_no_store_no_refusal(self):
+        self.give_record("tools.stage_pngs")
+        code, lines = self.start("smoke-1", *SEARCH, command=STAGE)
+        self.assertEqual(code, 0, lines)
+        self.wait("smoke-1")
+
+    def test_r16_other_rows_are_not_held(self):
+        self.ready()
+        self.stored("b", 2, 3, 4, 5, 6)
+        for name, command in (("smoke-1", FLOOR), ("smoke-2", DURA)):
+            code, lines = self.start(name, *SEARCH, command=command)
+            self.assertEqual(code, 0, lines)
+            self.wait(name)
+
+    def test_the_record_formations_stay_the_macs(self):
+        """A run may adopt below modes/, where the file lies: what a run made of it there never takes its place here, and
+        neither `--prune` nor a push without news touches it."""
+        self.ready()
+        mine = (self.near / self.REL).read_bytes()
+        self.search("smoke-1")
+        self.assertEqual(self.fetch("smoke-1"), (0, ["fetch smoke-1: 0 of 0 files verified; adopted 0, same 0, held 0, "
+                                                     "broken 0"]))
+        code, lines = self.pcpy("inputs", "--prune")
+        self.assertEqual((code, lines[0]), (0, "pruned: 0 files"), lines)
+        self.search("smoke-2", f"(work / {self.REL!r}).write_text('{{}}')")
+        self.assertIn("adopted 0, same 0, held 1, broken 0", self.fetch("smoke-2")[1][0])
+        self.assertEqual((self.near / self.REL).read_bytes(), mine)
+        self.assertEqual(self.pcpy("inputs", "--push", "--prune")[0], 0)
+        for side in (self.near, self.far):
+            self.assertEqual((side / self.REL).read_bytes(), mine)
+        self.assertFalse(record_file.stale(self.work / "history"))
 
 
 class FetchTest(ResultBase):

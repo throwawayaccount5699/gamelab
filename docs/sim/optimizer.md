@@ -1071,6 +1071,12 @@ reads the sessions by default. Saved results go stale for a stage whenever a fet
 The word "seed" stays in these two option names and the module name;
 sites, JSON keys and printed lines say "record" (`inputs.seed` next to `inputs.seeds` would be misread).
 
+**On a machine without the store (ENV-13).** Where the history folder is spool-only (the PC), the formations and the
+fetched groups come from `WORK/modes/state/record-formations.json`, which `python -m tools.record_file write` makes from the
+store and `scripts/pc.py inputs --push` keeps in line ([second-machine.md](../second-machine.md#inputs)). The rows are the
+store's own, so candidates, digests and result keys are equal on both machines. A file that is missing or cannot be used
+ends the run; an old store there is never read instead.
+
 **A candidate.** `lineup_seeds.load_formations` reads the store's record and lineup formations (a record wins over a
 lineup for one id; a store inside the repository raises `InsideRepoError`; no store creates nothing). Each single-team
 formation of the stage's group is fitted with `records.fit(units, tpl, free_all, cells, owned, pets)`, the call

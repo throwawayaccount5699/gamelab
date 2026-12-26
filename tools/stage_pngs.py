@@ -66,7 +66,7 @@ from pathlib import Path
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from gamelab.sim import search_key  # noqa: E402
-from tools import accounts, lineup, lineup_seeds, run_cost  # noqa: E402
+from tools import accounts, lineup, lineup_seeds, record_file, run_cost  # noqa: E402
 
 
 def discover_captures(streams, pool, key):
@@ -293,6 +293,7 @@ def _context(args):
         from gamelab.paths import InsideRepoError
         try:
             forms = lineup_seeds.load_formations(None)
+            print(record_file.line(forms))
         except (InsideRepoError, RuntimeError) as e:
             sys.exit(str(e))
     return {"caps": caps, "account": account, "data": data, "tpl_daily": tpl_daily, "opts": opts,
