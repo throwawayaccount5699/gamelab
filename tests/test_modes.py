@@ -1214,6 +1214,246 @@ class DuraCommand(unittest.TestCase):
         self.assertEqual(self.run_show("--date", "2026-12-07", "--utc-offset=-12")[0], 0)
 
 
+def store_records(case, *rows):
+    """A history store of its own for the test `case`, with a stored record per row (battle group, heroes, teams=1)."""
+    from tests.test_records import hero_units, put_record
+    from tools import records
+    tmp = tempfile.TemporaryDirectory()
+    case.addCleanup(tmp.cleanup)
+    p = mock.patch.dict(os.environ, {"GAMELAB_HISTORY_DIR": str(Path(tmp.name).resolve() / "history")})
+    p.start()
+    case.addCleanup(p.stop)
+    with records.open_store(Path(os.environ["GAMELAB_HISTORY_DIR"])) as st:
+        for i, (group, heroes, *teams) in enumerate(rows):
+            put_record(st.db, f"secret-record-{i}", group, hero_units(*heroes), *teams)
+        st.db.commit()
+
+
+class DuraCarry(unittest.TestCase):
+    """OPT-73: `--carry` and `--searches` of `dura`: tower 3 on day 29, floors 2 to 4 open. `tools.lineup` is a fake that writes the
+    file a real run writes."""
+
+    TEAM, LOW, FULL = [1, 2, 3, 4, 5], [2, 3, 4, 5, 6], "1,2,3,4,5,6"
+    DATE = "2026-12-06"
+    GO = ("--carry", "--searches", "9")
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.folder = Path(tmp.name)
+        self.wins = {}              # (floor, pool) -> wins of 3; anything else loses
+        self.limits, self.mode75 = {}, set()
+        self.code = 0
+
+    def doc(self, group, team, wins, state="now", pack="p", login=T0 * 1000, **inputs):
+        return {"inputs": {"seed_list": [1, 2, 3], "pack_hash": pack, "size": 5,
+                           "account": {"uid": 5, "state": state, "login_ms": login}, **inputs},
+                "stages": {str(group): {"ranking": [{"team": team, "wins": wins, "damage": 9}], "placed": []}}}
+
+    def name(self, floor, date=DATE):
+        return f"dura-{date}-t3-f{floor}.json"
+
+    def save(self, floor, team, wins=3, date="2026-12-01", group=None, **kw):
+        (self.folder / self.name(floor, date)).write_text(json.dumps(self.doc(group or 300 + floor, team, wins, **kw)))
+
+    def lineup_main(self, argv):
+        self.calls.append(argv)
+        if "--plan" in argv:
+            return 0
+        group, pool = int(argv[argv.index("--battle") + 1].split(":")[0]), argv[argv.index("--pool") + 1]
+        Path(argv[argv.index("--json") + 1]).write_text(json.dumps(
+            self.doc(group, [int(x) for x in pool.split(",")][:5], self.wins.get((group - 300, pool), 0), pool=pool)))
+        return self.code
+
+    def play(self, *argv):
+        from types import SimpleNamespace as N
+        from tools import modes
+        user = N(schedules=[N(id=900, openTs=OPEN, closeTs=0)], idolTower=N(baseInfos=[N(id=3, maxFinishedFloor=1)]),
+                 heroes=[N(tid=h) for h in range(1, 7)])
+        acc = {"user": user, "user_dir": "x/cap", "user_ms": T0 * 1000, "name": None, "uid": 5, "note": "n"}
+        out, self.calls = io.StringIO(), []
+        fakes = {
+            "newest_reply": lambda *a, **k: None, "default_state": lambda *a: [], "report_hires": lambda *a: None,
+            "read_idol_config": lambda lua: (PERIOD, FLOORS, [900]), "read_units": lambda lua: {h: (1, 1) for h in range(1, 7)},
+            "team_limits": lambda lua, g: self.limits.get(g - 300, NOLIM),
+            "group_mode": lambda lua, g: 75 if g - 300 in self.mode75 else 73,
+            "own_pool": lambda *a, keep: [h for h in range(1, 7) if keep(h)],
+            "own_pools": lambda *a, keep: [[h for h in range(1, 7) if keep(h)][:n] for n in a[4]], "results_folder": lambda args: self.folder}
+        with mock.patch.multiple("gamelab.sim.host", available=lambda: True, pool=lambda: None, new_runtime=mock.DEFAULT,
+                                 load=mock.DEFAULT), \
+                mock.patch.multiple(modes, **fakes), mock.patch.object(modes.codec, "request_key", return_value=b""), \
+                mock.patch.object(modes.accounts.registry, "load", return_value={}), \
+                mock.patch.multiple(modes.accounts, read_account=lambda *a, **k: acc, leave_out_expired_hires=lambda *a, **k: set()), \
+                mock.patch.multiple(lineup, play_account=lambda *a: (None, {}), account_state=lambda data: "now",
+                                    pack_hash=lambda: "p", main=lambda argv: self.lineup_main(argv)):
+            code = parse("dura", "cap", "--date", self.DATE, *argv, out=out)
+        self.assertEqual([p.name for p in self.folder.iterdir() if p.suffix != ".json"], [])   # no carry file is left
+        return code, out.getvalue()
+
+    def played(self):
+        return [(int(a[a.index("--battle") + 1][:3]) - 300, a[a.index("--pool") + 1]) for a in self.calls]
+
+    def team(self, heroes):
+        return ",".join(map(str, heroes))
+
+    def test_without_carry_the_argv_and_the_output_are_as_before(self):
+        self.save(2, self.TEAM, date=self.DATE)   # a saved floor is played again, as before
+        self.limits, self.mode75 = {3: {**NOLIM, "allow": frozenset({1, 2})}}, {4}
+        self.wins = {(2, self.FULL): 3, (4, self.FULL): 2}
+        code, text = self.play("--account-from", "none", "--", "--top", "4")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.calls, [
+            ["cap", "--battle", f"30{f}:0", "--battle-kind", "dura", "--score", "win", "--pool", self.FULL, "--json",
+             str(self.folder / self.name(f)), "--account-from", "none", "--uid", "5", "--top", "4"] for f in (2, 4)])
+        self.assertEqual(text.split("login of cap, ")[1].split(" UTC)\n", 1)[1], """\
+  floors 2-4
+  floor 3: not enough allowed heroes: 2 of 5 (LIMITS)
+UNVERIFIED: mode 75 has no reference battle
+Dura's Trials 2026-12-06: tower 3 floors 2-4: 1 of 2 floors have a team that wins every seed; first floor without one: 4
+  floor 2: 3 of 3 wins, damage 0.0B: [1, 2, 3, 4, 5]
+  floor 4: 2 of 3 wins, damage 0.0B: [1, 2, 3, 4, 5]
+""".replace("LIMITS", __import__("tools.modes", fromlist=["x"]).limits_text(self.limits[3])))
+
+    def test_saved_carried_and_searched(self):
+        self.save(2, self.LOW, date=self.DATE)
+        self.wins = {(3, self.team(self.LOW)): 3, (4, self.FULL): 3}
+        code, text = self.play(*self.GO)
+        self.assertEqual((code, self.played()), (0, [(3, self.team(self.LOW)), (4, self.team(self.LOW)), (4, self.FULL)]))
+        self.assertIn("--place", self.calls[0])
+        self.assertIn("floor 2: saved, 3 of 3 wins", text)
+        self.assertIn("Dura's Trials 2026-12-06: tower 3 floors 2-4: 3 of 3 floors have a team that wins every seed (1 saved before, "
+                      "1 carried, 1 searched); floors left open: none\n", text)
+
+    def test_rejected_options(self):
+        for argv in (("--searches", "1"), ("--carry", "--searches", "-1"), ("--carry", "--", "--pool", "1,2,3,4,5"),
+                     ("--carry", "--", "--pool=1"), ("--carry", "--", "--score", "damage"), ("--carry", "--", "--see", "3")):
+            with self.subTest(argv=argv):
+                self.assertEqual(self.play(*argv)[0], "bad")
+                self.assertEqual(self.calls, [])
+
+    def test_a_carried_team_outside_the_floors_limits_is_passed_over(self):
+        self.save(2, self.TEAM, date=self.DATE)
+        self.save(1, self.LOW)
+        self.limits = {3: {**NOLIM, "allow": frozenset(self.LOW)}}
+        self.play("--carry", "--to-floor", "3")
+        self.assertEqual(self.played(), [(3, self.team(self.LOW))])
+
+    def test_a_floor_whose_count_limit_refuses_the_team_or_with_too_few_heroes_is_skipped(self):
+        self.save(2, self.TEAM, date=self.DATE)
+        for lim, why in (({"count": (4, "less_equal")}, "team size 5 is outside the count limit"),
+                         ({"allow": frozenset({1, 2})}, "not enough allowed heroes: 2 of 5")):
+            with self.subTest(why=why):
+                self.limits = {3: {**NOLIM, **lim}}
+                code, text = self.play("--carry")
+                self.assertEqual((code, self.played()), (0, [(4, self.team(self.TEAM))]))
+                self.assertIn(f"  floor 3: {why}", text)
+                self.assertIn("floors left open: 3-4\n", text)
+        self.wins = {(4, self.team(self.TEAM)): 3}
+        self.assertIn("2 of 3 floors have a team that wins every seed (1 saved before, 1 carried, 0 searched); floors left open: 3\n",
+                      self.play("--carry")[1])
+
+    def test_mode_75_is_unverified_also_when_the_floor_is_saved(self):
+        self.save(2, self.TEAM, date=self.DATE)
+        self.mode75 = {2, 3}
+        self.assertEqual(self.play("--carry")[1].count("UNVERIFIED: mode 75 has no reference battle"), 2)
+
+    def test_a_floor_without_a_winner_does_not_end_the_run(self):
+        self.wins = {(4, self.FULL): 3}
+        code, text = self.play(*self.GO)
+        self.assertEqual(code, 0)
+        self.assertIn("blocker: floor 2, closest try 0 of 3\n", text)
+        self.assertIn("blocker: floor 3, closest try 0 of 3\n", text)
+        self.assertIn("1 of 3 floors have a team that wins every seed (0 saved before, 0 carried, 1 searched); floors left open: 2-3\n", text)
+        code, text = self.play(*self.GO)   # today's failed searches are not repeated
+        self.assertNotIn(self.FULL, [p for _, p in self.played()])
+        self.assertIn("(searched before: " + self.name(2), text)
+
+    def test_a_lost_search_with_host_errors_is_made_again(self):
+        doc = self.doc(302, self.TEAM, 0, pool=self.FULL)
+        for errors, again in ((5, True), (0, False)):
+            doc["stages"]["302"]["phase1"] = {"battles": 6, "host_errors": errors}
+            (self.folder / self.name(2)).write_text(json.dumps(doc))
+            with self.subTest(errors=errors):
+                text = self.play(*self.GO, "--to-floor", "2")[1]
+                self.assertEqual((self.FULL in [p for _, p in self.played()], "searched before" in text), (again, not again))
+
+    def test_with_no_search_left_the_next_floor_is_tried(self):
+        self.save(1, self.TEAM)
+        self.wins = {(4, self.team(self.TEAM)): 3}
+        code, text = self.play("--carry")
+        self.assertEqual((code, self.played()), (0, [(f, self.team(self.TEAM)) for f in (2, 3, 4)]))
+        self.assertIn("\nfloor 2 needs a search\n", text)
+        self.assertIn("\nfloor 3 needs a search\n", text)
+        self.assertEqual(sorted(p.name for p in self.folder.iterdir()), [self.name(1, "2026-12-01"), self.name(4)])
+
+    def test_a_pool_that_does_not_fit_is_left_open_and_the_next_floor_is_tried(self):
+        real = self.lineup_main
+
+        def main(argv):
+            if not self.calls:
+                self.calls.append(argv)
+                raise lineup.NoTeamFits("why")
+            return real(argv)
+        self.wins = {(3, self.FULL): 3, (4, self.team(self.TEAM)): 3}
+        with mock.patch.object(self, "lineup_main", side_effect=main):
+            code, text = self.play("--carry", "--searches", "1")   # no battle, so the search is not used up
+        self.assertEqual((code, len(self.calls)), (0, 3))
+        self.assertIn("blocker: floor 2, why\n", text)
+        self.assertIn("floors left open: 2\n", text)
+
+    def test_an_exit_code_of_lineup_ends_the_run(self):
+        self.save(1, self.TEAM)
+        self.code = 3
+        self.assertEqual((self.play(*self.GO)[0], len(self.calls)), (3, 1))   # `play` checks that no carry file is left
+
+    def test_a_winner_of_another_group_login_state_or_pack_is_not_saved(self):
+        for kw in ({"group": 999}, {"login": 1}, {"state": "old"}, {"pack": "old"}):
+            with self.subTest(**kw):
+                self.save(2, self.TEAM, date=self.DATE, **kw)
+                text = self.play("--carry", "--to-floor", "2")[1]
+                self.assertNotIn("floor 2: saved", text)
+                self.assertEqual(self.played(), [(2, self.team(self.TEAM))])
+
+    def test_a_legend_trial_file_is_no_source(self):
+        (self.folder / "legend-trial-2026-12-01-t3-f1.json").write_text(json.dumps(self.doc(1, self.TEAM, 3)))
+        self.assertEqual((self.play("--carry")[0], self.calls), (0, []))
+
+    def test_records_need_carry(self):
+        self.assertEqual((self.play("--records")[0], self.calls), ("bad", []))
+        self.assertEqual((self.play("--records", "--carry", "--report")[0], self.calls), ("bad", []))
+
+    def test_record_heroes_join_the_search_and_are_played_first(self):
+        store_records(self, (302, [2, 3, 4, 5, 6]), (303, [1, 2, 3, 5, 6]), (304, [1, 2, 3, 4, 5]))
+        self.limits = {3: {**NOLIM, "allow": frozenset({1, 2, 3, 4, 5})}}   # hero 6 is a record's, but not allowed on floor 3
+        cut, team = "2,3,4,5,6", "1,2,3,4,5"
+        self.wins = {(2, cut): 3, (3, team): 3}
+        code, text = self.play(*self.GO, "--records", "--extra", "4")
+        self.assertEqual((code, self.played()), (0, [(2, cut), (3, team), (4, team), (4, team)]))
+        self.assertIn("  record formations: 3 groups, 3 formations, newest fetch none\n", text)
+        self.assertIn("  floor 2: 1 stored records, 5 of their 5 heroes owned and allowed: 1 teams\n", text)
+        self.assertIn("  floor 3: 1 stored records, 4 of their 5 heroes owned and allowed: too few for a team\n", text)
+        self.assertIn("  floor 4: 1 stored records, 5 of their 5 heroes owned and allowed: the whole pool of the search, not played twice\n", text)
+        self.assertIn("  floor 4: no winner with 5 of 6 owned heroes tried\n", text)
+        self.assertIn("(0 saved before, 0 carried, 1 record heroes, 1 searched); floors left open: 4\n", text)
+        ladder = {f: json.loads((self.folder / self.name(f)).read_text())["inputs"]["ladder"] for f in (2, 3, 4)}
+        self.assertEqual(ladder[4], {"step": "search", "pool": 5, "of": 6, "record_heroes": 1})
+        self.assertEqual(ladder[3], {"step": "search", "pool": 5, "of": 5, "record_heroes": 1})
+        self.assertEqual({k: v for k, v in ladder[2].items() if k != "forms"},
+                         {"step": "records", "pool": 6, "of": 6, "heroes": 5, "formations": 1})
+
+    def test_records_that_make_a_too_small_pool_large_enough(self):
+        store_records(self, (302, [2, 3, 4, 5, 6]))
+        code, text = self.play("--carry", "--records", "--extra", "2", "--to-floor", "3")
+        self.assertEqual((code, self.played()), (0, [(2, "2,3,4,5,6")]))
+        self.assertIn("\nfloor 2 needs a search\n", text)
+        self.assertIn("  floor 3: not enough allowed heroes: 2 of 5", text)
+
+    def test_plan_prints_one_search_and_plays_nothing(self):
+        code, text = self.play(*self.GO, "--", "--plan")
+        self.assertEqual((code, self.played(), list(self.folder.iterdir())), (0, [(2, self.FULL)], []))
+        self.assertIn("at most 2 teams a floor, 8 battles a floor, 24 for 3 floors; full searches left: 9", text)
+
+
 LEG_ACTIVE = "ed.ConditionX.EpActiveDays()>=1"
 LEG_23 = "ed.ConditionX.IsSeasonPhase(2) or ed.ConditionX.IsSeasonPhase(3)"
 LEG_3 = "ed.ConditionX.IsSeasonPhase(3)"
@@ -1352,6 +1592,18 @@ class LegendPool(unittest.TestCase):
             code = parse("legend-trial", "cap", "--date", "2026-12-07", *extra, "--", "--plan", out=out)
         return code, out.getvalue(), calls
 
+    def test_a_smaller_pool_is_the_beginning_of_the_whole_order(self):   # OPT-73
+        from tools import modes
+        own = [("d", None, 0, "p", None, "out")]
+        with mock.patch.object(modes, "own_battles", return_value=own) as read, \
+                mock.patch.object(modes, "recorded_team", return_value=([33, 5, 99], 0)):
+            order, *pools = modes.own_pools([], self.acc(), None, b"", (None, 0, 1, 4, 20), (20,))
+            self.assertEqual(read.call_count, 1)
+            self.assertEqual(modes.own_pool([], self.acc(), None, b"", 4, (20,)), pools[2])
+        self.assertEqual((sorted(order), order[:4]), (sorted(self.ROSTER), [5, 33, 3, 1]))
+        for pool in pools:
+            self.assertEqual(pool, order[:len(pool)])
+
     def test_extra_default_is_20_and_an_explicit_value_is_used_as_given(self):
         from tools import modes
         got = []
@@ -1379,7 +1631,180 @@ class LegendPool(unittest.TestCase):
         self.assertEqual(modes.size_of(["--size=3"]), 3)
 
 
-class LegendCarry(unittest.TestCase):
+class LegendRecords:
+    """OPT-73: `--records` of the floor ladder. Hero 3 is the stage record's, so the order is 3, 1, 2, 4, 5, 6."""
+
+    REC = ("--tower", "1", "--carry", "--records")
+    G2 = 9101002
+
+    def ladder(self, floor):
+        return json.loads((self.folder / self.name(floor)).read_text())["inputs"].get("ladder")
+
+    def floor2(self, *more):
+        return self.play(*self.REC, "--from-floor", "2", "--to-floor", "2", *more)
+
+    def test_records_go_with_carry_and_not_with_report(self):
+        for argv in (("--records",), ("--records", "--report"), ("--records", "--carry", "--report")):
+            with self.subTest(argv=argv):
+                self.assertEqual((self.play("--tower", "1", *argv)[0], self.calls), ("bad", []))
+
+    def test_without_records_no_formation_is_read(self):
+        from tools import lineup_seeds
+        with mock.patch.object(lineup_seeds, "load_formations", side_effect=AssertionError("read")):
+            text = self.play("--tower", "1", "--carry", "--searches", "1")[1]
+        self.assertEqual(self.played(), [self.FULL])
+        self.assertIn("(0 saved before, 0 carried, 0 searched); stopped at floor: 1\n", text)
+        for word in ("record", "no winner with"):
+            self.assertNotIn(word, text)
+        self.assertEqual(self.ladder(1), {"step": "search", "pool": 6, "of": 6, "record_heroes": 0})
+
+    def test_a_carried_file_says_so(self):
+        self.save(1, self.TEAM)
+        self.wins = {(2, self.team(self.TEAM)): 3}
+        self.play("--tower", "1", "--carry", "--from-floor", "2", "--to-floor", "2", "--extra", "4")
+        self.assertEqual(self.ladder(2), {"step": "carry", "pool": 5, "of": 6})
+
+    def test_the_record_heroes_win(self):
+        store_records(self, (self.G2, [6, 5, 4, 3, 2]), (self.G2, [2, 3, 4, 5, 77]), (self.G2, [1, 2, 3, 4, 5], 2), (55, self.TEAM))
+        self.wins = {(2, "3,2,4,5,6"): 3}
+        code, text = self.floor2("--extra", "3", "--", "--place", "3", "--fit", "9")
+        self.assertEqual((code, self.played()), (0, ["3,2,4,5,6"]))   # in the order of the search, not of the record
+        self.assertEqual(self.calls[0][-2:], ["--place", "0"])
+        self.assertNotIn("--fit", self.calls[0])
+        got = self.ladder(2)
+        self.assertRegex(got.pop("forms"), "^[0-9a-f]{16}$")
+        self.assertEqual(got, {"step": "records", "pool": 6, "of": 6, "heroes": 5, "formations": 2})
+        self.assertEqual(json.loads((self.folder / self.name(2)).read_text())["inputs"]["pool"], "3,2,4,5,6")
+        self.assertIn("1 of 1 floors have a team that wins every seed (0 saved before, 0 carried, 1 record heroes, 0 searched); "
+                      "stopped at floor: none\n", text)
+        self.assertNotIn("secret-record", text + (self.folder / self.name(2)).read_text())
+        text = self.floor2("--extra", "3")[1]                          # a restart
+        self.assertEqual(self.calls, [])
+        self.assertIn("floor 2: saved, 3 of 3 wins", text)
+
+    def test_the_record_heroes_fail(self):
+        store_records(self, (self.G2, [2, 3, 4, 5, 6]))
+        for more, played, step in (((), ["3,2,4,5,6"], None), (("--searches", "1"), ["3,2,4,5,6", self.FULL], "search")):
+            with self.subTest(more=more):
+                code, text = self.floor2("--extra", "4", *more)
+                self.assertEqual((code, self.played(), bool(self.saved())), (0, played, step is not None))
+                self.assertIn("the best team of the record heroes wins 0 of 3\n", text)
+                self.assertEqual("\nfloor 2 needs a search\n" in text, step is None)
+                self.assertEqual("  floor 2: no winner with 6 of 6 owned heroes tried\n" in text, step is not None)
+        self.assertEqual(self.ladder(2), {"step": "search", "pool": 6, "of": 6, "record_heroes": 1})
+
+    def test_an_owned_hero_no_record_uses_stays_out_and_extra_is_kept(self):
+        store_records(self, (self.G2, [1, 2, 3, 4, 6]))
+        text = self.floor2("--extra", "3", "--searches", "1")[1]       # default 3,1,2,4; 6 is added, 5 is in neither
+        self.assertEqual(self.played(), ["3,1,2,4,6"])                 # the cut is the whole pool: one search
+        self.assertIn("not played twice\n", text)
+        self.assertIn("no winner with 5 of 6 owned heroes tried\n", text)
+
+    def test_a_hero_of_another_race_or_with_an_ended_hire_is_in_neither(self):
+        store_records(self, (self.G2, [1, 2, 3, 4, 20]), (self.G2, [1, 2, 3, 5, 6]))
+        self.hired = {6}
+        text = self.floor2("--extra", "4", "--searches", "1")[1]
+        self.assertEqual(self.played(), ["3,1,2,4,5"])
+        self.assertIn("2 stored records, 5 of their 7 heroes owned and allowed", text)
+
+    def test_a_floor_without_a_record(self):
+        store_records(self, (9101001, [2, 3, 4, 5, 6]))
+        self.wins = {(1, "3,2,4,5,6"): 3, (2, "3,1,2,4,5"): 2}
+        text = self.play(*self.REC, "--to-floor", "2", "--extra", "4", "--searches", "1")[1]
+        self.assertEqual(self.played(), ["3,2,4,5,6", "3,2,4,5,6", "3,1,2,4,5"])   # floor 1's cut, carried up, floor 2's default pool
+        self.assertIn("  floor 2: no stored record, the default pool of 5\n", text)
+
+    def test_a_cut_smaller_than_a_team(self):
+        store_records(self, (self.G2, [1, 2, 77, 78, 79]))
+        text = self.floor2("--searches", "1")[1]
+        self.assertEqual(self.played(), [self.FULL])
+        self.assertIn("  floor 2: 1 stored records, 2 of their 5 heroes owned and allowed: too few for a team\n", text)
+
+    def test_an_earlier_search_blocks_only_a_pool_it_held(self):
+        store_records(self, (self.G2, [2, 3, 4, 5, 6]))
+        self.save(2, self.TEAM, wins=0, date=self.DATE, pool="3,1,2,4,5")
+        self.floor2("--extra", "4", "--searches", "1")                 # hero 6 is new
+        self.assertEqual(self.played(), ["3,2,4,5,6", self.FULL])
+        text = self.floor2("--extra", "4", "--searches", "1")[1]
+        self.assertEqual(self.calls, [])
+        self.assertIn("(searched before: ", text)
+        self.assertIn("  floor 2: no winner with 6 of 6 owned heroes tried\n", text)
+
+    def test_a_wider_extra_searches_a_lost_floor_again(self):
+        store_records(self, (self.G2, [1, 2, 3, 4, 77]))
+        text = self.floor2("--extra", "4", "--searches", "1")[1]
+        self.assertIn("no winner with 5 of 6 owned heroes tried\n", text)
+        self.floor2("--extra", "5", "--searches", "1")
+        self.assertEqual(self.played(), [self.FULL])
+
+    def test_a_lost_search_with_host_errors_says_so(self):
+        store_records(self, (self.G2, [1, 2, 3, 4, 77]))
+        real = self.doc
+        with mock.patch.object(self, "doc", side_effect=lambda *a, **k: (lambda d: next(iter(d["stages"].values())).update(
+                phase1={"battles": 6, "host_errors": 4}) or d)(real(*a, **k))):
+            self.assertIn("no winner with 6 of 6 owned heroes tried; 4 battles ended with a host error", self.floor2("--searches", "1")[1])
+
+    def test_no_formation_of_these_floors(self):
+        store_records(self, (55, self.TEAM))
+        self.wins = {(f, self.FULL): 3 for f in (1, 2)}
+        code, text = self.play(*self.REC, "--to-floor", "2", "--searches", "2")
+        self.assertEqual((code, self.played()[0]), (0, self.FULL))
+        self.assertIn("  record formations: 0 groups, 0 formations, newest fetch none\n", text)
+        self.assertNotIn("stored record", text)
+        self.assertIn("2 of 2 floors have a team", text)
+
+    def test_formations_that_cannot_be_used_end_the_run_before_a_battle(self):
+        self.save(1, self.TEAM)
+        store_records(self)
+        for text in (None, "{"):                                       # the PC's folder without the file, and with a broken one
+            with mock.patch.dict(os.environ, {"GAMELAB_HISTORY_SPOOL_ONLY": "1"}):
+                if text:
+                    from tools import record_file
+                    broken = record_file.path_of(Path(os.environ["GAMELAB_HISTORY_DIR"]))
+                    broken.parent.mkdir(parents=True, exist_ok=True)
+                    broken.write_text(text)
+                code, _ = self.play(*self.REC, "--searches", "1")
+            with self.subTest(text=text):
+                self.assertIn("scripts/pc.py inputs --push", str(code))
+                self.assertEqual(self.calls, [])
+
+    def test_a_history_folder_inside_the_repository_ends_the_run(self):
+        from gamelab.paths import REPO_ROOT
+        with mock.patch.dict(os.environ, {"GAMELAB_HISTORY_DIR": str(REPO_ROOT / "tmp-history")}):
+            code, _ = self.play(*self.REC)
+        self.assertEqual((str(code)[:7], self.calls), ("modes: ", []))
+
+    def test_an_exit_code_in_the_record_step_leaves_no_file(self):
+        store_records(self, (self.G2, [2, 3, 4, 5, 6]))
+        real = self.lineup_main
+        with mock.patch.object(self, "lineup_main", side_effect=lambda argv: real(argv) or 7):
+            self.assertEqual(self.floor2("--extra", "4", "--searches", "1")[0], 7)   # `play` checks that no .records file is left
+        self.assertEqual((len(self.calls), self.saved()), (1, []))
+
+    def test_record_heroes_that_fit_no_field(self):
+        store_records(self, (self.G2, [2, 3, 4, 5, 6]))
+        real = self.lineup_main
+
+        def main(argv):
+            if not self.calls:
+                self.calls.append(argv)
+                raise lineup.NoTeamFits("why")
+            return real(argv)
+        with mock.patch.object(self, "lineup_main", side_effect=main):
+            text = self.floor2("--extra", "4", "--searches", "1")[1]
+        self.assertEqual(self.played(), ["3,2,4,5,6", self.FULL])
+        self.assertIn("  floor 2: the record heroes are not played, why\n", text)
+
+    def test_plan_names_the_largest_cut(self):
+        store_records(self, (9101001, [1, 2, 3, 4, 77]), (self.G2, [1, 2, 3, 4, 5]), (self.G2, [1, 2, 3, 4, 6]), (9101003, [2, 3, 4, 5, 6]))
+        code, text = self.play(*self.REC, "--extra", "4", "--", "--plan", "--phase1-seeds", "2", "--top", "4")
+        # floor 1's cut is too small and floor 2's is its whole pool; floor 3's is one team, so 2 + 3 battles
+        self.assertEqual((code, self.played(), self.saved()), (0, [self.FULL], []))
+        self.assertIn("9101003:5", self.calls[0])
+        self.assertIn("  record heroes: at most 5 battles a floor (floor 3); one full search of floor 3:\n", text)
+
+
+class LegendCarry(LegendRecords, unittest.TestCase):
     """OPT-63: `--carry`, `--searches` and `--report`. `tools.lineup` is a fake that writes the file a real run writes."""
 
     TEAM, LOW, FULL = [1, 2, 3, 4, 5], [2, 3, 4, 5, 6], "3,1,2,4,5,6"   # FULL: LegendPool's Human pool of a search
@@ -1597,6 +2022,15 @@ Legend Trial 2026-12-07: tower 1 (Human) floors 1-2: 1 of 2 floors have a team t
                 self.save(1, [3, 1, 2, 4, 5], wins=1, date=date, **{"pool": self.FULL, **kw})
                 self.play("--tower", "1", "--carry", "--searches", "1")
                 self.assertEqual(self.played()[-1], self.FULL)
+
+    def test_a_lost_search_with_host_errors_is_made_again(self):
+        doc = self.doc(9101001, [3, 1, 2, 4, 5], 1, pool=self.FULL)
+        for errors, again in ((5, True), (0, False)):
+            doc["stages"]["9101001"]["phase1"] = {"battles": 6, "host_errors": errors}
+            (self.folder / self.name(1)).write_text(json.dumps(doc))
+            with self.subTest(errors=errors):
+                text = self.play("--tower", "1", "--carry", "--searches", "1")[1]
+                self.assertEqual((self.FULL in self.played(), "searched before" in text), (again, not again))
 
     def test_what_if_and_json_are_refused_before_any_battle(self):
         for argv in (("--what-if", "1:x"), ("--what-if=1:x",), ("--what", "1:x"), ("--json", "x"), ("--js", "x"), ("--js=x",)):

@@ -78,7 +78,7 @@ archive it cannot look into counts too. It only reads.
 
 Record formations (ENV-13). A stage search there reads the stored formations from the file of tools.record_file, for the
 store never travels. `inputs --push` brings the file in line with the store before it compares what to send, and a start
-of a row in FORMATION_ROWS is refused while the file is not what the store gives (R16). A machine without the store does
+of a row in FORMATION_ROWS, or of the floor ladder with --records, is refused while the file is not what the store gives (R16). A machine without the store does
 neither.
 
 Config, WORK/pc-sync/pc.json (GAMELAB_PC_CONFIG names another file): `ssh` (the destination), `distro`, `user`,
@@ -223,7 +223,7 @@ MODULES = {
         "inputs": tuple(f"{pc_remote.HOT}/frontier/*/{f}.json" for f in ("rank-" + 4 * "[0-9a-f]" + "*", "rank-levers",
                                                                        "closeness"))},
     "tools.modes dura": {"kind": "search", "pack": "hot", "canary": ("spool",), "adopt": ("afk-work*/modes/**/*.json",),
-                         "machine": ("inputs/captures", "inputs/cost")},
+                         "machine": ("inputs/captures", "inputs/cost"), "replace": ("afk-work*/modes/*/dura-*.json",)},
     "tools.modes dream-realm": {"kind": "search", "pack": "hot", "canary": (), "machine": (), "logs": False,
                                 "adopt": ("afk-work*/modes/**/*.json", "afk-work*/studies/**/*.json"),
                                 "code": ("tools/charms.py", "tools/modes.py", "tools/score_pool.py", "tools/team_split.py",
@@ -239,12 +239,16 @@ MODULES = {
                            "adopt": ("afk-work*/modes/**/*.json",),
                            "code": ("tools/primal.py", "tools/primal_starts.py", "tools/modes.py", "tools/score_pool.py",
                                     "tools/team_split.py", "gamelab/learn/order.py", "gamelab/learn/ridge.py")},
+    "tools.floor_teams": {"kind": "search", "pack": "hot", "canary": ("twice",), "logs": False, "machine": ("inputs/captures",),
+                          "adopt": ("afk-work*/modes/**/*.json",), "replace": ("afk-work*/modes/**/floor-teams-*.json",),
+                          "code": ("tools/floor_teams.py", "tools/lineup_seeds.py", "tools/modes.py", "tools/winprob.py")},
     "tools.score_pool": {"kind": "check", "pack": None, "canary": (), "machine": (), "adopt": (),
                          "inputs": ("afk-work/learn/briefs",),
                          "shows": {"tools.primal climb": ("primal",),
                                    "tools.modes dream-hunt": ("dream-hunt",),
                                    "tools.modes dream-realm": ("dream-realm", "charms")}}}
-FORMATION_ROWS = ("tools.stage_pngs", "tools.lineup")  # the rows that read the stored record formations (R16)
+FORMATION_ROWS = ("tools.stage_pngs", "tools.lineup", "tools.floor_teams")  # the rows that read the stored record formations (R16)
+FLOOR_ROWS = ("tools.modes dura", "tools.modes legend-trial")  # the floor ladder; with --records it reads them too
 # Why a subcommand of a module with named rows has none; "" is any other.
 NO_ROW = {"tools.frontier": {
     **dict.fromkeys(("report", "levers", "check"), "plays nothing: run it on this machine"),
@@ -266,9 +270,12 @@ RANK_NUMBERS = ("--held-out", "--blockers", "--horizon", "--seeds", "--max-forma
 RANK_OPTIONS = (*RANK_NUMBERS, *ACCOUNT, "--when", "--lever", "--baseline", "--hero-levers", "--include-saving", "--verbose",
                 "--plan", "--show", "--json", "--results", "--account-from")  # all that tools.frontier rank takes
 DURA_OPTIONS = (*ACCOUNT, "--state", "--account-from", "--date", "--utc-offset", "--tower", "--from-floor", "--to-floor",
-                "--extra", "--show")  # all that tools.modes dura takes before the `--`
+                "--extra", "--show", "--carry", "--searches", "--records")  # all that tools.modes dura takes before the `--`
 LEGEND_OPTIONS = (*ACCOUNT, "--state", "--account-from", "--date", "--tower", "--from-floor", "--to-floor", "--extra", "--show",
-                  "--carry", "--searches")  # those of tools.modes legend-trial before the `--`, without --report
+                  "--carry", "--searches", "--records")  # those of tools.modes legend-trial before the `--`, without --report
+FLOOR_TEAMS_MODES = ("legend-trial", "dura")
+FLOOR_TEAMS_OPTIONS = (*ACCOUNT, "--account-from", "--date", "--tower", "--floors", "--seeds", "--fresh", "--plan",
+                       "--verify", "--out-dir")  # all that tools.floor_teams takes
 HUNT_OPTIONS = (*ACCOUNT, *(f"--{o}" for o in (
     "state", "account-from", "date", "show", "teams", "bench", "artifacts", "seeds", "seed", "budget", "attempts", "validate",
     "climb", "moves", "out", "workers", "back-test", "converge", "starts", "library", "patience", "field-budget",
@@ -1003,11 +1010,25 @@ def floor_rules(command, options, arguments, refuse):
     one_day(command, own, refuse)
     if option(more, "--fit") and "--plan" not in more:
         refuse("name --effort: --fit chooses by this machine's speed")
+    searches = option(own, "--searches")
+    if searches and ("--carry" not in own or len(searches) > 1 or not re.fullmatch("[0-9]+", searches[0] or "")):
+        refuse("--searches takes one whole number and goes with --carry")
+    if "--records" in own and "--carry" not in own:
+        refuse("--records goes with --carry")
     return "--show" in own or "--plan" in more
 
 
 def dura_rules(arguments, refuse):
-    return floor_rules("tools.modes dura", DURA_OPTIONS, arguments, refuse)
+    """Also one tower for a run that plays: its floors are claimed by name until it is fetched (R5)."""
+    still = floor_rules("tools.modes dura", DURA_OPTIONS, arguments, refuse)
+    if not still and not one_tower(split_off(arguments)[0]):
+        refuse("tools.modes dura needs one --tower T: without it the day chooses the towers")
+    return still
+
+
+def one_tower(own):
+    towers = option(own, "--tower")
+    return len(towers) == 1 and re.fullmatch("[0-9]+", towers[0] or "") is not None
 
 
 def legend_rules(arguments, refuse):
@@ -1016,11 +1037,8 @@ def legend_rules(arguments, refuse):
     if any(a.partition("=")[0] == "--report" for a in own):
         refuse("tools.modes legend-trial --report plays nothing: run it on this machine")
     still = floor_rules("tools.modes legend-trial", LEGEND_OPTIONS, arguments, refuse)
-    towers, searches = option(own, "--tower"), option(own, "--searches")
-    if len(towers) != 1 or not re.fullmatch("[0-9]+", towers[0] or ""):
+    if not one_tower(own):
         refuse("tools.modes legend-trial needs one --tower T: without it the clock and the newest reply choose the towers")
-    if searches and ("--carry" not in own or len(searches) > 1 or not re.fullmatch("[0-9]+", searches[0] or "")):
-        refuse("--searches takes one whole number and goes with --carry")
     return still
 
 
@@ -1122,10 +1140,44 @@ def loses_a_win(old, new):
     return was[2] and was[0] == now[0] and (now[1] < was[1] if now[2] else now[1] <= was[1])
 
 
-KEEPS = {"tools.modes legend-trial": loses_a_win}  # by row: which file here is better than the one it may `replace`
+def keeps_its_battles(old, new):
+    """Whether the saved floor `old` of tools.floor_teams stays; both are the bytes of its files. Only one with host errors gives way,
+    and only to a file of the same setup, seeds and formations with fewer: the tool plays no other floor again."""
+    def read(data):
+        try:
+            doc = json.loads(data)
+            inputs, (stage,) = doc["inputs"], doc["stages"].values()
+            same = [inputs[k] for k in ("account", "pack_hash", "template_hash", "ults", "seed_list")], stage["records"]["forms"]
+            return same, sum(f["host_errors"] for f in stage["formations"])
+        except (KeyError, TypeError, ValueError, AttributeError):
+            return None
+    was, now = read(old), read(new)
+    return not (was and now and was[0] == now[0] and now[1] < was[1])
+
+
+KEEPS = {**dict.fromkeys(FLOOR_ROWS, loses_a_win), "tools.floor_teams": keeps_its_battles}  # by row: which file here is better than the one it may `replace`
+def floor_teams_rules(arguments, refuse):
+    """R2 for `tools.floor_teams`; whether it makes no result. `--verify` plays battles, but writes no file."""
+    if arguments[:1] not in [[m] for m in FLOOR_TEAMS_MODES]:
+        refuse("tools.floor_teams begins with legend-trial or dura")
+    in_full(arguments, FLOOR_TEAMS_OPTIONS, refuse)
+    if len(option(arguments, "--acct")) != 1:
+        refuse("tools.floor_teams needs one --acct")
+    one_day("tools.floor_teams", arguments, refuse)
+    for name, form, text in (("--tower", "[0-9]+", "T"), ("--floors", "[1-9][0-9]*(-[1-9][0-9]*)?", "A or A-B")):
+        given = option(arguments, name)
+        if len(given) != 1 or not re.fullmatch(form, given[0] or ""):
+            refuse(f"tools.floor_teams needs one {name} {text}")
+    folder = option(arguments, "--out-dir")
+    if folder and (len(folder) > 1 or not folder[0]):
+        refuse("tools.floor_teams takes one --out-dir DIR")
+    return "--plan" in arguments or "--verify" in arguments
+
+
 RULES = {"tools.frontier rank": rank_rules, "tools.modes dura": dura_rules, "tools.modes dream-realm": dream_rules,
          "tools.modes legend-trial": legend_rules, "tools.modes dream-hunt": hunt_rules,
-         "tools.primal climb": primal_rules, "tools.score_pool": score_rules, "tools.verdict check": verdict_rules}  # the rows with a function of their own for R2
+         "tools.primal climb": primal_rules, "tools.score_pool": score_rules, "tools.verdict check": verdict_rules,
+         "tools.floor_teams": floor_teams_rules}  # the rows with a function of their own for R2
 
 
 def one_unit(module, arguments):
@@ -1550,23 +1602,28 @@ def new_result(row_name, typed, base):
 
 
 def floor_to_play(base, arguments):
-    """R13 for a canary of `tools.modes legend-trial --carry`, which skips a floor that is saved: without a battle nothing
+    """R13 for a canary of `tools.modes dura` or `legend-trial` with `--carry`, which skips a floor that is saved: without a battle nothing
     could be compared."""
     own = split_off(arguments)[0]
     if "--carry" not in own:
         return
     tower, floor = (int(option(own, name)[0]) for name in ("--tower", "--from-floor"))
-    file = f"modes/{option(own, '--acct')[0]}/legend-trial-{option(own, '--date')[0]}-t{tower}-f{floor}.json"
+    file = f"modes/{option(own, '--acct')[0]}/{own[0]}-{option(own, '--date')[0]}-t{tower}-f{floor}.json"
     if any((base / work / file).is_file() for work in pc_remote.WORK_FOLDERS):
         raise PcError(f"floor {floor} of tower {tower} is saved for this day, and --carry may play no battle there, so the "
                       "canary could not pass: name a floor without a file, or leave --carry out (R13)", 4)
 
 
 def floors_of(arguments):
-    """The files that a run of `tools.modes legend-trial` may write, for the ticket: pc_remote.same_floors()."""
+    """The files that a run of `tools.modes dura` or `legend-trial`, or of tools.floor_teams, may write, for the ticket:
+    pc_remote.same_floors(). An `--out-dir` is not looked at: two runs of tools.floor_teams on one floor never go together."""
+    if arguments[0] in FLOOR_TEAMS_MODES and option(arguments, "--floors"):
+        a, _, b = option(arguments, "--floors")[0].partition("-")
+        return {"file": f"modes/{option(arguments, '--acct')[0]}/floor-teams-{arguments[0]}-{option(arguments, '--date')[0]}-"
+                        f"t{int(option(arguments, '--tower')[0])}-f", "from": int(a), "to": int(b or a)}
     own = split_off(arguments)[0]
     first, last = ([int(v) for v in option(own, name) if re.fullmatch("[0-9]+", v or "")] for name in ("--from-floor", "--to-floor"))
-    return {"file": f"modes/{option(own, '--acct')[0]}/legend-trial-{option(own, '--date')[0]}-t{int(option(own, '--tower')[0])}-f",
+    return {"file": f"modes/{option(own, '--acct')[0]}/{own[0]}-{option(own, '--date')[0]}-t{int(option(own, '--tower')[0])}-f",
             "from": min(first, default=0), "to": max(last, default=None)}
 
 
@@ -1623,7 +1680,7 @@ def do_start(pc, args, say):
             raise PcError("--adopt is a pattern below afk-work/ or afk-work-hotupdate/ (R3)", 4)
     if row_name in ("tools.modes dream-realm", "tools.modes dream-hunt", "tools.primal climb") and kind == "search":
         new_result(row_name, typed, base)
-    if row_name == "tools.modes legend-trial" and canary:
+    if row_name in FLOOR_ROWS and canary:
         floor_to_play(base, typed)
     active = room(pc, name, args.after)
     if row.get("alone"):
@@ -1642,7 +1699,8 @@ def do_start(pc, args, say):
     if loose:
         raise PcError(f"{len(loose)} arguments name files of the work folders that are not kept in step with the PC "
                       "(R10; --needs PATTERN)", 6, "\n".join(loose))
-    if row_name in FORMATION_ROWS and formations_file("stale"):
+    reads = row_name in FORMATION_ROWS or row_name in FLOOR_ROWS and "--records" in split_off(typed)[0]
+    if reads and formations_file("stale"):
         raise PcError("the file of the stored record formations is not what the history store gives now (R16; "
                       "scripts/pc.py inputs --push)", 6)
     inputs = in_step(pc, scope, "".join(f" --needs {shlex.quote(n)}" for n in scope[len(SIM_INPUTS):]))
@@ -1656,11 +1714,12 @@ def do_start(pc, args, say):
               "workers": args.workers, "decided": words, "decided_on": day,
               "adopt": [*row["adopt"], *args.adopt], "audit": args.audit, "unchecked": args.unchecked,
               "canary": canary, "pack": pack, "after": args.after, "uv": pc.config["uv"]}
-    if "shows" in row:
-        ticket["shown"] = {other: row_digests(other, digests, top) for other in row["shows"]}
+    shows = [*row.get("shows", ()), *([row_name] if canary and "code" in row else [])]  # a canary's record is the row's own
+    if shows:
+        ticket["shown"] = {other: row_digests(other, digests, top) for other in shows}
     if kind == "search" and "spool" in row["canary"]:
         ticket["cross"] = REPLAYED
-    if kind == "search" and row_name == "tools.modes legend-trial":
+    if kind == "search" and row_name in (*FLOOR_ROWS, "tools.floor_teams"):
         ticket["floors"] = floors_of(typed)
     if kind == "search" and canary == "twice":
         ticket.update(twice=SECOND_WORKERS, machine=list(row["machine"]))
@@ -2397,8 +2456,8 @@ def do_fetch(pc, args, say):
     resumed = False
     if verified == total and passed and not moved:
         if canary and not empty:
-            write_record(record_stem(row_name), run.ticket["digests"]["mac"], run=name, canary=canary, result=crossed,
-                         exit=seen["exit"], files=results or len(twins))
+            write_record(record_stem(row_name), run.ticket.get("shown", {}).get(row_name, run.ticket["digests"]["mac"]),
+                         run=name, canary=canary, result=crossed, exit=seen["exit"], files=results or len(twins))
         for other, text in shown.items():
             write_record(record_stem(other), run.ticket.get("shown", {}).get(other, run.ticket["digests"]["mac"]),
                          run=name, canary=None, result=text,
@@ -2499,8 +2558,9 @@ def mark_suspect(pc, run):
 def second_pass(pc, run):
     """What came out when the PC played a `twice` canary a second time (pc_remote.second_pass()): (whether every field of
     every result is equal and one of them is new, the counts as text). Without a new result under a name of its own (a pair),
-    all came from the store and nothing was played twice; what the row `replace`s is written by every run. twice.txt in the
-    run's folder keeps the second pass's output. A difference marks the run `suspect`, as in replay()."""
+    all came from the store and nothing was played twice; what the row `replace`s is written by every run, but for a row of KEEPS,
+    which writes a file only for what it played. twice.txt in the run's folder keeps
+    the second pass's output. A difference marks the run `suspect`, as in replay()."""
     there = pc.call("twice", name=run.name)[0]
     with open(run.folder / "twice.txt", "w", encoding="utf-8", newline="\n") as f:
         f.write(pc.scrub(there["log"]))
@@ -2513,8 +2573,9 @@ def second_pass(pc, run):
         text += f"; differs: {q.clean(', '.join(found['differ']))}"
         mark_suspect(pc, run)
     row = MODULES[ticket_row(run.ticket)]
+    always = () if ticket_row(run.ticket) in KEEPS else row.get("replace", ())
     new = [rel for rel in run.packed["members"] if pc_remote.classify(rel, row["adopt"]) == "adopt"
-           and pc_remote.classify(rel, row.get("replace", ())) != "adopt"]
+           and pc_remote.classify(rel, always) != "adopt"]
     if found["files"] and not new:
         text += "; no new pair, so no battle was played twice"
     return bool(new) and not found["differ"] and not run.ticket.get("suspect"), text

@@ -113,6 +113,25 @@ class Listing(ModesCase):
         self.assertNotIn("dream-hunt-a.teams", body)
         self.assertEqual(self.get("/modes/acct1/dream-hunt-a.teams")[0], 404)
 
+    def test_a_tower_floor_ranks_by_the_share_of_battles_won(self):
+        def best(*files):
+            for old in (self.root / "a1").glob("*.json"):
+                old.unlink()
+            for name, wins, seeds, damage in files:
+                doc = lineup("legend-trial", 4101, damage, wins=wins)
+                stage = doc["stages"]["4101"]
+                for row in (*stage["ranking"], *stage["placed"], *(r for a in stage["artifacts"] for r in a["ranking"])):
+                    row["seeds"] = seeds
+                self.put("a1", f"{name}.json", doc)
+            res, _ = modes.load_account(self.root, "a1")
+            return [r["name"] for r in res if r["best"]]
+        three = ("three", 3, 3, 1e9)
+        for wins in (5, 12):   # more wins of more battles, some lost: not the better team
+            self.assertEqual(best(three, ("many", wins, 13, 9e9)), ["three"], wins)
+        self.assertEqual(best(three, ("sure", 13, 13, 1e6)), ["sure"])        # the same share over more battles
+        self.assertEqual(best(three, ("more", 3, 3, 2e9)), ["more"])          # equal battles: damage, as before
+        self.assertEqual(best(("one", 1, 3, 9e9), ("two", 2, 3, 1e9)), ["two"])
+
     def test_dream_hunt_best_is_kills_then_lower_time_within_one_group_whatever_the_kind_of_run(self):
         self.put("a1", "x1.json", hunt(group=1, kills=4, ms=250000))
         self.put("a1", "x2.json", hunt(group=1, kills=4, ms=240000, slots=[1, 7, 8, 9]))

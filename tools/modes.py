@@ -116,7 +116,8 @@ dura --score win`).
 - Inputs: `tools.modes check` rebuilds a mode-20 battle from the stage template and the login. "Outcome" means the (result,
   damage) pair: the host's outcome on the rebuilt input equals its outcome on the server's own input (MEASURED, 2 of 2
   mode-20 battles).
-- `--carry [--searches N]` (OPT-63) plays a saved team of the floor or of a lower one alone first and searches where it fails;
+- `--carry [--records] [--searches N]` (OPT-63, OPT-73; `dura` too) plays a saved team of the floor or of a lower one alone first,
+  then the owned heroes of the floor's stored records, and searches where both fail (docs/sim/optimizer.md, "Floor ladder (OPT-73)");
   `--report` counts the open floors with a saved winner and plays nothing (docs/sim/optimizer.md, "Legend Trial (OPT-63)").
 - Floor config: MEASURED (3 of 3 mode-20 battles): stdLvID 0, influenceID 0, and group and rule equal the floor's
   TowerFloor row, which is what `legend-trial` builds.
@@ -823,20 +824,22 @@ def read_dream_config(lua, group, season):
     return list(zip(host.to_py(boss), host.to_py(rew))), std
 
 
-def own_pool(dirs, acc, pool, key, extra, modes=(14,), keep=None):
-    """Hero IDs to try: heroes of the own battles of `modes` (default Dream Realm 14; most used first, then by ID),
-    then `lineup.hero_pool`; the account's own heroes only, each once. `keep(tid)`: the roster is cut to the heroes it
-    accepts first (the race limit of a floor), so the ranking and the `extra` limit act on the allowed heroes."""
+def own_pools(dirs, acc, pool, key, extras, modes=(14,), keep=None):
+    """`own_pool` for each of `extras` (None: every hero of the roster), the captures read once. All are one order: a pool with fewer
+    extra heroes is the beginning of one with more."""
     roster = {h.tid: h.gs for h in acc["user"].heroes if keep is None or keep(h.tid)}
     used = Counter()
     for *_, out in own_battles(dirs, pool, key, modes, acc.get("uid")):
         used.update(recorded_team(out)[0])
     first = [h for h, _ in sorted(used.items(), key=lambda x: (-x[1], x[0]))]
-    out = []
-    for h in first + lineup.hero_pool(acc["deployed"], roster, extra):
-        if h in roster and h not in out:
-            out.append(h)
-    return out
+    return [[h for h in dict.fromkeys(first + lineup.hero_pool(acc["deployed"], roster, extra)) if h in roster] for extra in extras]
+
+
+def own_pool(dirs, acc, pool, key, extra, modes=(14,), keep=None):
+    """Hero IDs to try: heroes of the own battles of `modes` (default Dream Realm 14; most used first, then by ID),
+    then `lineup.hero_pool`; the account's own heroes only, each once. `keep(tid)`: the roster is cut to the heroes it
+    accepts first (the race limit of a floor), so the ranking and the `extra` limit act on the allowed heroes."""
+    return own_pools(dirs, acc, pool, key, (extra,), modes, keep)[0]
 
 
 def compare_recorded(best, recorded):
@@ -1173,7 +1176,7 @@ def dura(args, lineup_args, out=print):
                 check_user_pool(mine, lims[fl], units, f"floor {fl}")
             except ValueError as e:
                 sys.exit(str(e))
-    pools = {}
+    pools, orders = {}, {}
 
     def pool_of(lim):   # the owned roster cut to the floor's limits first, then ranked (own_pool)
         k = limit_key(lim)
@@ -1192,26 +1195,53 @@ def dura(args, lineup_args, out=print):
                 f"{len(pool_of(lims[fls[0]]))} allowed owned heroes: {pool_of(lims[fls[0]])}")
         return 0
     folder = results_folder(args)
-    results, unfit = [], []
-    for fl in range(a, b + 1):
-        group = rows[fl][0]
+    by_group = read_record_forms([rows[fl][0] for fl in range(a, b + 1)], out) if args.records else {}
+
+    def records_of(fl):   # with --records: the floor's `record_pools`, from every allowed owned hero in the order of pool_of
+        k = limit_key(lims[fl])
+        if k not in orders:
+            orders[k] = own_pools(dirs, acc, pool, key, (None, DURA_EXTRA if args.extra is None else args.extra), (DURA_MODE,),
+                                  keep=lambda h, lm=lims[fl]: allowed(h, lm, units))
+        return record_pools(*orders[k], by_group.get(rows[fl][0], ()), size)
+
+    def note(fl):
         if floor_mode[fl] == 75:
             out("UNVERIFIED: mode 75 has no reference battle")
+
+    def heroes_of(fl):   # the floor's pool, or None after the message why the floor is skipped
         try:
-            heroes, why = floor_team(lims[fl], units, pool_of(lims[fl]), size, mine, f"floor {fl}")
+            heroes, why = floor_team(lims[fl], units, records_of(fl).heroes if args.records else pool_of(lims[fl]), size, mine,
+                                     f"floor {fl}")
         except ValueError as e:
             sys.exit(str(e))
         if heroes is None:
             out(f"  floor {fl}: {why} ({limits_text(lims[fl])})")
-            continue
-        path = folder / f"dura-{date}-t{tower}-f{fl}.json"
-        argv = [*args.captures, "--battle", f"{group}:0", "--battle-kind", "dura", "--score", "win",
+        return heroes
+
+    def argv_of(fl, heroes, path):
+        argv = [*args.captures, "--battle", f"{rows[fl][0]}:0", "--battle-kind", "dura", "--score", "win",
                 "--pool", ",".join(map(str, heroes)), "--json", str(path)]
         for x in args.account_from or ():
             argv += ["--account-from", x]
-        argv += ["--uid", str(args.uid)]
+        return argv + ["--uid", str(args.uid)]
+
+    if args.carry:
+        run = carry_run(args, acc, lineup_args, size, "dura", "Dura's Trials", False, out)
+        run.group, run.heroes, run.argv, run.note = (lambda fl: rows[fl][0]), heroes_of, argv_of, note
+        run.owned = lambda fl: [h.tid for h in user.heroes if allowed(h.tid, lims[fl], units)]
+        if args.records:
+            run.records, run.any_records = records_of, bool(by_group)
+        return legend_carry(run, tower, a, b, lineup_args, out)
+    results, unfit = [], []
+    for fl in range(a, b + 1):
+        group = rows[fl][0]
+        note(fl)
+        heroes = heroes_of(fl)
+        if heroes is None:
+            continue
+        path = folder / f"dura-{date}-t{tower}-f{fl}.json"
         try:
-            code = lineup.main(argv + list(lineup_args))
+            code = lineup.main(argv_of(fl, heroes, path) + list(lineup_args))
         except lineup.NoTeamFits as e:
             out(f"  floor {fl}: not played, {e}")
             unfit.append(fl)
@@ -1675,12 +1705,12 @@ def size_of(lineup_args):
     return 5
 
 
-# ---- legend-trial --carry and --report (OPT-63) ----
+# ---- --carry of dura and legend-trial, legend-trial --report (OPT-63, OPT-73) ----
 # What --carry passes on to tools.lineup, besides --plan: how much is searched, never what is played or for whom. The same list
 # as SIZE_OPTIONS of scripts/pc.py, which is not imported (it is a script that changes sys.path); a test holds them equal.
 SIZE_OPTIONS = ("--workers", "--seeds", "--phase1-seeds", "--top", "--effort", "--fit", "--place-when", "--place",
                 "--place-search", "--place-top", "--place-moves", "--pet-search", "--pet-top")
-LEGEND_FILE = re.compile(r"legend-trial-(\d{4}-\d{2}-\d{2})-t(\d+)-f(\d+)\.json")
+LEGEND_FILE = re.compile(r"(dura|legend-trial)-(\d{4}-\d{2}-\d{2})-t(\d+)-f(\d+)\.json")
 
 
 def not_size(lineup_args):
@@ -1713,13 +1743,13 @@ def wins_all(result, seeds):
     return result[1] >= result[2] >= max(seeds, 1)
 
 
-def legend_files(folder, uid=None, owned=None):
-    """(saved floors, names of the files that cannot be read) of the `legend-trial-*` files of `folder`. A saved floor is
+def legend_files(folder, uid=None, owned=None, prefix="legend-trial"):
+    """(saved floors, names of the files that cannot be read) of the `<prefix>-*` files of `folder` (`dura` or `legend-trial`). A saved floor is
     {file, date, tower, floor, group, doc, result (`floor_result` with `owned`: a team with a hero
     the account does not have today, or whose hire has expired, is nobody's winner)}. A what-if run, another account's file and one
     saved with another `--score` than win (every battle counts as a win there) are left out."""
     files, bad = [], []
-    for p in sorted(Path(folder).glob("legend-trial-*.json")):
+    for p in sorted(Path(folder).glob(f"{prefix}-*.json")):
         m = LEGEND_FILE.fullmatch(p.name)
         if m is None:
             continue
@@ -1729,7 +1759,7 @@ def legend_files(folder, uid=None, owned=None):
             inputs, account = doc["inputs"], doc["inputs"].get("account") or {}
             if inputs.get("what_if") or inputs.get("score", "win") != "win" or (uid is not None and account.get("uid", uid) != uid):
                 continue
-            files.append({"file": p.name, "date": m[1], "tower": int(m[2]), "floor": int(m[3]), "group": int(group),
+            files.append({"file": p.name, "date": m[2], "tower": int(m[3]), "floor": int(m[4]), "group": int(group),
                           "doc": doc, "result": result})
         except (OSError, KeyError, TypeError, ValueError, AttributeError):
             bad.append(p.name)
@@ -1773,6 +1803,12 @@ def searched_pool(doc):
     return {int(x) for x in str(doc["inputs"].get("pool") or "").split(",") if x.strip().isdigit()}
 
 
+def host_errors(doc):
+    """The battles of a saved floor's first phase that the host could not finish (0 for a file that does not say)."""
+    (stage,) = doc["stages"].values()
+    return int((stage.get("phase1") or {}).get("host_errors") or 0)
+
+
 def report_lines(towers, files, login_ms, seeds):
     """The lines of `--report`. `towers`: [(tower, label, first, last, {floor: battle group})], first > last when nothing is
     open. A file counts for a floor only with the floor's battle group of today (a new season reuses the numbers), and as won
@@ -1801,25 +1837,128 @@ def report_lines(towers, files, login_ms, seeds):
     return lines + [f"open floors with a saved team that wins every seed: {done} of {total} ({seeds} seeds or more)"]
 
 
+def read_record_forms(groups, out):
+    """{battle group: [the one-team `records.formations` rows]} of the stored records of `groups`; exits, before any battle, when
+    this machine's formations cannot be used."""
+    from gamelab.paths import InsideRepoError
+    from tools import lineup_seeds, record_file
+    try:
+        forms = lineup_seeds.load_formations(groups)
+        out(f"  {record_file.line(forms)}")
+    except (InsideRepoError, RuntimeError) as e:
+        sys.exit(f"modes: {e}")
+    by_group = {}
+    for f in forms:
+        if f[3] == 1:
+            by_group.setdefault(f[2], []).append(f)
+    return by_group
+
+
+def record_pools(order, default, forms, size):
+    """What `--records` plays on a floor: heroes (the pool of its full search: `default` and the owned heroes of the records
+    `forms`), cut (those record heroes alone), teams (of the cut), formations, forms (their digest), added (the heroes the records
+    added to `default`) and of (the allowed owned heroes, all in `order`, whose beginning `default` is)."""
+    from tools import floor_records, lineup_seeds
+    cut, counts = floor_records.pool_cut(order, forms, size)
+    heroes = floor_records.search_pool(order, default, forms)
+    return argparse.Namespace(heroes=heroes, cut=cut, teams=counts["teams"], formations=len(forms), used=counts["heroes"],
+                              forms=lineup_seeds.forms_digest(forms) if forms else None, added=len(heroes) - len(default),
+                              of=len(order))
+
+
+def carry_run(args, acc, lineup_args, size, prefix, label, stop_at_blocker, out):
+    """What `legend_carry` needs for every tower of a run, without the functions of a floor; exits when there is no template."""
+    files, unread = legend_files(results_folder(args), acc.get("uid"), {h.tid for h in acc["user"].heroes}, prefix)
+    for name in unread:
+        out(f"  unreadable, treated as absent: {name}")
+    try:   # the state tools.lineup will write into the files of this run
+        opts = lineup_probe().parse_known_args(list(lineup_args))[0]
+        data, _ = lineup.play_account(acc, opts.account)
+    except lineup.NoTemplate as e:
+        refuse(e)
+    except ValueError as e:
+        sys.exit(f"modes: {e}")
+    return argparse.Namespace(files=files, today=(acc["user_ms"], lineup.account_state(data), lineup.pack_hash()),
+                              seeds=opts.seeds, battles=opts.phase1_seeds + opts.seeds, size=size, planned=False,
+                              phase1_seeds=opts.phase1_seeds, top=opts.top, records=None, any_records=False,
+                              searches=args.searches or 0, folder=results_folder(args), date=args.date_value, prefix=prefix,
+                              label=label, stop_at_blocker=stop_at_blocker, note=lambda fl: None)
+
+
 def legend_carry(run, tower, a, b, lineup_args, out=print):
     """Floors `a` to `b` of one tower with `--carry`: a floor saved today is skipped, then at most two saved
-    teams are played alone (`carry_source`), then, while `run.searches` lasts, the full search, unless a search of the same
-    pool, team size and seeds already failed today. Returns the exit code of `tools.lineup` when it is not 0, else 0. `run`: files,
+    teams are played alone (`carry_source`), then, with `--records`, the teams of the floor's owned record heroes
+    (`record_pools`), then, while `run.searches` lasts, the full search. The last two are left out when a search of a pool that
+    holds this one, of the same team size and seeds, already failed today without a host error. One with host errors is made again
+    on every run, and uses up a search each time. A floor left open ends the tower with `run.stop_at_blocker` (Legend Trial);
+    else the next floor is tried (Dura's Trials, whose sweep passes floors without a battle). Returns the exit code of
+    `tools.lineup` when it is not 0, else 0. `run`: prefix and label of the mode, stop_at_blocker, files,
     today (`floor_state`), seeds, battles (of one carried team), searches, folder, date, size, planned, and the functions
-    group(floor), heroes(floor) (the search's pool, or None after its message), owned(floor), argv(floor, heroes, path)."""
-    counts, stop = Counter(), None
+    group(floor), heroes(floor) (the search's pool, or None after its message), owned(floor), argv(floor, heroes, path),
+    note(floor), which prints what is to be said first about a floor, and records(floor) (`record_pools`; None without
+    `--records`). A file placed here says how in `inputs.ladder`: step (`carry`, `records` or `search`), pool (the size of
+    the full search's pool), of (the allowed owned heroes) and what the records gave."""
+    counts, left, stop = Counter(), [], None   # left: the floors without a winner, stop: the one that ended the tower
     alone = strip_option(strip_option(lineup_args, "fit"), "place") + ["--place", "0"]  # --fit would choose --place
 
     def keep(path, fl):
         doc = json.loads(path.read_text(encoding="utf-8"))
-        return {"file": f"legend-trial-{run.date}-t{tower}-f{fl}.json", "date": str(run.date), "tower": tower, "floor": fl,
+        return {"file": f"{run.prefix}-{run.date}-t{tower}-f{fl}.json", "date": str(run.date), "tower": tower, "floor": fl,
                 "group": run.group(fl), "doc": doc, "result": floor_result(doc)}
+
+    def place(entry, path, step, pool, rec, **more):   # the marker is written beside the file and moved, so no half file is seen
+        entry["doc"]["inputs"]["ladder"] = {"step": step, "pool": len(pool), "of": rec.of if rec else len(run.owned(entry["floor"])),
+                                            **more}
+        beside = path.with_name(path.name + ".ladder")
+        try:
+            beside.write_text(json.dumps(entry["doc"], indent=1), encoding="utf-8", newline="\n")
+            os.replace(beside, path)
+        finally:
+            beside.unlink(missing_ok=True)
+
+    def tried(fl, k, rec, errors):   # never "impossible": heroes that were not tried may win
+        if rec:
+            out(f"  floor {fl}: no winner with {k} of {rec.of} owned heroes tried"
+                + (f"; {errors} battles ended with a host error, so not every team has a result" if errors else ""))
+
+    plans = []   # --plan with --records: (battles of the cut, floor, pool of the search)
+    def play_cut(fl, path, heroes, rec):
+        """(the entry of the played cut or None, the exit code) of the record heroes' step; a winner is placed."""
+        if not rec.formations:
+            out(f"  floor {fl}: no stored record, the default pool of {len(heroes)}")
+            return None, 0
+        what = f"  floor {fl}: {rec.formations} stored records, {len(rec.cut)} of their {rec.used} heroes owned and allowed"
+        if len(rec.cut) < run.size:
+            out(f"{what}: too few for a team")
+            return None, 0
+        if len(rec.cut) == len(heroes):
+            out(f"{what}: the whole pool of the search, not played twice")
+            return None, 0
+        out(f"{what}: {rec.teams} teams")
+        tmp = path.with_name(path.name + ".records")
+        try:
+            code = lineup.main(run.argv(fl, rec.cut, tmp) + alone)
+            if code:
+                return None, code
+            new = keep(tmp, fl)
+            if wins_all(new["result"], run.seeds):
+                place(new, path, "records", heroes, rec, heroes=len(rec.cut), formations=rec.formations, forms=rec.forms)
+        except lineup.NoTeamFits as e:
+            out(f"  floor {fl}: the record heroes are not played, {e}")
+            return None, 0
+        finally:
+            tmp.unlink(missing_ok=True)
+        out(f"  floor {fl}: the best team of the record heroes wins {new['result'][1]} of {new['result'][2]}")
+        return new, 0
 
     n = b - a + 1
     out(f"  carry: at most 2 teams a floor, {2 * run.battles} battles a floor, {2 * run.battles * n} for {n} floors; "
         f"full searches left: {run.searches}")
     for fl in range(a, b + 1):
-        path = run.folder / f"legend-trial-{run.date}-t{tower}-f{fl}.json"
+        if stop is not None:
+            break
+        run.note(fl)
+        path = run.folder / f"{run.prefix}-{run.date}-t{tower}-f{fl}.json"
         old = next((e for e in run.files if e["file"] == path.name and e["group"] == run.group(fl)), None)
         today = floor_state(old, run.today, run.seeds)
         if today == "won":
@@ -1827,12 +1966,19 @@ def legend_carry(run, tower, a, b, lineup_args, out=print):
             counts["saved"] += 1
             continue
         heroes = run.heroes(fl)
-        if heroes is None:
+        if heroes is None:   # too few heroes: open, but in no mode the end of the tower
+            left.append(fl)
             continue
         lost = {tuple(r["team"]) for (st,) in [old["doc"]["stages"].values()] for r in st["ranking"]} if today == "lost" else ()
-        known = (today == "lost" and old["result"][2] == run.seeds and old["doc"]["inputs"].get("size") == run.size
+        rec = run.records(fl) if run.records else None
+        # a battle with a host error gave no result, so that search did not try the whole pool and is made again
+        known = (today == "lost" and not host_errors(old["doc"]) and old["result"][2] == run.seeds and old["doc"]["inputs"].get("size") == run.size
                  and set(heroes) <= searched_pool(old["doc"]))
         if "--plan" in lineup_args and not known:   # the size of one search; nothing is played
+            if rec:
+                n_cut = rec.teams if len(rec.cut) < len(heroes) else 0
+                plans.append((n_cut * run.phase1_seeds + min(run.top, n_cut) * run.seeds, fl, heroes))
+                continue
             run.planned = True
             return lineup.main(run.argv(fl, heroes, path) + list(lineup_args))
         new = None
@@ -1846,7 +1992,7 @@ def legend_carry(run, tower, a, b, lineup_args, out=print):
                     return code
                 new = keep(tmp, fl)
                 if wins_all(new["result"], run.seeds):
-                    os.replace(tmp, path)
+                    place(new, path, "carry", heroes, rec)
             except lineup.NoTeamFits as e:
                 out(f"  floor {fl}: the carried team is not played, {e}")
                 continue
@@ -1858,36 +2004,56 @@ def legend_carry(run, tower, a, b, lineup_args, out=print):
             out(f"  floor {fl}: the carried team wins {new['result'][1]} of {new['result'][2]}")
             if wins_all(new["result"], run.seeds):
                 break
-        how = "carried"
         if new is None or not wins_all(new["result"], run.seeds):
             if known:
                 out(f"blocker: floor {fl}, closest try {old['result'][1]} of {old['result'][2]} (searched before: {old['file']})")
-                stop = fl
-                break
+                tried(fl, len(searched_pool(old["doc"])), rec, 0)
+                left.append(fl)
+                stop = fl if run.stop_at_blocker else None
+                continue
+            if rec and run.any_records:
+                new, code = play_cut(fl, path, heroes, rec)
+                if code:
+                    return code
+        if new is not None and wins_all(new["result"], run.seeds):
+            how = new["doc"]["inputs"]["ladder"]["step"]
+        else:
             if run.searches < 1:
                 out(f"floor {fl} needs a search")
-                stop = fl
-                break
-            how = "searched"
+                left.append(fl)
+                stop = fl if run.stop_at_blocker else None
+                continue
+            how = "search"
             try:
                 code = lineup.main(run.argv(fl, heroes, path) + list(lineup_args))
             except lineup.NoTeamFits as e:   # no battle, so no search is used up
                 out(f"blocker: floor {fl}, {e}")
-                stop = fl
-                break
+                left.append(fl)
+                stop = fl if run.stop_at_blocker else None
+                continue
             run.searches -= 1
             if code:
                 return code
             new = keep(path, fl)
+            place(new, path, "search", heroes, rec, record_heroes=rec.added if rec else 0)
         run.files = [e for e in run.files if e["file"] != new["file"]] + [new]
         if not wins_all(new["result"], run.seeds):
             out(f"blocker: floor {fl}, closest try {new['result'][1]} of {new['result'][2]}")
-            stop = fl
-            break
+            tried(fl, len(heroes), rec, host_errors(new["doc"]))
+            left.append(fl)
+            stop = fl if run.stop_at_blocker else None
+            continue
         counts[how] += 1
-    out(f"Legend Trial {run.date}: tower {tower} floors {a}-{b}: {sum(counts.values())} of {n} floors have a team that "
-        f"wins every seed ({counts['saved']} saved before, {counts['carried']} carried, {counts['searched']} searched); "
-        f"stopped at floor: {stop if stop is not None else 'none'}")
+    if plans:
+        battles, fl, heroes = max(plans, key=lambda p: p[0])   # the first of the largest
+        out(f"  record heroes: at most {battles} battles a floor (floor {fl}); one full search of floor {fl}:")
+        run.planned = True
+        return lineup.main(run.argv(fl, heroes, run.folder / f"{run.prefix}-{run.date}-t{tower}-f{fl}.json") + list(lineup_args))
+    end = (f"stopped at floor: {stop if stop is not None else 'none'}" if run.stop_at_blocker else
+           f"floors left open: {floor_ranges(left) if left else 'none'}")
+    out(f"{run.label} {run.date}: tower {tower} floors {a}-{b}: {sum(counts.values())} of {n} floors have a team that "
+        f"wins every seed ({counts['saved']} saved before, {counts['carry']} carried, "
+        + (f"{counts['records']} record heroes, " if run.records else "") + f"{counts['search']} searched); {end}")
     return 0
 
 
@@ -1941,24 +2107,24 @@ def legend_trial(args, lineup_args, out=print):
     if not opened:
         out("0 floors open: no open tower in the reply (give --tower)")
         return 0
-    pools = {}
+    pools, orders, by_group = {}, {}, {}
     size = size_of(lineup_args)
     run, report = None, []
-    if args.report or (args.carry and not args.show):
+    if args.report:
         files, unread = legend_files(results_folder(args), acc.get("uid"), {h.tid for h in acc["user"].heroes})
         for name in unread:
             out(f"  unreadable, treated as absent: {name}")
     if args.carry and not args.show:
-        try:   # the state tools.lineup will write into the files of this run
-            opts = lineup_probe().parse_known_args(list(lineup_args))[0]
-            data, _ = lineup.play_account(acc, opts.account)
-        except lineup.NoTemplate as e:
-            refuse(e)
-        except ValueError as e:
-            sys.exit(f"modes: {e}")
-        run = argparse.Namespace(files=files, today=(acc["user_ms"], lineup.account_state(data), lineup.pack_hash()),
-                                 seeds=opts.seeds, battles=opts.phase1_seeds + opts.seeds, size=size, planned=False,
-                                 searches=args.searches or 0, folder=results_folder(args), date=date)
+        run = carry_run(args, acc, lineup_args, size, "legend-trial", "Legend Trial", True, out)
+        if args.records:   # read once, for every floor the loop below may play
+            groups = set()
+            for rows, done in ((towers[t], done) for t, done in opened if t in towers):
+                try:
+                    last = legend_cap(rows, phase, days) if args.to_floor is None else args.to_floor
+                except ValueError as e:
+                    sys.exit(str(e))
+                groups |= {r[0] for fl, r in rows.items() if (done + 1 if args.from_floor is None else args.from_floor) <= fl <= last}
+            by_group = read_record_forms(sorted(groups), out)
     for tower, done in opened:
         rows = towers.get(tower)
         if not rows:
@@ -1987,13 +2153,23 @@ def legend_trial(args, lineup_args, out=print):
         folder = results_folder(args)
         results, unfit = [], []
 
+        def records_of(fl, rows=rows):   # with --records: `record_pools`, from every owned hero of the floor's races in one order
+            races_ = tuple(races.get(rows[fl][0], []))
+            if races_ not in orders:
+                orders[races_] = own_pools(dirs, acc, pool, key, (None, LEGEND_EXTRA if args.extra is None else args.extra),
+                                           (LEGEND_MODE,), keep=lambda h, al=races_: bool(race_pool([h], unit_race, al)))
+            return record_pools(*orders[races_], by_group.get(rows[fl][0], ()), size)
+
         def heroes_of(fl, rows=rows):   # the floor's pool, or None after the message that it is too small
             allowed = tuple(races.get(rows[fl][0], []))
-            if allowed not in pools:   # the owned roster cut to the floor's races first, then ranked (own_pool)
+            if args.records:
+                heroes = records_of(fl).heroes
+            elif allowed not in pools:   # the owned roster cut to the floor's races first, then ranked (own_pool)
                 pools[allowed] = own_pool(dirs, acc, pool, key, LEGEND_EXTRA if args.extra is None else args.extra,
                                           (LEGEND_MODE,),
                                           keep=lambda h, al=allowed: bool(race_pool([h], unit_race, al)))
-            heroes = pools[allowed]
+            if not args.records:
+                heroes = pools[allowed]
             if len(heroes) < size:
                 out(f"  floor {fl}: not enough heroes of "
                     f"{'/'.join(RACE_NAMES.get(r, str(r)) for r in allowed) or 'any race'}: {len(heroes)}")
@@ -2012,6 +2188,8 @@ def legend_trial(args, lineup_args, out=print):
             run.group, run.heroes, run.argv = (lambda fl, rows=rows: rows[fl][0]), heroes_of, argv_of
             run.owned = lambda fl, rows=rows: race_pool([h.tid for h in acc["user"].heroes], unit_race,
                                                         races.get(rows[fl][0], []))
+            if args.records:
+                run.records, run.any_records = records_of, bool(by_group)
             code = legend_carry(run, tower, a, b, lineup_args, out)
             if code or run.planned:
                 return code
@@ -4167,6 +4345,20 @@ def dream_hunt(args, out=print):
     return args.pool.end(130 if flag["stop"] or stop == "interrupted" else 0, out)
 
 
+def check_carry(ap, args, rest):
+    """The argument rules of `--carry`, `--searches` and `--records` (`dura`, `legend-trial`)."""
+    if args.records and (not args.carry or getattr(args, "report", False)):
+        ap.error("--records goes with --carry, not with --report")
+    if args.searches is not None and not args.carry:
+        ap.error("--searches goes with --carry")
+    if args.searches is not None and args.searches < 0:
+        ap.error("--searches must be 0 or more")
+    bad = not_size(rest) if args.carry else None
+    if bad is not None:
+        ap.error(f"{bad} after -- does not go with --carry: only --plan and, in full, {', '.join(SIZE_OPTIONS)}; another "
+                 "one changes what is played or for whom, and the file would count as the floor's own result")
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -4268,6 +4460,15 @@ def main(argv=None):
     up.add_argument("--extra", type=int, default=None,
                     help="add the N strongest allowed owned heroes to the pool (default 20; 0 adds none)")
     up.add_argument("--show", action="store_true", help="print what was resolved and stop")
+    up.add_argument("--carry", action="store_true",
+                    help="per floor: skip it when a file of this date has a winner, else play alone the best team "
+                         "of its older file and of the nearest lower floor's (also when that file has no winner), else search it "
+                         "if --searches allows; a floor left open does not end the run")
+    up.add_argument("--searches", type=int, default=None, metavar="N",
+                    help="with --carry: full searches the run may play (default 0)")
+    up.add_argument("--records", action="store_true",
+                    help="with --carry: before a full search play the teams of the owned heroes of the floor's stored server "
+                         "records (no search is used up), and add those heroes to the pool of the search")
     lp = sub.add_parser("legend-trial", help="play the open floors of the Legend Trial: open towers, cap, race limit, "
                                              "then tools.lineup per floor (lineup options after --)")
     lp.add_argument("captures", nargs="+", help="capture stream folders (tools.pcap_streams output)")
@@ -4289,6 +4490,9 @@ def main(argv=None):
                          "of its older file and of the nearest lower floor's (also when that file has no winner), else search it if --searches allows; the tower stops at the first floor left open")
     lp.add_argument("--searches", type=int, default=None, metavar="N",
                     help="with --carry: full searches the run may play, over all its towers (default 0)")
+    lp.add_argument("--records", action="store_true",
+                    help="with --carry: before a full search play the teams of the owned heroes of the floor's stored server "
+                         "records (no search is used up), and add those heroes to the pool of the search")
     lp.add_argument("--report", action="store_true",
                     help="play nothing: count, per tower, the open floors with a saved team that wins every seed")
     cp = sub.add_parser("union-campaign", help="play the stage the Union Campaign opens next: progress from the login "
@@ -4460,6 +4664,7 @@ def main(argv=None):
                 ap.error(f"--{name.replace('_', '-')} must be 1 or more")
         if args.from_floor is not None and args.to_floor is not None and args.from_floor > args.to_floor:
             ap.error(f"--from-floor {args.from_floor} is above --to-floor {args.to_floor}")
+        check_carry(ap, args, rest)
         return dura(args, rest)
     if args.cmd == "legend-trial":
         try:
@@ -4477,18 +4682,11 @@ def main(argv=None):
                 ap.error(f"--{name.replace('_', '-')} must be 1 or more")
         if args.from_floor is not None and args.to_floor is not None and args.from_floor > args.to_floor:
             ap.error(f"--from-floor {args.from_floor} is above --to-floor {args.to_floor}")
-        if args.searches is not None and not args.carry:
-            ap.error("--searches goes with --carry")
-        if args.searches is not None and args.searches < 0:
-            ap.error("--searches must be 0 or more")
         if args.report and args.carry:
             ap.error("--report and --carry are exclusive: --report plays nothing")
         if args.report and rest:
             ap.error(f"{rest[0]}: --report plays nothing and takes no lineup options after --")
-        bad = not_size(rest) if args.carry else None
-        if bad is not None:
-            ap.error(f"{bad} after -- does not go with --carry: only --plan and, in full, {', '.join(SIZE_OPTIONS)}; another "
-                     "one changes what is played or for whom, and the file would count as the floor's own result")
+        check_carry(ap, args, rest)
         return legend_trial(args, rest)
     if args.cmd == "union-campaign":
         try:

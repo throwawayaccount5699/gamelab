@@ -386,6 +386,8 @@ is built and counts as missing until its file exists.
 | What to upgrade (after every login and every PC run) | `python -m tools.upgrades all --acct NAME` |
 | Which upgrade beats a blocker (after a fresh reach): the size and the PC command, then without `--plan` the result, then `all` | `python -m tools.upgrades value --acct NAME --plan` |
 | Legend Trial: how many open floors have a saved team that wins every seed, and where each tower stops (plays nothing; `--carry` fills the floors) | `python -m tools.modes legend-trial CAPTURES --acct NAME --date D --report` |
+| Tower floors: play the stored teams of the server's records on their own squares (after every fetch of records; `--plan` counts, `--verify` proves the setup on saved floors) | `python -m tools.floor_teams legend-trial CAPTURES --acct NAME --date D --tower T --floors A-B` |
+| Tower floors (Dura's Trials, Legend Trial): how often the heroes of a floor's own records, or the team of the floor below, hold a winner of the full search, and how many records the account can play (after every batch of floors; plays nothing) | `python -m tools.floor_records check --acct NAME` |
 | The squares, pets and artifact of mode results saved without them, derived and proven (after every batch of fetched results; `--prove-stages` widens the proof) | `python -m tools.starts` |
 | Fetch queue | `python -m tools.fetch_queue plan QUEUE` |
 | Site restart | `scripts/site_restart.py` |

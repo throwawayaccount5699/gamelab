@@ -648,6 +648,7 @@ def _lineup(res, doc):
     res["key"] = (kind, tuple(ids), raid["date"] if raid else None)
     mean = damage / seeds
     res["score"] = (wins, mean)
+    res["rank"] = (wins / seeds, seeds, mean)  # what `classify` ranks by: files hold 3 battles, or 13 for a checked team
     res["score_text"] = f"won {wins:g} of {seeds:g} test battles, {damage_text(mean)} damage on average"
     res["score_plain"] = f"won {wins:g} of {seeds:g} test battles"  # the towers and the Union Campaign are won by speed, not damage
     if res["tech"]:
@@ -796,8 +797,8 @@ def _hunt_entries(results, roster, now):
 def classify(results, roster=None, now=0):
     """Mark `best` on the best result of each group in place, and set `reason` on every other one; returns the entries
     (`_hunt_entries`: Dream Hunt and Dream Realm teams, one group per week or per boss and standard level). A tower floor
-    is the group of its lineup files: ranked by (wins, mean damage per seed), then the later login, then the file's time,
-    and skipped as best when its team has a hero the account cannot play (`team_problems`)."""
+    is the group of its lineup files: ranked by (share of the test battles won, their number, mean damage per seed), then the
+    later login, then the file's time, and skipped as best when its team has a hero the account cannot play (`team_problems`)."""
     entries = _hunt_entries(results, roster, now)
     groups = {}
     for r in results:
@@ -815,7 +816,7 @@ def classify(results, roster=None, now=0):
         else:
             r["reason"], r["why"] = "no stage in it has a result", ("nostage",)
     for rows in groups.values():
-        win = max(rows, key=lambda r: (r["score"], r["login_ms"] or 0, r["mtime"] or 0))
+        win = max(rows, key=lambda r: (r["rank"], r["login_ms"] or 0, r["mtime"] or 0))
         win["best"] = True
         for r in rows:
             if r is not win:

@@ -2387,6 +2387,9 @@ RUN_TREE = {**FAKE_TREE, "docs/a.md": "a", "tools/raid.py": "import sys\nfrom pa
             + "root = Path.cwd().parents[3]\nwork = root / 'afk-work'\nif do.exists():\n    exec(do.read_text())\n" + SHOW,
             "tools/team_split.py": "", "tools/charms.py": "", "tools/primal_starts.py": "", "gamelab/learn/order.py": "",
             "gamelab/learn/ridge.py": "", "tools/score_pool.py": "import sys\nfrom pathlib import Path\n" + DO + "exec(do.read_text())\n",
+            "tools/lineup_seeds.py": "", "tools/winprob.py": "",
+            "tools/floor_teams.py": "import json, sys\nfrom pathlib import Path\n" + DO
+            + "root = Path.cwd().parents[3]\nwork = root / 'afk-work'\nif do.exists():\n    exec(do.read_text())\n" + SHOW,
             "tools/replay_all.py": "import os, sys\nfrom pathlib import Path\nhere = Path.cwd()\n"
                                    "root = here.parents[3]\nwork = root / 'afk-work'\n"
                                    "exec((root / 'do' / f'{here.name[4:]}.py').read_text())\n",
@@ -2411,6 +2414,7 @@ FLOOR = ["tools.raid", "search", *DATE, "--floors", "3"]
 RANK = ["tools.frontier", "rank", "--acct", "acctx", "--when", "2026-12-20"]
 ROUND = [*RANK, "--lever", "pet:1=+3", "--held-out", "10"]
 LEGEND = ["tools.modes", "legend-trial", "x", "--acct", "acctx", *DATE, "--tower", "2", "--from-floor", "3", "--to-floor", "3"]
+TEAMS = ["tools.floor_teams", "legend-trial", "x", "--acct", "acctx", *DATE, "--tower", "2", "--floors", "3"]
 DURA = ["tools.modes", "dura", "--acct", "acctx", *DATE, "--tower", "2", "--from-floor", "3", "--to-floor", "3"]
 CLIMBS = ["tools.score_pool", "check", "--acct", "acctx", *DATE]
 
@@ -2502,7 +2506,9 @@ class RunBase(CodeBase):
     def give_record(self, stem):
         folder = self.work / "pc-runs" / "records"
         folder.mkdir(parents=True, exist_ok=True)
-        (folder / f"{stem}-{pc.state_key(self.digests())}.json").write_text("{}", encoding="utf-8")
+        row = next((r for r in pc.MODULES if pc.record_stem(r) == stem), None)   # none for `parity`
+        key = pc.state_key(pc.row_digests(row, self.digests(), self.mac) if row else self.digests())
+        (folder / f"{stem}-{key}.json").write_text("{}", encoding="utf-8")
 
     def refuse(self, code, *options, name="smoke-1", command=("tools.replay_all",), word=None):
         """A start that ends with `code`, one line, and nothing left: no ticket, no tree, no process."""
@@ -3708,8 +3714,9 @@ class FormationsTest(ResultBase):
         self.stored("a", 1, 2, 3, 4, 5)
         lineup = ["tools.lineup", "--stage", "1", "--acct", "nobody", "--buff-date", "auto@2026-12-20"]
         plan = [*STAGE[:4], "--plan", *STAGE[6:]]
-        runs = (("smoke-1", STAGE, SEARCH), ("smoke-2", lineup, SEARCH), ("smoke-3", plan, []))
-        for stem in ("tools.stage_pngs", "tools.lineup"):
+        runs = (("smoke-1", STAGE, SEARCH), ("smoke-2", lineup, SEARCH), ("smoke-3", plan, []), ("smoke-4", TEAMS, SEARCH),
+                ("smoke-5", [*TEAMS, "--plan"], []))
+        for stem in ("tools.stage_pngs", "tools.lineup", "tools.floor_teams"):
             self.give_record(stem)
         for name, command, words in runs:  # there is no file yet
             self.refuse(6, *words, name=name, command=command, word="(R16; scripts/pc.py inputs --push)")
@@ -3738,6 +3745,20 @@ class FormationsTest(ResultBase):
             (self.work / "history" / "SPOOL_ONLY").touch()  # a machine that really has a copy at most
             self.assertFalse(pc.formations_file("stale"))
 
+    def test_r16_the_floor_ladder_with_records(self):
+        self.stored("a", 1, 2, 3, 4, 5)
+        runs = [(f"smoke-{i}", [*command, "--carry", "--records", *more], words) for i, (command, more, words) in enumerate(
+            ((DURA, [], SEARCH), (LEGEND, [], SEARCH), (DURA, ["--", "--plan"], []), (LEGEND, ["--", "--plan"], [])))]
+        for command in (DURA, LEGEND):
+            self.give_record(f"tools.modes.{command[1]}")
+        for name, command, words in runs:
+            self.refuse(6, *words, name=name, command=command, word="(R16; scripts/pc.py inputs --push)")
+        self.assertEqual(self.pcpy("inputs", "--push")[0], 0)
+        for name, command, words in runs:
+            code, lines = self.start(name, *words, command=command)
+            self.assertEqual(code, 0, lines)
+            self.wait(name)
+
     def test_r16_no_store_no_refusal(self):
         self.give_record("tools.stage_pngs")
         code, lines = self.start("smoke-1", *SEARCH, command=STAGE)
@@ -3747,7 +3768,8 @@ class FormationsTest(ResultBase):
     def test_r16_other_rows_are_not_held(self):
         self.ready()
         self.stored("b", 2, 3, 4, 5, 6)
-        for name, command in (("smoke-1", FLOOR), ("smoke-2", DURA)):
+        self.give_record("tools.modes.legend-trial")
+        for name, command in (("smoke-1", FLOOR), ("smoke-2", DURA), ("smoke-3", [*LEGEND, "--carry", "--searches", "1"])):
             code, lines = self.start(name, *SEARCH, command=command)
             self.assertEqual(code, 0, lines)
             self.wait(name)
@@ -6409,7 +6431,7 @@ class DuraTest(ResultBase):
         self.refuse(4, *SEARCH, command=["tools.modes", "union-campaign", *DATE], word="(R2)")
 
     def test_dura_needs_one_day(self):
-        good = ["dura", "captures", "--acct", "acctx"]
+        good = ["dura", "captures", "--acct", "acctx", "--tower", "2"]
         self.refused(*good, word="tools.modes dura needs --date YYYY-MM-DD: its default follows the clock")
         self.refused(*good, "--", *DATE, word="without --date")
         self.refused(*good, *DATE, *DATE, word="tools.modes dura takes one --date")
@@ -6449,8 +6471,9 @@ class DuraTest(ResultBase):
     def test_dura_a_canary_is_one_floor(self):
         self.assertEqual(self.kind(*DURA[1:], "--", "--effort", "full", canary="spool"), "search")
         head, floor = DURA[1:6], ["--from-floor", "3", "--to-floor", "3"]
-        for unit in ([], floor, ["--tower", "2"], ["--tower", "2", "--from-floor", "3"], ["--tower", "2", *floor[:3], "4"],
-                     ["--tower", "2", "--tower", "3", *floor], ["--tower", "x", *floor]):
+        for unit in ([], floor, ["--tower", "2", "--tower", "3", *floor], ["--tower", "x", *floor]):
+            self.refused(*head, *unit, canary="spool", word="tools.modes dura needs one --tower T")
+        for unit in (["--tower", "2"], ["--tower", "2", "--from-floor", "3"], ["--tower", "2", *floor[:3], "4"]):
             self.refused(*head, *unit, canary="spool", word="a canary is one unit: one --tower T, and --from-floor F")
         self.refused(*DURA[1:], canary="twice", word="--canary for tools.modes: spool")
         self.refuse(4, *SEARCH, "--canary", "spool", command=DURA[:-1] + ["4"], word="a canary is one unit")
@@ -6489,7 +6512,7 @@ class DuraTest(ResultBase):
         records = [p.name for p in (self.work / "pc-runs" / "records").iterdir()]
         self.assertIn(f"tools.modes.dura-{pc.state_key(self.digests())}.json", records)
         self.do("smoke-2", "")
-        self.assertEqual(self.start("smoke-2", *SEARCH, command=DURA[:7])[0], 0)  # the record lets a batch in
+        self.assertEqual(self.start("smoke-2", *SEARCH, command=DURA[:8])[0], 0)  # the record lets a batch in
         self.wait("smoke-2")
 
     def test_dura_ticket_has_cross_and_raid_none(self):
@@ -6569,10 +6592,23 @@ class LegendTest(ResultBase):
                      ["--state", "x", "--extra=3"], ["--", *(w for o in pc.SIZE_OPTIONS if o != "--fit" for w in (o, "1"))]):
             self.assertEqual(self.kind(*good, *fine), "search", fine)
 
-    def test_legend_searches_go_with_carry(self):
-        for bad in (["--searches", "1"], ["--carry", "--searches"], ["--carry", "--searches", "-1"], ["--carry", "--searches=x"],
-                    ["--carry", "--searches", "1", "--searches", "2"]):
-            self.refused(*LEGEND[1:], *bad, word="--searches takes one whole number and goes with --carry")
+    def test_floor_ladder_options(self):
+        for good in (LEGEND[1:], DURA[1:]):
+            for bad in (["--searches", "1"], ["--carry", "--searches"], ["--carry", "--searches", "-1"], ["--carry", "--searches=x"],
+                        ["--carry", "--searches", "1", "--searches", "2"]):
+                self.refused(*good, *bad, word="--searches takes one whole number and goes with --carry")
+            for bad in (["--records"], ["--records", "--show"], ["--records", "--", "--plan"]):
+                self.refused(*good, *bad, word="--records goes with --carry")
+            for bad in (["--record", "--carry"], ["--carry", "--records=1", "--recs"]):
+                self.refused(*good, *bad, word="write options in full")
+            self.refused(*good, "--carry", "--records", "--", "--pool", "1,2,3,4,5", word="without --pool")
+            for fine in (["--carry"], ["--carry", "--searches", "0"], ["--carry", "--records"], ["--records", "--searches=2", "--carry"]):
+                self.assertEqual(self.kind(*good, *fine), "search", fine)
+                self.assertEqual(self.kind(*good, *fine, "--", "--plan"), "check", fine)
+        for tower in ([], ["--tower", "1", "--tower", "2"], ["--tower="]):
+            for more in ([], ["--carry"]):
+                self.refused("dura", "--acct", "acctx", *DATE, *tower, *more, word="tools.modes dura needs one --tower T")
+            self.assertEqual(self.kind("dura", "--acct", "acctx", *DATE, *tower, "--show"), "check")
 
     def test_legend_checks_and_the_report(self):
         for still in (["--show"], ["--", "--plan"], ["--carry", "--", "--plan", "--fit", "5"]):
@@ -6772,6 +6808,180 @@ class LegendTest(ResultBase):
         self.wait("smoke-2")
 
 
+class DuraLadderTest(ResultBase):
+    """The row `tools.modes dura` as the floor ladder (OPT-73): its floor files are replaced and claimed by Legend Trial's rules."""
+    FILE, floor, saved, write, here = ("modes/acctx/dura-2026-12-20-t2-f3.json", staticmethod(LegendTest.floor), LegendTest.saved,
+                                       LegendTest.write, LegendTest.here)
+
+    def run_(self, name, old, new, meanwhile=None):
+        """The counts of the fetch, after a run that began with `old` in the floor's file wrote `new` there."""
+        self.saved(old)
+        self.give_record("tools.modes.dura")
+        self.do(name, self.write(new))
+        code, lines = self.start(name, *SEARCH, command=[*DURA, "--carry"])
+        self.assertEqual(code, 0, lines)
+        self.wait(name)
+        if meanwhile:
+            (self.near / self.FILE).write_text(meanwhile, encoding="utf-8")
+        return re.search(r"adopted \d.*?held \d", self.fetch(name)[1][0])[0]
+
+    def test_dura_a_win_takes_the_place_of_a_blocker(self):
+        self.assertEqual(self.run_("smoke-1", self.floor(1), self.floor(3)), "adopted 1, same 0, held 0")
+        self.assertEqual(self.here(), self.floor(3))
+
+    def test_dura_a_win_is_not_replaced_by_a_loss(self):
+        self.assertEqual(self.run_("smoke-1", self.floor(3), self.floor(2)), "adopted 0, same 0, held 1")
+        self.assertEqual(self.here(), self.floor(3))
+
+    def test_dura_a_file_changed_here_since_the_start_stays(self):
+        self.assertEqual(self.run_("smoke-1", self.floor(1), self.floor(3), self.floor(0)), "adopted 0, same 0, held 1")
+        self.assertEqual(self.here(), self.floor(0))
+
+    def test_dura_a_canary_on_a_saved_floor(self):
+        self.saved(self.floor(0))
+        self.refuse(4, *SEARCH, "--canary", "spool", command=[*DURA, "--carry"], word="--carry may play no battle there")
+
+    def test_dura_a_floor_waits_for_the_fetch_of_the_run_before(self):
+        self.give_record("tools.modes.dura")
+        self.give_record("tools.modes.legend-trial")
+        self.do("smoke-1", self.write(self.floor(3)))
+        self.assertEqual(self.start("smoke-1", *SEARCH, command=DURA)[0], 0)
+        self.wait("smoke-1")
+        self.refuse(5, *SEARCH, name="smoke-2", command=[*DURA, "--carry"], word="smoke-1 plays the same floors and is not fetched")
+        self.do("smoke-3", "")
+        self.assertEqual(self.start("smoke-3", *SEARCH, command=LEGEND)[0], 0)   # the same tower and floor of the other mode
+        self.wait("smoke-3")
+
+
+class FloorTeamsTest(ResultBase):
+    """The row `tools.floor_teams` and its canary `twice` (OPT-73)."""
+    RESULT = ("(work / 'modes' / 'acctx').mkdir(parents=True, exist_ok=True)\n"
+              "with open(root / 'passes.txt', 'a') as f:\n    f.write('x')\n"
+              "again = (root / 'passes.txt').read_text() == 'xx'\n"
+              "(work / 'modes' / 'acctx' / 'floor-teams-legend-trial-2026-12-20-t2-f3.json').write_text("
+              "json.dumps({'inputs': {'captures': [again]}, 'wins': 3}))\n")
+
+    def kind(self, *arguments, canary=None):
+        return pc.module_kind("tools.floor_teams", list(arguments), canary)
+
+    def refused(self, *arguments, word, canary=None):
+        with self.assertRaises(pc.PcError) as e:
+            self.kind(*arguments, canary=canary)
+        self.assertEqual(e.exception.code, 4, arguments)
+        self.assertIn(word, str(e.exception))
+        self.assertTrue(str(e.exception).endswith("(R2)"))
+
+    def test_floor_teams_arguments(self):
+        good = TEAMS[1:]
+        self.assertEqual(self.kind(*good), "search")
+        self.assertEqual(self.kind("dura", *good[1:], "--seeds", "3", "--fresh=10", "--account-from", "auto"), "search")
+        for first in ([], ["dream-realm"], ["x", "dura"], ["--plan"]):
+            self.refused(*first, *good[1:], word="begins with legend-trial or dura")
+        for name, value, other, word in (("--acct", "acctx", [], "needs one --acct"), ("--date", "2026-12-20", ["soon", "2026-02-30"], "--date"),
+                                         ("--tower", "2", ["", "x", "1-2"], "needs one --tower T"),
+                                         ("--floors", "3", ["", "0", "3-", "-3", "a", "1-2-3", "3,4"], "needs one --floors A or A-B")):
+            i = good.index(name)
+            rest = good[:i] + good[i + 2:]
+            self.refused(*rest, word=word)
+            self.refused(*good, name, value, word=word)
+            for bad in other:
+                self.refused(*rest, f"{name}={bad}", word=word)
+        self.assertEqual(self.kind(*good[:-1], "3-14"), "search")
+        self.assertEqual(self.kind(*good, "--out-dir", "../afk-work/modes/acctx/held"), "search")
+        for bad in (["--out-dir"], ["--out-dir="], ["--out-dir", "a", "--out-dir=b"]):
+            self.refused(*good, *bad, word="takes one --out-dir DIR")
+        for short in ("--ver", "--floor", "--", "--stage", "--json"):
+            self.refused(*good, short, word=f"write options in full, without {short}")
+        self.refuse(4, *SEARCH, command=TEAMS[:-2], word="(R2)")
+
+    def test_floor_teams_checks(self):
+        for still in ("--plan", "--verify"):
+            self.assertEqual(self.kind(*TEAMS[1:], still), "check")
+            name = f"smoke{still[1:]}"
+            self.assertEqual(self.start(name, command=[*TEAMS, still])[0], 0)   # no words and no record
+            self.wait(name)
+        self.refuse(4, command=TEAMS, word="(R1)")
+        self.refuse(6, *SEARCH, command=TEAMS, word="no canary record of tools.floor_teams")
+
+    def test_floor_teams_a_canary_is_one_floor(self):
+        self.assertEqual(self.kind(*TEAMS[1:], canary="twice"), "search")
+        self.refused(*TEAMS[1:-1], "3-4", canary="twice", word="a canary is one unit: one --floors N")
+        for other in ("spool", "overlap=x"):
+            self.refused(*TEAMS[1:], canary=other, word="--canary for tools.floor_teams: twice")
+
+    def test_floor_teams_from_the_canary_to_the_result(self):
+        self.do("smoke-1", self.RESULT)   # the field of the machine differs between the passes and is not compared
+        code, lines = self.start("smoke-1", *SEARCH, "--canary", "twice", command=TEAMS)
+        self.assertEqual(code, 0, lines)
+        self.wait("smoke-1")
+        ticket = json.loads((self.root / "runs" / "smoke-1" / "ticket.json").read_text(encoding="utf-8"))
+        self.assertEqual((ticket["twice"], ticket["machine"], ticket["row"], ticket["pack"], "cross" in ticket),
+                         (5, ["inputs/captures"], "tools.floor_teams", "hot", False))
+        code, lines = self.fetch("smoke-1")
+        self.assertEqual(code, 0, lines)
+        self.assertIn(" fields equal in 1 files; adopted 1,", lines[0])
+        self.assertTrue((self.work / "modes" / "acctx" / "floor-teams-legend-trial-2026-12-20-t2-f3.json").is_file())
+        self.do("smoke-2", self.RESULT.replace("'acctx'", "'acctx' / 'held'"))
+        batch = [*TEAMS[:-1], "3-9", "--out-dir", f"{self.work}/modes/acctx/held"]
+        self.assertEqual(self.start("smoke-2", *SEARCH, command=batch)[0], 0)   # the record lets a batch in
+        self.wait("smoke-2")
+        self.assertIn("adopted 1", " ".join(self.fetch("smoke-2")[1]))
+        self.assertTrue((self.work / "modes" / "acctx" / "held" / "floor-teams-legend-trial-2026-12-20-t2-f3.json").is_file())
+
+
+    @staticmethod
+    def floor(errors, pack="p", forms="f"):
+        return json.dumps({"inputs": {"account": {"uid": 1}, "pack_hash": pack, "template_hash": "t", "ults": "auto", "seed_list": [1]},
+                           "stages": {"77": {"records": {"forms": forms}, "formations": [{"host_errors": errors}, {"host_errors": 0}]}}})
+
+    def test_which_floor_teams_file_stays(self):
+        floor = self.floor
+        for old, new, stays in ((floor(2), floor(0), False), (floor(2), floor(1), False), (floor(2), floor(2), True), (floor(0), floor(0), True),
+                                (floor(0), floor(1), True), (floor(2), floor(0, pack="q"), True), (floor(2), floor(0, forms="g"), True),
+                                (floor(2), "{}", True), (floor(2), "[", True), ("{", floor(0), True)):
+            self.assertEqual(pc.keeps_its_battles(old.encode(), new.encode()), stays, (old, new))
+
+    def replay(self, name, rel, old, new):
+        """The file here and the counts, after a run that began with `old` in the file `rel` wrote `new` there."""
+        for base in (self.near, self.far):
+            (base / rel).parent.mkdir(parents=True, exist_ok=True)
+            (base / rel).write_text(old, encoding="utf-8")
+            os.utime(base / rel, (1_700_000_000, 1_700_000_000))
+        self.give_record("tools.floor_teams")
+        self.do(name, f"(work / {rel!r}).write_text({new!r})\n")
+        code, lines = self.start(name, *SEARCH, command=TEAMS)
+        self.assertEqual(code, 0, lines)
+        self.wait(name)
+        counts = re.search(r"adopted \d.*?held \d", self.fetch(name)[1][0])[0]
+        return (self.near / rel).read_text(encoding="utf-8"), counts
+
+    def test_floor_teams_a_floor_with_host_errors_is_replaced(self):
+        name = "floor-teams-legend-trial-2026-12-20-t2-f3.json"
+        for i, rel in enumerate((f"modes/acctx/{name}", f"modes/acctx/held/{name}")):
+            self.assertEqual(self.replay(f"smoke-{i}", rel, self.floor(2), self.floor(0)), (self.floor(0), "adopted 1, same 0, held 0"))
+        self.assertEqual(self.replay("smoke-9", f"modes/acctx/{name}", self.floor(0), self.floor(1)), (self.floor(0), "adopted 0, same 0, held 1"))
+
+    def test_floor_teams_the_canary_shows_the_code_it_began_with(self):
+        self.do("smoke-1", self.RESULT)
+        self.assertEqual(self.start("smoke-1", *SEARCH, "--canary", "twice", command=TEAMS)[0], 0)
+        self.wait("smoke-1")
+        self.commit(self.mac, {"tools/winprob.py": "other = 1\n"})   # none of the three digests covers it
+        self.assertEqual(self.fetch("smoke-1")[0], 0)
+        self.refuse(6, *SEARCH, name="smoke-2", command=TEAMS, word="no canary record of tools.floor_teams")
+
+    def test_floor_teams_a_floor_waits_for_the_fetch(self):
+        self.give_record("tools.floor_teams")
+        self.do("smoke-1", self.RESULT)
+        self.assertEqual(self.start("smoke-1", *SEARCH, command=TEAMS)[0], 0)
+        self.wait("smoke-1")
+        self.refuse(5, *SEARCH, name="smoke-2", command=[*TEAMS[:-1], "1-9"], word="smoke-1 plays the same floors and is not fetched")
+        self.do("smoke-2", "")
+        self.assertEqual(self.start("smoke-2", *SEARCH, command=[*TEAMS[:-1], "4-9"])[0], 0)
+        self.wait("smoke-2")
+        ticket = json.loads((self.root / "runs" / "smoke-2" / "ticket.json").read_text(encoding="utf-8"))
+        self.assertEqual(ticket["floors"], {"file": "modes/acctx/floor-teams-legend-trial-2026-12-20-t2-f", "from": 4, "to": 9})
+
+
 class DreamTest(ResultBase):
     """The row `tools.modes dream-realm`, the climb and the charm study, and the check that makes its record,
     `tools.score_pool check` (ENV-12)."""
@@ -6904,7 +7114,8 @@ class DreamTest(ResultBase):
         digests = {"code": "a", "engine": "b", "pack": "c"}
         for row, files in (("tools.modes dream-hunt", shared),
                            ("tools.modes dream-realm", [*shared, *order, "tools/charms.py"]),
-                           ("tools.primal climb", [*shared, *order, "tools/primal.py", "tools/primal_starts.py"])):
+                           ("tools.primal climb", [*shared, *order, "tools/primal.py", "tools/primal_starts.py"]),
+                           ("tools.floor_teams", ["tools/floor_teams.py", "tools/lineup_seeds.py", "tools/modes.py", "tools/winprob.py"])):
             self.assertEqual(sorted(pc.MODULES[row]["code"]), sorted(files))
             for rel in files:
                 before = pc.state_key(pc.row_digests(row, digests, self.mac))
