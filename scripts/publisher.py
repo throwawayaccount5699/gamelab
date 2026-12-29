@@ -75,12 +75,13 @@ def check_gh():
         guard("{owner}/{repo}", lambda: issue_row.code_gh("api", "user", "--jq", ".login"), "gh")
 
 
-def ask(command, env, text=None):
+def ask(command, env, text=None, timeout=60):
     """The output of a command that handles a token, "" when it fails: its messages are never shown."""
     given = {"stdin": subprocess.DEVNULL} if text is None else {"input": text}
     try:
-        p = subprocess.run(command, cwd=issue_row.ROOT, env=env, capture_output=True, text=True, timeout=60, **given)
-    except (OSError, subprocess.TimeoutExpired):
+        p = subprocess.run(command, cwd=issue_row.ROOT, env=env, capture_output=True, text=True, timeout=timeout,
+                           **given)
+    except (OSError, ValueError, subprocess.TimeoutExpired):  # ValueError: the output is not UTF-8
         return ""
     return "" if p.returncode else p.stdout
 

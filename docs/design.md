@@ -232,7 +232,18 @@ needed (it copies a Mac's emulator data onto the drive's `Applications/Portable 
 `uv sync` (needs the network once per Mac: Python 3.12 and the wheels go to uv's cache in `$HOME`, and `.venv` is
 rebuilt when the Mac's username differs) and `git config core.hooksPath .githooks`, then lists what is left by
 hand: `gh auth login`, `gh auth setup-git`, restart Claude Code. No credential is on the drive (`gh` keeps its
-login in the Mac's keychain).
+login in the Mac's keychain; the token that publishes is in a second keychain, see `scripts/publish.py`).
+
+The maintainer makes that keychain once per Mac, with a password of its own. It locks after five minutes and on sleep, and
+`-T ""` makes macOS ask at every read (answer Allow, not Always Allow). The token is a fine-grained one for the public
+repository only, with write access to contents, pull requests and workflows. `read` waits for it and does not show it:
+
+```sh
+K="$HOME/Library/Keychains/gamelab-ship.keychain-db"
+security create-keychain "$K" && security set-keychain-settings -l -u -t 300 "$K"
+read -rs T
+printf 'add-generic-password -a LOGIN -s gamelab-ship -T "" -w %s "%s"\n' "$T" "$K" | security -i; unset T
+```
 
 | Tool | Used for | Version used | Install | Output goes to |
 |---|---|---|---|---|

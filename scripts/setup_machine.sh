@@ -168,6 +168,7 @@ cat <<EOF
 Left to do by hand (once per Mac):
   1. gh auth login            (GitHub.com, HTTPS, log in with a browser)
   2. gh auth setup-git        (git push/fetch use gh's login)
-  3. Restart Claude Code, approve the 'rea' server, and check: binary_session {} lists Ghidra.
+  3. To publish: the gamelab-ship keychain (docs/design.md, "External tools")
+  4. Restart Claude Code, approve the 'rea' server, and check: binary_session {} lists Ghidra.
   Check REA's settings now: scripts/rea_mcp.sh --print-env
 EOF

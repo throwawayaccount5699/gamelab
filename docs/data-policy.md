@@ -209,7 +209,8 @@ hit is and the pattern's id, never the text.
   `personal` (generic patterns and identity only), `scripts/issue_row.py` for what it posts, `scripts/pr_open.py` for the text of a
   pull request, `scripts/land.py` before a
   merge (both, and the pre-push hook, also refuse when the target is the public repository and the credential is not the one
-  named in `WORK/keys/publish.login`: `scripts/publisher.py`), `scripts/publish.py`, the only way to write to the public repository, on the
+  named in `WORK/keys/publish.login`: `scripts/publisher.py`), `scripts/publish.py`, the only way to write to the public repository (its token is in a
+  keychain of its own, which asks the maintainer), on the
   texts and the commit before a push, always with the local list and the notes, `scripts/carry.py` before a commit, and `scripts/session_start.py` (`--github`, the `privacy:` line).
 - **What it does not see in a text:**
   - look-alike letters of other scripts, and words whose accents were removed;

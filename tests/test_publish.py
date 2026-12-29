@@ -32,17 +32,19 @@ esac
 printf 'git' >> "$LOG"; printf ' %s' "$@" >> "$LOG"; printf ' [%s]\\n' "$GH_TOKEN" >> "$LOG"
 exec "$REAL_GIT" -c "url.$BARE.insteadOf=$URL" "$@"
 """
+SECURITY = """#!/bin/sh
+printf 'security' >> "$LOG"; printf ' %s' "$@" >> "$LOG"; printf ' []\\n' >> "$LOG"
+[ -f "$SHIP_LOCKED" ] && {{ echo 'User interaction is not allowed.' >&2; exit 36; }}
+[ "$*" = "find-generic-password -a {owner} -s gamelab-ship -w $HOME/Library/Keychains/gamelab-ship.keychain-db" ] || exit 44
+echo '{token}'
+"""
 GH = """#!{python} -I
 import json, os, subprocess, sys
 a, token = sys.argv[1:], os.environ.get("GH_TOKEN", "")
 state = json.load(open(os.environ["STATE"], encoding="utf-8"))
 with open(os.environ["LOG"], "a", encoding="utf-8") as f:
     f.write("gh " + " ".join(a) + f" [{{token}}] {{os.environ.get('GH_REPO', '')}}\\n")
-if a[:2] == ["auth", "token"]:
-    if a[-1] != "{owner}" or not state["signed_in"]:
-        sys.exit("no oauth token found")
-    print("{token}")
-elif a[:2] == ["api", "user"]:
+if a[:2] == ["api", "user"]:
     who = state["token_of" if token == "{token}" else "default_git" if token else "default"]
     print(who if "--jq" in a else json.dumps({{"login": who, "id": 7}}))
 elif a[0] == "api" and token == "{token}":
@@ -71,7 +73,8 @@ class Base(unittest.TestCase):
         bin_, self.work, notes = self.tmp / "bin", self.tmp / "work", self.tmp / "notes"
         for folder in (bin_, self.work / "keys", self.work / "publish", notes / "docs"):
             folder.mkdir(parents=True)
-        for name, text in (("git", GIT), ("gh", GH.format(python=sys.executable, owner=OWNER, token=TOKEN))):
+        for name, text in (("git", GIT), ("gh", GH.format(python=sys.executable, token=TOKEN)),
+                           ("security", SECURITY.format(owner=OWNER, token=TOKEN))):
             (bin_ / name).write_text(text, encoding="utf-8")
             (bin_ / name).chmod(0o755)
         self.login = self.work / "keys" / "publish.login"
@@ -82,7 +85,8 @@ class Base(unittest.TestCase):
         self.log = self.tmp / "log"
         env = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "GH_", "GITHUB_"))}
         env.update(PATH=f"{bin_}{os.pathsep}{os.environ['PATH']}", REAL_GIT=shutil.which("git"), LOG=str(self.log),
-                   STATE=str(self.tmp / "state"), DEFAULT_GIT=OTHER, BARE=str(self.tmp / "public.git"), URL=URL,
+                   STATE=str(self.tmp / "state"), HOME=str(self.tmp / "home"), SHIP_LOCKED=str(self.tmp / "locked"),
+                   DEFAULT_GIT=OTHER, BARE=str(self.tmp / "public.git"), URL=URL,
                    GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GAMELAB_WORK_DIR=str(self.work),
                    GAMELAB_NOTES_DIR=str(notes), GAMELAB_PERSONAL_LIST=str(self.tmp / "list"),
                    GAMELAB_ACCOUNT_VALUES=str(self.tmp / "values"), GAMELAB_REPLY_VALUES=str(self.tmp / "replies"))
@@ -106,7 +110,7 @@ class Base(unittest.TestCase):
         self.read()
 
     def state(self, **kw):
-        state = {"signed_in": True, "default": "someone", "default_git": "someone", "token_of": OWNER, "full_name": f"{OWNER}/x",
+        state = {"default": "someone", "default_git": "someone", "token_of": OWNER, "full_name": f"{OWNER}/x",
                  "pr_fails": False, "create_fails": False, "open": [], **kw}
         Path(os.environ["STATE"]).write_text(json.dumps(state), encoding="utf-8")
 
@@ -156,7 +160,8 @@ class Base(unittest.TestCase):
         return self.run_("item", "env-9-thing", "--message", self.message, *(more or ("--body-file", self.body)))
 
     def asked(self):
-        return any(line.startswith("gh auth token") for line in self.lines)
+        self.assertFalse([line for line in self.lines if line.startswith("gh auth")])  # gh keeps no login that can write
+        return any(line.startswith("security ") for line in self.lines)
 
     def refused(self, code, says, *more, asked=False):
         before = self.public()
@@ -194,9 +199,17 @@ class ItemTest(Base):
         self.refused(3, "WORK/keys/publish.login")
         self.assertEqual(self.lines, [])
 
-    def test_gh_has_no_credential_for_the_login(self):
-        self.state(signed_in=False)
-        self.refused(5, "no credential for the login", asked=True)
+    def test_a_ship_keychain_that_gives_no_token(self):
+        (self.tmp / "locked").touch()  # missing, still locked, or not allowed: security fails the same way for all three
+        self.refused(5, "the gamelab-ship keychain gave no token", asked=True)
+
+    def test_the_keychain_waits_longer_than_a_program(self):
+        late = subprocess.TimeoutExpired("security", 300, output=TOKEN)
+        not_text = UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+        for error in (OSError(), late, not_text):
+            with mock.patch.object(publish.publisher.subprocess, "run", side_effect=error) as run:
+                self.assertEqual(publish.ship_token(OWNER), "")
+            self.assertGreaterEqual(run.call_args.kwargs["timeout"], 300)  # a person types a password
 
     def test_a_token_that_is_not_of_the_named_login(self):
         self.state(token_of="someone")

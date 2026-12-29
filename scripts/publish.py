@@ -1,9 +1,14 @@
 """The one way to write to the public repository: a finished item, a merge, a comment (ENV-7).
 
 Why: a habit is no check. A plain `git push`, a `gh pr create` or a clone without hooks must not be able to write there, so
-the credential named in WORK/keys/publish.login is used by this script only. It asks `gh` for the token after its checks,
-and gives it to git and gh in the environment of each call alone: it is never printed, written to a file or put on a
-command line.
+the credential named in WORK/keys/publish.login is used by this script only. It asks macOS for the token once the
+texts are checked (`land`: before the checks), and gives it to git and gh in the environment of each call alone: it is
+never printed, written to a file or put on a command line.
+
+The token is in a keychain of its own, ~/Library/Keychains/gamelab-ship.keychain-db, under the service `gamelab-ship` and
+that login, spelled as in publish.login. That keychain has a password of its own, so macOS asks the maintainer while it is
+locked; docs/design.md ("External tools") says how to make it. A login of `gh` is not used: every script can read it while
+the maintainer is logged in. `gh` and git keep one of another account, which `land` still needs for its `done:` comment.
 
     .venv/bin/python scripts/publish.py item BRANCH --message FILE --body-file FILE [--draft]
     .venv/bin/python scripts/publish.py item BRANCH --message FILE --fix
@@ -37,7 +42,8 @@ example, was read by no one. `comment` is `scripts/pr_open.py comment`.
 Exit codes: 0 done; 1 a check found something, no report for this tree, or BRANCH is public with another commit; 2 bad
 use, a checkout that is not clean or not of the public repository, no notes checkout, or a plain
 git or gh would use the credential of publish.login; 3 no WORK/keys/publish.login, or a check that had nothing to compare
-with; 5 gh has no credential for that login, or git or gh failed; 8 rebase needed. `land` leaves with the codes of scripts/land.py.
+with; 5 the keychain gave no token for that login, or git or gh failed; 8 rebase needed. `land` leaves with the codes of
+scripts/land.py.
 """
 import argparse
 import json
@@ -59,6 +65,8 @@ from notes import clean_env  # noqa: E402
 STRICT = ("--require-local", "--require-notes")
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"  # git knows it in every repository
 HELPER = ("-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential")  # it reads GH_TOKEN
+SHIP = "gamelab-ship"  # the keychain and the service in it
+PERSON = 300  # seconds for typing the password of the keychain
 MAX_TITLE = 256  # ASSUMED: GitHub's limit; refused here, because gh would refuse it after the push
 
 
@@ -101,6 +109,13 @@ def target():
     return account, remote[1]
 
 
+def ship_token(account):
+    """The token of `account` from the maintainer's own keychain, "" when it is missing, stays locked or is not allowed."""
+    chain = Path.home() / "Library" / "Keychains" / f"{SHIP}.keychain-db"
+    return publisher.ask(["security", "find-generic-password", "-a", account, "-s", SHIP, "-w", str(chain)], clean_env(),
+                         timeout=PERSON).strip()
+
+
 class Door:
     """git and gh with the credential of publish.login, for `repo` only."""
 
@@ -110,13 +125,13 @@ class Door:
         if account.casefold() in [login.casefold() for login in default]:
             raise Stop(2, "a plain git or gh here uses the credential of WORK/keys/publish.login, so everything could write "
                           "to the public repository: only this script may")
-        token = publisher.ask(["gh", "auth", "token", "--hostname", "github.com", "--user", account], clean_env())
-        if not token.strip():
-            raise Stop(5, "gh has no credential for the login in WORK/keys/publish.login")
-        self._token = token.strip()
+        self._token = ship_token(account)
+        if not self._token:
+            raise Stop(5, f"the {SHIP} keychain gave no token for the login in WORK/keys/publish.login: it is missing, "
+                          "stayed locked, was not allowed, or has the login in another spelling")
         self.login, self.mail = carry.noreply(self.gh)
         if self.login.casefold() != account.casefold():
-            raise Stop(5, "the credential gh gave is not the one named in WORK/keys/publish.login")
+            raise Stop(5, "the token of the keychain is not the one named in WORK/keys/publish.login")
         if self.gh("api", "repos/{owner}/{repo}", "--jq", ".full_name").strip().casefold() != repo.casefold():
             raise Stop(2, "GitHub answers for another repository than origin names")
 
