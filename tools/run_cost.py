@@ -15,7 +15,8 @@ Count rules, each READ IN CODE tools/lineup.py `main` (the phase 1 and phase 2 m
     swap      about 25 orders a team x seeds: `optimize.place` is a search, so the count is an estimate, not exact.
     screen    C(free, units) per placed team (`shape["screen"]`, one entry per placed team), one battle each on the
               first seed; plus at most 34 twin placements per team with twins (`shape["twin_teams"]`; 1750 - 1716 = 34
-              measured for a team with a subordinate). With `shape["screen_open"]` (OPT-29, pet stages: a team with no camp
+              measured for a team with a subordinate on a stage's 13 squares; a smaller field has fewer: 14 on a
+              9-square one, so this is a bound, not a count). With `shape["screen_open"]` (OPT-29, pet stages: a team with no camp
               pet searches every square, known only after phase 2; the upper count also covers a team with a one-unit
               pet, OPT-31) the screen is a range: `battles` = sum(screen),
               `at_most` and `tasks` = sum(screen_open) + twins; without it, as before.

@@ -10,6 +10,7 @@ use, and a team whose screen played more than that has the extra as twin placeme
 run's twin_teams counts them). Artifacts and free squares come from the played battles themselves, so those two are a
 consistency check of the formula, not an independent forecast; teams, seeds, top, place and the search bound are.
 """
+import itertools
 import json
 import math
 import sqlite3
@@ -398,18 +399,15 @@ def check_record_sites(tc, played, c, recs, opts, run_id=""):
         tc.assertLessEqual(played[s], c.get(s, {"at_most": 0})["at_most"], f"{run_id}: {s}")
 
 
-class RealRunsTest(unittest.TestCase):
-    def test_counts_match_played(self):
-        wd = paths.work_dir()  # the store as the tools find it; tests/conftest.py points GAMELAB_HISTORY_DIR elsewhere
-        db = (wd if (wd / "captures").is_dir() else paths.main_checkout().parent / paths.WORK_DIR_NAME) \
-            / "history" / "battles.db"
-        if not db.exists():
-            self.skipTest(f"no history store at {db}")
-        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
-        runs = con.execute("SELECT run_id, options, argv FROM runs WHERE tool = 'lineup' AND finished_at IS NOT NULL"
+class StoredRuns(unittest.TestCase):
+    """No tests of its own: the comparison that RealRunsTest and TwinScreenTest share."""
+
+    def finished_runs(self, con):
+        return con.execute("SELECT run_id, options, argv FROM runs WHERE tool = 'lineup' AND finished_at IS NOT NULL"
                            " AND options IS NOT NULL").fetchall()
-        if not runs:
-            self.skipTest("no finished lineup run in the store")
+
+    def matching(self, con, runs):
+        """How many of `runs` played what `run_cost.count` says; prints each one that did not."""
         ok = runs_with_pets = runs_with_records = 0
         for run_id, options, argv in runs:
             opts = json.loads(options)
@@ -505,9 +503,8 @@ class RealRunsTest(unittest.TestCase):
                              and (played["artifact"] <= c["artifact"]["at_most"]
                                   and played["artifact"] % (shape["artifacts"] * opts["seeds"] or 1) == 0
                                   if recorded else played["artifact"] in (0, c["artifact"]["at_most"])))
-            else:  # "always", or absent in older runs: every placement battle is played
+            else:  # "always", or absent in older runs: every placement battle is played (the twins' number is the field's)
                 placed_ok = (c["screen"]["battles"] <= played["screen"] <= c["screen"]["at_most"]
-                             and played["screen"] == c["screen"]["at_most"]
                              and (c["artifact"]["battles"] <= played["artifact"] <= c["artifact"]["at_most"]
                                   if recorded else played["artifact"] == c["artifact"]["battles"]))
             for site in ("all", "swap"):  # the whole-order and swap searches: exactly the counted battles, or none
@@ -524,7 +521,52 @@ class RealRunsTest(unittest.TestCase):
         print(f"{ok} of {len(runs)} runs: counts match")
         print(f"runs with pet sites: {runs_with_pets}")
         print(f"runs with record sites: {runs_with_records}")
-        self.assertEqual(ok, len(runs))
+        return ok
+
+
+class RealRunsTest(StoredRuns):
+    def test_counts_match_played(self):
+        wd = paths.work_dir()  # the store as the tools find it; tests/conftest.py points GAMELAB_HISTORY_DIR elsewhere
+        db = (wd if (wd / "captures").is_dir() else paths.main_checkout().parent / paths.WORK_DIR_NAME) \
+            / "history" / "battles.db"
+        if not db.exists():
+            self.skipTest(f"no history store at {db}")
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+        runs = self.finished_runs(con)
+        if not runs:
+            self.skipTest("no finished lineup run in the store")
+        self.assertEqual(self.matching(con, runs), len(runs))
+
+
+class TwinScreenTest(StoredRuns):
+    """A made-up run in a database in memory: one stage, one team of 6 units (the twins 1 and 6), a field of 8 free
+    squares, one seed. The screen is C(8,6) = 28 battles plus the field's twin placements."""
+    OPTS = dict(DEFAULT, seeds=1, top=1, place=1, place_when="always")
+
+    def matches(self, twins, opts=None, artifacts=1):
+        """Whether the run matches with `twins` twin placements and `artifacts` artifact battles (1 is right)."""
+        con = sqlite3.connect(":memory:")
+        self.addCleanup(con.close)
+        con.executescript("CREATE TABLE runs (run_id, tool, options, argv, finished_at);"
+                          "CREATE TABLE battles (battle_key INTEGER PRIMARY KEY, team_key, artifact_id, units);"
+                          "CREATE TABLE sightings (run_id, battle_key, site, stage);")
+        con.execute("INSERT INTO runs VALUES ('r', 'lineup', ?, '[]', 1)", (json.dumps(opts or self.OPTS),))
+        orders = list(itertools.combinations(range(1, 9), 6))
+        orders += [o[::-1] for o in orders[:twins]]  # another order on squares the screen already has
+        for site, slots in ([("team", orders[0])] * 2 + [("screen", o) for o in orders]
+                            + [("artifact", orders[0])] * artifacts):
+            units = json.dumps([["hero", i, sq] for i, sq in enumerate(slots, 1)])
+            key = con.execute("INSERT INTO battles (team_key, artifact_id, units) VALUES ('t', 1, ?)", (units,)).lastrowid
+            con.execute("INSERT INTO sightings VALUES ('r', ?, ?, 's')", (key, site))
+        return self.matching(con, self.finished_runs(con)) == 1
+
+    def test_twin_placements_follow_the_field(self):  # 34 only on the 13 squares of a stage; 14 on a field of 9
+        for when in ("always", "needed"):
+            for twins in (0, 14, 26):
+                self.assertTrue(self.matches(twins, dict(self.OPTS, place_when=when)), (when, twins))
+
+    def test_a_wrong_artifact_count_is_still_refused(self):
+        self.assertFalse(self.matches(14, artifacts=2))
 
 
 if __name__ == "__main__":
