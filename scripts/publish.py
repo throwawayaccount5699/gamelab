@@ -1,18 +1,20 @@
 """The one way to write to the public repository: a finished item, a merge, a comment (ENV-7).
 
+The maintainer runs scripts/ship.py, which uses this one: it shows what goes out, asks, publishes and merges.
+
 Why: a habit is no check. A plain `git push`, a `gh pr create` or a clone without hooks must not be able to write there, so
 the credential named in WORK/keys/publish.login is used by this script only. It asks macOS for the token once the
-texts are checked (`land`: before the checks), and gives it to git and gh in the environment of each call alone: it is
-never printed, written to a file or put on a command line.
+texts and the commit are checked (`land`: before the checks), and gives it to git and gh in the environment of each call
+alone: it is never printed, written to a file or put on a command line.
 
 The token is in a keychain of its own, ~/Library/Keychains/gamelab-ship.keychain-db, under the service `gamelab-ship` and
 that login, spelled as in publish.login. That keychain has a password of its own, so macOS asks the maintainer while it is
 locked; docs/design.md ("External tools") says how to make it. A login of `gh` is not used: every script can read it while
-the maintainer is logged in. `gh` and git keep one of another account, which `land` still needs for its `done:` comment.
+the maintainer is logged in. `gh` and git keep one of another account.
 
     .venv/bin/python scripts/publish.py item BRANCH --message FILE --body-file FILE [--draft]
     .venv/bin/python scripts/publish.py item BRANCH --message FILE --fix
-    .venv/bin/python scripts/publish.py land N [--id ID] [--finish]      # your own finished work; any other only if allowed
+    .venv/bin/python scripts/publish.py land N      # your own finished work; any other only if allowed
     .venv/bin/python scripts/publish.py comment N FILE
 
 Run it in a checkout whose `origin` is the public repository, which the login in WORK/keys/publish.login owns.
@@ -20,7 +22,8 @@ Run it in a checkout whose `origin` is the public repository, which the login in
 `item` publishes finished work, one item or a batch of them (AGENTS.md, section 3), as ONE commit: the files of
 BRANCH on `origin/main`, with the message in FILE, whose first line is the pull request's title too. Unfinished commits and their messages stay private. The commit carries that
 login and its noreply address, and the UTC time of BRANCH's last commit, so the same item gives the same commit
-and a run that stopped after the push can be repeated. Before the push it wants WORK/publish/BRANCH.read, the report of
+and a run that stopped after the push can be repeated: an open pull request is not opened twice, but one that was closed
+by hand gets a new one. Before the push it wants WORK/publish/BRANCH.read, the report of
 whoever read the change, with these two lines:
 
     tree <id of BRANCH's tree>
@@ -32,15 +35,14 @@ notes, and `check_no_game_data.py` passing on every file of the commit. A branch
 replaced: `--fix` adds one commit on top of it, as `origin/BRANCH` was last seen here. When main has moved on, the
 published branch cannot be rebased: publish it under a new name.
 
-`land` is `scripts/land.py N --merge`. Use it for your own finished work once its checks are green, and for any other pull
-request only when the maintainer has allowed it. It posts the `done:` line of one item: `--id`, else the ID the title
-starts with; the others of a batch get theirs with `scripts/issue_row.py done ID N`. Its last step posts on the coordination
-issue, so it first asks for that issue: without a notes checkout nothing is pushed. It wants the report on the head's tree too, and
+`land` waits for the checks as `scripts/land.py N` does and then merges. Use it for your own finished work once its
+checks are green, and for any other pull request only when the maintainer has allowed it. It posts nothing: a finished item leaves the open-items file
+of the private notes. Without a notes checkout nothing is pushed. It wants the report on the head's tree too, and
 every commit it merges must carry the identity that `item` gives: one that was added elsewhere, on the web page for
 example, was read by no one. `comment` is `scripts/pr_open.py comment`.
 
 Exit codes: 0 done; 1 a check found something, no report for this tree, or BRANCH is public with another commit; 2 bad
-use, a checkout that is not clean or not of the public repository, no notes checkout, or a plain
+use, a checkout that is not clean or not of the public repository, or a plain
 git or gh would use the credential of publish.login; 3 no WORK/keys/publish.login, or a check that had nothing to compare
 with; 5 the keychain gave no token for that login, or git or gh failed; 8 rebase needed. `land` leaves with the codes of
 scripts/land.py.
@@ -51,6 +53,8 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from time import sleep  # a name of its own: a test that replaces it leaves subprocess alone
+from typing import NamedTuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import carry  # noqa: E402
@@ -94,6 +98,11 @@ def commit_id(ref):
 
 def descends(commit, base):
     return run_git("merge-base", "--is-ancestor", base, commit).returncode == 0
+
+
+def fetch_main():
+    """The finished fetch of the public `main`, which anyone may read: no token, and no question on the terminal."""
+    return run_git("fetch", "--no-tags", "origin", "main", env={"GIT_TERMINAL_PROMPT": "0"})
 
 
 def target():
@@ -143,15 +152,15 @@ class Door:
 
 
 def check_read(branch, tree, parent):
-    """Stop unless the reader's report is for this tree and covers every added line."""
+    """(files, added lines, removed lines); Stop unless the reader's report is for this tree and covers every added line."""
     # Without the attributes of the files: `-diff` would leave a text out of the count, `diff` would count a binary.
     rows = must(run_git(f"--attr-source={EMPTY_TREE}", "diff", "--numstat", "-z", "--no-renames", "--no-ext-diff",
                         parent, tree)).split("\0")[:-1]
-    added = 0
-    for number, _, path in (row.split("\t", 2) for row in rows):
+    added = removed = 0
+    for number, gone, path in (row.split("\t", 2) for row in rows):
         if not number.isdigit():  # `-`
             raise Stop(1, f"{path!r} is a binary file, which no reader can read by lines: nothing pushed")
-        added += int(number)
+        added, removed = added + int(number), removed + int(gone)
     try:
         lines = (paths.work_dir("publish") / f"{branch}.read").read_text(encoding="utf-8").splitlines()
     except (OSError, ValueError):
@@ -159,6 +168,7 @@ def check_read(branch, tree, parent):
     if f"tree {tree}" not in lines or f"read {added} of {added} added lines, 0 gating" not in lines:
         raise Stop(1, f"WORK/publish/{branch}.read is no report on all {added} added lines of tree {tree}: "
                       "nothing pushed")
+    return len(rows), added, removed
 
 
 def check_commit(commits, *flags):
@@ -177,11 +187,32 @@ def check_head(door, branch, commits):
 
 def opened(door, branch, commit):
     """The address of the open pull request from `branch` at `commit`, or None."""
-    found = json.loads(door.gh("pr", "list", "--head", branch, "--json", "url,headRefOid,isCrossRepository"))
-    return next((pr["url"] for pr in found if pr["headRefOid"] == commit and not pr["isCrossRepository"]), None)
+    found = door.gh("pr", "list", "--head", branch, "--json", "url,headRefOid,isCrossRepository")
+    try:
+        return next((pr["url"] for pr in json.loads(found)
+                     if pr["headRefOid"] == commit and not pr["isCrossRepository"]), None)
+    except (ValueError, KeyError, TypeError):
+        raise Stop(5, "gh did not list the pull requests") from None
 
 
-def item(a):
+class Plan(NamedTuple):
+    """A commit that is ready to go out: `ready` made and checked it, `send` pushes it."""
+    account: str  # as WORK/keys/publish.login spells it
+    repo: str
+    branch: str
+    title: str
+    main: str  # the public main that everything was checked against
+    parent: str
+    commit: str
+    tree: str
+    who: tuple  # (name, mail) of the commit
+    files: list  # the checked texts: branch, message and, without --fix, body
+    counts: tuple  # (files, added lines, removed lines) from parent to commit
+
+
+def ready(a, folder, again=False):
+    """The Plan of `a`, with everything checked that needs no token; its texts are written to `folder`. With `again` a
+    fix that is public already is planned once more, so that ship.py can go on with it."""
     account, repo = target()
     branch = a.branch
     texts = [("branch", branch.encode("utf-8")), ("message", pr_open.read_body(a.message, "the message"))]
@@ -201,56 +232,95 @@ def item(a):
     if not descends(parent, main):
         raise Stop(8, f"main has moved past the published {branch}: publish it under a new name")
     tree = must(run_git("rev-parse", tip + "^{tree}"))
+    message = texts[1][1].decode("utf-8")
+    if again and parent != main:
+        before = commit_id(parent + "^")
+        if before != main and build(tip, tree, before, identity(account), message) == parent:
+            parent = before
     if tree == must(run_git("rev-parse", parent + "^{tree}")):
         raise Stop(2, f"{branch} changes nothing")
-    check_read(branch, tree, parent)
-    with tempfile.TemporaryDirectory() as d:
-        files = pr_open.check_texts(d, texts, *STRICT)
-        door = Door(account, repo)
-        must(door.git("fetch", "--no-tags", "origin", "main"))
-        if commit_id("refs/remotes/origin/main") != main:
-            raise Stop(8, f"rebase needed: main has moved, {branch} does not descend from it")
-        there = must(door.git("ls-remote", "origin", f"refs/heads/{branch}")).split("\t")[0]
-        when = must(run_git("show", "-s", "--format=%ct", tip))
-        who = {f"GIT_{role}_{key}": value for role in ("AUTHOR", "COMMITTER")
-               for key, value in (("NAME", door.login), ("EMAIL", door.mail), ("DATE", f"@{when} +0000"))}
-        commit = must(run_git("commit-tree", tree, "-p", parent, "-F", "-", env={**who, "TZ": "UTC"},
-                              text=texts[1][1].decode("utf-8")))
-        if there not in (commit, parent if a.fix else ""):
-            raise Stop(1, f"{branch} is on the public repository with another commit, which is never replaced: nothing "
-                          "pushed (a fix goes on top with --fix)")
-        for name, check, known in (("game data", land.data_check, (1,)), ("personal", check_commit, (1, 3))):
-            p = check(f"{parent}..{commit}")
-            if p.returncode:
-                print((p.stdout + p.stderr).strip(), file=sys.stderr)
-                raise Stop(p.returncode if p.returncode in known else 2,
-                           f"the {name} check of the commit did not pass: nothing pushed")
-        if there != commit:
-            must(door.git("push", "--no-follow-tags", f"https://github.com/{repo}.git",
-                          f"{commit}:refs/heads/{branch}"))
-        must(run_git("update-ref", f"refs/remotes/origin/{branch}", commit))  # a push to an address does not do it
-        print(f"pushed: {branch} at {commit[:8]}, 1 commit on {parent[:8]}")
-        if not a.fix:
-            try:
-                print(door.gh("pr", "create", "--base", "main", "--head", branch, "--title", title, "--body-file",
-                              str(files[2]), *(["--draft"] if a.draft else [])).strip())
-            except Stop as e:  # it may have worked all the same, so only a question tells
-                try:
-                    url = opened(door, branch, commit)
-                except (Stop, ValueError, KeyError, TypeError):
-                    raise Stop(5, f"{e}\n{branch} is pushed. NOT KNOWN whether its pull request was opened: run the same "
-                                  "command again") from None
-                if not url:
-                    raise Stop(e.code, f"{e}\n{branch} is pushed without a pull request: run the same command again") \
-                        from None
+    counts = check_read(branch, tree, parent)
+    files = pr_open.check_texts(folder, texts, *STRICT)
+    must(fetch_main())
+    if commit_id("refs/remotes/origin/main") != main:
+        raise Stop(8, f"rebase needed: main has moved, {branch} does not descend from it")
+    who = identity(account)
+    commit = build(tip, tree, parent, who, message)
+    for name, check, known in (("game data", land.data_check, (1,)), ("personal", check_commit, (1, 3))):
+        p = check(f"{parent}..{commit}")
+        if p.returncode:
+            print((p.stdout + p.stderr).strip(), file=sys.stderr)
+            raise Stop(p.returncode if p.returncode in known else 2,
+                       f"the {name} check of the commit did not pass: nothing pushed")
+    return Plan(account, repo, branch, title, main, parent, commit, tree, who, files, counts)
+
+
+def identity(account):
+    """(login, noreply mail) of the login that publishes, as anyone may read them."""
+    return carry.noreply(lambda *_: issue_row.code_gh("api", f"users/{account}"))
+
+
+def build(tip, tree, parent, who, message):
+    """The one commit: the same for the same input, so a run can be repeated."""
+    when = must(run_git("show", "-s", "--format=%ct", tip))
+    env = {f"GIT_{role}_{key}": value for role in ("AUTHOR", "COMMITTER")
+           for key, value in (("NAME", who[0]), ("EMAIL", who[1]), ("DATE", f"@{when} +0000"))}
+    return must(run_git("commit-tree", tree, "-p", parent, "-F", "-", env={**env, "TZ": "UTC"}, text=message))
+
+
+def send(a, plan, door, find=True):
+    """Push the commit of `plan` and open its pull request; what is there already stays. The pull request's address: with
+    --fix the open one's, None when GitHub shows none at this commit or, without `find`, when it was not asked."""
+    branch, commit = plan.branch, plan.commit
+    if (door.login, door.mail) != plan.who:
+        raise Stop(5, "the token's login and mail are not the identity the commit was built with: nothing pushed")
+    there = must(door.git("ls-remote", "origin", f"refs/heads/{branch}")).split("\t")[0]
+    if there not in (commit, plan.parent if a.fix else ""):
+        raise Stop(1, f"{branch} is on the public repository with another commit, which is never replaced: nothing "
+                      "pushed (a fix goes on top with --fix)")
+    must(fetch_main())  # once more: the question and the keychain may have taken minutes
+    if commit_id("refs/remotes/origin/main") != plan.main:
+        raise Stop(8, f"main has moved past the published {branch}: publish it under a new name" if there == commit else
+                   f"rebase needed: main has moved, {branch} does not descend from it: nothing pushed")
+    if there != commit:
+        must(door.git("push", "--no-follow-tags", f"https://github.com/{plan.repo}.git",
+                      f"{commit}:refs/heads/{branch}"))
+    must(run_git("update-ref", f"refs/remotes/origin/{branch}", commit))  # a push to an address does not do it
+    print(f"pushed: {branch} at {commit[:8]}, 1 commit on {plan.parent[:8]}")
+    if a.fix:
+        for n in range(land.MERGED_READS if find else 0):  # GitHub notices a push on its own time
+            if n:
+                sleep(land.MERGED_WAIT)
+            url = opened(door, branch, commit)
+            if url:
                 print(url)
+                return url
+        return None
+    try:
+        url = there == commit and opened(door, branch, commit) or door.gh(
+            "pr", "create", "--base", "main", "--head", branch, "--title", plan.title, "--body-file",
+            str(plan.files[2]), *(["--draft"] if a.draft else [])).strip()
+    except Stop as e:  # it may have worked all the same, so only a question tells
+        try:
+            url = opened(door, branch, commit)
+        except Stop:
+            raise Stop(5, f"{e}\n{branch} is pushed. NOT KNOWN whether its pull request was opened: run the same "
+                          "command again") from None
+        if not url:
+            raise Stop(e.code, f"{e}\n{branch} is pushed without a pull request: run the same command again") from None
+    print(url)
+    return url
+
+
+def item(a):
+    with tempfile.TemporaryDirectory() as d:
+        plan = ready(a, d)
+        send(a, plan, Door(plan.account, plan.repo), find=False)
     return 0
 
 
-def merge(a):
-    account, repo = target()
-    issue_row.issue_number()  # Stop without a notes checkout or the issue: the step after the merge needs both
-    door = Door(account, repo)
+def merge(a, door=None):
+    door = door or Door(*target())
 
     def gh(*args):  # land.py knows a gh that fails as SystemExit, also after the push
         try:
@@ -271,8 +341,7 @@ def merge(a):
         except (ValueError, KeyError, TypeError):
             raise Stop(5, "gh did not name the branch of the pull request") from None
         check_head(door, branch, checked[-1])
-    return land.land(a.number, merge=True, pr_id=a.id, finish=a.finish, gh=gh, git=door.git, personal=personal,
-                     credential=last)
+    return land.land(a.number, merge=True, timeout=a.timeout, gh=gh, git=door.git, personal=personal, credential=last)
 
 
 def comment(a):
@@ -296,10 +365,8 @@ def main(argv=None):
     how.add_argument("--fix", action="store_true", help="one more commit on top of the published branch")
     p.add_argument("--draft", action="store_true")
     p = sub.add_parser("land", help="merge a green pull request")
-    p.set_defaults(run=merge)
+    p.set_defaults(run=merge, timeout=land.TIMEOUT)
     p.add_argument("number", type=pr_open.number, metavar="N")
-    p.add_argument("--id")
-    p.add_argument("--finish", action="store_true", help="also mark the issue row done")
     p = sub.add_parser("comment", help="comment on a pull request")
     p.set_defaults(run=comment)
     p.add_argument("number", type=pr_open.number, metavar="N")

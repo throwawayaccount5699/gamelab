@@ -231,12 +231,13 @@ folder (a real app there is kept), runs the MuMuPlayer and AdbAutoPlayer data li
 needed (it copies a Mac's emulator data onto the drive's `Applications/Portable Data` when the drive has none),
 `uv sync` (needs the network once per Mac: Python 3.12 and the wheels go to uv's cache in `$HOME`, and `.venv` is
 rebuilt when the Mac's username differs) and `git config core.hooksPath .githooks`, then lists what is left by
-hand: `gh auth login`, `gh auth setup-git`, restart Claude Code. No credential is on the drive (`gh` keeps its
+hand: `gh auth login`, `gh auth setup-git`, the `gamelab-ship` keychain (below), restart Claude Code. No credential is on the drive (`gh` keeps its
 login in the Mac's keychain; the token that publishes is in a second keychain, see `scripts/publish.py`).
 
 The maintainer makes that keychain once per Mac, with a password of its own. It locks after five minutes and on sleep, and
 `-T ""` makes macOS ask at every read (answer Allow, not Always Allow). The token is a fine-grained one for the public
-repository only, with write access to contents, pull requests and workflows. `read` waits for it and does not show it:
+repository only, with write access to contents, pull requests and workflows. `read` waits for it and does not show it.
+Run the lines one at a time: pasted whole, a line can be taken as the password or as the token.
 
 ```sh
 K="$HOME/Library/Keychains/gamelab-ship.keychain-db"
@@ -381,9 +382,10 @@ is built and counts as missing until its file exists.
 | Quiet run | `scripts/q.py` |
 | A live battle gave another damage than the search | `tools.fetch_records run --own`, then `tools.own_records` (the engine) and `tools.primal back-test CAPTURES --records` (our input) |
 | Issue row and claim | `scripts/issue_row.py` |
-| Publish a batch of finished items (or one) as one commit with its pull request; merge (`land PR`) and comment there (`comment PR FILE`) | `scripts/publish.py item BRANCH --message FILE --body-file FILE` |
+| Publish a batch of finished items (or one) as one commit with its pull request, and merge it (the maintainer runs it) | `scripts/ship.py BRANCH` |
+| The steps that `ship.py` uses, one by one (`item`, `land PR`), and a comment there | `scripts/publish.py comment PR FILE` |
 | Open, edit or comment a pull request of a private repository | `scripts/pr_open.py` |
-| CI wait and merge by fast-forward push in a private repository | `scripts/land.py PR --merge` |
+| CI wait | `scripts/land.py PR` |
 | Report block | `scripts/pr_gate.py --report` |
 | Personal check of a text before it is posted (the hooks check commits and pushes) | `scripts/check_personal.py --text FILE` |
 | Personal check of the hosted texts | `scripts/check_personal.py --github` |

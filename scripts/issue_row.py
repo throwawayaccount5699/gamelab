@@ -8,16 +8,14 @@ edit on the text and print one line. The row functions (`find_row`, `set_cell`, 
     .venv/bin/python scripts/issue_row.py next PREFIX              # the next free ID (table, pull request titles, claiming: comments)
     .venv/bin/python scripts/issue_row.py set ID STATUS [--dry-run]
     .venv/bin/python scripts/issue_row.py claim ID TITLE [--mine] [--dry-run]   # add or take the row, post `claiming: ID`
-    .venv/bin/python scripts/issue_row.py done ID PR [--comment-only] [--dry-run]   # `done: ID -> public PR n`, mark the row
     .venv/bin/python scripts/issue_row.py comment FILE                 # post FILE as a comment
 
 The issue is in the private repository, whose checkout is the notes folder (`gamelab.paths.notes_dir`, ENV-7): every
-issue command of `gh` runs there. PR is a pull request of this, the public repository, so it is written without `#`,
-which would link to a number of the private one. `next` reads the pull request titles of both.
+issue command of `gh` runs there. `next` reads the pull request titles of both.
 
-Status cells hold results and maintainer decisions, so `claim` and `done` never overwrite one: they put a short
-prefix before the old text (`claiming; ...`, `done (public PR n); ...`) and are idempotent. `set` replaces
-the cell on purpose.
+Status cells hold results and maintainer decisions, so `claim` never overwrites one: it puts a short
+prefix before the old text (`claiming; ...`) and is idempotent. `set` replaces the cell on purpose. No command marks an item
+done: a finished item leaves the open-items file of the private notes.
 All sessions share one GitHub login, so a claim is refused on evidence, not on the login: the row shows a claimer and
 a status that is not done, or a `claiming: ID` comment has no later `done: ID` or `handoff` comment. `--mine` says
 the claim is yours. An unclaimed row gets the claimer filled in: always the role `agent`, never an account (the author
@@ -191,30 +189,12 @@ def claimed_status(old):
     return f"claiming; {old}" if old else "claiming"
 
 
-def done_status(old, pr):
-    """The status after `done` for pull request `pr`: `done (public PR n); ` before the old text, once per
-    PR. An older `done (#n)` is a pull request of the private repository."""
-    old = old.strip()
-    old = re.sub(r"^claiming\b;?\s*", "", old, flags=re.I)
-    chain = re.match(r"^((?:done \((?:#|public PR )\d+\);? ?)*)", old).group(1)
-    if f"(public PR {pr})" in chain:
-        return old
-    return f"done (public PR {pr}); {old}" if old else f"done (public PR {pr})"
-
-
 def claim_row(body, row_id, claimer):
     """`body` with row `row_id` claimed: the claimer filled in when empty, the status prefixed."""
     def fn(cells):
         if not cells[-2].strip():
             cells[-2] = f" {check_text(claimer)} "
         cells[-1] = f" {claimed_status(cells[-1])} "
-        return cells
-    return change_row(body, row_id, fn)
-
-
-def done_row(body, row_id, pr):
-    def fn(cells):
-        cells[-1] = f" {done_status(cells[-1], pr)} "
         return cells
     return change_row(body, row_id, fn)
 
@@ -295,13 +275,11 @@ def live_claims(body, comments, row_id):
     return found
 
 
-def has_action(comments, action, row_id, pr=None):
-    """Whether a comment already holds `action: ID` (and `public PR n` for done): matched by ID and
-    action, not the whole line."""
+def has_action(comments, action, row_id):
+    """Whether a comment already holds `action: ID`: matched by ID and action, not the whole line."""
     for c in comments:
         for line in c["body"].splitlines():
-            if row_id in (action_ids(line, action) or []) and (
-                    pr is None or re.search(rf"\bpublic PR {re.escape(str(pr))}(?!\d)", line)):
+            if row_id in (action_ids(line, action) or []):
                 return True
     return False
 
@@ -514,27 +492,6 @@ def run(args):
         if not has_action(data["comments"], "claiming", args.id):
             gh("issue", "comment", num, "--body", line)
         return 0
-    if cmd == "done":
-        if not re.fullmatch(r"#?\d+", args.pr):
-            raise Stop(2, f"done takes a pull request number, not {args.pr!r}")
-        pr = args.pr.lstrip("#")
-        data = fetch(num)
-        line = f"done: {args.id} -> public PR {pr}"
-        if args.comment_only:
-            if not has_action(data["comments"], "done", args.id, pr):
-                check_post(line)
-                if not args.dry_run:
-                    gh("issue", "comment", num, "--body", line)
-            print(line)
-            return 0
-        transform = lambda d: done_row(d["body"], args.id, pr)  # noqa: E731
-        if args.dry_run:
-            print(checked(data, transform, line)[1])
-            return 0
-        print(write_body(num, transform, line))
-        if not has_action(data["comments"], "done", args.id, pr):
-            gh("issue", "comment", num, "--body", line)
-        return 0
     return 2
 
 
@@ -549,9 +506,6 @@ def parser():
     p = sub.add_parser("claim")
     p.add_argument("id"), p.add_argument("title", nargs="?", default=""), p.add_argument("--dry-run", action="store_true")
     p.add_argument("--mine", action="store_true", help="the live claim found is yours")
-    p = sub.add_parser("done")
-    p.add_argument("id"), p.add_argument("pr"), p.add_argument("--dry-run", action="store_true")
-    p.add_argument("--comment-only", action="store_true", help="post the done line only; leave the row alone")
     sub.add_parser("comment").add_argument("file")
     return ap
 

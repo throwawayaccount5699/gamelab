@@ -1,13 +1,13 @@
-"""Wait for a pull request's checks and, only when asked, merge it and post the `done:` line (ENV-4).
+"""Wait for a pull request's checks and report them (ENV-4).
 
-Why: each pull request cost a 5-minute poll by hand, a merge and two posts on the coordination issue. This does the wait
-and prints one line; the merge and the posts happen only with `--merge`, which is for when the maintainer has allowed
-merging (AGENTS.md, section 3).
+Why: each pull request cost a 5-minute poll and a merge by hand. This command does the wait and prints one
+line. The merge, `land(merge=True)`, is for scripts/publish.py alone, which gives it the credential that may write
+(ENV-7). It posts nothing: a finished item leaves the open-items file of the private notes.
 
-    .venv/bin/python scripts/land.py PR [--merge [--finish]] [--id ID] [--timeout 1800] [--interval 30]
+    .venv/bin/python scripts/land.py PR [--timeout 1800] [--interval 30]
 
 Polls `gh pr view` every 30 s and prints `#PR checks: n of n passed in T`. It never reports `0 of 0`: with no check
-reported yet it waits. With `--merge` it merges only on one fresh view of the pull request that shows: state OPEN,
+reported yet it waits. `land(merge=True)` merges only on one fresh view of the pull request that shows: state OPEN,
 not a draft, base `main`, mergeable, the head it first saw, every check finished and none failed, and at least one
 check with the conclusion SUCCESS (SKIPPED and NEUTRAL alone never merge).
 
@@ -20,21 +20,15 @@ runs with `--require-local`: without the local list nothing is pushed. Just befo
 would use (scripts/publisher.py). The push takes no tag along.
 
 In a public repository a pull request's title and its check names can be anyone's text, and a session reads what this
-prints: a title is shown only when its author is the owner, a member or a collaborator, a check name only when it is
-made of letters, digits, spaces and `()._-/`.
+prints: a title is never shown, a check name only when it is made of letters, digits, spaces and `()._-/`.
 
-It then posts the comment `done: ID -> #PR` once through `scripts/issue_row.py done --comment-only`. The row of the
-issue is marked done only with `--finish` (an item often has several pull requests). A merged pull request is
-reported as such; with `--merge` its missing `done:` comment is still posted. ID is the title's leading `PREFIX-n`
-unless `--id` gives it.
-
-Exit codes: 0 passed (or merged and posted); 1 a check failed or was cancelled (named, nothing merged), or no check
-has the conclusion SUCCESS, or one of the two checks found something; 2 bad use (PR is not a number), no ID in the title
-(with `--merge`), or a check that could not run; 3 the personal check had nothing to compare with (it names the
+Exit codes: 0 passed (after a merge: merged, now or before); 1 a check failed or was cancelled (named, nothing merged), or no check
+has the conclusion SUCCESS, or one of the two checks found something; 2 bad use (PR is not a number), or a check
+that could not run; 3 the personal check had nothing to compare with (it names the
 cure); 5 gh or git failing, a credential that is not the one named in WORK/keys/publish.login, or the push
 refused; 6 timeout, checks still queued; 7 head changed; 8 conflict, draft or closed (at once, at any poll), base not
-`main`, or rebase needed; 9 the head IS on `main`, but GitHub does not show the pull request as merged, or the issue was not updated (the `done`
-step failed or raised): read its message, finish by hand. Every other code but 0 means nothing was pushed.
+`main`, or rebase needed; 9 the head IS on `main`, but GitHub does not show the pull request as merged: read
+its message, finish by hand. Every other code but 0 means nothing was pushed.
 """
 import argparse
 import json
@@ -47,14 +41,15 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import issue_row  # noqa: E402
 import publisher  # noqa: E402
-from issue_row import INSIDE, Stop  # noqa: E402
+from issue_row import Stop  # noqa: E402
 from notes import clean_env  # noqa: E402
 
 FAILED = {"FAILURE", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE", "STALE", "ERROR"}
 PASSED = {"SUCCESS", "SKIPPED", "NEUTRAL"}
-FIELDS = "state,isDraft,mergeable,headRefOid,baseRefName,title,statusCheckRollup"
+FIELDS = "state,isDraft,mergeable,headRefOid,baseRefName,statusCheckRollup"
 PERSONAL = Path(__file__).resolve().parent / "check_personal.py"
 GAME_DATA = Path(__file__).resolve().parent / "check_no_game_data.py"
+TIMEOUT = 1800  # seconds to wait for the checks
 MERGED_READS, MERGED_WAIT = 5, 5  # reads of the pull request after the push, and the seconds between them
 
 
@@ -122,30 +117,6 @@ def classify(rollup):
     return passed, pending, failed, successes
 
 
-def done_step(pr_id, pr, finish):
-    """Post `done: ID -> #PR` once; with `finish` mark the row too. Returns issue_row's exit code."""
-    argv = ["done", pr_id, pr] + ([] if finish else ["--comment-only"])
-    return issue_row.main(argv)
-
-
-def run_done(done, ident, pr, finish, out):
-    """The done step after a merge; an exception in it is exit 9 too, never an exit that says the merge failed."""
-    try:
-        code = done(ident, pr, finish)
-    except (Exception, SystemExit) as e:  # noqa: BLE001
-        print(f"#{pr}: the done step raised {type(e).__name__}: {e}", file=out)
-        code = "an exception"
-    return report_done(code, pr, out)
-
-
-def report_done(code, pr, out):
-    if code == 0:
-        return 0
-    why = f"issue_row exit {code}" if isinstance(code, int) else "the done step raised"
-    print(f"#{pr} is merged, but the issue was not updated ({why}): post the done line by hand", file=out)
-    return 9
-
-
 def last_line(p):
     """What a failed git says: its rejected-ref line, when there is one, and its last line that is not a hint."""
     lines = [s.strip() for s in p.stderr.splitlines() if s.strip() and not s.startswith("hint:")]
@@ -153,7 +124,8 @@ def last_line(p):
 
 
 def push_head(pr, head, git, personal, data, credential, out):
-    """Put `head` on main as a fast-forward. None when it is there, else the exit code; nothing was pushed then."""
+    """Put `head` on main as a fast-forward. None when it is there, now or before, else the exit code; nothing was pushed
+    then."""
     # The pull request's head goes first: `FETCH_HEAD` names the first ref fetched; `main` updates origin/main.
     p = git("fetch", "origin", f"pull/{pr}/head", "main")
     if p.returncode:
@@ -167,7 +139,11 @@ def push_head(pr, head, git, personal, data, credential, out):
     if fetched != head:
         print(f"#{pr} head changed: {head[:8]} -> {fetched[:8]} as fetched; nothing pushed", file=out)
         return 7
-    p = git("merge-base", "--is-ancestor", "origin/main", head)
+    p = git("merge-base", "--is-ancestor", head, "origin/main")
+    if not p.returncode:  # a run before this one pushed it, and main may have moved on: only GitHub's state is left to read
+        return None
+    if p.returncode == 1:
+        p = git("merge-base", "--is-ancestor", "origin/main", head)
     if p.returncode == 1:
         print(f"#{pr} rebase needed: {head[:8]} does not descend from origin/main; nothing pushed", file=out)
         return 8
@@ -198,16 +174,14 @@ def push_head(pr, head, git, personal, data, credential, out):
     return None
 
 
-def land(pr, merge=False, pr_id=None, timeout=1800, interval=30, gh=gh, sleep=time.sleep, clock=time.monotonic,
-         done=done_step, out=None, finish=False, git=git, personal=personal_check, data=data_check,
-         credential=publisher.check_push):
+def land(pr, merge=False, timeout=TIMEOUT, interval=30, gh=gh, sleep=time.sleep, clock=time.monotonic, out=None,
+         git=git, personal=personal_check, data=data_check, credential=publisher.check_push):
     out = out or sys.stdout
     pr = str(pr).lstrip("#")
     if not pr.isdigit():
         print(f"{pr!r} is not a pull request number", file=out)
         return 2
     start, head0, last = clock(), None, None
-    ident = pr_id
 
     def view():
         return json.loads(gh("pr", "view", pr, "--json", FIELDS))
@@ -216,12 +190,7 @@ def land(pr, merge=False, pr_id=None, timeout=1800, interval=30, gh=gh, sleep=ti
         """The exit code when the pull request is merged, closed, a draft or in conflict, else None."""
         if v["state"] == "MERGED":
             print(f"#{pr} already merged", file=out)
-            if not merge:
-                return 0
-            if ident is None:
-                print(f"#{pr}: no ID in the title; pass --id", file=out)
-                return 2
-            return run_done(done, ident, pr, finish, out)
+            return 0
         if v["state"] != "OPEN":
             print(f"#{pr} is {v['state'].lower()}, not merged", file=out)
             return 8
@@ -235,17 +204,9 @@ def land(pr, merge=False, pr_id=None, timeout=1800, interval=30, gh=gh, sleep=ti
 
     while True:
         v = view()
-        if ident is None:
-            m = re.match(r"\s*([A-Z]+-\d+)\b", v["title"])
-            ident = m.group(1) if m else None
         code = stop_state(v)
         if code is not None:
             return code
-        if merge and ident is None:
-            by = gh("api", f"repos/{{owner}}/{{repo}}/pulls/{pr}", "--jq", ".author_association").strip()
-            title = repr(v["title"]) if by in INSIDE else "(title from outside, not shown)"
-            print(f"#{pr}: no ID in the title {title}; pass --id", file=out)
-            return 2
         head0 = head0 or v["headRefOid"]
         passed, pending, failed, _ = classify(v["statusCheckRollup"])
         if failed:
@@ -298,25 +259,19 @@ def land(pr, merge=False, pr_id=None, timeout=1800, interval=30, gh=gh, sleep=ti
             state = f"unknown (gh: {e})"
         if state == "MERGED":
             print(f"#{pr} merged", file=out)
-            return run_done(done, ident, pr, finish, out)
-    print(f"#{pr}: main is at {head0}, but the pull request's state is {state}, not MERGED. Run this again: when it is "
-          f"merged by then, the done line is posted. If not, close it by hand with that commit's id and post "
-          f"`done: {ident} -> #{pr}`", file=out)
+            return 0
+    print(f"#{pr}: main holds {head0}, but the pull request's state is {state}, not MERGED. Run this again: when it is "
+          f"still not merged by then, close it by hand with that commit's id", file=out)
     return 9
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("pr")
-    ap.add_argument("--merge", action="store_true", help="merge on green (only when the maintainer has allowed it: AGENTS.md, section 3)")
-    ap.add_argument("--finish", action="store_true", help="with --merge: also mark the issue row done")
-    ap.add_argument("--id")
-    ap.add_argument("--timeout", type=int, default=1800)
+    ap.add_argument("--timeout", type=int, default=TIMEOUT)
     ap.add_argument("--interval", type=int, default=30)
     a = ap.parse_args(argv)
-    if a.finish and not a.merge:
-        ap.error("--finish needs --merge")
-    return land(a.pr, a.merge, a.id, a.timeout, a.interval, finish=a.finish)
+    return land(a.pr, timeout=a.timeout, interval=a.interval)
 
 
 if __name__ == "__main__":

@@ -15,7 +15,8 @@ nothing in them.
 - At the start of a session an agent reads the coordination issue, the open pull requests on its topic,
   the file of the lead they work on (`NOTES/docs/leads.md` indexes them), and the newest entries of
   `NOTES/docs/journal.md`.
-- Only `claiming:` / `done:` / `finding:` lines go in the coordination issue. A block goes on the pull request or
+- Only `claiming:` / `finding:` lines go in the coordination issue; a finished item leaves the open-items file of the
+  private notes. A block goes on the pull request or
   issue it is about; one that holds results goes on the coordination issue or in the notes, never on a public pull request
   ([data-policy.md](data-policy.md#results-stay-private)).
 

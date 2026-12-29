@@ -98,7 +98,7 @@ roadmaps, and any doc with a date in its name (`NOTES_PATHS` in `scripts/check_p
 | The plan | `NOTES/docs/plans/<ITEM>.md`; the public pull request carries the outcome as its claim | `scripts/notes.py add plan:<ITEM> FILE` |
 | Review findings | `NOTES/docs/reviews/<ITEM>-<n>.md`; the public pull request says how many were reported and fixed | `scripts/notes.py add review:<ITEM> FILE` |
 | Claim, status, handoff | the coordination issue, in the private repository | `scripts/issue_row.py` |
-| Finished work with its pull request text | the public repository, one commit per batch of finished items, checked and read first | `scripts/publish.py item BRANCH` |
+| Finished work with its pull request text | the public repository, one commit per batch of finished items, checked and read first | the maintainer: `scripts/ship.py BRANCH` |
 | Unfinished work | a branch of the private repository | `git push` |
 
 `scripts/notes.py push -m TEXT` commits and pushes what `add` wrote. Without a notes checkout the plan goes in a draft pull
@@ -209,7 +209,7 @@ hit is and the pattern's id, never the text.
   `personal` (generic patterns and identity only), `scripts/issue_row.py` for what it posts, `scripts/pr_open.py` for the text of a
   pull request, `scripts/land.py` before a
   merge (both, and the pre-push hook, also refuse when the target is the public repository and the credential is not the one
-  named in `WORK/keys/publish.login`: `scripts/publisher.py`), `scripts/publish.py`, the only way to write to the public repository (its token is in a
+  named in `WORK/keys/publish.login`: `scripts/publisher.py`), `scripts/publish.py`, which the maintainer's `scripts/ship.py` uses, the only way to write to the public repository (its token is in a
   keychain of its own, which asks the maintainer), on the
   texts and the commit before a push, always with the local list and the notes, `scripts/carry.py` before a commit, and `scripts/session_start.py` (`--github`, the `privacy:` line).
 - **What it does not see in a text:**

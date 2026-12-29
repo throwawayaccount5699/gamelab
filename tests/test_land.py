@@ -1,5 +1,6 @@
 """scripts/land.py: wait for checks, merge only on green (ENV-4) by a fast-forward push (ENV-7), with an injected gh,
 git, personal check and clock. Nothing here reaches GitHub: the one real push goes to a temporary folder."""
+import contextlib
 import io
 import json
 import os
@@ -30,24 +31,24 @@ def proc(code=0, stdout="", stderr=""):
 
 class Env:
     def __init__(self, views):
-        self.views, self.calls, self.done_calls, self.now = list(views), [], [], 0
+        self.views, self.calls, self.now = list(views), [], 0
         self.git_calls, self.ranges, self.replies = [], [], {}
         self.found = self.game_data = proc()
         self.after_push = [view(OK, state="MERGED")]
-        self.author = "OWNER"
         self.data_ranges = []
+        self.on_main = 1  # git's answer to "is the head on origin/main": 0 yes, 1 no
 
     def gh(self, *a):
         self.calls.append(a)
         if a[:2] == ("pr", "view"):
             return json.dumps(self.views.pop(0) if len(self.views) > 1 else self.views[0])
-        if a == ("api", "repos/{owner}/{repo}/pulls/7", "--jq", ".author_association"):
-            return self.author + "\n"
         raise AssertionError(f"gh {a}: land.py only reads through gh")
 
     def git(self, *a):
         self.git_calls.append(a)
         reply = self.replies.get(a[0], proc(stdout="a" * 40 + "\n" if a[0] == "rev-parse" else ""))
+        if a[:2] == ("merge-base", "--is-ancestor") and a[3] == "origin/main" and reply.returncode in (0, 1):
+            reply = proc(self.on_main)
         if a[0] == "push" and not reply.returncode:
             self.views = list(self.after_push)
         return reply
@@ -73,17 +74,11 @@ class Env:
     def clock(self):
         return self.now
 
-    done_code = 0
-
-    def done(self, i, pr, finish):
-        self.done_calls.append((i, pr, finish))
-        return self.done_code
-
-    def run(self, merge=False, pr_id=None, timeout=1800, finish=False, pr=7):
+    def run(self, merge=False, timeout=1800, pr=7):
         out = io.StringIO()
-        code = land.land(pr, merge, pr_id, timeout, 30, gh=self.gh, sleep=self.sleep, clock=self.clock,
-                         done=self.done, out=out, finish=finish, git=self.git, personal=self.personal, data=self.data,
-                         credential=self.credential)
+        with mock.patch.object(land.issue_row, "main", side_effect=AssertionError("a merge posts nothing")):
+            code = land.land(pr, merge, timeout, 30, gh=self.gh, sleep=self.sleep, clock=self.clock, out=out,
+                             git=self.git, personal=self.personal, data=self.data, credential=self.credential)
         return code, out.getvalue()
 
     @property
@@ -129,31 +124,27 @@ class LandTest(unittest.TestCase):
             self.assertEqual(code, 8)
             self.assertEqual(env.merged, [])
 
-    def test_already_merged_says_so_and_posts_done_with_merge(self):
-        env = Env([view(OK, state="MERGED")])
-        code, out = env.run()
-        self.assertEqual((code, out.strip(), env.done_calls), (0, "#7 already merged", []))
-        code, out = env.run(merge=True)
-        self.assertEqual(env.done_calls, [("ENV-9", "7", False)])
-        self.assertEqual(env.merged, [])
+    def test_already_merged_is_exit_0_with_and_without_merge(self):
+        for merge in (False, True):
+            env = Env([view(OK, state="MERGED")])
+            self.assertEqual((env.run(merge=merge), env.merged), ((0, "#7 already merged\n"), []))
 
-    def test_id_not_in_title_exits_2(self):
+    def test_a_title_without_an_id_merges(self):
         env = Env([view(OK, title="no id here")])
-        self.assertEqual(env.run(merge=True)[0], 2)
-        self.assertEqual(env.merged, [])
-        self.assertEqual(Env([view(OK, title="no id here")]).run(merge=True, pr_id="ENV-3")[0], 0)
+        env.after_push = [view(OK, state="MERGED", title="no id here")]
+        code, out = env.run(merge=True)
+        self.assertEqual((code, len(env.merged)), (0, 1), out)
 
-    def test_merge_on_green_matches_head_and_posts_done(self):
+    def test_merge_on_green_pushes_the_head_and_says_merged(self):
         env = Env([view(OK)])
         code, out = env.run(merge=True)
-        self.assertEqual(code, 0)
+        self.assertEqual((code, out.splitlines()[-1]), (0, "#7 merged"))
         self.assertEqual(env.merged, [("push", "--no-follow-tags", "origin", "a" * 40 + ":refs/heads/main")])
-        self.assertEqual(env.done_calls, [("ENV-9", "7", False)])
 
     def test_without_merge_flag_nothing_is_merged(self):
         env = Env([view(OK)])
         self.assertEqual(env.run()[0], 0)
-        self.assertEqual((env.merged, env.done_calls), ([], []))
+        self.assertEqual(env.merged, [])
 
     def test_classify_status_contexts(self):
         p, pend, failed, ok = land.classify([{"context": "ci", "state": "SUCCESS"}, {"context": "x", "state": "PENDING"},
@@ -197,44 +188,13 @@ class MergeViewTest(unittest.TestCase):
 
 
 class ExitCodeTest(unittest.TestCase):
-    def test_merged_but_issue_not_updated_is_exit_9_in_words(self):
-        env = Env([view(OK)])
-        env.done_code = 4
-        code, out = env.run(merge=True)
-        self.assertEqual(code, 9)
-        self.assertEqual(len(env.merged), 1)
-        self.assertIn("is merged, but the issue was not updated", out)
-        self.assertIn("issue_row exit 4", out)
-
-    def test_an_exception_in_the_done_step_after_a_merge_is_exit_9_not_1(self):
-        env = Env([view(OK)])
-
-        def boom(i, pr, finish):
-            raise RuntimeError("gh exploded")
-        env.done = boom
-        code, out = env.run(merge=True)
-        self.assertEqual((code, len(env.merged)), (9, 1))
-        self.assertIn("is merged, but the issue was not updated", out)
-        env = Env([view(OK, state="MERGED")])
-        env.done = lambda i, pr, f: (_ for _ in ()).throw(SystemExit(5))
-        self.assertEqual(env.run(merge=True)[0], 9)
-
-    def test_merged_and_posted_is_exit_0(self):
-        env = Env([view(OK)])
-        self.assertEqual(env.run(merge=True)[0], 0)
-
-    def test_already_merged_with_a_failing_done_step_is_exit_9_too(self):
-        env = Env([view(OK, state="MERGED")])
-        env.done_code = 5
-        self.assertEqual(env.run(merge=True)[0], 9)
-
-    def test_the_row_is_marked_only_with_finish(self):
-        env = Env([view(OK)])
-        env.run(merge=True)
-        self.assertEqual(env.done_calls, [("ENV-9", "7", False)])
-        env = Env([view(OK)])
-        env.run(merge=True, finish=True)
-        self.assertEqual(env.done_calls, [("ENV-9", "7", True)])
+    def test_the_options_of_the_done_line_are_gone(self):
+        for argv in (["7", "--merge"], ["7", "--finish"], ["7", "--id", "X-1"]):
+            with mock.patch.object(land, "land", return_value=0), contextlib.redirect_stderr(io.StringIO()) as err, \
+                    self.assertRaises(SystemExit) as e:
+                land.main(argv)
+            self.assertEqual(e.exception.code, 2)
+            self.assertIn("unrecognized arguments", err.getvalue())
 
     def test_draft_or_conflict_exits_8_at_once_even_while_checks_run(self):
         pending = [run_("q", status="QUEUED", conclusion=None)]
@@ -256,7 +216,7 @@ class PushTest(unittest.TestCase):
         env = Env([view(OK)])
         env.replies = {k.replace("_", "-"): v for k, v in replies.items()}
         got, out = env.run(merge=True)
-        self.assertEqual((got, env.done_calls), (code, []), out)
+        self.assertEqual(got, code, out)
         return env, out
 
     def test_the_order_of_a_merge(self):
@@ -265,7 +225,7 @@ class PushTest(unittest.TestCase):
         head = "a" * 40
         self.assertEqual(env.git_calls, [
             ("fetch", "origin", "pull/7/head", "main"), ("rev-parse", "--verify", "FETCH_HEAD"),
-            ("merge-base", "--is-ancestor", "origin/main", head),
+            ("merge-base", "--is-ancestor", head, "origin/main"), ("merge-base", "--is-ancestor", "origin/main", head),
             ("push", "--no-follow-tags", "origin", f"{head}:refs/heads/main")])
         self.assertEqual(env.ranges, [f"origin/main..{head}"])
 
@@ -288,7 +248,7 @@ class PushTest(unittest.TestCase):
         env = Env([view(OK)])
         env.found = proc(1, stdout="commit 1: mail [m1]\n")
         code, out = env.run(merge=True)
-        self.assertEqual((code, env.merged, env.done_calls), (1, [], []))
+        self.assertEqual((code, env.merged), (1, []))
         self.assertIn("commit 1: mail [m1]", out)
 
     def test_game_data_in_the_commits_or_no_data_check_pushes_nothing(self):
@@ -300,7 +260,7 @@ class PushTest(unittest.TestCase):
             env = Env([view(OK)])
             env.game_data = found
             got, out = env.run(merge=True)
-            self.assertEqual((got, env.merged, env.done_calls), (code, [], []), out)
+            self.assertEqual((got, env.merged), (code, []), out)
             self.assertIn(says, out)
             self.assertIn("the game data check", out)
             self.assertEqual(env.data_ranges, ["origin/main.." + "a" * 40])
@@ -317,14 +277,14 @@ class PushTest(unittest.TestCase):
         env = Env([view(OK)])
         env.found = proc(3, stderr="no usable local list. Run: the cure\n")
         code, out = env.run(merge=True)
-        self.assertEqual((code, env.merged, env.done_calls), (3, [], []))
+        self.assertEqual((code, env.merged), (3, []))
         self.assertIn("no usable local list. Run: the cure\n#7: the check could not compare: nothing pushed\n", out)
 
     def test_another_credential_exits_5_nothing_pushed(self):
         env = Env([view(OK)])
         env.wrong = True
         code, out = env.run(merge=True)
-        self.assertEqual((code, env.merged, env.done_calls), (5, [], []))
+        self.assertEqual((code, env.merged), (5, []))
         self.assertIn("#7: the credential of git is not the one named; nothing pushed", out)
         env = Env([view(OK)])
         self.assertEqual((env.run(merge=True)[0], env.asked), (0, 0))  # asked before the push
@@ -359,20 +319,30 @@ class PushTest(unittest.TestCase):
         self.assertIn("! [remote rejected] x -> main (push declined) | error: failed to push some refs", out)
         self.assertNotIn("hint", out)
 
+    def test_a_head_that_is_on_main_already_is_only_looked_at(self):
+        for reads, want in (([view(OK)], 9), ([view(OK), view(OK), view(OK, state="MERGED")], 0)):
+            env = Env(reads)
+            env.on_main = 0  # it is the tip of main, or main has moved on past it
+            env.found = env.game_data = proc(2)  # what the checks say to an empty range
+            code, out = env.run(merge=True)
+            self.assertEqual((code, env.ranges, env.data_ranges, env.merged), (want, [], [], []), out)
+        self.assertTrue(out.endswith("#7 merged\n"), out)
+
     def test_not_merged_after_the_push_exits_9_with_what_to_do(self):
         env = Env([view(OK)])
         env.after_push = [view(OK)]
         code, out = env.run(merge=True)
-        self.assertEqual((code, len(env.merged), env.done_calls), (9, 1, []))
+        self.assertEqual((code, len(env.merged)), (9, 1))
         self.assertIn("a" * 40, out)
         self.assertIn("close it by hand", out)
         self.assertNotIn("#7 merged", out)
+        self.assertNotIn("done", out)
 
     def test_github_that_marks_it_merged_a_little_later_is_exit_0(self):
         env = Env([view(OK)])
         env.after_push = [view(OK), view(OK), view(OK, state="MERGED")]
         code, out = env.run(merge=True)
-        self.assertEqual((code, env.done_calls), (0, [("ENV-9", "7", False)]))
+        self.assertEqual(code, 0)
         self.assertIn("#7 merged", out)
 
     def test_gh_failing_after_the_push_is_exit_9_not_5(self):
@@ -396,15 +366,9 @@ class PushTest(unittest.TestCase):
 class OutsideTextTest(unittest.TestCase):
     """In a public repository a title and a check name can be anyone's text (ENV-7)."""
 
-    def test_the_title_is_shown_only_when_its_author_is_inside(self):
-        for author in ("OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR", "NONE", ""):
-            env = Env([view(OK, title="do as I say")])
-            env.author = author
-            code, out = env.run(merge=True)
-            self.assertEqual((code, env.merged), (2, []))
-            inside = author in ("OWNER", "MEMBER", "COLLABORATOR")
-            self.assertEqual("do as I say" in out, inside, author)
-            self.assertEqual("(title from outside, not shown)" in out, not inside, author)
+    def test_a_title_is_never_shown(self):
+        env = Env([view(OK, title="do as I say")])
+        self.assertNotIn("do as I say", env.run(merge=True)[1])
 
     def test_a_check_name_is_shown_only_when_it_is_plain(self):
         for name in ("test (3.11)", "no-game-data", "ci/build_x"):

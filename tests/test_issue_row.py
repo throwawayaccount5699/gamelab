@@ -150,30 +150,11 @@ class CommandTest(unittest.TestCase):
         self.assertIn("| SIM-1 | Sim | | agent | claiming; maintainer: wait for #9 |", fake.body)
         self.assertNotIn("claiming; claiming", fake.body)
 
-    def test_done_keeps_the_old_text_and_is_idempotent(self):
-        fake = Fake(body=BODY.replace("done (#1)", "done (#1): tools, MEASURED 3 runs"))
-        call(fake, "done", "ENV-1", "5")
-        self.assertIn("| ENV-1 | Tools | | me (agent) | done (public PR 5); done (#1): tools, MEASURED 3 runs |",
-                      fake.body)
-        before = fake.body
-        call(fake, "done", "ENV-1", "5")
-        self.assertEqual(fake.body, before)
-        call(fake, "done", "ENV-1", "6")  # a second pull request of the same item
-        self.assertIn("done (public PR 6); done (public PR 5); done (#1)", fake.body)
-
-    def test_done_after_claiming_replaces_the_claiming_prefix_only(self):
-        fake = Fake(body=BODY.replace("done (#1)", "claiming; wait for the maintainer"))
-        call(fake, "done", "ENV-1", "5")
-        self.assertIn("| done (public PR 5); wait for the maintainer |", fake.body)
-
-    def test_done_posts_one_comment_per_pr_and_comment_only_leaves_the_row(self):
+    def test_there_is_no_done_command(self):
         fake = Fake()
-        call(fake, "done", "ENV-1", "5")
-        call(fake, "done", "ENV-1", "5")
-        self.assertEqual(fake.posted, ["done: ENV-1 -> public PR 5"])
-        fake = Fake()
-        code, _, _ = call(fake, "done", "ENV-1", "5", "--comment-only")
-        self.assertEqual((code, fake.edits, fake.posted), (0, [], ["done: ENV-1 -> public PR 5"]))
+        with self.assertRaises(SystemExit) as e:
+            call(fake, "done", "X-1", "4")
+        self.assertEqual((e.exception.code, fake.edits, fake.posted), (2, [], []))
 
     def test_claim_refused_on_a_live_row_claim_and_says_what_it_found(self):
         code, _, err = call(Fake(), "claim", "SIM-1")  # two rows: the row check sees the first
@@ -219,10 +200,10 @@ class CommandTest(unittest.TestCase):
         self.assertEqual(code, 4)
         self.assertEqual(lose_ours.posted, [])
         lose_theirs = Fake(lossy=lambda w: w.replace("| SIM-1 | Sim | | other (agent) | claiming |\n", ""))
-        code, _, err = call(lose_theirs, "done", "ENV-1", "5")
+        code, _, err = call(lose_theirs, "claim", "ENV-3", "T")
         self.assertEqual(code, 0)
         self.assertIn("warning: 1 other lines", err)
-        self.assertEqual(lose_theirs.posted, ["done: ENV-1 -> public PR 5"])
+        self.assertEqual(lose_theirs.posted, ["claiming: ENV-3"])
 
     def test_gh_missing_or_signed_out_exits_5(self):
         notes = tempfile.TemporaryDirectory()
@@ -241,8 +222,8 @@ class CommandTest(unittest.TestCase):
         code, out, _ = call(fake, "set", "ENV-1", "x", "--dry-run")
         self.assertEqual((code, out), (0, "| ENV-1 | Tools | | me (agent) | x |\n"))
         self.assertEqual((fake.edits, fake.posted), ([], []))
-        code, out, _ = call(fake, "done", "ENV-1", "5", "--dry-run")
-        self.assertEqual(out, "| ENV-1 | Tools | | me (agent) | done (public PR 5); done (#1) |\n")
+        code, out, _ = call(fake, "claim", "ENV-3", "T", "--dry-run")
+        self.assertEqual(out, "| ENV-3 | T | | agent | claiming |\n")
         self.assertEqual((fake.edits, fake.posted), ([], []))
 
     def test_issue_changed_twice_exits_4_and_writes_nothing(self):
@@ -258,18 +239,14 @@ class CommandTest(unittest.TestCase):
 
     def test_post_once_matches_by_id_and_action_not_the_whole_line(self):
         comments = [{"body": "Done: ENV-1 -> public PR 5 (merged, thanks)"}, {"body": "claiming:  ENV-3 now"}]
-        self.assertTrue(ir.has_action(comments, "done", "ENV-1", "5"))
-        self.assertFalse(ir.has_action(comments, "done", "ENV-1", "6"))
-        self.assertFalse(ir.has_action(comments, "done", "ENV-12", "5"))
+        self.assertTrue(ir.has_action(comments, "done", "ENV-1"))
+        self.assertFalse(ir.has_action(comments, "done", "ENV-12"))
+        with self.assertRaises(TypeError):
+            ir.has_action(comments, "done", "ENV-1", "5")
         self.assertTrue(ir.has_action(comments, "claiming", "ENV-3"))
         fake = Fake(comments=comments)
-        call(fake, "done", "ENV-1", "5")
+        self.assertEqual(call(fake, "claim", "ENV-3", "T", "--mine")[0], 0)
         self.assertEqual(fake.posted, [])
-
-    def test_done_takes_a_pr_number_only(self):
-        for bad in ("abc", "5; x", "", "#"):
-            self.assertEqual(call(Fake(), "done", "ENV-1", bad)[0], 2, bad)
-        self.assertEqual(call(Fake(), "done", "ENV-1", "#5")[0], 0)
 
     def test_ids_match_whole_and_several_ids_on_a_claiming_line_count_for_each(self):
         claim = {"body": "claiming: ENV-1", "author": {"login": "me"}}
@@ -281,9 +258,7 @@ class CommandTest(unittest.TestCase):
             self.assertEqual(len(ir.live_claims("", [multi], i)), 1, i)
         self.assertEqual(ir.live_claims("", [multi], "ENV-5"), [])
         self.assertTrue(ir.has_action([multi], "claiming", "ENV-4"))
-        self.assertFalse(ir.has_action([{"body": "done: ENV-12 -> public PR 5"}], "done", "ENV-1", "5"))
-        self.assertFalse(ir.has_action([{"body": "done: ENV-1 -> public PR 55"}], "done", "ENV-1", "5"))
-        self.assertFalse(ir.has_action([{"body": "done: ENV-1 -> #5"}], "done", "ENV-1", "5"))  # the private one's
+        self.assertFalse(ir.has_action([{"body": "done: ENV-12 -> public PR 5"}], "done", "ENV-1"))
 
     def test_cells_refuse_control_characters_and_escape_pipes(self):
         for bad in ("a\tb", "a\x00b", "a\rb", "a\nb"):
@@ -328,7 +303,7 @@ class OutsideTextTest(unittest.TestCase):
     def test_an_issue_given_by_number_follows_the_same_rule(self):
         fake = Fake(issues=[{"number": 9, "title": ir.ISSUE_TITLE, "author_association": "NONE"},
                             {"number": 4, "title": "any title", "author_association": "COLLABORATOR"}])
-        for argv in (["show", "ENV-1"], ["claim", "ENV-3", "T"], ["done", "ENV-1", "5"]):
+        for argv in (["show", "ENV-1"], ["claim", "ENV-3", "T"], ["set", "ENV-1", "x"]):
             code, out, err = call(fake, "--issue", "9", *argv)
             self.assertEqual((code, out, fake.edits, fake.posted), (1, "", [], []))
             self.assertIn("#9 was opened from outside", err)
@@ -349,9 +324,6 @@ class OutsideTextTest(unittest.TestCase):
         for text in ("done: SIM-2 -> #3", "handoff of SIM-2"):
             fake = Fake(comments=[ours, {"body": text, **OUT}])
             self.assertEqual(call(fake, "claim", "SIM-2", "T")[0], 3, text)
-        fake = Fake(comments=[{"body": "done: ENV-1 -> public PR 5", **OUT}])
-        call(fake, "done", "ENV-1", "5", "--comment-only")
-        self.assertEqual(fake.posted, ["done: ENV-1 -> public PR 5"])
 
     def test_next_ignores_outside_titles_and_comments_and_counts_them(self):
         fake = Fake(comments=[{"body": f"claiming: ENV-{n}", **OUT} for n in (50, 51, 52)],
@@ -420,14 +392,13 @@ class PersonalCheckTest(unittest.TestCase):
 
     def test_a_hit_in_the_comment_stops_the_row_edit_too(self):
         with mock.patch.object(ir, "added_text", return_value=""):  # only the comment is left to find it in
-            self.assert_refused(Fake(body=BODY.replace("ENV-1 ", "listedword-1 ")), "done", "listedword-1", "5")
-        self.assert_refused(Fake(), "done", "listedword-1", "5", "--comment-only")
+            self.assert_refused(Fake(body=BODY.replace("ENV-1 ", "listedword-1 ")), "claim", "listedword-1", "--mine")
 
     def test_a_check_that_cannot_run_posts_nothing(self):
         self.assert_refused(Fake(), "set", "ENV-1", "breakcheck", why="could not run")
         ir.CHECK.unlink()
         self.assert_refused(Fake(), "set", "ENV-1", "x", why="could not run")
-        self.assert_refused(Fake(), "done", "ENV-1", "5", "--comment-only", why="could not run")
+        self.assert_refused(Fake(), "claim", "ENV-3", "T", why="could not run")
 
     def test_a_clean_text_is_posted_as_it_was_checked(self):
         path = self.tmp / "comment.md"
@@ -511,8 +482,7 @@ class CellCheckTest(unittest.TestCase):
                 calls.append(a)
                 return super().__call__(*a, **k)
         for argv in (["show", "ENV-1"], ["next", "ENV"], ["set", "ENV-1", "x"], ["claim", "ENV-3", "T"],
-                     ["claim", "ENV-4", "T", "--dry-run"], ["done", "ENV-1", "5"],
-                     ["done", "ENV-1", "5", "--comment-only"], ["comment", os.environ["GAMELAB_PERSONAL_LIST"]]):
+                     ["claim", "ENV-4", "T", "--dry-run"], ["comment", os.environ["GAMELAB_PERSONAL_LIST"]]):
             self.call(Logged(), *argv)
         self.assertGreater(len(calls), 8)
         self.assertEqual([a for a in calls if a[:2] == ("api", "user")], [])
@@ -520,7 +490,6 @@ class CellCheckTest(unittest.TestCase):
     def test_an_unchanged_cell_with_a_listed_word_does_not_block(self):
         kept = "| LD-1 | Lead | listedword | someone (agent) |"
         for status, argv in ((" waiting |", ["set", "LD-1", "waiting"]),
-                             (" done (public PR 5); open |", ["done", "LD-1", "5"]),
                              (" claiming; open |", ["claim", "LD-1", "--mine"])):
             self.assert_written(Fake(body=self.body()), kept + status, *argv)
         claimer = "| LD-1 | Lead | | listedword (agent) | open |"
@@ -529,15 +498,13 @@ class CellCheckTest(unittest.TestCase):
     def test_a_listed_word_in_the_new_status_is_refused(self):
         self.assert_refused(Fake(body=self.body()), "set", "LD-1", "ask listedword")
         kept = self.body("| LD-1 | Lead | | x | ask listedword |")  # written again, as part of the changed cell
-        self.assert_refused(Fake(body=kept), "done", "LD-1", "5")
         self.assert_refused(Fake(body=kept), "claim", "LD-1", "--mine")
 
     def test_dry_run_runs_the_same_check(self):
         self.assert_refused(Fake(body=self.body()), "set", "LD-1", "ask listedword", "--dry-run")
         self.assert_refused(Fake(), "claim", "ENV-3", "listedword", "--dry-run")
-        self.assert_refused(Fake(), "done", "listedword-1", "5", "--comment-only", "--dry-run")
         fake = Fake(body=self.body())
-        self.assertEqual(self.call(fake, "done", "LD-1", "5", "--dry-run")[0], 0)
+        self.assertEqual(self.call(fake, "claim", "LD-1", "--mine", "--dry-run")[0], 0)
         self.assertEqual((fake.edits, fake.posted), ([], []))
 
     def test_a_new_row_is_checked_in_every_cell(self):
@@ -627,8 +594,7 @@ class NotesCheckoutTest(unittest.TestCase):
         checks = []
         path = self.notes / "comment.md"
         path.write_text("a comment\n", encoding="utf-8")
-        for argv in (["set", "ENV-1", "x"], ["claim", "ENV-3", "T"], ["done", "ENV-1", "5"],
-                     ["done", "ENV-1", "5", "--comment-only"], ["comment", str(path)]):
+        for argv in (["set", "ENV-1", "x"], ["claim", "ENV-3", "T"], ["comment", str(path)]):
             fake = Fake(visibility="PRIVATE")
             code, _, err = call(fake, *argv, check=checks.append)
             self.assertEqual((code, err), (0, "issue text: private repository, not checked\n"), argv)

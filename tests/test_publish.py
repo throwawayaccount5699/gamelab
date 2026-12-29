@@ -46,7 +46,9 @@ with open(os.environ["LOG"], "a", encoding="utf-8") as f:
     f.write("gh " + " ".join(a) + f" [{{token}}] {{os.environ.get('GH_REPO', '')}}\\n")
 if a[:2] == ["api", "user"]:
     who = state["token_of" if token == "{token}" else "default_git" if token else "default"]
-    print(who if "--jq" in a else json.dumps({{"login": who, "id": 7}}))
+    print(who if "--jq" in a else json.dumps({{"login": who, "id": state["id"]}}))
+elif a == ["api", "users/{owner}"] and not token:
+    print(json.dumps({{"login": "{owner}", "id": 7}}))
 elif a[0] == "api" and token == "{token}":
     print(state["full_name"])
 elif a[:2] == ["pr", "list"] and token == "{token}" and not state["pr_fails"]:
@@ -66,6 +68,8 @@ else:
 
 
 class Base(unittest.TestCase):
+    main = staticmethod(publish.main)  # the command that `run_` runs
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -73,7 +77,7 @@ class Base(unittest.TestCase):
         bin_, self.work, notes = self.tmp / "bin", self.tmp / "work", self.tmp / "notes"
         for folder in (bin_, self.work / "keys", self.work / "publish", notes / "docs"):
             folder.mkdir(parents=True)
-        for name, text in (("git", GIT), ("gh", GH.format(python=sys.executable, token=TOKEN)),
+        for name, text in (("git", GIT), ("gh", GH.format(python=sys.executable, token=TOKEN, owner=OWNER)),
                            ("security", SECURITY.format(owner=OWNER, token=TOKEN))):
             (bin_ / name).write_text(text, encoding="utf-8")
             (bin_ / name).chmod(0o755)
@@ -110,7 +114,7 @@ class Base(unittest.TestCase):
         self.read()
 
     def state(self, **kw):
-        state = {"default": "someone", "default_git": "someone", "token_of": OWNER, "full_name": f"{OWNER}/x",
+        state = {"default": "someone", "default_git": "someone", "token_of": OWNER, "id": 7, "full_name": f"{OWNER}/x",
                  "pr_fails": False, "create_fails": False, "open": [], **kw}
         Path(os.environ["STATE"]).write_text(json.dumps(state), encoding="utf-8")
 
@@ -137,13 +141,20 @@ class Base(unittest.TestCase):
         """The commit of a public branch, or ""."""
         return self.git("for-each-ref", "--format=%(objectname)", f"refs/heads/{ref}", cwd=self.tmp / "public.git")
 
+    def move_main(self):
+        """Someone else's commit on the public main, which this checkout has not seen."""
+        public = self.tmp / "public.git"
+        old = self.public("main")
+        self.git("update-ref", "refs/heads/main",
+                 self.git("commit-tree", old + "^{tree}", "-p", old, "-m", "another", cwd=public), cwd=public)
+
     def run_(self, *argv):
         """(exit code, everything printed); the token is in none of it, in no command line and in no file."""
         out = io.StringIO()
         self.log.write_text("", encoding="utf-8")  # the calls of this run only
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
             try:
-                code = publish.main([str(a) for a in argv])
+                code = self.main([str(a) for a in argv])
             except SystemExit as e:
                 code = e.code
         self.lines = self.log.read_text(encoding="utf-8").splitlines()
@@ -192,7 +203,7 @@ class ItemTest(Base):
         self.assertEqual(self.item()[0], 0)
         got = {line.split(" [")[0].replace("-c credential.helper= -c credential.helper=!gh auth git-credential ", "")
                .split()[1] for line in self.lines if f"[{TOKEN}]" in line}
-        self.assertEqual(got, {"fetch", "ls-remote", "push", "api", "pr"})
+        self.assertEqual(got, {"ls-remote", "push", "api", "pr"})
 
     def test_no_login_file_exits_3_and_names_it(self):
         self.login.unlink()
@@ -214,6 +225,10 @@ class ItemTest(Base):
     def test_a_token_that_is_not_of_the_named_login(self):
         self.state(token_of="someone")
         self.refused(5, "not the one named", asked=True)
+
+    def test_a_token_with_another_mail_than_the_commit_was_built_with(self):
+        self.state(id=8)
+        self.refused(5, "not the identity the commit was built with", asked=True)
 
     def test_a_plain_git_or_gh_must_not_be_able_to_write(self):
         self.state(default=OWNER.lower())  # what a plain gh uses
@@ -243,6 +258,11 @@ class ItemTest(Base):
         self.state()
         self.assertEqual((self.item()[0], self.public()), (0, first))
         self.assertFalse([line for line in self.lines if " push " in line])
+        self.state(open=["7"])  # and once more, now that its pull request is there
+        code, out = self.item()
+        self.assertEqual(code, 0, out)
+        self.assertIn("https://example.com/pull/7\n", out)
+        self.assertFalse([line for line in self.lines if " push " in line or line.startswith("gh pr create")])
 
     def test_a_lost_answer_is_asked_for(self):
         self.state(create_fails=True, open=["8", "7"])
@@ -313,7 +333,7 @@ class ItemTest(Base):
         self.message.write_text(MESSAGE, encoding="utf-8")
         self.commit("wip", "a line\none\nlistedword\n")
         self.read()
-        self.refused(1, "the personal check of the commit did not pass", asked=True)
+        self.refused(1, "the personal check of the commit did not pass")
 
     def test_game_data_in_the_commit_but_not_in_the_checkout(self):
         self.git("switch", "-q", "main")
@@ -325,14 +345,14 @@ class ItemTest(Base):
         self.git("switch", "-q", "main")
         self.assertFalse((self.repo / "x.txt").exists())
         self.read(added=3)
-        self.refused(1, "x.txt: long hex/base64 run", asked=True)
+        self.refused(1, "x.txt: long hex/base64 run")
 
     def test_a_data_check_that_is_missing_or_fails(self):
         bad = self.tmp / "bad.py"
         bad.write_text("import sys\nsys.exit(7)\n", encoding="utf-8")
         for script in (self.tmp / "absent.py", bad):
             with mock.patch.object(publish.land, "GAME_DATA", script):
-                self.refused(2, "the game data check of the commit did not pass", asked=True)
+                self.refused(2, "the game data check of the commit did not pass")
 
     def test_a_check_that_cannot_compare_exits_3(self):
         for name in ("list", "values", "replies"):
@@ -356,9 +376,28 @@ class ItemTest(Base):
         moved = self.commit("another item", "a line\nzero\n")
         self.git("push", "-q", "origin", "main")
         self.git("update-ref", "refs/remotes/origin/main", self.root)  # not seen here yet
-        self.refused(8, "main has moved", asked=True)
+        self.refused(8, "main has moved")
         self.assertEqual(self.git("rev-parse", "origin/main"), moved)
         self.refused(8, "rebase needed")
+
+    def test_main_that_moves_between_the_checks_and_the_push(self):
+        real = publish.ready
+
+        def ready(*a, **kw):
+            plan = real(*a, **kw)
+            self.move_main()
+            return plan
+        with mock.patch.object(publish, "ready", ready):
+            self.refused(8, "main has moved", asked=True)
+        self.assertEqual(self.public(), "")
+
+    def test_main_that_moves_before_the_pull_request_of_a_public_branch(self):
+        self.state(create_fails=True)
+        self.assertEqual(self.item()[0], 5)
+        self.state()
+        real = publish.ready
+        with mock.patch.object(publish, "ready", lambda *a, **kw: (real(*a, **kw), self.move_main())[0]):
+            self.refused(8, "publish it under a new name", asked=True)
 
     def test_an_item_that_changes_nothing(self):
         self.commit("back", "a line\n")
@@ -366,20 +405,10 @@ class ItemTest(Base):
 
 
 class LandTest(Base):
-    def test_without_the_notes_checkout_or_the_issue_nothing_is_pushed(self):
-        with mock.patch.object(publish.land, "land") as land:
-            os.environ["GAMELAB_NOTES_DIR"] = str(self.tmp / "none")
-            code, out = self.run_("land", "7")
-            self.assertEqual((code, self.lines), (2, []))
-            self.assertIn("no notes checkout", out)
-            os.environ["GAMELAB_NOTES_DIR"] = str(self.tmp / "notes")  # a folder whose issue gh cannot read
-            self.assertEqual((self.run_("land", "7")[0], self.asked()), (5, False))
-        land.assert_not_called()
-
     def land(self, head):
-        """(exit code, output, the environments gh was asked with, the done step) of `land` for a green pull request."""
+        """(exit code, output, the environments gh was asked with) of `land` for a green pull request."""
         self.git("push", "-q", "-f", "origin", f"{head}:refs/pull/7/head")
-        views, real, done = [], publish.issue_row.run_gh, mock.Mock(return_value=0)
+        views, real = [], publish.issue_row.run_gh
 
         def run_gh(folder, args, input=None, env=None):
             if args[:2] != ("pr", "view"):
@@ -387,28 +416,38 @@ class LandTest(Base):
             views.append(env)
             return json.dumps({"headRefName": "env-9-thing", "state": "MERGED" if self.public("main") == head else "OPEN", 
                                "isDraft": False, "mergeable": "MERGEABLE", "headRefOid": head,
-                               "baseRefName": "main", "title": "ENV-9: x",
+                               "baseRefName": "main", "title": "x",
                                "statusCheckRollup": [{"name": "a", "status": "COMPLETED", "conclusion": "SUCCESS"}]})
-        with mock.patch.object(publish.issue_row, "run_gh", run_gh), \
-                mock.patch.object(publish.issue_row, "issue_number", lambda: "1"), \
-                mock.patch.object(publish.issue_row, "main", done):
-            code, out = self.run_("land", "#7", "--finish")
-        return code, out, views, done
+        with mock.patch.object(publish.issue_row, "run_gh", run_gh):
+            code, out = self.run_("land", "#7")
+        self.assertFalse([line for line in self.lines if line.startswith("gh ") and
+                          ("issue" in line.split() or "issues" in line)])
+        return code, out, views
 
-    def test_land_pushes_the_head_and_the_done_step_has_no_token(self):
+    def test_land_pushes_the_head_and_asks_for_no_issue(self):
         self.assertEqual(self.item()[0], 0)
         head = self.public()
-        code, out, views, done = self.land(head)
+        code, out, views = self.land(head)
         self.assertEqual((code, self.public("main")), (0, head), out)
         self.assertEqual(views, [{"GH_TOKEN": TOKEN, "GH_REPO": f"{OWNER}/x"}] * 4)
         self.assertTrue([line for line in self.lines if " push " in line and line.endswith(f"[{TOKEN}]")])
-        done.assert_called_once_with(["done", "ENV-9", "7"])  # run_ has seen that this process never held the token
+        self.assertTrue(out.endswith("#7 merged\n"), out)
 
-    def not_landed(self, head, says):
-        code, out, _, done = self.land(head)
-        self.assertEqual((code, self.public("main")), (1, self.root), out)
+    def test_the_options_of_the_done_line_are_gone(self):
+        for more in (["--finish"], ["--id", "X-1"]):
+            code, out = self.run_("land", "7", *more)
+            self.assertEqual((code, self.lines), (2, []))
+            self.assertIn("unrecognized arguments", out)
+
+    def not_landed(self, head, says, code=1):
+        got, out, _ = self.land(head)
+        self.assertEqual((got, self.public("main")), (code, self.root), out)
         self.assertIn(says, out)
-        done.assert_not_called()
+
+    def test_without_the_notes_checkout_nothing_is_pushed(self):
+        self.assertEqual(self.item()[0], 0)
+        os.environ["GAMELAB_NOTES_DIR"] = str(self.tmp / "none")
+        self.not_landed(self.public(), "could not compare", code=3)
 
     def test_a_head_that_no_one_read_is_not_merged(self):
         self.assertEqual(self.item()[0], 0)
@@ -443,13 +482,12 @@ class LandTest(Base):
         self.read(added=1)
         self.assertEqual(self.item("--fix")[0], 0)
         head = self.public()
-        code, out, _, _ = self.land(head)
+        code, out, _ = self.land(head)
         self.assertEqual((code, self.public("main")), (0, head), out)
 
     def test_gh_failing_exits_5(self):
         self.state(pr_fails=True)
-        with mock.patch.object(publish.issue_row, "issue_number", lambda: "1"):
-            code, out = self.run_("land", "7")
+        code, out = self.run_("land", "7")
         self.assertEqual((code, self.public("main")), (5, self.root))
         self.assertIn("gh pr view failed", out)
 
