@@ -1,11 +1,12 @@
 """scripts/site_restart.py: move the site to `origin/main` and restart it (ENV-4), with every outside effect faked.
 
-No test here starts a process, runs git or opens a socket: `Fake` stands in for the script's `Outside` object, and
+No test here starts a process or runs git, and only the one of the real `can_bind` opens a socket: `Fake` stands in for the script's `Outside` object, and
 the checkout and the work folder are empty temporary folders.
 """
 import io
 import json
 import os
+import socket
 import sys
 import tempfile
 import unittest
@@ -42,6 +43,8 @@ class Fake:
         self.health = 200           # what GET answers once the child runs
         self.old_health = 200       # what GET answers before any spawn
         self.log_text = "serving http://127.0.0.1:8765/\n"
+        self.held = 0               # how often the port cannot be bound yet
+        self.asked = []             # the ports asked for
         self.t = 1_700_000_000.0
         self.calls, self.terms, self.spawns, self.gets, self.slept = [], [], [], [], []
 
@@ -98,6 +101,11 @@ class Fake:
     def get(self, url):
         self.gets.append(url)
         return self.health if self.spawns else self.old_health
+
+    def can_bind(self, port):
+        self.asked.append(port)
+        self.held -= 1
+        return self.held < 0
 
     def sleep(self, seconds):
         self.slept.append(seconds)
@@ -364,6 +372,51 @@ class SiteRestartTest(unittest.TestCase):
         self.assertEqual(fake.ran("uv"), [["uv", "sync", "--locked"]])
 
     # --- health -------------------------------------------------------------------------------------------------
+    def test_the_port_is_free_at_once(self):
+        for fake in (Fake(head=OLD, listening=[OLD_PID]), Fake(head=OLD)):  # with an old process to stop, and without
+            code, out = self.go(fake)
+            self.assertEqual((code, fake.asked, fake.slept, len(fake.spawns)), (0, [8765], [], 1), out)
+
+    def test_the_port_is_free_after_three_asks(self):
+        fake = Fake(head=OLD, listening=[OLD_PID])
+        fake.held = 2
+        code, out = self.go(fake, port=9001)
+        self.assertEqual((code, fake.asked, fake.slept, len(fake.spawns)), (0, [9001] * 3, [1, 1], 1), out)
+
+    def test_the_port_is_never_free(self):
+        fake = Fake(head=OLD, listening=[OLD_PID])
+        fake.held = 99
+        code, out = self.go(fake, wait=5)
+        self.assertEqual((code, fake.slept, fake.spawns, fake.head), (1, [1] * 5, [], NEW))
+        self.assertEqual(out.splitlines()[-1], "site restart: port 8765 cannot be bound after 5 s (connections just "
+                                               f"closed, or another program); the site worktree is at {NEW[:7]} and the site is stopped")
+        self.assertFalse(self.state.exists())
+
+    def test_the_port_is_not_asked_for_when_nothing_starts(self):
+        fake = Fake(head=OLD, listening=[OLD_PID])
+        self.go(fake, dry_run=True)
+        self.write_state()
+        current = Fake(listening=[OLD_PID])
+        self.go(current)
+        self.assertEqual((fake.asked, current.asked, current.spawns), ([], [], []))
+
+    def test_the_real_question_on_a_held_a_closing_and_a_free_port(self):
+        ask = site_restart.Outside().can_bind
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+            self.assertFalse(ask(port))
+            s.listen()
+            with socket.create_connection(("127.0.0.1", port), timeout=10) as client:
+                served, _ = s.accept()
+                served.close()  # the server's side closes first, as the site's does: its end waits in TIME_WAIT
+                self.assertEqual(client.recv(1), b"")
+        self.assertFalse(ask(port))  # nobody listens, and the port is held all the same
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        self.assertTrue(ask(port))
+
     def test_child_exits_before_answering_fails_at_once(self):
         fake = Fake()
         fake.child_lives, fake.health = False, None

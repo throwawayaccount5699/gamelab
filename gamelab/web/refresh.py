@@ -15,8 +15,14 @@ all the time: a try starts only when the newest material is `QUIET` seconds old 
 A session of the other account makes the stamp newer too: the roster child then reads the same login again (cheap).
 The `account` child (the cache's hero levels) runs when the site cache is this account's and its login is older than the roster's,
 once per roster login (`account_login` records the one tried), so a cache left behind catches up without a new session.
-The sheet child runs last in every try whose roster child ran well, and in a try of its own when the sheet file is missing or
-does not begin with today (UTC), at most every `MIN_GAP`. When it fails the log says so, the page keeps the file it has, and it is not
+It gets the captures only: `tools.web account` then reads the folders the roster child reads, by the same function (WEB-17). Its
+exit 0 and 3 are both written (3: with a `remark`, which the state and the log keep); only another code is a failure. The state
+names the child whose failure is told (`child`) and the start of the server that last ran the account child (`server`). The account
+child's failure has a key of its own (`account_error`), which stays whatever else fails until the child has written or the cache
+holds the login, whoever wrote it; then it is not told any more. A failed account child is asked once more for the same login
+by each new server process, because a restart is when a fix arrives, and by none twice.
+The sheet child runs last in every try whose roster child ran well, and in a try of its own when the sheet file is missing,
+is of an older version or does not begin with today (UTC), at most every `MIN_GAP`. When it fails the log says so, the page keeps the file it has, and it is not
 run again before newer material or another day (`sheet_failed` records the day).
 
 `run(argv, timeout)` -> (exit code, first stderr line) is injectable (tests use a fake).
@@ -30,8 +36,11 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+from gamelab.web import today
+
 CACHE_SECONDS = 30
 QUIET, MIN_GAP = 120, 300
+WRITTEN = (0, 3)  # the account child's exit codes after which the cache holds the login (3: with a remark)
 ROSTER_TIMEOUT, ACCOUNT_TIMEOUT, SHEET_TIMEOUT = 600, 3600, 600
 REPO = Path(__file__).resolve().parents[2]
 
@@ -66,6 +75,7 @@ class Refresher:
         self.site_dir, self.log = site_dir, log
         self.today_root = today_root  # the folder of the sheet files; None: no sheet is made
         self.python = python or sys.executable
+        self.server = clock()  # when this server process started: a failed account child gets one more try per process
         self._lock = threading.Lock()  # one child chain at a time, for every account
         self._running = None  # the account being refreshed
         self._seen = (None, 0.0)  # (stamp, when it was looked up)
@@ -128,6 +138,15 @@ class Refresher:
         except (OSError, ValueError, AttributeError):
             return None, 0.0
 
+    def _failures(self, st, roster_login):
+        """(the child whose failure the state tells or None, the account child's failure that is not settled or None). A state from
+        before WEB-17 names neither: its failure is the account child's when that one was tried with the roster's login."""
+        if "child" in st:
+            return st["child"], st.get("account_error")
+        if st.get("status") != "failed":
+            return None, None
+        return ("account", st.get("error")) if roster_login and st.get("account_login") == roster_login else ("roster", None)
+
     def _old_format(self, account):
         """True when the roster file lacks what the pages now read: no `progress`, or a Legend Trial progress with no `season`
         (a file written before the pages matched a tower's season to the panel's; they then fold no floor)."""
@@ -148,13 +167,13 @@ class Refresher:
         return datetime.fromtimestamp(self.clock(), timezone.utc).date().isoformat()
 
     def _no_sheet(self, account):
-        """True when a sheet is wanted and the account's file is missing, cannot be read or was not made for today: its first
-        day is another one. A row for today is not enough, because yesterday's sheet has one, with yesterday's counts."""
+        """True when a sheet is wanted and the account's file is missing, cannot be read, is of an older version than the page's or was not
+        made for today: its first day is another one. A row for today is not enough, because yesterday's sheet has one, with yesterday's counts."""
         if self.today_root is None:
             return False
         try:
             doc = json.loads((Path(self.today_root) / f"{account}-sheet.json").read_text(encoding="utf-8"))
-            return doc["rows"][0]["date"] != self._day()
+            return doc["version"] < today.VERSION or doc["rows"][0]["date"] != self._day()
         except (OSError, ValueError, LookupError, TypeError):
             return True
 
@@ -176,8 +195,9 @@ class Refresher:
             left = st.get("status") == "running"
             gap = left or now - float(st.get("started") or 0) >= MIN_GAP
             fresh = stamp > base and now - stamp >= QUIET and gap
-            due = (cache_account == account and roster_login and (cache_login_ms or 0) < roster_login
-                   and st.get("account_login") != roster_login and gap)
+            failed, account_error = self._failures(st, roster_login)
+            behind = cache_account == account and roster_login and self._cache_older(roster_login)
+            due = behind and gap and (st.get("account_login") != roster_login or self._again(st, account_error))
             # a roster file of an older format is read again once (the try is recorded, so a login with no tower panel is not retried)
             upgrade = (not fresh and not st.get("format_tried") and self._old_format(account)
                        and gap)
@@ -188,7 +208,7 @@ class Refresher:
                                                                           bool(sheet)), daemon=True)
                 self._thread.start()
                 return {"state": "running", "error": None}
-            if st.get("status") == "failed" and st.get("error"):
+            if st.get("status") == "failed" and st.get("error") and not (failed == "account" and self._holds(account, cache_account)):
                 return {"state": "failed", "error": st["error"]}
             return {"state": "idle", "error": None}
 
@@ -202,6 +222,9 @@ class Refresher:
     def _chain(self, account, cache_account, stamp, st, fresh, upgrade=False, sheet=False):
         sheet_failed, asked = st.get("sheet_failed"), False  # asked: a child whose failure the page tells ran
         error, tried = None, st.get("account_login")
+        failed, account_error = self._failures(st, self._roster(account)[0])
+        again, server, remark = self._again(st, account_error), st.get("server"), st.get("remark")
+        step = child = None  # the child that runs, and the one whose failure `error` is
         format_tried = bool(st.get("format_tried") or upgrade)
         ran = fresh or upgrade  # the roster child runs: the material read is the stamp this try started with
         started = self.clock()
@@ -209,53 +232,70 @@ class Refresher:
             # while it runs the old stamp and flags stay: a server that stops now leaves this try not done, and it is made again
             self._write(account, {"stamp": st.get("stamp"), "started": started, "status": "running",
                                   "error": None, "account_login": st.get("account_login"), "format_tried": st.get("format_tried"),
-                                  "sheet_failed": sheet_failed})
+                                  "sheet_failed": sheet_failed, "child": failed, "server": server, "remark": remark,
+                                  "account_error": account_error})
             caps = [str(d) for d in sorted((self.work / "captures" / "streams").glob("*")) if d.is_dir()]
             base = [self.python, "-m", "tools.web"]
             if ran:
-                asked = True
+                asked, step = True, "roster"
                 code, line = self.run([*base, "roster", "--acct", account, *caps], ROSTER_TIMEOUT)
                 if code:
                     self.log(f"refresh {account}: roster child exit {code}: {line}")
-                    error = plain(code, line)
+                    error, child = plain(code, line), step
                 sheet = not error and self.today_root is not None
             if not error and cache_account == account:
                 login, _ = self._roster(account)
-                if login and self._cache_older(login) and tried != login:  # the cache's levels are behind the roster
-                    fetch = [str(d) for base_ in ("modes/state", "snapshot/streams")
-                             for d in sorted((self.work / base_).glob("fetch-*")) if d.is_dir()]
+                if login and self._cache_older(login) and (tried != login or again):  # the cache's levels are behind the roster
                     argv = [*base, "account", "--acct", account, *caps]
                     if self.site_dir:
                         argv += ["--dir", str(self.site_dir)]
-                    if fetch:
-                        argv += ["--account-from", *fetch]
-                    asked = True
+                    asked, step, server, tried = True, "account", self.server, login  # noted before the call: it counts when it raises, too
                     code, line = self.run(argv, ACCOUNT_TIMEOUT)
-                    tried = login
+                    remark, account_error = line if code and code in WRITTEN else None, None
                     if code:
                         self.log(f"refresh {account}: account child exit {code}: {line}")
-                        error = plain(code, line)
+                    if code not in WRITTEN:
+                        error = account_error = plain(code, line)
+                        child = step
+                elif login and self._cache_older(login) and account_error:
+                    error, child = account_error, "account"  # not asked again by this server, and the cache is still behind
             if sheet:
-                day, sheet_failed = self._day(), None
+                day, sheet_failed, step = self._day(), None, "sheet"
                 code, line = self.run([self.python, "-m", "tools.today", "sheet", "--acct", account], SHEET_TIMEOUT)
                 if code:
                     self.log(f"refresh {account}: sheet child exit {code}: {line}")
                     sheet_failed = day
         except Exception as ex:  # noqa: BLE001 - a refresh never breaks the server
             self.log(f"refresh {account}: {type(ex).__name__}: {ex}")
-            error = "something went wrong while reading it (the server log has the details)"
+            error, child = "something went wrong while reading it (the server log has the details)", step
+            if step == "account":
+                account_error = error
         finally:
-            if not asked and not error and st.get("status") == "failed":
-                error = st.get("error")  # a try of the sheet alone does not settle what failed before it
+            if self._holds(account, cache_account):
+                account_error = None  # the update has happened since, by hand or by a run that wrote
+                failed = None if failed == "account" else failed
+            if not asked and not error and failed and st.get("status") == "failed":
+                error, child = st.get("error"), failed  # a try of the sheet alone does not settle what failed before it
             try:
                 self._write(account, {"stamp": stamp if ran else st.get("stamp"), "started": started,
                                       "status": "failed" if error else "done", "error": error, "account_login": tried,
-                                      "format_tried": format_tried, "sheet_failed": sheet_failed})
+                                      "format_tried": format_tried, "sheet_failed": sheet_failed,
+                                      "child": child if error else None, "server": server, "remark": remark,
+                                      "account_error": account_error})
             except Exception:  # noqa: BLE001
                 pass
             with self._lock:
                 self._running = None
                 self._seen = (None, 0.0)
+
+    def _again(self, st, account_error):
+        """True when the account child failed and this server process has not tried it yet."""
+        return bool(account_error) and st.get("server") != self.server
+
+    def _holds(self, account, cache_account):
+        """True when the site cache is this account's and holds the roster's login, as the last page told us."""
+        login = self._roster(account)[0]
+        return cache_account == account and bool(login) and not self._cache_older(login)
 
     def _cache_older(self, roster_login):
         return (self._cache_login or 0) < roster_login

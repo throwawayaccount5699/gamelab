@@ -514,6 +514,21 @@ class FolderUidsEvidence(unittest.TestCase):
                 mock.patch.object(accounts, "battle_uids", lambda m: getattr(m, "battle", ())):
             return accounts.folder_uids(self.root / folder, None, None, **kw)
 
+    def test_one_reading_asks_for_the_siblings_once(self):
+        """And the next reading sees a folder that came meanwhile."""
+        self.stream("a", "p", "sdkLogin", login=U1, seq=(1, 2), ms=(100, 200))
+        dirs = [self.stream(f, "p", None, seq=(n, n), ms=(n * 100, n * 100)) for n, f in ((3, "b"), (4, "c"), (5, "d"))]
+        real, asked = accounts._signature, []
+        with mock.patch.object(accounts, "_messages", self.fake), \
+                mock.patch.object(accounts, "battle_uids", lambda m: getattr(m, "battle", ())), \
+                mock.patch.object(accounts, "_signature", lambda f: asked.append(f.name) or real(f)):
+            first = accounts.account_dirs(dirs, U1, None, None, out=lambda line: None)
+            self.assertEqual(max(asked.count(f) for f in "abcd"), 2)  # its own reading, and once for all as a sibling
+            self.assertIsNone(accounts._SIBLINGS)
+            new = self.stream("e", "q", "sdkLogin", login=U2, seq=(9, 9), ms=(900, 900))
+            again = accounts.account_dirs([*dirs, new], U1, None, None, out=lambda line: None)
+        self.assertEqual((first, again), (dirs, dirs))
+
     def test_own_battles_without_login(self):
         self.stream("a", "p", None, battle=(U1,))
         self.assertEqual(self.uids("a"), [U1])

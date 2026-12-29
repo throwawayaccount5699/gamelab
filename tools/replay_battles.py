@@ -55,17 +55,68 @@ from gamelab.server import codec  # noqa: E402
 PUSH = 0x06
 
 
-def find_battles(m, path=""):
-    """(path, BtData, BtOutput) for every sub-message of m that has both set as singular fields."""
-    fields = {f.message_type.full_name: f for f in m.DESCRIPTOR.fields
+def message_fields(desc):
+    """The fields of a message type that a walk goes down: the ones that hold a message and are no map."""
+    return [f for f in desc.fields if f.message_type is not None and not f.message_type.GetOptions().map_entry]
+
+
+def can_hold(desc, key, hit, _known={}):
+    """Whether a message of type `desc`, or a message below one, can be of a type that `hit` is true for. Read from the
+    schemas, once per type and `key` (a name for `hit`).
+
+    Why: a walk of every reply for the few messages of one type went into every field of every message. MEASURED on
+    the captures of this build (1,969 reply streams): 451,170 calls of `find_battles`, 58% of the time of
+    `tools.lineup.scan_captures`; most replies have no field that leads to a battle, by their type."""
+    got = _known.get((desc, key))
+    if got is None:
+        below, todo = {}, [desc]
+        while todo:
+            d = todo.pop()
+            if d not in below:
+                below[d] = [f.message_type for f in message_fields(d)]
+                todo += below[d]
+        yes, grew = {d for d in below if hit(d)}, True
+        while grew:
+            grew = False
+            for d, kids in below.items():
+                if d not in yes and any(k in yes for k in kids):
+                    yes.add(d)
+                    grew = True
+        for d in below:  # each type below `desc` has all that is below it in `below` too, so its answer is final
+            _known[(d, key)] = d in yes
+        got = _known[(desc, key)]
+    return got
+
+
+def _battle_fields(desc):
+    """(name of the BtData field, name of the BtOutput field) when the type has both as singular fields, else None."""
+    fields = {f.message_type.full_name: f for f in desc.fields
               if f.message_type is not None and f.label != f.LABEL_REPEATED}
     d, o = fields.get("msg.BtData"), fields.get("msg.BtOutput")
-    if d and o and m.HasField(d.name) and m.HasField(o.name):
-        yield path, getattr(m, d.name), getattr(m, o.name)
+    return (d.name, o.name) if d and o else None
+
+
+def _battle_plan(desc, _plans={}):
+    """(the type's own battle fields or None, {number of a field that can lead to a battle: whether it is repeated})."""
+    plan = _plans.get(desc)
+    if plan is None:
+        down = {f.number: f.label == f.LABEL_REPEATED for f in message_fields(desc)
+                if can_hold(f.message_type, "battle", _battle_fields)}
+        plan = _plans[desc] = (_battle_fields(desc), down)
+    return plan
+
+
+def find_battles(m, path=""):
+    """(path, BtData, BtOutput) for every sub-message of m that has both set as singular fields."""
+    own, down = _battle_plan(m.DESCRIPTOR)
+    if own and m.HasField(own[0]) and m.HasField(own[1]):
+        yield path, getattr(m, own[0]), getattr(m, own[1])
+    if not down:
+        return
     for f, v in m.ListFields():
-        if f.message_type is None or f.message_type.GetOptions().map_entry:
+        repeated = down.get(f.number)
+        if repeated is None:
             continue
-        repeated = f.label == f.LABEL_REPEATED
         for i, x in enumerate(v if repeated else [v]):
             yield from find_battles(x, f"{path}.{f.name}" + (f"[{i}]" if repeated else ""))
 

@@ -223,7 +223,7 @@ All are `.venv/bin/python scripts/pc.py VERB`. A long one (`parity`, `gate`, `wa
 | `code [--tree PATH]` | Send the commit of a clean tree as a git bundle. `start`, `parity` and `gate` do it themselves |
 | `inputs [--push [--limit MB]] [--prune]` | Compare the files a run reads, by sha256. `--push` sends what is missing or differs (over the limit, 200 MB by default, nothing is sent: exit 4). Files only the PC has are named: the first five on the line, all of them in the log. Look, then `--prune`: it moves them to `PCROOT/trash/<n>/`. `--scope gate`, `--needs PATTERN`, `--rehash` |
 | `sweep [--scope sim\|gate] [--local] [--root PATH ...]` | Is a login token left? Reads only; run it after every push of captures. Line 1: what travels, searched for the emptied values and for HTTP heads that name a token field. Line 2: the PC's run root, and each `--root`, searched for full captures (any name, the trash too; every file with `.pcap` in its name or ending in `.cap`, in any case, is one) and for streams that are not an input in step (empty ones do not count); it also counts the archives, which it does not look into, and what it cannot read. Names go to the log. `--local` prints line 1 only and does not ask the PC. Exit 1 when any of these is found, an archive too; 6 before it looks at the PC, with `--local` too, while a stream cannot be cleaned (R15). It deletes nothing. (`test_sweep_before_and_after_the_push`, `test_sweep_of_other_folders`, `test_sweep_local_asks_nothing`, `test_sweep_is_scrubbed`, `test_sweep_of_an_unreadable_folder`, `test_sweep_without_an_answer`, `test_sweep_says_when_a_head_names_a_token_field`; `SweepTest` in `tests/test_pc_remote.py`) |
-| `start NAME [options] -- MODULE [ARG...]` | Check the rules, make a run tree at the commit with its own `.venv`, start the run detached |
+| `start NAME [options] -- MODULE [ARG...]` | Check the rules, make a run tree at the commit with its own `.venv`, start the run detached. `--dry` makes every check, R13 too, and ends there: no ticket, run tree, process, code or input is sent or made. It may do the bookkeeping on the PC that `look` and `inputs` do as well: install the helper, rewrite the comparison's cache, and mark a run that is dead already as `died` and set its half-written result aside. (`test_a_dry_start_only_keeps_books`, `test_a_dry_start_leaves_a_live_run_alone`) |
 | `look NAME`, `wait NAME [--every S] [--max S]` | State, processes, new files, the last five log lines; now, or when the run is over |
 | `stop NAME`, `resume NAME` | End a run with everything it started; one more attempt of a run that did not end well |
 | `runs [--local]` | Every run with its state (`fetched, partial (exit C)`, `(stopped)` or `(died)` for one that was taken unfinished; `fetched, check failed` for any other whose fetch on this Mac did not exit 0), the words it was decided with, and the gap before it. `--local` lists what is not fetched without asking the PC; `scripts/session_start.py` prints that count |
@@ -702,6 +702,62 @@ no proof of anything: `fetch NAME` still brings the whole run and verifies it, a
 - `gate --beside` begins next to one live search; one gate at a time. It is off by default, and its effect on the
   search is not measured. (`test_beside_a_search`, `test_one_search_and_one_gate`)
 
+### The daily runner
+
+`scripts/daily.py --acct NAME run` plays the day's plan (`tools.today plan`), one run after another, until it is stopped
+(OPT-75). It calls the verbs above and skips no rule. What may run, and how large, is in `WORK/today/NAME-daily.json`, as
+recipes (docs/web/README.md, "The plan of the runs"), with the maintainer's words for each. Its other files are named in the script's docstring. `run --detach` starts it as a process that
+outlives the terminal and the session. `once` is one pass, `--dry` prints the commands, `check` makes a dry start of the first run of
+each recipe and tree (with no run planned it only sends the inputs; a tree whose `pc.py` has no `--dry` is `not checked`), `hold --why TEXT` and `release` stop and allow new runs, `status` is one
+line. (`tests/test_daily.py`)
+
+Each run of the plan names its tree, the options of its `start` (`--unchecked`, `--audit`, `--canary V`, `--needs P`, `--adopt G`; a plan with
+another one is refused) and whose `scripts/pc.py` it goes through, for `inputs --push`, `start`, `look`, `wait`, `resume` and `fetch`: this checkout's, or
+with `"pc": "tree"` its tree's, for a command that only that one knows. The ledger keeps that for a runner that begins anew. The settings
+and a run that is going on are refused (exit 2) when a tree of theirs has no `scripts/pc.py`.
+
+| What happens | What it does |
+|---|---|
+| no answer (exit 3) | asks again each minute; after 30 min its state says so and it asks every 5, for as long as it takes (`once`: 12 h). When the PC is back it leaves one line, `OUTAGE: ...`, and goes on by itself. A run that died meanwhile is resumed, or, when its day is over, fetched in part and planned anew |
+| a `start` or `resume` without an answer | looks before it does anything else. When `pc.py` took the attempt back itself (no runner showed up), that is a failed try and not somebody's stop: it resumes, four attempts in all, with the reason in the log |
+| busy (exit 5) | asks again each minute, after 30 min every 15, for as long as it takes (`once`: 12 h), with one line in the log. It makes a new plan every half hour and when the day turns. A run that is over and that nobody fetched is named, with the command. It never stops, drops, fetches or resumes a run that is not its own |
+| the PC was waited for (no answer, busy, changing files) and takes the inputs now | nothing begins from the old plan: a new one is made first, because another run may have played the target meanwhile. One new plan for each wait, also when only the start is refused each minute |
+| inputs out of step (R10) | one more `inputs --push`, with each `--needs` that the refusal names, and one more start; then it is a refusal, unless login files changed meanwhile (a long fetch, of any account): then push and start are tried each minute |
+| the file of the record formations is not the history store's any more (R16) | one more `inputs --push`, which writes it anew, and one more start; then it is a refusal |
+| any other refusal | ends with that exit code. The state holds the last lines and the command that `pc.py` names |
+| its run died | `resume`, three times; then it ends (12) |
+| a run with `"cut": "next"` died or failed | never `resume`, for a tool that goes on from a cut run's files only in a new run: `fetch --partial`, the ledger says `cut`, and the next plan gives a new run under a new name. It is no failure in a row; `runs` of the recipe is its limit. Also under a hold, which keeps the new run from beginning |
+| its run was stopped | that was somebody's decision: it ends (12) |
+| its run failed (exit 11) | `fetch --partial`, and the next plan; two in a row end it (11) |
+| a fetch that is not through | ends with that exit code |
+| the newest login is in a folder that never travels (`WORK/snapshot`) | plays the day with the newest that does, and says so. It ends (4) only when there is none and no daily login will come |
+| somebody made a login by hand | the next sheet sees it (every 15 min when nothing runs, after every run), the next push sends it, and the day is planned from it. A live session of the account that is going on is waited for, 5 min at most, and the log says so; one of another account is not |
+| a hold (`hold --why TEXT`) | begins nothing and resumes nothing; a run that is live is followed and fetched |
+| the log of a fetched run names another login folder than the one the run was given (`login_folder`) | it ends (1) and names both. A recipe may give a run an older login than the plan's: only the folder counts then |
+| the log of a run that was given no folder names another login than the plan | a newer one was made after the plan and sent with the inputs: it is noted in the ledger and the day is planned anew. An older one ends the runner (1). A log that names none is noted |
+| `fetch` left `read-outside.txt` for the run (`--audit`) | it ends (1): the run read files that the PC may have in an older state. The ledger keeps how many (`outside`) and how the run ended |
+| `tools.starts write` fails | the plan is made without new start files; `starts` in the state and a line in the log say why |
+
+With `"starts": {"share": K}` in the settings, `tools.starts write` runs between each sheet and its plan: up to K start files for each score
+target (more when a newer list came in that day), from the stored shared lineups, in `WORK/modes/NAME/starts-DATE/`. For a Dream Realm level
+the stored examples (`-example-`) fill up to K, and one without any file gets one of the account's strongest heroes (`-strongest`). A recipe finds them all with
+`"each": "modes/{acct}/starts-{date}/dream-realm-L{level}-*.json"`. Without the key there is no such call.
+
+A run that a person started with `scripts/pc.py` from this machine counts too (`tools/today_plan.py`, "Runs made by hand"): while it is not
+fetched, the recipe that it is a run of gives that target nothing (`no run: ... NAME plays it and is not fetched`), and once it is fetched, its start
+counts as played, unless the run failed or was cut. A ticket does not say of which login it was, so when the roster changes later that day, such a
+start is not searched again: play it by hand, or set `runs` one higher. A run that was started from another machine is not seen; the busy PC is
+waited for all the same.
+
+With `login` set in the settings it opens the mode panels once a game day (`tools.modes fetch run`), unless a login that
+travels is newer than the reset or `WORK/today/NAME.nologin` is there. The day's marker is written before the try, so a
+failed login is not tried again that day. In the quarter of an hour before it, and while it is due, nothing begins: a run would keep it waiting. That is asked at each try of a start too. With
+`login: null` it never logs in.
+
+A signal (a closed terminal too) ends the runner and not the run on the PC: the next `run` finds it in the ledger. Every end leaves
+one line that begins with `ENDED` in `WORK/today/NAME-daily.log`: why, and what a person has to do. `status` says the same, and calls
+a runner that was killed `stopped`.
+
 ### A cap on the processors
 
 `pc.py threads N` holds everything of ours on the PC to the first N processors, by CPU affinity, and prints
@@ -859,7 +915,7 @@ files count, ignored ones do not. It is for the tests of one step. **It is not a
   it, and no work folder may lie in it: move one away that a test made. Nothing of PCROOT is read, written or
   locked, so a live search and its results are left alone but for the processors.
   (`test_verb_tests_root`, `test_verb_only_in_a_marked_root`, `test_verb_a_link_out_of_the_tests_root`, `test_verb_beside_the_run_root`, `test_verb_environment`)
-- **How much it takes.** 4 processes a call (`--jobs`, at most 8) and 16 for all calls together, at normal priority. A call waits
+- **How much it takes.** 4 processes a call (`--jobs`, at most 16) and 16 for all calls together, at normal priority. A call waits
   up to 120 s (`--wait`) for room, and as long for another call of the same worktree, then exits 5. Different worktrees run
   at once. (`test_slots_used_up`, `test_verb_same_worktree_twice`, `test_verb_two_worktrees_at_once`)
 - **How it ends.** After 900 s (`--max`) the tests are ended, exit 1. When the connection is cut they end too, and the call is
@@ -1008,5 +1064,5 @@ there is no `fcntl`, so runs are lockless: live only when the header's host is t
 
 - `scripts/pr_gate.py` and the git hooks on native Windows (they assume a POSIX shell). The gate runs on the PC
   under WSL, through `scripts/pc.py gate` ([Over SSH](#over-ssh-env-8)).
-- `.mcp.json` (it starts REA through `sh`) and `scripts/setup_machine.sh`.
+- The `reverser` agent's REA server (it starts through `sh`) and `scripts/setup_machine.sh`.
 - Drawing: the fonts the drawings use are the Mac's. That is why the Mac draws.

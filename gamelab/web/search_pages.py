@@ -13,7 +13,7 @@ import re
 from urllib.parse import urlencode
 
 from gamelab.web import hero_pages, lore_pages, search
-from gamelab.web.pages import e, layout
+from gamelab.web.pages import e, hosted, layout
 
 BUILD = ".venv/bin/python -m tools.web build --part search"
 TOP = 5
@@ -61,8 +61,20 @@ def stale(db):
     return search.stale_why(db) is not None
 
 
+def titles_page(app):
+    """`/search` of a hosted copy (WEB-15): the form and an empty list that static/search.js fills with the titles that hold
+    every word of `?q=`, from `/search/titles.json` (gamelab/web/export.py). The text inside pages is not searched."""
+    return layout("Search", '<form method="get" action="/search" role="search"><label>Search the titles of the pages '
+                  f'<input type="search" name="q" id="titles-q" size="40" maxlength="{search.MAX_QUERY}"></label> '
+                  '<button type="submit">Search</button></form><p class="muted">Every word must be in the title. The text inside '
+                  'the pages is searched only on the Mac\'s site.</p><p id="titles-count" class="muted"></p>'
+                  '<ul id="titles" class="results"></ul><script src="/static/search.js" defer></script>', app.banners)
+
+
 def search_page(app, query):
     """The page, or None (404) for a page number that is not a whole number from 1 to the last page."""
+    if hosted(app):
+        return titles_page(app)
     q = hero_pages.first(query, "q")
     page = lore_pages.parse_page(query)
     if page is None:

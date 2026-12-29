@@ -13,6 +13,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 import pr_gate  # noqa: E402
+from scripts import affected  # noqa: E402  (pr_gate loads it under this name, inside run_changed)
 
 PATCH = "+    def test_a(self):\n+        pass\n+    async def test_b(self):\n     def test_old(self):\n+# def test_comment\n"
 
@@ -120,6 +121,52 @@ class MainTest(unittest.TestCase):
         code, _, _ = self.run_main(["--jobs", "3", "--no-tests"])
         self.assertEqual(code, 0)
         self.tests.assert_not_called()
+
+    def changed(self, files, argv=("--changed",)):
+        graph = mock.Mock(tests=["tests/test_a.py", "tests/test_b.py", "tests/test_c.py"])
+        self.base = mock.Mock(return_value=(*files, ["x.py"], "map of abc", graph))
+        return self.run_main(list(argv), extra=[mock.patch.object(affected, "select", self.base)])
+
+    def test_changed_runs_the_affected_files_and_its_line_is_no_gate(self):
+        code, lines, _ = self.changed((["tests/test_a.py", "tests/test_c.py"], None, []), ["--changed", "abc", "--jobs", "2"])
+        self.assertEqual(self.tests.call_args.kwargs["args"], ["tests/test_a.py", "tests/test_c.py"])
+        self.assertEqual((self.tests.call_args.kwargs["jobs"], self.base.call_args.args[1]), (2, "abc"))
+        (line,) = [x for x in lines if x.startswith("pytest")]
+        self.assertTrue(line.startswith("pytest (changed only): PASS ") and line.endswith("2 of 3 test files, map of abc; no gate"), line)
+        self.assertEqual(code, 0)
+
+    def test_changed_without_a_ref_asks_for_the_merge_base_and_runs_nothing_when_no_test_reads_the_change(self):
+        code, lines, _ = self.changed(([], None, ["x.txt"]))
+        self.assertIsNone(self.base.call_args.args[1])
+        self.tests.assert_not_called()
+        self.assertIn("pytest (changed only): PASS 0 of 3 test files: no test reads the 1 changed files, map of abc; no gate", lines)
+        self.assertEqual(code, 0)
+
+    def test_changed_runs_every_test_when_the_change_says_so_and_fails_with_the_tests(self):
+        code, lines, _ = self.changed((["tests/test_a.py"], "uv.lock", []))
+        self.assertNotIn("args", self.tests.call_args.kwargs)
+        self.assertTrue(any(x.startswith("pytest: PASS") and x.endswith("every test, because uv.lock changed") for x in lines))
+        self.tests = None
+        graph = mock.Mock(tests=["tests/test_a.py"])
+        graph.affected.return_value = (["tests/test_a.py"], None, [])
+        out = io.StringIO()
+        no_map = mock.patch.object(affected, "read_map", return_value=(None, "no map"))
+        with mock.patch.object(affected, "Graph", return_value=graph), no_map, \
+                mock.patch.object(affected, "changed_files", side_effect=RuntimeError("no merge base")), \
+                contextlib.redirect_stdout(out):
+            self.assertEqual(pr_gate.run_changed("", 1), (False, "pytest (changed only): FAIL no merge base"))
+        with mock.patch.object(affected, "Graph", return_value=graph), no_map, \
+                mock.patch.object(affected, "changed_files", return_value=["x.py"]), \
+                mock.patch.object(pr_gate.pytest_parts, "run", return_value=result(passed=1, failed=["t.py::bad"])):
+            ok, line = pr_gate.run_changed("", 1)
+        self.assertFalse(ok)
+        self.assertTrue(line.startswith("pytest (changed only): FAIL "), line)
+
+    def test_changed_does_not_go_with_the_other_ways_to_choose_tests(self):
+        for argv in (["--changed", "--no-tests"], ["--changed", "--on-pc"]):
+            with self.assertRaises(SystemExit) as e, contextlib.redirect_stderr(io.StringIO()):
+                pr_gate.main(argv)
+            self.assertEqual(e.exception.code, 2)
 
     def test_each_line_is_printed_when_its_step_ends(self):
         out, seen = io.StringIO(), []
@@ -282,7 +329,7 @@ class CommandTest(unittest.TestCase):
         self.write("scripts/check_no_game_data.py", "print('data ok')\n")
         self.write("scripts/check_personal.py", "print('personal ok')\n")
         self.write("tests/test_a.py", "def test_good(): pass\n")
-        for name in ("pr_gate.py", "pytest_parts.py"):
+        for name in ("pr_gate.py", "pytest_parts.py", "affected.py"):
             shutil.copy(scripts / name, self.tree / "scripts" / name)
         (self.tree / ".venv").symlink_to(sys.prefix)
 

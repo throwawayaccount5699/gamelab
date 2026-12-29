@@ -260,6 +260,70 @@ def moves(teams, bench, spare, free, subs, allowed, kinds):
                 yield (f"squares field {i + 1} {teams[i][1]} -> {tuple(c)}", tuple(nt), bench, spare, (i,))
 
 
+ROUND = 20000   # nodes of the first round of `recombine`
+PRICED = 200    # rows of a field that `_prices` takes at a time
+
+
+def _priced(rows, price):
+    """The lowest (value + the prices of its units, index) of `rows`."""
+    return min((r[0] + sum([price[u] for u in r[4]]), i) for i, r in enumerate(rows))
+
+
+def _prices(fields, n, worst):
+    """A price of 0 or more for each of the `n` units (heroes and artifacts), for `_cut`, which is right for any prices and
+    cuts more the better they are: units that several fields want grow dearer, step by step (a subgradient climb of the
+    Lagrangian bound). It works on the best rows of each field, and adds those that all prices so far make the best."""
+    best, price = (-math.inf, [0.0] * n), [0.0] * n
+    some = [rows[:PRICED] for rows in fields]
+    for _ in range(4):
+        scale, still, high = 1.0, 0, (-math.inf, price)
+        for _ in range(120):
+            low = [_priced(rows, price) for rows in some]
+            bound = math.fsum([w for w, _ in low]) - math.fsum(price)
+            if bound > high[0]:
+                high, still = (bound, price), 0
+            else:
+                still += 1
+                if still % 8 == 0:
+                    scale /= 2
+            more = [-1] * n   # by how much each unit is wanted more than once; a free one that is not wanted stays free
+            for rows, (_, i) in zip(some, low):
+                for u in rows[i][4]:
+                    more[u] += 1
+            more = [m if m > 0 or p > 0 else 0 for m, p in zip(more, price)]
+            if not any(more):
+                break
+            step = scale * max(worst - bound, 1.0) / sum(m * m for m in more)
+            price = [max(0.0, p + step * m) for p, m in zip(price, more)]
+        price, grown, bound = high[1], [], -math.fsum(high[1])
+        for rows, had in zip(fields, some):
+            order = sorted((r[0] + sum([price[u] for u in r[4]]), i) for i, r in enumerate(rows))
+            bound += order[0][0]
+            seen = {r[1] for r in had}
+            grown.append(had + [rows[i] for _, i in order[:PRICED] if rows[i][1] not in seen])
+        some = grown
+        if bound > best[0]:
+            best = bound, price
+    return best[1]
+
+
+def _cut(fields, n, worst):
+    """(`fields` of `recombine` without rows that are in no selection of value `worst` or better, in the same order and each
+    with its priced value as the last item; the sum P of all prices).
+
+    Why no such selection loses a row: let every unit have a price p >= 0. A selection uses each unit at most once, so the
+    prices of its units sum to at most P, the sum of all prices, and its value is at least the sum over its rows of (value +
+    prices of the row's units) - P. Of each other field that term is at least the lowest of the field. So a row r of field f
+    is only in selections of value at least (value + prices of r) + the lowest of every other field - P. When that is above
+    `worst`, r can go. This holds for any prices, so a poor `_prices` makes the cut small and never wrong. The search uses the
+    same bound on its way: for the rows chosen so far and, of each field left, the lowest of the rows that still fit."""
+    price = _prices(fields, n, worst)
+    paid, fields = math.fsum(price), [[(*r[:5], r[0] + sum([price[u] for u in r[4]])) for r in rows] for rows in fields]
+    low = [min(r[5] for r in rows) for rows in fields]
+    rest = math.fsum(low) - paid
+    return [[r for r in rows if r[5] - lowest + rest <= worst + 1e-6] for rows, lowest in zip(fields, low)], paid
+
+
 def recombine(cands, value, top=1, max_nodes=2000000, skip=None):
     """The best splits over teams that are scored already, without a battle (OPT-64): a split's score is a sum over fields
     of a number of one field and one team (module docstring), so this is an exact selection of one team per field with no
@@ -270,7 +334,11 @@ def recombine(cands, value, top=1, max_nodes=2000000, skip=None):
     `skip(teams)` is true is passed over. Returns a dict: `best`, the
     `top` best selections, best first (each `{teams, scores, value}`; at equal value the earlier team in (value, team) order,
     field by field), `proven` (False when `max_nodes` ended the search), `nodes`, `field_best` (each field's best value)
-    and `bound`, their sum. ValueError: a hero twice in a team, a field without a scored team."""
+    and `bound`, their sum. ValueError: a hero twice in a team, a field without a scored team.
+
+    The search runs in rounds of more and more nodes. A round that does not end gives the value that the `top` best have at
+    most, `_cut` takes out the teams that cannot reach it, and the next round begins anew on the rest (OPT-64: the
+    libraries of one week had grown until one long search did not end)."""
     if top < 1:
         raise ValueError(f"top must be at least 1, got {top}")
     bits, fields = {}, []
@@ -288,10 +356,14 @@ def recombine(cands, value, top=1, max_nodes=2000000, skip=None):
                 kept[same, artifact] = row
         if not kept:
             raise ValueError(f"field {f + 1}: no team with a score")
-        fields.append([(*row, sum(1 << bits.setdefault(x, len(bits)) for x in
-                                  [("hero", h) for h in row[1][0]] + [("artifact", a) for a in row[1][2:] if a]))
-                       for row in sorted(kept.values(), key=lambda r: r[:2])])
-    best, nodes, proven = [], 0, True
+        rows = []
+        for row in sorted(kept.values(), key=lambda r: r[:2]):
+            units = [bits.setdefault(x, len(bits)) for x in
+                     [("hero", h) for h in row[1][0]] + [("artifact", a) for a in row[1][2:] if a]]
+            rows.append((*row, sum(1 << u for u in units), units, row[0]))
+        fields.append(rows)
+    low = [rows[0][0] for rows in fields]
+    best, nodes, proven, stop, paid, worst = [], 0, True, 0, 0.0, math.inf
 
     def go(chosen, fields):
         """Branch on the first of `fields`, the rows that still fit the `chosen` ones, best team first: selections come in
@@ -309,9 +381,9 @@ def recombine(cands, value, top=1, max_nodes=2000000, skip=None):
         for row in fields[0]:
             full = len(best) == top
             low = math.fsum([*(r[0] for r in chosen), row[0], *rest])
-            if full and low >= best[-1]["value"]:
+            if full and low >= best[-1]["value"] or low > worst + 1e-6:
                 return
-            if nodes >= max_nodes:
+            if nodes >= stop:
                 proven = False
                 return
             nodes += 1
@@ -324,11 +396,27 @@ def recombine(cands, value, top=1, max_nodes=2000000, skip=None):
                     break
                 left.append(rows)
             else:
+                if paid and math.fsum([*(r[5] for r in chosen), row[5], *(min([r[5] for r in rows]) for rows in left)]) - paid \
+                        > (min(worst, best[-1]["value"]) if len(best) == top else worst) + 1e-6:
+                    continue
                 go([*chosen, row], left)
             if not proven:
                 return
-    go([], fields)
-    low = [rows[0][0] for rows in fields]
+    size, found = ROUND, []
+    while True:
+        stop = max_nodes if max_nodes - nodes < 5 * size else nodes + size   # the last round is the longest
+        best, proven = [], True
+        go([], fields)
+        if proven:
+            break
+        found = min(found, best, key=lambda b: (-len(b), [x["value"] for x in b]))
+        if stop == max_nodes:
+            best = found
+            break
+        if len(found) == top:
+            worst = found[-1]["value"]
+            fields, paid = _cut(fields, len(bits), worst)
+        size *= 4
     return {"best": best, "proven": proven, "nodes": nodes, "field_best": low, "bound": math.fsum(low)}
 
 

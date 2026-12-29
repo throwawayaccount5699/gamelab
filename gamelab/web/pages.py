@@ -40,6 +40,19 @@ def layout(title, body, banners=(), head=None):
             f"{top}{head if head is not None else f'<h1>{e(title)}</h1>'}{body}</body></html>\n")
 
 
+def hosted(app):
+    """The date text of a copy rendered for hosting (WEB-15, gamelab/web/export.py), None on the live site. A hosted page has
+    no replay button, no live refresh and no note about one."""
+    return getattr(app, "hosted", None)
+
+
+def public(app):
+    """Whether the page is for visitors of the hosted copy, who see the lore and the glossary only: it names no closed page."""
+    return getattr(app, "public", False)
+
+
+REPLAY_NOTE = "Replays run on the Mac's site."
+
 MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 HEAD_BASE = {"regular AFK": ("AFK", True), "regular Phantimal": ("Phantimal", True), "Season Apex": ("Apex", True),
              "Phantimal Apex": ("Phantimal Apex", False)}
@@ -319,7 +332,9 @@ def team_levels(app, best, rule):
     if not order:
         return None
     amap, root = getattr(app, "art", None), getattr(app, "art_root", None)
-    lv = levels.load(app.db)
+    lv = getattr(app, "levels_cache", None) or levels.load(app.db)
+    if hosted(app):  # WEB-15: a copy has a page per saved team, and its cache does not change
+        app.levels_cache = lv
     if lv is None:
         return {"heroes": {}, "source": "none", "text": f"No levels: the cache has no login list: {LEVELS_RUN}."}
     if rule not in lv.use_ep:
@@ -452,12 +467,13 @@ def saved_teams(app, stage, data, drawn):
     ids = [t for c in cands for t in c["winner"]["order"]]
     names = names_of(app.db, "unit", ids)
     amap, root = getattr(app, "art", None), getattr(app, "art_root", None)
+    urls = {t: art.url(amap, root, "unit", t) if amap else None for t in set(ids)}  # once a hero, not once a team
     rows = []
     for c in cands:
         w = c["winner"]
         chips = []
         for t in w["order"]:
-            url = art.url(amap, root, "unit", t) if amap else None
+            url = urls[t]
             title = e(plain_name(names, t))
             if url:
                 chips.append(f'<img class="chip" data-tid="{int(t)}" src="{e(url)}" alt="{e(tile_name(names, t))}" title="{title}" loading="lazy">')
@@ -658,11 +674,15 @@ def stage_page(app, stage, query=None):
 
     # one budget for the page's pictures: the page lock is held while waiting and one thread draws
     left = 0 if view == "board" else PICTURE_WAIT  # the board view shows none
+    # WEB-15: a picture for every saved team would pass the host's file limit, so a hosted copy draws the two of the plain page
+    pictured = {team_token(c["file"], c["winner"]["rank"]) for c in (data["best"], (data["other"] or {}).get("cand")) if c}
 
     def picture_of(cand, cand_info):
         nonlocal left
         from gamelab.web import stage_cards  # it imports this module
         token = team_token(cand["file"], cand["winner"]["rank"])
+        if hosted(app) and token not in pictured:
+            return {"state": "none", "url": None, "why": "the hosted copy draws only the best team and the other search's", "info": None}
         own = (cand_info or {}).get("heroes", {})  # the picture shows the levels the board shows, and none where it shows none
         started = time.monotonic()
         got = stage_cards.shown(app, stage, cand, cand["match"], heading,
@@ -714,7 +734,9 @@ def stage_page(app, stage, query=None):
                    else "not checked on this engine") + ".</p>"
                 + (f'<p>Match to stored battles: {e(m["verdict"])}.</p>' if m["verdict"] == "matched"
                    else f'<p>Not replayable: {e(m["reason"] or "")}.</p>') + "</div>")
-        if m["replay"]:
+        if m["replay"] and hosted(app):
+            team_html += f'<p class="muted">{REPLAY_NOTE}</p>'
+        elif m["replay"]:
             team_html += (f'<p><button id="replay" type="button" data-stage="{int(stage)}" '
                           f'data-team="{team_token(best["file"], w["rank"])}">Run this team again</button></p>'
                           '<div id="replay-out" class="muted"></div>')
@@ -779,7 +801,8 @@ def stage_page(app, stage, query=None):
              + "".join(card_notes))
     cands = len(data["candidates"])
     refresh = 2 if 'data-drawing="1"' in card_html else 30  # WEB-13: live.js swaps #live; a quick look while drawing
-    body = (f'<div id="live" data-refresh="{refresh}"><div class="cards">{card_html}</div>'
+    live = "" if hosted(app) else f' data-refresh="{refresh}"'
+    body = (f'<div id="live"{live}><div class="cards">{card_html}</div>'
             '<div class="details">'
             + (panel("team", "Best team" if best is data["best"] else "Saved team", team_html) if best else "")
             + (panel("teams", "Saved teams", teams, cands, cands <= 6) if teams else "")
@@ -789,7 +812,7 @@ def stage_page(app, stage, query=None):
             + panel("results", "Saved results", saved, len(data["entries"]), len(data["entries"]) <= 6)
             + panel("about", "About this stage", about, open_=False, hint="ids, files and technical notes")
             + "</div></div>"
-            + "".join(f'<script src="/static/{f}.js" defer></script>' for f in ("stage", "live", "site")))
+            + "".join(f'<script src="/static/{f}.js" defer></script>' for f in (("stage",) if hosted(app) else ("stage", "live", "site"))))
     return layout(heading, body, app.banners, head=header)
 
 

@@ -12,7 +12,9 @@ exists, is detached and clean); finds the one listener on the port and stops it 
 line holds `-m tools.web serve`; `git checkout --detach <sha>` in the worktree, where `<sha>` is the commit the checks
 read as `origin/main` (when another session fetches in between, the worktree still lands on the commit that the
 `uv sync` decision, the output and the state file name); `uv sync --locked` there when `uv.lock` or `pyproject.toml`
-changed or its `.venv` is missing; starts `tools.web serve` detached; waits for a 200 from `/static/site.css`; writes
+changed or its `.venv` is missing; waits until the port can be bound (WEB-17: the server does not reuse an address, so
+connections that were just closed hold the port for about half a minute, and `lsof` does not list them); starts
+`tools.web serve` detached; waits for a 200 from `/static/site.css`; writes
 `WORK/web/serve-site.json` (pid, sha, port, started). The site's output goes to `WORK/web/serve-site.log`. When the
 state file, the listener, `origin/main` and the worktree already agree and the site answers, it prints
 ` (already current)` and stops nothing (`--force` restarts anyway).
@@ -36,6 +38,7 @@ import json
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -113,6 +116,15 @@ class Outside:
             return e.code
         except (OSError, ValueError, http.client.HTTPException):
             return None
+
+    def can_bind(self, port):
+        """Whether the site could listen on the port now: the bind of `gamelab.web.server` itself, on 127.0.0.1 and without reuse."""
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            try:
+                s.bind(("127.0.0.1", port))
+            except OSError:
+                return False
+        return True
 
     sleep = staticmethod(time.sleep)
     now = staticmethod(time.time)
@@ -297,7 +309,13 @@ def restart(port=DEFAULT_PORT, force=False, fetch=True, wait=60, dry_run=False, 
     if name:
         child_env[ALLOW_ENV] = name
 
-    # 9. start
+    # 9. the port, then the start
+    deadline = ops.now() + wait
+    while not ops.can_bind(port):
+        if ops.now() >= deadline:
+            return fail(f"port {port} cannot be bound after {wait} s (connections just closed, or another program); the site worktree is at {new[:7]} and "
+                        "the site is stopped")
+        ops.sleep(1)
     try:
         child = ops.spawn([str(python), "-m", "tools.web", "serve", "--port", str(port)], tree, child_env, log)
     except OSError as e:
@@ -332,7 +350,7 @@ def main(argv=None):
     ap.add_argument("--port", type=int, default=DEFAULT_PORT)
     ap.add_argument("--force", action="store_true", help="restart even when the site is already current")
     ap.add_argument("--no-fetch", action="store_true", help="use origin/main as it is, without `git fetch`")
-    ap.add_argument("--wait", type=int, default=60, help="seconds to wait for the first 200 (default 60)")
+    ap.add_argument("--wait", type=int, default=60, help="seconds to wait for the port, and again for the first 200 (default 60)")
     ap.add_argument("--dry-run", action="store_true", help="print what would be stopped, moved and started")
     a = ap.parse_args(argv)
     if not 1 <= a.port <= 65535:

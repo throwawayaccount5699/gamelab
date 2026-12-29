@@ -879,7 +879,7 @@ class CommandTests(unittest.TestCase):
             with self.subTest(reason=reason):
                 _FakeSession.script = outcome(reason)
                 self.assertEqual(self.main("run", "1", "--to", "127.0.0.1:9")[0], want)
-        self.assertEqual(sorted(EXIT.values()), [*range(3, 14), 15, 17])   # 14: live_guard, 16: OPT-77
+        self.assertEqual(sorted(EXIT.values()), [*range(3, 14), 15, 16, 17])   # 14: live_guard
 
     def live_rows(self):
         st = fr.open_store()

@@ -5,6 +5,7 @@ import io
 import json
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -71,14 +72,13 @@ class Pure(unittest.TestCase):
         self.assertFalse(account.hero_doc(h, {**unit(1), "gs": None}, True)["equal"])
         self.assertEqual(set(account.hero_doc(h, unit(1), True)),
                          {"hero", "level", "epLevel", "quality", "played", "fixed_attribs", "attribs", "power", "epGs", "gs",
-                          "equal", "pre_ceil", "boundary"})
+                          "equal", "pre_ceil", "boundary", "gap"})
 
     def test_summary_counts_and_says_when_nothing_is_compared(self):
         docs = [account.hero_doc(h, unit(h["tid"]), True) for h in roster()]
         self.assertEqual(account.summary(docs, True, 4, 3, {}),
                          ["account heroes: 3 of 3 probed (errors 0)",
-                          "season power: engine equals the login's for 3 of 3; off by one at a ceil boundary 0 "
-                          "(pre-ceil within 0.01 of an integer); other misses 0",
+                          "season power: engine equals the login's for 3 of 3; off by one 0; other misses 0",
                           "levels: the engine played the login's level for 3 of 3 heroes, season level 3 of 3, quality 3 of 3"])
         docs = [account.hero_doc(h, unit(h["tid"]), False) for h in roster()]
         self.assertEqual(account.summary(docs, False, 5, 3, {})[1], "season power: not compared: rule 5 has no UseEpGrowth")
@@ -158,32 +158,41 @@ class Pure(unittest.TestCase):
                 play({"tid": 9})  # no unit with that tid is an error, not a neighbour's power
 
 
-    def test_the_boundary_needs_the_logins_value_on_the_other_side_of_the_integer(self):
-        def doc(gs, pre, login):
-            return account.hero_doc({"tid": 1, "gs": 9, "epGs": login}, {**unit(1, gs=gs), "pre_ceil": pre}, True)
-        # (engine, pre-ceil, login): a value just under 500 is ceiled to 500, with the login at 501
-        self.assertTrue(doc(500, 499.998, 501)["boundary"])
-        self.assertTrue(doc(501, 500.003, 500)["boundary"])  # just over 500: the engine ceils up, the login does not
-        self.assertTrue(doc(500, 500.0, 501)["boundary"])  # exactly on the integer counts as at or under it
-        self.assertFalse(doc(500, 499.998, 499)["boundary"])  # the login is below although the value is just under
-        self.assertFalse(doc(500, 500.0, 499)["boundary"])
-        self.assertFalse(doc(501, 500.003, 502)["boundary"])
-        self.assertFalse(doc(500, 499.998, 500)["boundary"])  # equal: no miss at all
-        self.assertFalse(doc(500, 499.5, 501)["boundary"])  # not within 0.01 of an integer
-        self.assertFalse(doc(500, None, 501)["boundary"])  # no pre-ceil value recorded
+    def test_two_whole_numbers_that_differ_by_one_are_no_miss_at_any_distance(self):
+        def doc(gs, pre, login, use_ep=True):
+            return account.hero_doc({"tid": 1, "gs": 9, "epGs": login}, {**unit(1, gs=gs), "pre_ceil": pre}, use_ep)
+        # (engine, the value before its ceil, login) -> (off by one, the distance to the whole number between, a miss)
+        for args, off, gap, miss in (((500, 499.998, 500), False, None, 0),       # equal
+                                     ((500, 499.96, 501), True, 0.04, 0),       # the engine one under
+                                     ((500, 499.5, 501), True, 0.5, 0),           # however far the value is
+                                     ((501, 500.2, 500), True, 0.2, 0),       # one over
+                                     ((500, 500.0, 501), True, 0.0, 0),
+                                     ((500, None, 501), True, None, 0),           # no value before the ceil recorded
+                                     ((500, 499.998, 502), False, None, 1),       # two apart
+                                     ((502, 501.002, 500), False, None, 1),
+                                     ((None, None, 500), False, None, 1),         # the engine gave no power
+                                     ((500, 499.998, 0), False, None, 0),         # no recorded power: not compared
+                                     ((500, 499.998, 502, False), False, None, 0)):  # a rule without season growth
+            with self.subTest(args):
+                d = doc(*args)
+                self.assertEqual((d["boundary"], account.other_misses([d])), (off, miss))
+                if gap is None:
+                    self.assertIsNone(d["gap"])
+                else:
+                    self.assertAlmostEqual(d["gap"], gap, places=9)
 
-    def test_boundary_misses_are_counted_apart_from_other_misses(self):
+    def test_off_by_one_is_counted_apart_from_other_misses(self):
         h = {"tid": 1, "gs": 9, "epGs": 1002}
         edge = account.hero_doc(h, {**unit(1, gs=1001), "pre_ceil": 1000.9979}, True)
         far = account.hero_doc(h, {**unit(1, gs=1001), "pre_ceil": 999.5}, True)
         two = account.hero_doc(h, {**unit(1, gs=1000), "pre_ceil": 999.9999}, True)
         none = account.hero_doc(h, unit(1, gs=1001), True)  # no pre-ceil value recorded
-        self.assertEqual([d["boundary"] for d in (edge, far, two, none)], [True, False, False, False])
+        self.assertEqual([d["boundary"] for d in (edge, far, two, none)], [True, True, False, True])
         docs = [edge, far, two, none, account.hero_doc({**h, "epGs": 1001}, unit(1), True)]
-        self.assertEqual(account.other_misses(docs), 3)
+        self.assertEqual(account.other_misses(docs), 1)
         self.assertEqual(account.summary(docs, True, 4, 5, {})[1],
-                         "season power: engine equals the login's for 1 of 5; off by one at a ceil boundary 1 "
-                         "(pre-ceil within 0.01 of an integer); other misses 3")
+                         "season power: engine equals the login's for 1 of 5; off by one 3 (largest distance to the whole number "
+                         "between: 1.5 units); other misses 1")
 
     def test_read_errors_map_to_fixed_messages_without_uids(self):
         msg = account.read_error(ValueError("no login of uid 424242 in the captures (uids seen: [111, 222, 333])"))
@@ -217,7 +226,8 @@ class Base(unittest.TestCase):
 
 class CliBase(Base):
     def run_cli(self, argv=(), template=True, use_ep=True, play=None, stale=False, roster_rows=None, rule=9, read_error=None,
-                logins=None, extra_logins=(), user_ms=1_700_000_000_000, descriptor=None, folders=(), name=None, table=None):
+                logins=None, extra_logins=(), user_ms=1_700_000_000_000, descriptor=None, folders=(), name=None, table=None, patches=(),
+                captures="/nonexistent"):
         data = SimpleNamespace(attrRuleID=rule, self=SimpleNamespace(players=[{"jobEquips": [1], "fairies": [2],
                                                                                 "heroes": [], "uid": UID}]))
         acc = {"user": SimpleNamespace(heroes=roster() if roster_rows is None else roster_rows), "uid": UID,
@@ -242,6 +252,7 @@ class CliBase(Base):
                                ("gamelab.sim.host.pool", {"return_value": self.pool}),
                                ("tools.lineup.scan_captures", {"side_effect": scan}),
                                ("tools.lineup.account_folders", {"return_value": list(folders)}),
+                               ("tools.web._art_root", {"return_value": Path(self.tmp.name) / "art"}),  # never this machine's work folder
                                ("gamelab.sim.host.lua_shape", {"side_effect": lambda m: m}),
                                ("gamelab.server.codec.request_key", {"return_value": b"k"}),
                                ("tools.lineup.pack_hash", {"return_value": "OTHER" if stale else "P"}),
@@ -252,10 +263,10 @@ class CliBase(Base):
                                ("tools.lineup.account_state", {"return_value": "hash"}),
                                ("gamelab.web.account.use_ep_map", {"side_effect": lambda rules: {r: use_ep for r in rules}}),
                                ("gamelab.web.account.make_play", {"return_value": (play or default_play, lambda: resets.append(1))})):
-                stack.enter_context(mock.patch(target, **kw))
+                stack.enter_context(mock.patch(target, **dict(patches).get(target, kw)))
             stack.enter_context(contextlib.redirect_stdout(out))
             stack.enter_context(contextlib.redirect_stderr(err))
-            code = web.main(["account", "/nonexistent", "--dir", str(self.dir), *argv])
+            code = web.main(["account", str(captures), "--dir", str(self.dir), *argv])
         return code, out.getvalue(), err.getvalue()
 
 
@@ -265,8 +276,7 @@ class Cli(CliBase):
         code, out, err = self.run_cli()
         self.assertEqual(code, 0, err)
         self.assertEqual(out.splitlines(), ["account heroes: 3 of 3 probed (errors 0)",
-                                            "season power: engine equals the login's for 3 of 3; off by one at a ceil boundary 0 "
-                          "(pre-ceil within 0.01 of an integer); other misses 0",
+                                            "season power: engine equals the login's for 3 of 3; off by one 0; other misses 0",
                                             "levels: the engine played the login's level for 3 of 3 heroes, season level 3 of 3, "
                                             "quality 3 of 3",
                                             "logins: 1 logins of the account in 1 folders read; 1 distinct rosters; 3 heroes in "
@@ -435,11 +445,20 @@ class Cli(CliBase):
         self.assertNotIn("failed twice", err)
         self.assertEqual(self.rows(), [])
 
-    def test_other_misses_fail_the_check_but_the_rows_are_stored(self):
-        code, out, err = self.run_cli(play=lambda h: unit(h["tid"], gs=1))
-        self.assertEqual(code, 1)
-        self.assertIn("for 0 of 3; off by one at a ceil boundary 0 (pre-ceil within 0.01 of an integer); other misses 3", out)
-        self.assertEqual(len(self.rows()), 3)
+    def test_other_misses_are_a_remark_and_the_rows_are_stored(self):
+        for wrong, two in (((1, 2, 3), 3), ((2,), 1)):
+            self.db.execute("DELETE FROM account")
+            self.db.commit()
+            code, out, err = self.run_cli(play=lambda h: unit(h["tid"], gs=999 if h["tid"] in wrong else None))
+            self.assertEqual(code, 3)
+            self.assertIn(f"for {3 - two} of 3; off by one 0; other misses {two}", out)
+            self.assertEqual(err.splitlines(), [f"web: written, with a remark: the season power of {two} of 3 heroes is not the login's"])
+            self.assertEqual(len(self.rows()), 3)
+
+    def test_off_by_one_is_written_without_a_remark(self):
+        code, out, err = self.run_cli(play=lambda h: {**unit(h["tid"], gs=1001 if h["tid"] == 2 else None), "pre_ceil": 1000.96})
+        self.assertEqual((code, err, len(self.rows())), (0, "", 3))
+        self.assertIn("for 2 of 3; off by one 1 (largest distance to the whole number between: 0.04 units); other misses 0", out)
 
     def test_a_hero_that_fails_twice_exits_1_and_the_old_rows_stay(self):
         self.run_cli(rule=4)
@@ -477,6 +496,59 @@ class Cli(CliBase):
             account.store_rows(self.db, [account.hero_doc(roster()[0], unit(1), True)] * 2, {"account_rule": 1})
         self.assertEqual([r[0] for r in self.rows()], [1, 2])
         self.assertEqual(self.meta()["account_rule"], "9")
+
+
+class Folders(CliBase):
+    """WEB-17: the account command reads the folders of the roster command, on a made-up work folder."""
+    OLD, NEW = 1_600_000_000_000, 1_700_000_000_000
+
+    def run_in(self, where, argv=(), offline=()):
+        """Run with an old login in the captures and a new one in each of `where`; `offline`: those that are offline-server runs."""
+        from tools import lineup
+        work = Path(self.tmp.name)
+        caps = work / "captures" / "streams" / "s1"
+        at = {str(caps): self.OLD, **{str(work / w): self.NEW for w in where}}
+        for d in at:
+            Path(d).mkdir(parents=True, exist_ok=True)
+            host = "127.0.0.1" if any(d == str(work / w) for w in offline) else "192.0.2.1"
+            (Path(d) / f"000_10.0.0.1.1-{host}.2_dn.bin").write_bytes(b"")
+        self.read = []
+
+        def scan(dirs, pool, key):
+            return [login(at[str(d)], n, str(d), [hero_obj(t) for t in TIDS]) for n, d in enumerate(dirs, 1) if str(d) in at], [], None
+
+        def read(dirs, pool, key, acct=None, uid=None, account_from="auto"):
+            self.read = [str(Path(d).relative_to(work)) for d in lineup.account_folders(dirs, account_from)]
+            newest = max(at.get(str(d), 0) for d in [*dirs, *(work / r for r in self.read)])
+            player = {"jobEquips": [1], "fairies": [2], "heroes": [], "uid": UID}
+            return {"user": SimpleNamespace(heroes=roster()), "uid": UID, "data": SimpleNamespace(attrRuleID=9, self=SimpleNamespace(players=[player])),
+                    "user_ms": newest, "template_ms": 1, "note": "", "name": None}
+        got = self.run_cli(argv=argv, captures=caps, patches=(
+            ("tools.lineup.scan_captures", {"side_effect": scan}), ("tools.lineup.account_folders", {"side_effect": lineup.account_folders}),
+            ("tools.accounts.read_account", {"side_effect": read})))
+        return got, int(self.meta().get("account_login_ms", 0))
+
+    def test_a_login_in_any_folder_of_the_roster_command_is_the_one_probed(self):
+        for where in ("records/sessions/fetch-1", "snapshot/streams/fetch-2", "modes/state/fetch-3"):
+            with self.subTest(where):
+                (code, out, err), ms = self.run_in([where])
+                self.assertEqual((code, ms), (0, self.NEW), err)
+                self.assertIn(where, self.read)
+                shutil.rmtree(Path(self.tmp.name) / where)
+
+    def test_offline_server_runs_are_left_out(self):
+        where = ["records/sessions/fetch-1", "snapshot/streams/fetch-2", "modes/state/fetch-3"]
+        (code, out, err), ms = self.run_in(where, offline=where)
+        self.assertEqual((code, ms, self.read), (0, self.OLD, []), err)
+
+    def test_folders_that_are_named_are_the_only_ones_read(self):
+        where = ["records/sessions/fetch-1", "snapshot/streams/fetch-2"]
+        (code, out, err), ms = self.run_in(where)
+        self.assertEqual((code, ms, sorted(self.read)), (0, self.NEW, where), err)
+        (code, out, err), ms = self.run_in(where, argv=["--account-from", str(Path(self.tmp.name) / where[1])])
+        self.assertEqual((code, ms, self.read), (0, self.NEW, where[1:]), err)
+        (code, out, err), ms = self.run_in(where, argv=["--account-from", "none"])
+        self.assertEqual((code, ms, self.read), (0, self.OLD, []), err)
 
 
 class AccountName(CliBase):
@@ -853,7 +925,11 @@ class Pages(Base):
         account.store_rows(self.db, docs, account.meta_of(4, True, 1_700_000_000_000, 1_700_000_120_000, "h", "P", "E"))
         page = account_pages.account_page(self.app, {})
         self.assertIn("off by one at a ceil boundary", page)
-        self.assertIn("1 of the differences are one", page)
+        self.assertIn("1 of the differences are one.", page)
+        old = {k: v for k, v in docs[0].items() if k != "gap"}  # a row from before WEB-17
+        account.store_rows(self.db, [old], account.meta_of(4, True, 1_700_000_000_000, 1_700_000_120_000, "h", "P", "E"))
+        self.assertEqual(account_pages.account_page(self.app, {}), page)
+        self.assertEqual(account.other_misses([old]), 0)
 
     def test_the_hero_section_shows_fixed_beside_attribs(self):
         self.seed_account()

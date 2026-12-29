@@ -406,12 +406,12 @@ class RealRunsTest(unittest.TestCase):
         if not db.exists():
             self.skipTest(f"no history store at {db}")
         con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
-        runs = con.execute("SELECT run_id, options FROM runs WHERE tool = 'lineup' AND finished_at IS NOT NULL"
+        runs = con.execute("SELECT run_id, options, argv FROM runs WHERE tool = 'lineup' AND finished_at IS NOT NULL"
                            " AND options IS NOT NULL").fetchall()
         if not runs:
             self.skipTest("no finished lineup run in the store")
         ok = runs_with_pets = runs_with_records = 0
-        for run_id, options in runs:
+        for run_id, options, argv in runs:
             opts = json.loads(options)
             self.assertIn(opts["place_search"], ("squares", "all", "swap"))
             played = defaultdict(int)
@@ -431,6 +431,11 @@ class RealRunsTest(unittest.TestCase):
                 elif site == "screen":
                     # as tools.lineup does: camp pets (kind "pet") hold squares and are no unit of the team
                     screen[stage][tkey].append([u for u in json.loads(units) if u[0] != "pet"])
+            if set(played) == {"flip"}:  # `--flip --team` ranks changes to one given team: no search, so nothing to estimate
+                args = json.loads(argv)
+                self.assertTrue({"--flip", "--team"} <= set(args), f"{run_id}: only flip battles, but no --flip --team")
+                ok += 1
+                continue
             stages = sorted(teams)
             n_teams = {len(teams[s]) for s in stages}
             n_arts = {len(arts[s]) for s in stages} or {0}

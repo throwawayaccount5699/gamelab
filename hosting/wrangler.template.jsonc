@@ -1,0 +1,39 @@
+// The deployment of the hosted copy (WEB-15). `tools.web publish` writes WORK/hosting/wrangler.jsonc from this file: it puts
+// the values of WORK/keys/ in the place of the @NAMES@, which are never written here, and paths that hold from there.
+{
+  "name": "stage-browser",
+  "account_id": "@ACCOUNT_ID@",
+  "main": "@REPOSITORY@/hosting/worker/src/index.mjs",
+  "compatibility_date": "2026-12-01",
+  // Only our own domain reaches the Worker, and as Custom Domains, never as routes such as "example.com/*". A route can be
+  // set to "fail open": past the free plan's 100,000 requests a day "Bypasses the Worker. Requests behave as if no Worker is
+  // configured." (developers.cloudflare.com/workers/platform/limits, Daily requests). With a Custom Domain "the Worker is the
+  // origin" (workers/configuration/routing/custom-domains), so nothing stands behind it. That page names no fail mode.
+  "workers_dev": false,
+  "preview_urls": false,
+  "routes": [
+    { "pattern": "@SITE_HOST@", "custom_domain": true },
+    { "pattern": "www.@SITE_HOST@", "custom_domain": true }
+  ],
+  "assets": {
+    "directory": "./assets",
+    "binding": "ASSETS",
+    // The gate runs before any file is served: `true`, never a list of patterns. Past the daily limit "these requests will
+    // receive a 429 (Too Many Requests) response instead of falling back to static asset serving"
+    // (workers/static-assets/billing-and-limitations).
+    "run_worker_first": true,
+    "html_handling": "none",
+    "not_found_handling": "none"
+  },
+  "d1_databases": [
+    { "binding": "DB", "database_name": "stage-browser-gate", "database_id": "@DATABASE_ID@" }
+  ],
+  // Not here: ASSET_KEYS, the keys that open the stored files. It is a secret, not a variable (wrangler prints variables), and
+  // `tools.web publish` sends it with the deployment. Without it the Worker answers 500 to everything.
+  "vars": {
+    "SITE_HOST": "@SITE_HOST@",
+    "ASSET_PREFIX": "@ASSET_PREFIX@"
+  },
+  // no request logs: they would hold addresses and headers
+  "observability": { "enabled": false }
+}

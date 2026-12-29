@@ -12,7 +12,7 @@ from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest import mock
 
-from gamelab.web import pages, server
+from gamelab.web import modes_pages, pages, server
 from gamelab.web import upgrades as page
 from tests import test_frontier as tf
 from tests import test_upgrade_plan as tp
@@ -63,7 +63,7 @@ class Fx(_wl.Fx):
         self.clock(NOW)
 
     def clock(self, now):
-        patch = mock.patch.object(page, "time", NS(time=lambda: now))
+        patch = mock.patch.object(modes_pages, "_now", lambda app: now)
         patch.start()
         self.addCleanup(patch.stop)
 

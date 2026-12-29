@@ -3,7 +3,8 @@
     .venv/bin/python -m tools.snapshot check
     .venv/bin/python -m tools.snapshot index [--todo] [--captured] [--limit N]
     .venv/bin/python -m tools.snapshot plan --acct NAME [--only MODULE.ACTION ...] [--twice] [--with-messages]
-                                            [--retry-refused] [--pace S] [--max-requests N]
+                                            [--with-few] [--with-marks] [--with-unseen] [--retry-refused]
+                                            [--pace S] [--max-requests N]
     .venv/bin/python -m tools.snapshot run --acct NAME (--to 127.0.0.1:PORT | --live) [the same] [--max-refusals N]
     .venv/bin/python -m tools.snapshot diff FOLDER FOLDER
     .venv/bin/python -m tools.snapshot diff --replies FOLDER
@@ -36,6 +37,12 @@ client's Lua on a transport that reaches nothing (`gamelab.client.probe`).
   (`popup_marks`; no login has them, and otherwise it says "not compared"). Its last line is the verdict: `changed` when a
   field path or a mark differs, else `unchanged`. It says that something differs, not that a row did it: time does too.
 
+**What is sent by default**: the read-only rows that the server's own replies speak for, the same choice as `tools.scrape`
+makes, by one definition (`gamelab.client.readings.replies`). Three groups are left out and each has its option: `--with-few`
+(one or two stored replies), `--with-marks` (the module has a mark the server may delete), `--with-unseen` (no reply seen yet).
+For all three the server may pay out or clear something with the reply: that is not known. What an option adds is named before
+the login. `--only` of a row whose group is left out is exit 1.
+
 **One pack.** The pack is the one the client runs, `WORK-hotupdate/igame` (`tools.mode_smoke.use_hotupdate_pack`), for
 the Lua and the schemas alike. `plan` and `run` print its number (the `build` of its manifest, else the
 folder's name) and refuse (exit 1) a folder without a number, one whose name and manifest differ, a mixed build, any file
@@ -54,12 +61,35 @@ hosts, which requests are signed) is in no script pack and comes from WORK/igame
 login's `unlockedModules` has it, or when its `Module` row is absent or unlocked by the client itself. A
 `ScheduleType_*` gate is open when the login has an open schedule of that type (`tools.info.judge`).
 
-**Refusals.** Only the error codes that say one feature is closed (`session.FEATURE_CODES`) refuse a row; any other code
-stops the run at once (exit 15) and writes no row down. A refused row is skipped and written to
-`WORK/snapshot/NAME/refused.json`; later runs leave it out until `--retry-refused` (a row that then answers is taken off
-the list). Live runs and `--to` runs keep separate lists, so a
-local server hides nothing from a live run. `--max-refusals N` (0 to 10, default 2) refusals are skipped; the next one
-stops the run.
+**Refusals.** A row is skipped only for an error code on a list: those that say one feature is closed
+(`session.FEATURE_CODES`) and those that say that what the row asks for is not there (`session.SKIP_CODES`, each with its
+reason). Any other code stops the run at once (exit 15), is named, and writes no row down: rate limits, server, login and
+account faults, and every code nobody has read. A pack in which a code of the list has changed makes no login (exit 1). A
+skipped row is written to `WORK/snapshot/NAME/refused.json`. Later runs leave a row of a closed feature out until
+`--retry-refused`, and ask one with another code again once the refusal is 24 hours old (a row that then answers is taken
+off the list). Live runs and `--to` runs keep separate lists, so a local server hides nothing from a live run. Two limits
+stop a run (exit 3): more than `--max-refusals N` in a row (0 to 50, default 10; a row that answers starts the count again),
+and more than `--max-refused N` in all (0 to 100, default 20: a quarter of the 77 read-only rows. Rows of closed features are
+not sent in the first place, so a refusal is the exception, and more than that says that something else is wrong. The rows
+refused in the stopped runs that a run goes on from count too, so starting again gives no new allowance).
+
+**A change of the account** by a reply, by a push that comes while a request is open, or by one that removes a mark at any
+time after the first request stops the run (exit 16) and names the row sent last (for a push only the likely cause; one that
+came while a request was open may be late, so the row before it is written down too). The reply is in the stream file by
+then. The row is written down as `changed` in `WORK/snapshot/NAME/scrape.db` before the run ends, also when something else
+ends it, and no later run of `snapshot` or `tools.scrape` sends it, on any account, `--only` and `--retry-refused` included:
+it must be read again, then `tools.scrape lift` takes the block away. A block that cannot be written down is named, kept as a
+file, and no run starts before it is in the index. The stop comes after the change: it prevents the next one, not the first.
+
+**After a stop** the next run goes on where the last one ended: the rows it had read, and those a run it went on from had
+read, are not asked again (`fetched earlier`), for 6 hours from the first of these runs and on the same pack. The row that
+stopped the run is asked again. A run that ends by itself closes the chain, and the next one reads everything. `--only` and
+`--twice` runs ask what they name, and neither go on from a run nor are gone on from. When nothing is left to ask, there is
+no login, and the last line says what was read and what was not.
+
+**The last line** of `run` says what was read and what was not. `finished` stands there only when nothing is left but rows
+that are never sent (`changes`) and features that are not open; with a row left out for any other reason (unclear, not
+reviewed, refused, refused earlier, player text, not asked for, stale) it reads `not finished`, with a count per reason.
 
 The stream files of a live run go to `WORK/snapshot/streams/fetch-<UTC>/`, those of a `--to` run to
 `WORK/snapshot/local/fetch-<UTC>/`. An empty folder is removed. They hold other players' data (rows marked `others`), and
@@ -67,25 +97,30 @@ with `--with-messages` what players wrote, so nothing below `WORK/snapshot` goes
 NEVER_FOLDERS), and no tool reads a session there by itself for an account's state: a reader that needs one is given the
 folder (`--account-from`, `--state`). `tools.accounts seeds`, `tools.clean_streams check` and `scripts/check_personal.py`
 do look there, for the values that must not leave this machine.
-`WORK/snapshot/NAME/<session>.json` says what became of each candidate. Only counts are printed. The output is in the
+`WORK/snapshot/NAME/<session>.json` says what became of each candidate. Counts and request names are printed. Some lines, error
+lines above all, also hold a path, a session's folder name or the account's name: do not paste output in public before
+reading it. The output is in the
 main work folder unless GAMELAB_WORK_DIR was set by the caller.
 
 Exit codes: 0, 1 (stale or invalid row in `check`; something missing, a mixed pack, an output refused, a folder without
 a login or without a row opened twice), 2 bad arguments (also a budget under the plan's count, and folders of two
 accounts), and the stop rules' of `tools.fetch_records` (3 refusal ... 10 error,
-13 another account, 14 refused by the live guard, 15 a server error that is not a feature's own).
+13 another account, 14 refused by the live guard, 15 an error code that is on no list of codes to skip, 16 a change of the
+account).
 """
 import argparse
 import hashlib
 import json
 import math
 import re
+import sqlite3
 import sys
 import time
 from collections import Counter
 from typing import NamedTuple
 
 from gamelab.client import screens
+from gamelab.client.readings import replies
 from gamelab.paths import REPO_ROOT, InsideRepoError, ensure_outside_repo, work_dir
 
 CATALOG = REPO_ROOT / "docs" / "protocol" / "messages.md"
@@ -249,16 +284,25 @@ def open_gates(login, modules, unlock, client, schedules, now):
 # ---- what a run sends
 
 REASONS = ("not open", "changes", "unclear", "not reviewed", "refused")   # always printed
-OTHER = ("refused earlier", "stale", "player text", "not asked for", "not reached")   # printed when not 0
+EARLIER = "fetched earlier"   # by the stopped run this one goes on from
+EXPECTED = frozenset({"changes", "not open"})   # what a finished run may leave out
+GO_ON_AGE = 6 * 3600      # seconds
+REFUSED_AGE = 24 * 3600   # seconds after which a row refused with a code of its own is asked again
+CHANGED = "changed the account"   # in this run or an earlier one of any account: never sent again
+OTHER = (EARLIER, CHANGED, *replies.OPTIONS, "refused earlier", "stale", "player text", "not asked for",
+         "not reached")   # printed when not 0
 
 
-def select(rows, uni, problems, *, only=(), with_messages=False, refused=()):
-    """(rows to send, {key: reason} of every other candidate)."""
+def select(rows, uni, problems, *, only=(), with_messages=False, refused=(), earlier=(), changed=(), left_groups=None):
+    """(rows to send, {key: reason} of every other candidate). `left_groups`: {key: its group} of the rows left out by group."""
+    left_groups = left_groups or {}
     bad = {p.key for p in problems}
     send, left = [], {k: "not reviewed" for k in screens.candidates(uni)}
     for r in rows:
         why = (r.kind if r.kind != "read-only" else "not asked for" if only and r.key not in only
                else "player text" if r.text and not with_messages else "stale" if r.key in bad
+               else CHANGED if r.key in changed
+               else EARLIER if r.key in earlier else left_groups[r.key] if r.key in left_groups
                else "refused earlier" if r.key in refused else None)
         if why:
             left[r.key] = why
@@ -272,7 +316,8 @@ def results(send, left, out):
     """{key: what became of it} for every candidate after a run (`out`: the session's Outcome)."""
     done = dict(left)
     for r in send:
-        done[r.key] = ("fetched" if out.opened.get(r.key) else "refused" if r.key in out.refused
+        done[r.key] = (CHANGED if r.key in out.changed else "fetched" if out.opened.get(r.key)
+                       else "refused" if r.key in out.refused
                        else "not open" if r.key in out.closed else "not reached")
     return done
 
@@ -282,6 +327,42 @@ def fetched_line(done):
     asked = n["fetched"] + n["refused"] + n["not reached"]
     return (f"fetched {n['fetched']} of {asked} read-only requests of open features; "
             + ", ".join(f"{r} {n[r]}" for r in REASONS) + "".join(f", {r} {n[r]}" for r in OTHER if n[r]))
+
+
+def stopped_line(outcome, done):
+    if outcome.stop:
+        return "stopped: " + (f"{outcome.stop} ({outcome.detail})" if outcome.detail else outcome.stop)
+    n = Counter(done.values())
+    read = n.pop("fetched", 0) + n.pop(EARLIER, 0)
+    word = "finished" if set(n) <= EXPECTED else "not finished"
+    rest = ", ".join(f"{why} {n[why]}" for why in sorted(n))
+    return f"stopped: no; {word}: read {read}" + (f"; left out: {rest}" if rest else ", nothing left out")
+
+
+class Before(NamedTuple):
+    """What the stopped runs that the next one goes on from had done (module docstring, After a stop)."""
+    read: frozenset = frozenset()      # keys that need not be asked again
+    refused: frozenset = frozenset()   # keys that count for --max-refused
+    since: int | None = None           # when the first of them began
+
+
+def before_a_stop(folder, live, pack, now):
+    """`Before` of the newest run of this account; an empty one when that run did not stop, or is of another kind."""
+    newest = None
+    for path in folder.glob("fetch-*.json"):
+        r = json.loads(path.read_text(encoding="utf-8"))
+        if r["live"] == bool(live) and r.get("since") is not None and (newest is None or r["at"] >= newest["at"]):
+            newest = r
+    if newest is None or newest["stop"] is None or newest["pack"] != pack or not 0 <= now - newest["since"] < GO_ON_AGE:
+        return Before()
+    return Before(frozenset(tuple(k.split(".")) for k, v in newest["rows"].items() if v["result"] in ("fetched", EARLIER)),
+                  frozenset(tuple(k.split(".")) for k in newest.get("refused", ())), newest["since"])
+
+
+def left_out(refused, now):
+    """The entries of the refused list that a run at `now` does not ask (module docstring, Refusals)."""
+    from gamelab.client.session import FEATURE_CODES
+    return {k: e for k, e in refused.items() if e["code"] in FEATURE_CODES or now - e.get("at", 0) < REFUSED_AGE}
 
 
 def read_refused(path, live):
@@ -325,8 +406,10 @@ def validate_fetch(ap, args):
         ap.error(f"--max-requests must be from 1 to {fetch_records.MAX_REQUESTS}")
     if args.cmd == "plan":
         return
-    if not 0 <= args.max_refusals <= 10:
-        ap.error("--max-refusals is 0 to 10")
+    if not 0 <= args.max_refusals <= 50:
+        ap.error("--max-refusals is 0 to 50")
+    if not 0 <= args.max_refused <= 100:
+        ap.error("--max-refused is 0 to 100")
     if bool(args.live) == bool(args.to):
         ap.error("give exactly one of --to 127.0.0.1:PORT and --live")
     if args.to:
@@ -337,39 +420,47 @@ def validate_fetch(ap, args):
             ap.error("--to needs a port: 127.0.0.1:PORT")
 
 
-def prepare(args, pack, refused):
+def prepare(args, pack, refused, groups, earlier=(), changed=()):
     """(rows to send, {key: reason} of the rest, requests at most) after the offline check of the rows."""
     uni = screens.universe(pack.pool)
     problems = screens.validate(screens.ROWS, uni, screens.gates(pack.pool)) + screens.drift(screens.ROWS, pack.probe)
     send, left = select(screens.ROWS, uni, problems, only=args.only, with_messages=args.with_messages,
-                        refused=() if args.retry_refused else refused)
+                        refused=() if args.retry_refused else left_out(refused, time.time()), earlier=earlier, changed=changed,
+                        left_groups={k: g for k, g in groups.items() if g in replies.off(args)})
     return send, left, 2 + len(send) * (2 if args.twice else 1)
 
 
-def print_plan(args, pack, send, left, need, out=print):
+def print_plan(args, pack, send, left, need, groups, out=print):
     n = Counter(left.values())
     out(f"pack {pack.number}")
     out(f"rows: {len(send)} read-only; requests: at most {need}; at {args.pace:g} s: {need * args.pace:.0f} s "
         f"({need * args.pace / 60:.1f} min)")
+    for line in replies.added([r.key for r in send], groups):
+        out(line)
     rest = [f"{r} {n[r]}" for r in OTHER if n[r]]
     if rest:
         out("left out: " + ", ".join(rest))
 
 
-def run(args, pack, gates_of, rk, sk, cfg, roots, state, folder, *, uid, out=print):
+def run(args, pack, gates_of, rk, sk, cfg, roots, state, folder, *, uid, skip, groups, changed=(), out=print):
     """The `run` command after its arguments and inputs are read; returns the exit code. `state` is where the session
-    folder goes, `folder` the account's folder under WORK/snapshot."""
-    from gamelab.client import session as sess
+    folder goes, `folder` the account's folder under WORK/snapshot, `skip` the codes of `session.skip_codes`, `changed`
+    `ledger.changed`'s, `groups` `replies.groups`'."""
+    from gamelab.client import ledger, scrape, session as sess
     from tools import fetch_records
     path = folder / "refused.json"
     refused = read_refused(path, args.live)
-    send, left, need = prepare(args, pack, refused)
-    print_plan(args, pack, send, left, need, out)
+    whole = not args.only and not args.twice   # only such runs go on from one another
+    now = int(time.time())
+    before = before_a_stop(folder, args.live, pack.number, now) if whole else Before()
+    send, left, need = prepare(args, pack, refused, groups, before.read, changed)
+    print_plan(args, pack, send, left, need, groups, out)
     if need > args.max_requests:
         print(f"--max-requests {args.max_requests} is under the plan's {need}", file=sys.stderr)
         return 2
     if not send:
         out("nothing to send: no login")
+        out(stopped_line(sess.Outcome(), left))
         return 0
     try:
         tpl = fetch_records.template(roots, rk, pack.pool, uid=uid)
@@ -380,29 +471,47 @@ def run(args, pack, gates_of, rk, sk, cfg, roots, state, folder, *, uid, out=pri
     cfg = {**cfg, "host": {**cfg["host"], "gate": [gate], "aoi": []}}
     streams = fetch_records.session_folder(state)
     transport = fetch_records.make_transport(streams, args.live, sess.snapshot_wire_ids(send), rk)
-    outcome = sess.SnapshotSession(transport, rk, sk, cfg, tpl, send, gates_of=gates_of, twice=args.twice,
-                                   max_refusals=args.max_refusals, pool=pack.pool, pace=args.pace,
-                                   max_requests=args.max_requests, expect_uid=uid if args.live else None).run()
+
+    def on_change(row, code):
+        job = scrape.Job(row.module, row.action, ledger.body_sha(row.body), row.body, "", "snapshot")
+        with ledger.Index(folder / "scrape.db", args.live) as index:
+            index.record(streams.name, job, int(time.time()), "changed", code=code)
+    session = sess.SnapshotSession(transport, rk, sk, cfg, tpl, send, gates_of=gates_of, twice=args.twice,
+                                   max_refusals=args.max_refusals, max_refused=args.max_refused,
+                                   refused_before=before.refused, skip=skip, on_change=on_change,
+                                   on_unwritten=lambda row: ledger.keep(folder, args.live, row.module, row.action),
+                                   pool=pack.pool, pace=args.pace, max_requests=args.max_requests,
+                                   expect_uid=uid if args.live else None)
+    outcome = session.run()
+    if outcome.unwritten:   # said first: what comes below needs the same disk
+        print(f"stopped: {outcome.stop} ({outcome.detail})", file=sys.stderr)
+        return outcome.code
+    if outcome.stop == "server":
+        code = pack.pool.FindEnumTypeByName("errorx.Code").values_by_number.get(session.refusal_code)
+        outcome.detail += f" {code.name}" if code else ", a code the schemas do not hold"
     if not any(streams.iterdir()):
         streams.rmdir()
     done = results(send, left, outcome)
-    now = {k: v for k, v in refused.items() if k not in outcome.opened}
-    now.update({k: {"code": code, "session": streams.name, "pack": pack.number} for k, code in outcome.refused.items()})
-    if now != refused:
-        write_refused(path, args.live, now)
+    kept = {k: v for k, v in refused.items() if k not in outcome.opened}
+    kept.update({k: {"code": code, "session": streams.name, "pack": pack.number, "at": int(time.time())}
+                for k, code in outcome.refused.items()})
+    if kept != refused:
+        write_refused(path, args.live, kept)
     _write_json(folder / f"{streams.name}.json", {
-        "session": streams.name, "pack": pack.number, "live": bool(args.live), "stop": outcome.stop,
+        "session": streams.name, "pack": pack.number, "live": bool(args.live), "stop": outcome.stop, "detail": outcome.detail,
+        "at": int(time.time()), "since": (before.since or now) if whole else None,
+        "refused": sorted(".".join(k) for k in (before.refused | set(outcome.refused)) - set(outcome.opened)),
         "requests": outcome.requests, "gates_read": outcome.gates_read,
         "rows": {".".join(k): {"result": v, "opened": outcome.opened.get(k, 0)} for k, v in sorted(done.items())}})
     out(f"requests sent: {outcome.requests} of {args.max_requests}")
     out(fetched_line(done))
-    out("stopped: " + (f"{outcome.stop} ({outcome.detail})" if outcome.stop and outcome.detail
-                       else outcome.stop or "no, finished"))
+    out(stopped_line(outcome, done))
     return outcome.code
 
 
 def fetch_command(ap, args):
     """`plan` and `run`: the arguments, then what lies in the caller's work folder, then the pack in use."""
+    from gamelab.client import ledger, session as sess
     from tools import accounts, fetch_records, mode_smoke
     validate_fetch(ap, args)
     name, uid = accounts.resolve(ap, args.acct)
@@ -413,21 +522,33 @@ def fetch_command(ap, args):
         got = fetch_records.inputs(need_keys=True) if args.cmd == "run" else None
         mode_smoke.use_hotupdate_pack()
         pack = open_pack()
-    except (InsideRepoError, PackError) as e:
+        skip = sess.skip_codes(pack.probe.lua, pack.pool) if args.cmd == "run" else None
+        groups = replies.groups([r.key for r in screens.ROWS], pack.probe.lua, pack.pool,
+                                {m for m, _ in screens.universe(pack.pool)})
+        held = sorted({groups[k] for k in args.only} & replies.off(args))
+        if held:
+            raise ValueError("--only names a request that is left out: " + ", ".join(held))
+        if args.cmd == "run":
+            ledger.settle(ensure_outside_repo(folder), args.live, int(time.time()))
+        changed = ledger.changed(sorted(folder.parent.glob("*/scrape.db")), args.cmd == "plan" or args.live)
+    except (InsideRepoError, PackError, ValueError, OSError, sqlite3.Error) as e:
         print(f"cannot {args.cmd}: {e}", file=sys.stderr)
         return 1
     except fetch_records.Missing as e:
         print(f"cannot {args.cmd}, missing: {e}", file=sys.stderr)
         return 1
     if args.cmd == "plan":
-        send, left, need = prepare(args, pack, read_refused(folder / "refused.json", True))
-        print_plan(args, pack, send, left, need)
+        whole = not args.only and not args.twice
+        earlier = before_a_stop(folder, True, pack.number, time.time()).read if whole else ()
+        send, left, need = prepare(args, pack, read_refused(folder / "refused.json", True), groups, earlier, changed)
+        print_plan(args, pack, send, left, need, groups)
         if need > args.max_requests:
             print(f"--max-requests {args.max_requests} is under the plan's {need}", file=sys.stderr)
             return 2
         return 0
     return accounts.guarded(args.live, name,
-                            lambda: run(args, pack, gate_reader(pack), *got, state, folder, uid=uid))
+                            lambda: run(args, pack, gate_reader(pack), *got, state, folder, uid=uid, skip=skip, groups=groups,
+                                        changed=changed))
 
 
 # ---- prove
@@ -656,11 +777,14 @@ def main(argv=None):
         p.add_argument("--only", action="append", default=[], metavar="MODULE.ACTION", help="only this row (repeatable)")
         p.add_argument("--twice", action="store_true", help="send the list twice, to compare the replies")
         p.add_argument("--with-messages", action="store_true", help="also rows whose reply holds text players wrote")
-        p.add_argument("--retry-refused", action="store_true", help="also rows an earlier run was refused")
+        replies.add_options(p)
+        p.add_argument("--retry-refused", action="store_true", help="also every row an earlier run was refused")
         p.add_argument("--pace", type=float, default=fetch_records.PACE_FLOOR, help="seconds between requests (at least 2)")
         p.add_argument("--max-requests", type=int, default=fetch_records.MAX_REQUESTS, help="request budget, logins included")
         if name == "run":
-            p.add_argument("--max-refusals", type=int, default=2, metavar="N", help="refused rows to skip; one more stops")
+            p.add_argument("--max-refusals", type=int, default=10, metavar="N",
+                           help="refused rows in a row to skip; one more stops")
+            p.add_argument("--max-refused", type=int, default=20, metavar="N", help="the same in all")
             p.add_argument("--to", help="a server on this machine, 127.0.0.1:PORT")
             p.add_argument("--live", action="store_true", help="the official server (the maintainer's decision)")
         accounts.add_argument(p)

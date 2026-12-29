@@ -165,6 +165,7 @@ OWN_BATTLE = ("cs_common.Dn_StartBattle", "cs_common.Dn_EndBattle", "cs_common.D
 BT_DATA = "msg.BtData"
 OPENING = (SDK_LOGIN, RECONNECT)
 Segment = namedtuple("Segment", "folder pair kind gate battles t0 t1 c0 c1")
+_SIBLINGS = None  # {(parent, id(pool), key): [Segment]} while `account_dirs` reads: every folder asks for the same siblings
 _SEGMENTS = {}  # (resolved folder, id(pool), key) -> (pool, signature, [Segment]); one entry per folder
 
 
@@ -258,6 +259,9 @@ def continued_uid(seg, segs):
 def siblings(folder, pool, key):
     """The segments of every directory beside `folder` (in its resolved parent), in name order."""
     parent = Path(folder).resolve().parent
+    at = (str(parent), id(pool), key)
+    if _SIBLINGS is not None and at in _SIBLINGS:
+        return _SIBLINGS[at]
     try:
         dirs = sorted(p for p in parent.iterdir() if p.is_dir())
     except OSError:
@@ -268,6 +272,8 @@ def siblings(folder, pool, key):
             out.extend(segments(d, pool, key))
         except OSError:
             continue
+    if _SIBLINGS is not None:
+        _SIBLINGS[at] = out
     return out
 
 
@@ -309,10 +315,16 @@ def account_dirs(dirs, uid, pool, key, out=print):
     when the folders read hold no account but `uid` (`held <= {uid}`), and are counted in a printed line otherwise; a
     folder of another uid, or a mixed one, is left
     out. `uid` None: all. The one rule of `tools.modes` and `tools.arena`."""
+    global _SIBLINGS
     if uid is None:
         return list(dirs)
-    mine, none, _ = split_folders(dirs, uid, pool, key)
-    held = {u for d in dirs for u in folder_uids(d, pool, key)}
+    _SIBLINGS = {}  # for this one reading: the next one sees a new login
+    try:
+        seen = [(d, set(folder_uids(d, pool, key))) for d in dirs]
+    finally:
+        _SIBLINGS = None
+    mine, none = [d for d, uids in seen if uids == {uid}], [d for d, uids in seen if not uids]
+    held = set().union(*(uids for _d, uids in seen))
     if held <= {uid}:
         return [d for d in dirs if d in mine or d in none]
     if none:

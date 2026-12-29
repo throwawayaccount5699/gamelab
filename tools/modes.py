@@ -715,22 +715,28 @@ def newest_reply(dirs, module, body, pool=None, key=None, usable=None, uid=None)
     `_dn.bin` streams of `dirs` whose `cs.Dn` reply is `module` with oneof `body` (`dreamBoss`, `openPanel`) and for
     which `usable(message)` holds (default: any); None when there is none. With `uid`, only the folders of that
     account (`account_dirs`): the reply carries no uid, its capture's login does."""
+    return newest_replies(dirs, {module: (body, usable)}, pool, key, uid)[module]
+
+
+def newest_replies(dirs, wanted, pool=None, key=None, uid=None):
+    """{module: `newest_reply`'s result} for `wanted` {module: (body, usable or None)}, in one reading of the streams."""
     from gamelab.sim import host
     pool, key = pool or host.pool(), key or codec.request_key()
     dirs = account_dirs(dirs, pool, key, uid)
-    best, n = None, 0
+    found, n = dict.fromkeys(wanted), 0
     for d in dirs:
         for dn in sorted(Path(d).glob("*_dn.bin")):
             for m in lineup._messages(dn, pool, key, "cs.Dn"):
                 n += 1
-                if m.DESCRIPTOR.full_name != "cs.Dn" or m.WhichOneof("reply") != module:
+                module = m.WhichOneof("reply") if m.DESCRIPTOR.full_name == "cs.Dn" else None
+                if module not in wanted:
                     continue
-                inner = getattr(m, module)
+                inner, (body, usable), best = getattr(m, module), wanted[module], found[module]
                 if inner.WhichOneof("body") != body or (usable and not usable(getattr(inner, body))):
                     continue
                 if best is None or (m.svrMs, n) > best[:2]:
-                    best = (m.svrMs, n, getattr(inner, body), str(d))
-    return None if best is None else (best[2], best[0], best[3])
+                    found[module] = (m.svrMs, n, getattr(inner, body), str(d))
+    return {k: b and (b[2], b[0], b[3]) for k, b in found.items()}
 
 
 def pick_group(calendar, date):

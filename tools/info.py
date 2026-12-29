@@ -105,7 +105,8 @@ OPEN, LATER, ENDED = "open", "not yet open", "ended"
 
 # name: the account's name for a line; logins: [(svrMs, Dn_User)] oldest first, one per svrMs; cfg: a loaded runtime;
 # folders, key: the capture folders read and the request key they were read with (`bosses` reads them once more)
-Loaded = namedtuple("Loaded", "name logins cfg pool folders key", defaults=((), None))
+# sources: [(svrMs, folder)] of every login of the account that was read
+Loaded = namedtuple("Loaded", "name logins cfg pool folders key sources", defaults=((), None, ()))
 
 
 class Stop(Exception):
@@ -137,6 +138,20 @@ def own_logins(rows, table, acct=None):
     return name, list(by_ms.items())
 
 
+def scan_logins(dirs, pool, key):
+    """The logins of `tools.lineup.scan_captures`, without its search for battles, which takes most of its time. Here and not an option
+    there: every change of tools/lineup.py makes the saved stage results count as made by older code (`tools.stage_pngs.code_digest`)."""
+    out, n = [], 0
+    for d in dirs:
+        for dn in sorted(Path(d).glob("*_dn.bin")):
+            for m in lineup._messages(dn, pool, key, "cs.Dn"):
+                n += 1
+                for u in lineup._find(m, "cs_common.Dn_User") if m.DESCRIPTOR.full_name == "cs.Dn" else ():
+                    if len(u.heroes):
+                        out.append((m.svrMs, n, str(d), u))
+    return out
+
+
 def load(args):
     """`Loaded` for the parsed arguments (`folders`, `acct`): the folders, the hot-update pack, the schema pool and the
     request key, the account's logins, and one loaded runtime. Raises `Stop` (module docstring, exit codes)."""
@@ -155,18 +170,19 @@ def load(args):
         table = registry.load()
         if args.acct is not None:
             registry.pick(table, [], args.acct, None)  # an unknown name stops before the folders are read
-        rows = lineup.scan_captures(folders, pool, key)[0]
+        rows = scan_logins(folders, pool, key)
         extra = lineup.account_folders(folders, "auto")
         if extra:  # the read order goes on after the captures', as `tools.lineup.read_account`
             n0 = max((r[1] for r in rows), default=0)
-            rows += [(ms, n0 + n, d, u) for ms, n, d, u in lineup.scan_captures(extra, pool, key)[0]]
+            rows += [(ms, n0 + n, d, u) for ms, n, d, u in scan_logins(extra, pool, key)]
         name, logins = own_logins(rows, table, args.acct)
     except registry.AccountError as e:
         raise Stop(EXIT_USAGE, str(e)) from None
     with modes.quiet():
         cfg = host.new_runtime()
         host.load(cfg)
-    return Loaded(name, logins, cfg, pool, folders, key)
+    mine = {user.uid for _ms, user in logins}
+    return Loaded(name, logins, cfg, pool, folders, key, [(ms, d) for ms, _n, d, user in rows if user.uid in mine])
 
 
 def schedule_types(cfg, pool):

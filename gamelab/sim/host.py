@@ -377,6 +377,50 @@ def _enums():
     return out
 
 
+def _lua_text(value):
+    """A Lua literal for an enum's name (a string) or number (an integer)."""
+    if isinstance(value, int) and not isinstance(value, bool):
+        return str(value)
+    if value.isascii() and value.replace("_", "a").replace(".", "a").isalnum():  # nearly every name
+        return f'"{value}"'
+    keep = b"._"  # every other byte that is no ASCII letter or digit is written as its number
+    return '"' + "".join(chr(b) if b < 128 and (chr(b).isalnum() or b in keep) else f"\\{b:03d}"
+                         for b in value.encode()) + '"'
+
+
+def enum_source(enums):
+    """PB_ENUMS as Lua source: per enum `list` ({name, number} in the schema's order), `by` (name -> number, and number ->
+    its first name) and `idx` (name -> place in the list), which is all that PRELUDE's `lua_pb` reads.
+
+    Why text: the table was filled from Python one value at a time, and asking a Lua table from Python whether it has a key
+    walks all its keys. MEASURED on this build (574 enums, 11,663 values): 826 ms of each new runtime that way, against
+    under 10 ms for Lua to read this text; both give equal tables (tests/test_host_enums.py)."""
+    out = ["return {"]
+    for t, fields in enums.items():
+        by, idx = {}, {}
+        for i, (n, v) in enumerate(fields, 1):
+            by[n], idx[n] = v, i
+            by.setdefault(v, n)
+        rows = ",".join(f"{{{_lua_text(n)},{_lua_text(v)}}}" for n, v in fields)
+        out.append(f"[{_lua_text(t)}]={{list={{{rows}}},"
+                   f"by={{{','.join(f'[{_lua_text(k)}]={_lua_text(v)}' for k, v in by.items())}}},"
+                   f"idx={{{','.join(f'[{_lua_text(k)}]={v}' for k, v in idx.items())}}}}},")
+    out.append("}")
+    return "\n".join(out)
+
+
+_ENUM_TEXT = {}
+
+
+def _enum_source():
+    """`enum_source` of this process's enums, written once: kept with the enums it was written for, so another pack's
+    enums (a test's made-up work folder, `_files.cache_clear()`) get their own text."""
+    enums = _enums()
+    if _ENUM_TEXT.get("of") != enums:
+        _ENUM_TEXT["of"], _ENUM_TEXT["text"] = enums, enum_source(enums)
+    return _ENUM_TEXT["text"]
+
+
 def miss_cache_mode(mode=None):
     """"on" (default), "off" or "verify"; None reads GAMELAB_HOST_MISS_CACHE (1/on, 0/off, verify)."""
     if mode is None:
@@ -449,15 +493,7 @@ def new_runtime(miss_cache=None, hotfix=None):
     g.NATIVE_ROOTS = lua.table_from(NATIVE_ROOTS)
     g.NATIVE_MODULES = lua.table_from(NATIVE_MODULES)
     g.DECODED = str(igame_dir())
-    pe = lua.table()
-    for t, fields in _enums().items():
-        by, idx = lua.table(), lua.table()
-        for i, (n, v) in enumerate(fields, 1):
-            by[n], idx[n] = v, i
-            if v not in by:
-                by[v] = n
-        pe[t] = lua.table_from({"list": lua.table_from([lua.table_from(f) for f in fields]), "by": by, "idx": idx})
-    g.PB_ENUMS = pe
+    g.PB_ENUMS = lua.execute(_enum_source())
     lua.execute(PRELUDE, lua.keep)
     if file:
         startup_file.install(lua, file.chunk, file.facts["version"])

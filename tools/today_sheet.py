@@ -43,7 +43,7 @@ from tools import almanac_rows, frontier, info, modes, phase_buff, primal, raid,
 MODES = ("dream-realm", "dura", "dream-hunt")  # a row each day; the rows of `legend` come after them
 REPO = Path(__file__).resolve().parent.parent
 CHILD_TIMEOUT = 600
-VERSION = 1
+VERSION = web_today.VERSION
 EVENT_DAYS, MAX_EVENTS, MAX_LINES = 7, 8, 30
 ENDS = (almanac_rows.CLOSES, almanac_rows.EXPIRES, almanac_rows.SEASON_END, almanac_rows.PHASE_END)
 # the counter of a mode's free attempts; Dura's Trials has none
@@ -547,17 +547,37 @@ def read_events(folders, acct, at, path, run=None):
     return {**got, "read": True, "rows": rows}
 
 
-def sheet_doc(account, rows, counters, events, days, units=None, others=None):
+def login_facts(sources, now, base):
+    """{`login_ms`, `login_folder`, `newest_ms`} of the logins `sources` [(ms, folder)] up to `now` (s): the newest one in a folder that the
+    PC may get (`scripts/pc_remote.py` `folder_allowed`, asked with the path below `base`, the folder that holds the work folders), its
+    folder when that is a live session's (`fetch-<stamp>Z`), and the newest one anywhere."""
+    sys.path.insert(0, str(REPO / "scripts"))
+    try:
+        import pc_remote
+    finally:
+        sys.path.pop(0)
+    rows = [(ms, str(d)) for ms, d in sources if ms // 1000 <= now]
+
+    def travels(folder):
+        try:
+            return pc_remote.folder_allowed(Path(folder).resolve().relative_to(Path(base).resolve()).as_posix())
+        except ValueError:
+            return False  # outside the work folders
+    ms, folder = max((x for x in rows if travels(x[1])), default=(None, ""))
+    return {"login_ms": ms, "login_folder": folder if web_today.FETCH.search(folder) else None, "newest_ms": max((x[0] for x in rows), default=None)}
+
+
+def sheet_doc(account, rows, counters, events, days, units=None, others=None, logins=None, roster=None):
     """The content of the sheet file. `counters` is `tools.today_rows.detail_doc`: its listed rows go in, and the attempts of
     a mode go to the mode's row of the first day, which is the day they were counted for. `units` is the function of that name's; a unit that only a
-    row has (a raid) is added."""
+    row has (a raid) is added. `roster` is `tools.today_roster.since`'s."""
     listed = [{k: r[k] for k in COUNTER_KEYS} for r in counters["rows"] if not r["not_listed"]]
     by_name = {r["name"]: r for r in listed}
     first = rows[0]["date"]
     units = {**{r["unit"]: {k: r[k] for k in ("unit", "season", "done", "cap", "source", "source_ms")} for r in reversed(rows) if "unit" in r}, **(units or {})}
     rows = [{**r, "attempts": {k: by_name[ATTEMPTS[r["mode"]]][k] for k in ("left", "max", "state")}}
             if r["date"] == first and ATTEMPTS.get(r["mode"]) in by_name else r for r in rows]
-    return {"version": VERSION, "account": account, "days": days, "rows": rows, "counters": listed, "events": events, "units": units, "others": others,
+    return {"version": VERSION, "account": account, "days": days, "rows": rows, "counters": listed, "events": events, "units": units, "others": others, "roster": roster, **(logins or {}),
             **{k: counters[k] for k in ("now", "clock", "clock_behind", "newest_login", "newest_state", "next_daily",
                                         "next_weekly")}}
 

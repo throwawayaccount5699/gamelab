@@ -54,8 +54,11 @@ def _account_label(name):
     return f"Account {int(m.group(1))}" if m else str(name)
 
 
-def _live(body, seconds=REFRESH_SECONDS):
-    """The live area; `seconds` is the refresh time (a page with a picture still being drawn asks for a quick look)."""
+def _live(body, seconds=REFRESH_SECONDS, hosted=None):
+    """The live area; `seconds` is the refresh time (a page with a picture still being drawn asks for a quick look). A
+    `hosted` copy (`pages.hosted`) does not refresh."""
+    if hosted:
+        return f'<link rel="stylesheet" href="/static/board.css"><div id="live">{body}</div>'
     return (f'<link rel="stylesheet" href="/static/board.css"><div id="live" data-refresh="{seconds}">{body}</div>'
             + SCRIPT)
 
@@ -363,7 +366,7 @@ def _table(app, doc, rows, newest, other):
     return f'<table class="modes-list">{head}{body}</table>'
 
 
-# ---- floors of one tower won by one team: one row (WEB-12 A), the passed ones in a fold
+# ---- floors of one tower where one formation won every test battle: one row (WEB-12 A), the passed ones in a fold
 def _tower_of(doc, mode, sid):
     """(name, floor, tower id, season) of a tower stage id, or None; the season is that of a Legend Trial range, None for Dura."""
     for t in doc.get("towers") or []:
@@ -520,48 +523,34 @@ def result_words(app, res, team=None):
     return base and (base + (", " + took if took else ""))
 
 
+def _won_all(team):
+    """True when the team won every test battle of its floor, and the file does not call it unsure (`tools.floor_teams`: too few
+    fresh battles)."""
+    return bool(team.get("seeds")) and (team.get("wins") or 0) >= team["seeds"] and team.get("sure") is not False
+
+
+def _formation(app, res):
+    """What makes two floors one formation: who stands where, the pets and the artifact with its level, as `played` has them; None
+    when the squares or the artifact are not known (then nothing says that it is the same one)."""
+    t, _ = played(app, res, res["teams"][0])
+    if t.get("slots") is None or t.get("artifact") is None:
+        return None
+    n, pets = len(t["heroes"]), sorted(tuple(p) for p in t.get("pets") or ())
+    subs = sorted(s for s in t["slots"][n:] if s not in [q for _tid, q in pets])  # the sources differ in whether the pets' squares are in `slots` too
+    return tuple(sorted(zip(t["heroes"], t["slots"]))), tuple(subs), tuple(pets), t["artifact"], t.get("artifact_level")
+
+
 def same_team_note(app, doc, res, results, roster):
-    """For a floor whose row is a run of floors: "The same team won floors A to B." and whether the squares, pet and artifact
-    (the saved ones, or the recovered ones) are the same on all of them or on which floors they differ; None otherwise."""
+    """For a floor whose row is a run of floors: "The same team won every test battle on floors A to B."; None otherwise."""
     mode = res.get("mode")
     if mode not in ("legend-trial", "dura") or len(res["teams"]) != 1 or not res.get("best"):
         return None
     cands = [r for r in results if r["mode"] == mode and r["best"] and not r["error"] and "sig" not in r]
     _other, runs = _group_floors(app, doc, mode, cands, roster)
-    for _passed, (kind, payload) in runs:
-        if kind != "group" or not any(x[2]["file"] == res["file"] for x in payload):
-            continue
-
-        def known(r):
-            t, _ = played(app, r, r["teams"][0])
-            sq = None
-            if t.get("slots") is not None:  # the sources differ in whether the pets' squares are in `slots` too
-                pets, slots = [tuple(p) for p in t.get("pets") or ()], list(t["slots"])
-                rest = [s for s in slots[len(t["heroes"]):] if s not in [q for _tid, q in pets]]
-                sq = (*slots[:len(t["heroes"])], *rest), tuple(pets)
-            return sq, ((t["artifact"], t.get("artifact_level")) if t.get("artifact") is not None else None)
-        first, last = payload[0][1], payload[-1][1]
-        text = f"The same team won floors {first} to {last} of {payload[0][0]}."
-        facts = [(x[1], *known(x[2])) for x in payload]
-        mine = next(f for f, x in zip(facts, payload) if x[2]["file"] == res["file"])
-        for idx, noun, plural in ((1, "squares and pet", "squares or pet"), (2, "artifact", "artifact")):
-            have = [f for f in facts if f[idx] is not None]
-            lost = [f[0] for f in facts if f[idx] is None]
-            if lost:
-                text += f" The {noun} {'is' if idx == 2 else 'are'} not recorded for floor{'' if len(lost) == 1 else 's'} " \
-                        + ", ".join(map(str, lost)) + "."
-            if len(have) < 2:
-                continue
-            ref = mine[idx] if mine[idx] is not None else have[0][idx]
-            diff = [f[0] for f in have if f[idx] != ref]
-            if diff:
-                text += f" The {plural} differ on floor{'' if len(diff) == 1 else 's'} " + ", ".join(map(str, diff)) + "."
-            elif not lost:
-                text += f" The {noun} are the same on all of them." if idx == 1 else " The artifact is the same on all of them."
-            else:
-                text += f" Where the {noun} {'is' if idx == 2 else 'are'} recorded, {'it is' if idx == 2 else 'they are'} the same."
-        both = " The squares and pet are the same on all of them. The artifact is the same on all of them."
-        return text.replace(both, " The squares, pet and artifact are the same on all of them.")
+    for _passed, (kind, run) in runs:
+        if kind == "group" and any(x[2]["file"] == res["file"] for x in run):
+            return (f"The same team won every test battle on floors {run[0][1]} to {run[-1][1]} of {run[0][0]}. "
+                    "The squares, pet and artifact are the same on all of them.")
     return None
 
 
@@ -579,8 +568,8 @@ def time_text(app, res):
 
 def _group_floors(app, doc, mode, rows, roster):
     """([(kind, payload)] in display order, passed count): single-team result rows of a tower mode are folded into runs of
-    neighbouring floors of one tower won by one team (same heroes and artifact); each run is ("group", [(floor, res)...])
-    or ("row", res). `passed` is set per run (the whole run is at or below the finished floor of its tower in `roster`)."""
+    neighbouring floors of one tower where one formation (`_formation`) won every test battle; each run is ("group",
+    [(floor, res)...]). Any other floor is its own ("row", res) with its own count. `passed` is set per run (the whole run is at or below the finished floor of its tower in `roster`)."""
     prog = ((roster or {}).get("progress") or {}).get(mode) or {}
     levels = prog.get("levels") or {}
     single, other = [], []
@@ -591,14 +580,14 @@ def _group_floors(app, doc, mode, rows, roster):
             # progress belongs to the tower of the panel's own season (Legend Trial) or to the Dura tower id, never to a type alone
             same_season = mode != "legend-trial" or (at[3] is not None and at[3] == prog.get("season"))
             done = levels.get(str(at[2])) if at[2] is not None and same_season else None
-            single.append((at[0], at[1], r, (at[0], tuple(sorted(t["heroes"])), t.get("artifact"),
+            single.append((at[0], at[1], r, (at[0], _formation(app, r) if _won_all(t) else None,
                                              done is not None and at[1] <= done)))
         else:
             other.append(r)
     single.sort(key=lambda x: (x[0], x[1]))
     runs, cur = [], []
     for name, floor, r, k in single:
-        if cur and cur[-1][3] == k and cur[-1][1] + 1 == floor:
+        if cur and k[1] is not None and cur[-1][3] == k and cur[-1][1] + 1 == floor:
             cur.append((name, floor, r, k))
         else:
             if cur:
@@ -608,7 +597,7 @@ def _group_floors(app, doc, mode, rows, roster):
         runs.append(cur)
     out = []
     for run in runs:
-        passed = run[0][3][3]
+        passed = run[0][3][2]
         out.append((passed, ("group", run) if len(run) > 1 else ("row", run[0][2])))
     return other, out
 
@@ -675,14 +664,9 @@ def _group_row(app, doc, run, newest):
     name, first, last = run[0][0], run[0][1], run[-1][1]
     res0 = run[0][2]
     team = res0["teams"][0]
-    wins = [x[2]["teams"][0].get("wins") for x in run]
-    seeds = {x[2]["teams"][0].get("seeds") for x in run}
-    if None in wins or None in seeds:
-        result = "one team"
-    elif len(seeds) == 1 and len(set(wins)) == 1:
-        result = f"one team, {wins[0]:g} of {next(iter(seeds)):g} test battles on every floor"
-    else:
-        result = f"one team, {min(wins):g} to {max(wins):g} wins of {min(seeds):g} to {max(seeds):g} test battles on each floor"
+    seeds = {x[2]["teams"][0]["seeds"] for x in run}  # every one of them won (`_group_floors`)
+    result = (f"one team, {min(seeds):g} of {min(seeds):g} test battles on every floor" if len(seeds) == 1 else
+              f"one team, won every test battle on every floor ({min(seeds):g} to {max(seeds):g} a floor)")
     times = [time_text(app, x[2]) for x in run]
     note = ""
     if all(times):
@@ -731,7 +715,8 @@ def _tech_file_rows(app, account, results, entries):
 def modes_page(app, query=None):
     root = _root(app)
     doc = names_doc(app)
-    out = ['<p class="muted">The best saved result of each mode for each account, read fresh on every load; this page '
+    out = ['<p class="muted">The best saved result of each mode for each account.</p>' if pages.hosted(app) else
+           '<p class="muted">The best saved result of each mode for each account, read fresh on every load; this page '
            f'refreshes itself every {REFRESH_SECONDS} seconds.</p>']
     accts = modes.accounts(root) if root else []
     if root is None:
@@ -781,7 +766,7 @@ def modes_page(app, query=None):
         tech.append(f"<h4>{e(account)}</h4><p>{e(roster_tech)}</p>{_tech_file_rows(app, account, results, entries)}")
     if tech:
         out.append(_details("modes-details", "".join(tech)))
-    return pages.layout("Game modes", _live("".join(out), 4 if fast else REFRESH_SECONDS), app.banners)
+    return pages.layout("Game modes", _live("".join(out), 4 if fast else REFRESH_SECONDS, pages.hosted(app)), app.banners)
 
 
 # ---- one result
@@ -1036,7 +1021,7 @@ def result_page(app, account, name, query=None, loaded=None):
         tech.append(f"<p>Why it cannot be shown: {e(res['error'])}.</p>")
         body = (f'{back}<p class="bad" data-error="1">This result cannot be shown: the file could not be read.</p>'
                 f'<p class="muted">Saved {e(_when(res["mtime"]))}; {e(_account_label(account))}.</p>' + _details("result-details", "".join(tech)))
-        return pages.layout("Game modes", _live(body), app.banners)
+        return pages.layout("Game modes", _live(body, hosted=pages.hosted(app)), app.banners)
     teams, score_text, notes = res["teams"], res["score_text"], list(res["notes"])
     best, why_obj, var = res["best"], res, None
     facts = [_account_label(account), f"saved {_when(res['mtime'])}"]
@@ -1109,4 +1094,4 @@ def result_page(app, account, name, query=None, loaded=None):
     refreshing, busy = refresh_note(app, account)
     drawing = drawing or busy
     body = back + head + others + refreshing + notes_html + "".join(sections) + _details("result-details", "".join(tech))
-    return pages.layout(mode_label(doc, res["mode"]), _live(body, 4 if drawing else REFRESH_SECONDS), app.banners)
+    return pages.layout(mode_label(doc, res["mode"]), _live(body, 4 if drawing else REFRESH_SECONDS, pages.hosted(app)), app.banners)

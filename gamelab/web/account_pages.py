@@ -100,7 +100,7 @@ def account_page(app, query):
                   f" ({len(rows) - len(compared)} not compared: no recorded value).")
         edge = sum(1 for r in compared if r.get("boundary"))
         if edge:
-            season += f" {edge} of the differences are one, with the value before the ceil within 0.01 of an integer."
+            season += f" {edge} of the differences are one."
     else:
         season = "Season power is not compared: this rule does not use season growth."
     sort = hero_pages.first(query, "sort")

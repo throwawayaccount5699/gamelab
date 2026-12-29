@@ -19,6 +19,9 @@ floors per open tower, `stellar-ascent` the floors of the open raid's phase; its
 `stage-line` is a line of stages: `first` (the stage ID of its number 1), `done` and `cap` as for a tower.
 
 **The state of a row** (`_settle_floors`, `_settle_battle`; `tally` counts them): a row is one target.
+- **The newest login** here and below is any login since which nothing changed that the team takes into a battle (`current`): its heroes, its
+  artifact and the player-wide parts. The sheet's `roster` holds since when each is as it is (`tools.today_roster.since`). What a search did
+  not find is a word on every hero, so it holds only while none changed (`unchanged`).
 - `ready`: a playable team tested with the newest login, for each open floor one that won every test battle (`SURE` or more), for
   each boss one whose search ended by itself. `done` (no floor left) and `sweep` (no battle needed) count with it.
 - `unfinished`: the search ended on its limit of battles or before this floor, or it was no full one (`modes.full_search`).
@@ -125,11 +128,43 @@ def _team(file, which, text, fields, res, ended=False):
             "result": res, "ended": ended}
 
 
-def age(res, newest):
-    """Whether a result was made with the `newest` login (ms). One that names no login is old when its file is older than that
-    login, and unknown otherwise: the file's time is no login."""
+def current(login_ms, heroes, artifact, since):
+    """Whether what a battle of this team reads of the account is still as it was at the login of `login_ms`; `since` is `since_block`'s.
+    A hero or an artifact that the newest login lacks makes it old. `artifact` 0 is none; with None the file does not say which one it
+    was, so none of them may have changed."""
+    need = [since["common"], *(since["heroes"].get(str(h)) for h in heroes)]
+    need += since["artifacts"].values() if artifact is None else [since["artifacts"].get(str(artifact))] if artifact else []
+    return login_ms is not None and None not in need and login_ms >= max(need)
+
+
+def unchanged(login_ms, newest, since=None):
+    """Whether nothing that any battle reads has changed since that login: what a search over the whole roster did not find holds only then."""
+    return login_ms is not None and (login_ms >= newest or since is not None and login_ms >= max(_times(since)))
+
+
+def _times(since):
+    return [since["common"], *since["heroes"].values(), *since["artifacts"].values()]
+
+
+def since_block(doc, newest=0):
+    """The `since` of the sheet's `roster` (`tools.today_roster.since`), or None: it cannot be read, or a result is of a login after the
+    sheet's (`newest`, ms), of which the sheet cannot say what it changed."""
+    try:
+        since = doc["roster"]["since"]
+        good = all(type(ms) is int for ms in _times(since)) and newest // 1000 <= doc["newest_login"]
+        return since if good else None
+    except (KeyError, TypeError, AttributeError):
+        return None
+
+
+def age(res, newest, since=None, teams=None):
+    """`NEW` when a result was made with the `newest` login (ms), or when nothing its `teams` (default: the result's own) take into a battle has
+    changed since its login (`current`; without `since` that is not known). One that names no login is old when its file is older than
+    that login, and unknown otherwise: the file's time is no login."""
     if res["login_ms"] is not None:
-        return NEW if res["login_ms"] >= newest else OLD
+        teams = teams or res.get("teams")
+        same = since is not None and teams and all(current(res["login_ms"], t["heroes"], t["artifact"], since) for t in teams)
+        return NEW if res["login_ms"] >= newest or same else OLD
     return OLD if (res["mtime"] or 0) * 1000 < newest else UNKNOWN
 
 
@@ -139,12 +174,26 @@ def _ended(entry, results):
     return any(r["file"] in files and (r["stop"] == "local optimum" or r["full"]) for r in results)
 
 
-def read_results(root, name, login):
+def _runner_logins(root, name):
+    """{run: login (ms)} of the daily runner's ledger (`scripts/daily.py`), of the runs whose log named it, which is
+    what `checked` says: a run that died or was not fetched has an outcome too, but nobody read its log."""
+    try:
+        runs = json.loads((Path(root).parent / "today" / f"{name}-ledger.json").read_text(encoding="utf-8"))["runs"]
+        return {r["name"]: r["login_ms"] for r in runs if type(r["login_ms"]) is int and r.get("checked") is True}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        return {}
+
+
+def read_results(root, name, login, since=None):
     """(`gamelab.web.modes.read_all`'s results, the newest login in ms): the later of the sheet's `login` (seconds) and the
-    files'. A climb file names no login; it gets the one of the run on the second machine that wrote it, when that is on record."""
+    files'. A climb file names no login; it gets the one of the run on the second machine that wrote it, when that is on record: the
+    ledger's of the daily runner, else the first known login after the time in the name of the fetch folder that the run was given. The
+    times of `since` (`since_block`) are known logins too."""
     results = modes.read_all(root, name)
     newest = max(login * 1000, modes.newest_result_login(results) or 0)
     lacking = {f"modes/{name}/{r['file']}": r for r in results if not r["error"] and r["login_ms"] is None}
+    runs = _runner_logins(root, name) if lacking else {}
+    known = {login * 1000, newest, *runs.values(), *(_times(since) if since else ())}
     for folder in sorted((Path(root).parent / "pc-runs").glob("*/live.json")) if lacking else ():
         try:
             live = json.loads(folder.read_text(encoding="utf-8"))
@@ -152,25 +201,29 @@ def read_results(root, name, login):
             mine = {k: sha for k, sha in wrote.items() if k in lacking}
             if not mine:
                 continue
-            ticket = json.loads(folder.with_name("ticket.json").read_text(encoding="utf-8"))
-            at = max(int(datetime.datetime.strptime(m[1] + "+0000", "%Y%m%dT%H%M%S%z").timestamp()) * 1000
-                     for m in map(FETCH.search, ticket["arguments"]) if m)
+            at = runs.get(folder.parent.name)
+            if at is None:
+                ticket = json.loads(folder.with_name("ticket.json").read_text(encoding="utf-8"))
+                at = max(int(datetime.datetime.strptime(m[1] + "+0000", "%Y%m%dT%H%M%S%z").timestamp()) * 1000
+                         for m in map(FETCH.search, ticket["arguments"]) if m)
+                first = min((x for x in known if 0 <= x - at <= LOGIN_LAG), default=at)
+                at = max((x for x in known if x // 1000 == first // 1000), default=at)  # one of them may be known to the second only
             for key, sha in mine.items():
                 if hashlib.sha256((Path(root).parent / key).read_bytes()).hexdigest() == sha:
-                    lacking[key]["login_ms"] = newest if 0 <= newest - at <= LOGIN_LAG else at
+                    lacking[key]["login_ms"] = at
         except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
             continue  # a record of another shape says nothing
     return results, max(newest, modes.newest_result_login(results) or 0)  # a climb's run may have had a login newer than every other
 
 
-def _lord_best(same, newest):
+def _lord_best(same, newest, since=None):
     """The best playable team of a Primal Lord over every share of its health: one of the `newest` login goes first."""
     return max((x for x in same if x["score"] and not x["problems"]), default=None,
-               key=lambda x: (age(x["res"], newest) == NEW, x["score"], x["login"], x["mtime"]))
+               key=lambda x: (age(x["res"], newest, since, x["variant"]["teams"]) == NEW, x["score"], x["login"], x["mtime"]))
 
 
 def line_tries(entries, crystals=()):
-    """{stage ID: [{`login_ms`, `file` (also as `name`), `team` (the heroes of a winning team or None), `text`, `wins`, `seeds`, `mark`, `full`}]} of the
+    """{stage ID: [{`login_ms`, `file` (also as `name`), `team` (the heroes of a winning team or None), its `artifact`, `text`, `wins`, `seeds`, `mark`, `full`}]} of the
     account's stage results (`gamelab.web.data.saved_entries`): one per winning team, best first, or one without a team. A what-if run is none.
     `mark` is `gamelab.web.modes.crystal_mark` by `crystals` (`read_crystals`)."""
     out = {}
@@ -179,7 +232,7 @@ def line_tries(entries, crystals=()):
         if inputs.get("what_if") or not isinstance(x["stage"], int):
             continue
         try:
-            won = [(list(w["order"]), w["wins"] or 0, w["seeds"] or 0, modes.crystal_mark(dict(crystals), x["doc"].get("group"), w["slots"], [q for _tid, q in modes._pet_rows(w.get("pets") or [])]))
+            won = [(list(w["order"]), w["artifact"], w["wins"] or 0, w["seeds"] or 0, modes.crystal_mark(dict(crystals), x["doc"].get("group"), w["slots"], [q for _tid, q in modes._pet_rows(w.get("pets") or [])]))
                    for w in data.winners(x["doc"], 1)]
         except (KeyError, TypeError, AttributeError):
             continue
@@ -187,9 +240,9 @@ def line_tries(entries, crystals=()):
         ms = modes.num(account.get("login_ms"))
         full = modes.full_search(inputs, x["doc"])
         out.setdefault(x["stage"], []).extend({
-            "login_ms": ms and int(ms), "file": x["file"], "name": x["file"], "team": team, "wins": wins, "seeds": seeds, "mark": mark, "full": full,
+            "login_ms": ms and int(ms), "file": x["file"], "name": x["file"], "team": team, "artifact": artifact, "wins": wins, "seeds": seeds, "mark": mark, "full": full,
             "text": "" if not team else f"won {wins} of {seeds} test battles" if seeds else "test battles not recorded"}
-            for team, wins, seeds, mark in won or [(None, 0, 0, None)])
+            for team, artifact, wins, seeds, mark in won or [(None, None, 0, 0, None)])
     return out
 
 
@@ -197,13 +250,17 @@ def _sure_try(r):
     return bool(r["seeds"]) and r["wins"] >= r["seeds"] >= SURE
 
 
-def _stage_team(rows, newest, roster=None, when=0):
+def _stage_team(rows, newest, roster=None, when=0, since=None):
     """{`team` (the best try with a team that can be used at `when`, or None), `new` (one was made with the newest login), `lost` (that login found
     none, so the team is older), `sure`, `age`, `wrong` (without a team: the best try that must not be used, or None) and `why` (its
-    `_unplayable`)} of a stage's tries: a team of the newest login goes first, then a sure one."""
+    `_unplayable`)} of a stage's tries: a team of the newest login goes first, then a sure one. A try counts as of the newest login by
+    `current` for its team, one without a team by `unchanged`."""
     def rank(r):
         return _sure_try(r), r["wins"] / (r["seeds"] or 1), r["login_ms"] or 0, r["file"]
-    new, teams = [r for r in rows if r["login_ms"] and r["login_ms"] >= newest], [r for r in rows if r["team"]]
+    def is_new(r):
+        return bool(r["login_ms"]) and (unchanged(r["login_ms"], newest, since) or since is not None and bool(r["team"])
+                                        and current(r["login_ms"], r["team"], r["artifact"], since))
+    new, teams = [r for r in rows if is_new(r)], [r for r in rows if r["team"]]
     problems = [([r["mark"]] if r.get("mark") else []) + modes.team_problem_list(r["team"], roster, when) for r in teams]
     good = [r for r, bad in zip(teams, problems) if not bad]
     won = [r for r in good if any(r is x for x in new)]
@@ -214,7 +271,7 @@ def _stage_team(rows, newest, roster=None, when=0):
             "age": None if best is None else NEW if won else OLD if best["login_ms"] else UNKNOWN, "tried": bool(rows), "full": any(r["full"] for r in new)}
 
 
-def _settle_line(row, tries, newest, roster=None, when=0):
+def _settle_line(row, tries, newest, roster=None, when=0, since=None):
     """Set the `state` of a stage line, its `team` for the next stage, `ahead` ([(stage number, `_stage_team`)] of the next `AHEAD` stages),
     `walk` (how many stages from the position on have a winning team without a gap, the newest login's loss being one) and `end`, the
     (number, `_stage_team`) of the stage that ends it. The first of `ahead` without a sure team of the newest login decides the state."""
@@ -223,7 +280,7 @@ def _settle_line(row, tries, newest, roster=None, when=0):
         return
     row.update(ahead=[], walk=0, end=None)
     for number in range(row["done"] + 1, row["cap"] + 1):
-        got = _stage_team(tries.get(row["first"] + number - 1, []), newest, roster, when)
+        got = _stage_team(tries.get(row["first"] + number - 1, []), newest, roster, when, since)
         if len(row["ahead"]) < AHEAD:
             row["ahead"].append((number, got))
         if row["end"] is None and (got["team"] is None or got["lost"]):
@@ -257,11 +314,11 @@ def _entry_team(x, results):
     return _team(file, which, text, x["variant"]["teams"], x["res"], _ended(x, results))
 
 
-def entry_for(row, entries, results=(), newest=0):
+def entry_for(row, entries, results=(), newest=0, since=None):
     """(the best playable entry of the row's battle or None, (code, text) of why there is none, with the team for `UNPLAYABLE`). `results`: the files, which
     say whether its search ended."""
     key, same = group_key(row), _same(row, entries)
-    best = _lord_best(same, newest) if row["mode"] == "primal-lord" else next((x for x in same if x["best"]), None)
+    best = _lord_best(same, newest, since) if row["mode"] == "primal-lord" else next((x for x in same if x["best"]), None)
     if row["mode"] == "dream-hunt" and any(x["score"] for x in same):  # a team counts from one beaten boss on
         def rank(x):  # the order of `gamelab.web.modes._hunt_entries`
             return x["basis"] == "held", x["score"], x["login"], x["mtime"]
@@ -287,11 +344,11 @@ def entry_for(row, entries, results=(), newest=0):
     return None, UNSAVED
 
 
-def other_level(row, entries, results=(), newest=0):
+def other_level(row, entries, results=(), newest=0, since=None):
     """Of the teams `entry_for` gives for the row's battle at each other standard level the one saved last, or None."""
     battle = group_key(row)[1][-2]
     stds = {x["group_key"][1][-1]: None for x in entries if x["mode"] == row["mode"] and x["group_key"][1][-2] == battle}
-    teams = [entry_for({**row, "std_level": std}, entries, results, newest)[0] for std in stds]
+    teams = [entry_for({**row, "std_level": std}, entries, results, newest, since)[0] for std in stds]
     return max((t for t in teams if t), key=lambda t: t["result"]["mtime"] or 0, default=None)
 
 
@@ -300,25 +357,26 @@ def _seeds(res):
 
 
 def _is_sure(res):
-    """Whether a floor's result can be played and won every battle, at least `SURE` of them."""
-    return not res["problems"] and res["score"][0] >= _seeds(res) >= SURE
+    """Whether a floor's result can be played and won every battle, at least `SURE` of them, and its file does not call the team
+    not sure (`tools.floor_teams` asks for fresh battles too)."""
+    return not res["problems"] and all(t.get("sure") is not False for t in res["teams"]) and res["score"][0] >= _seeds(res) >= SURE
 
 
-def fresh_team(row, entries, results, newest):
+def fresh_team(row, entries, results, newest, since=None):
     """The best playable team of the row's battle that was tested with the newest login, or None."""
-    same = [x for x in _same(row, entries) if x["score"] and not x["problems"] and age(x["res"], newest) == NEW]
+    same = [x for x in _same(row, entries) if x["score"] and not x["problems"] and age(x["res"], newest, since, x["variant"]["teams"]) == NEW]
     x = max(same, key=lambda x: (x["basis"] == "held", x["score"], x["mtime"]), default=None)
     return x and _team(*x["source"], x["score_text"], x["variant"]["teams"], x["res"], _ended(x, results))
 
 
-def floor_for(mode, group, results, newest=0, date=None):
+def floor_for(mode, group, results, newest=0, date=None, since=None):
     """`entry_for` for one floor, over the result files. A sure team goes before one that won more of more battles, and of
     the sure teams one of the `newest` login (ms) goes first."""
     same = [r for r in results if r["key"] == floor_key(mode, group, date)]
     won = [r for r in same if r["score"][0] >= 1]
     best = next((r for r in won if r["best"]), None)
     best = best and max(filter(_is_sure, won), default=best,
-                        key=lambda r: (age(r, newest) == NEW, r["score"], r["login_ms"] or 0, r["mtime"] or 0))
+                        key=lambda r: (age(r, newest, since) == NEW, r["score"], r["login_ms"] or 0, r["mtime"] or 0))
     if best is not None:
         return _team(best["file"], "teams", best["score_plain"], best["teams"], best), None
     if won:
@@ -375,45 +433,46 @@ def pass_floors(row, stated):
             "sweep": [max(swept[0], floor + 1), swept[1]] if swept and swept[1] > floor else None}
 
 
-def _cut_floors(row, results, newest):
+def _cut_floors(row, results, newest, since=None):
     """The floors of a Stellar Ascent row on which the level rule leaves no team of the account any damage, by its files of that day and of the
-    `newest` login: levels go up, so an older file says nothing."""
+    `newest` login: levels go up, so a file from before any change (`unchanged`) says nothing."""
     if row["mode"] != "stellar-ascent":
         return set()
-    cuts = [r["raid"]["cuts"] for r in results if r.get("raid") and not r["error"] and age(r, newest) == NEW
+    cuts = [r["raid"]["cuts"] for r in results if r.get("raid") and not r["error"] and unchanged(r["login_ms"], newest, since)
             and (r["raid"]["raid"], r["raid"]["phase"], r["raid"]["date"]) == (row["raid"], row["phase"], row["date"])]
     return {f for f, _group in row["floors"] if cuts and all(c.get(f, 0) >= 1 for c in cuts)}
 
 
-def _settle_floors(row, results, newest):
+def _settle_floors(row, results, newest, since=None):
     """(state, the floor that stops it or None): {`floor`, `tried` (the closest try's text or None), its `wins`, `new` (tried with the
-    newest login), `none` (the `NO_TEAM` code of a team that cannot be played, or None), `age` (of a sure team that is not new)}."""
+    newest login, or `unchanged` since), `none` (the `NO_TEAM` code of a team that cannot be played, or None), `age` (of a sure team that is not new)}."""
     if not row["floors"]:
         return SWEEP if row.get("sweep") else DONE, None
     for floor, group, team, why in row["teams"]:
         stop = {"floor": floor, "tried": None, "wins": 0, "new": False, "none": None, "age": None}
         if team is not None and _is_sure(team["result"]):
-            stop["age"] = age(team["result"], newest)
+            stop["age"] = age(team["result"], newest, since)
             if stop["age"] != NEW:
                 return STALE, stop
             continue
         if why and why[0] == "cut":
             return BLOCKED, {**stop, "new": True, "cut": True}
         tries = [r for r in results if r["key"] == floor_key(row["mode"], group, row["date"]) and _seeds(r) and not r["problems"]]
-        new = [r for r in tries if age(r, newest) == NEW]
+        new = [r for r in tries if age(r, newest, since) == NEW]
+        whole = [r for r in new if unchanged(r["login_ms"], newest, since)]  # another hero may have grown since the others
         near = max(new or tries, key=lambda r: r["score"][0] / _seeds(r), default=None)
         if near:
-            stop.update(tried=near["score_plain"], wins=near["score"][0], new=bool(new))
+            stop.update(tried=near["score_plain"], wins=near["score"][0], new=near in whole)
         elif why and why[0] in UNPLAYABLE:  # a team that won, but not one to play
             stop["none"] = why[0]
             return MISSING, stop
-        if any(r["full"] and _seeds(r) >= SURE for r in new):
+        if any(r["full"] and _seeds(r) >= SURE for r in whole):
             return BLOCKED, stop
         return UNFINISHED if new or floor != row["teams"][0][0] else MISSING, stop  # it went on from the floors below
     return READY, None
 
 
-def _settle_battle(battle, mode, entries, results, newest):
+def _settle_battle(battle, mode, entries, results, newest, since=None):
     """Set the `state`, the `age` and the `fresh` team of a row, or of its `next`, that is one battle with its team."""
     team = battle["team"]
     battle.update(age=None, fresh=None)
@@ -421,9 +480,9 @@ def _settle_battle(battle, mode, entries, results, newest):
         battle["state"] = MISSING
         return
     if mode != "dream-hunt":  # it is played at a standard level: `gamelab.web.modes.stale`
-        battle["age"] = age(team["result"], newest)
+        battle["age"] = age(team["result"], newest, since, team["fields"])
         if battle["age"] != NEW:
-            battle["state"], battle["fresh"] = STALE, fresh_team({**battle, "mode": mode}, entries, results, newest)
+            battle["state"], battle["fresh"] = STALE, fresh_team({**battle, "mode": mode}, entries, results, newest, since)
             return
     battle["state"] = READY if team["ended"] else UNFINISHED
 
@@ -435,13 +494,13 @@ def tally(rows):
             {s: [r for r in rows if r["state"] == s] for s in OPEN_STATES if s in states})
 
 
-def join(rows, results, roster, now, newest=0, stated=(), tries=()):
+def join(rows, results, roster, now, newest=0, stated=(), tries=(), since=None):
     """`results` are `gamelab.web.modes.read_all`'s, not classified: each date's rows are joined to the teams that can be
     played on that day, as of its 00:00 UTC or `now` when that is later. Per row of the sheet a copy with `team` (or None) and `none`, the (code, text) of why there is none. A row whose
     teams are of another standard level only also gets `near`, `other_level`'s. A row of floors
     gets `teams`: [(floor, battle group, team or None, why)], and its `team` is that of the first floor, the one to
     play next. A row that is not resolved, or has no open floor, has neither a team nor a reason. `state` is that of the module text,
-    for the `newest` login (ms, `read_results`); `tries` is `line_tries`'s for the stage lines. The state is None for a closed mode; `stop` the floor that stops a tower."""
+    for the `newest` login (ms, `read_results`); `tries` is `line_tries`'s for the stage lines, `since` `since_block`'s. The state is None for a closed mode; `stop` the floor that stops a tower."""
     out, days = [], {}
     for date in {r["date"]: None for r in rows}:
         start = datetime.datetime.fromisoformat(date).replace(tzinfo=datetime.timezone.utc).timestamp()
@@ -455,21 +514,21 @@ def join(rows, results, roster, now, newest=0, stated=(), tries=()):
         if "why" in row:
             row["state"] = None if row.get("closed") else UNRESOLVED
         elif row["mode"] == "stage-line":
-            _settle_line(row, dict(tries), newest, roster, when)
+            _settle_line(row, dict(tries), newest, roster, when, since)
         else:
             if row["mode"] in FLOOR_MODES:
-                row["teams"] = [(floor, group, *floor_for(row["mode"], group, results, newest, row["date"])) for floor, group in row["floors"]]
-                cut = _cut_floors(row, results, newest)
+                row["teams"] = [(floor, group, *floor_for(row["mode"], group, results, newest, row["date"], since)) for floor, group in row["floors"]]
+                cut = _cut_floors(row, results, newest, since)
                 row["teams"] = [(*t[:3], ("cut", "no damage possible under the level rule")) if t[3] == UNSAVED and t[0] in cut else t for t in row["teams"]]
                 if row["teams"]:
                     row["team"], row["none"] = row["teams"][0][2:]
-                row["state"], row["stop"] = _settle_floors(row, results, newest)
+                row["state"], row["stop"] = _settle_floors(row, results, newest, since)
             else:
                 battles = [row] + ([row["next"]] if row.get("next") else [])
                 for b in battles:
-                    b["team"], b["none"] = entry_for({**row, **b}, entries, results, newest)
-                    b["near"] = other_level({**row, **b}, entries, results, newest) if b["none"] and b["none"][0] == "level" else None
-                    _settle_battle(b, row["mode"], entries, results, newest)
+                    b["team"], b["none"] = entry_for({**row, **b}, entries, results, newest, since)
+                    b["near"] = other_level({**row, **b}, entries, results, newest, since) if b["none"] and b["none"][0] == "level" else None
+                    _settle_battle(b, row["mode"], entries, results, newest, since)
                 states = [b["state"] for b in battles]
                 row["now"] = row["state"]  # of the battle itself; `state` is that of the target, with the level above
                 row["state"] = next((s for s in (MISSING, STALE, UNFINISHED) if s in states), READY)
@@ -478,13 +537,14 @@ def join(rows, results, roster, now, newest=0, stated=(), tries=()):
 
 
 # ---- the sheet file
+VERSION = 2  # 2: with `roster`. An older one is drawn, with a note, until the site has made a new one (`gamelab/web/refresh.py`)
 KNOWN = ("dream-realm", "dream-hunt", "primal-lord", "stage-line", *FLOOR_MODES)
 
 
 def check_doc(doc, name):
     """The sheet `doc` of the account `name`; ValueError when it is not one. What is broken in it, the page says part by part."""
-    if not isinstance(doc, dict) or doc.get("version") != 1:
-        raise ValueError("not a version 1 sheet")
+    if not isinstance(doc, dict) or doc.get("version") not in range(1, VERSION + 1):
+        raise ValueError(f"not a sheet of version {VERSION} or older")
     if doc.get("account") != name:
         raise ValueError("another account's sheet")
     return doc
@@ -535,6 +595,10 @@ PC_ROWS = {"dream-realm": "tools.modes dream-realm", "dura": "tools.modes dura",
 ENDS = ("closes", "expires", "season ends", "phase ends")  # the kinds of `tools/almanac_rows.py` that are an end
 _IDS = re.compile(r" \((?:id|item) [0-9, ]+\)| - (?:parameter [0-9]+|enemy in the pack: [0-9]+ of [0-9]+ groups?)"
                   r"| \(condition not evaluated\)")
+
+
+START = {"share": "", "example": "No shared team could be used for this boss, so new tests start from example teams of an earlier day.",
+         "strongest": "No shared team and no example team could be used for this boss, so new tests start from your strongest heroes."}  # by the kind in a file's name
 
 
 def _aged(team, how):
@@ -610,7 +674,11 @@ class _Day:
         self.broken = []  # the parts of the sheet that cannot be read, in a player's words
         self.login = self.read(doc, "newest_login", int, 0, "login")  # 0: the sheet does not say
         self.login_text = levels.ms_text(self.login * 1000) if self.login else "unknown"
-        results, self.newest = read_results(root, name, self.login) if root else ([], self.login * 1000)
+        results, self.newest = read_results(root, name, self.login, since_block(doc)) if root else ([], self.login * 1000)
+        self.since = since_block(doc, self.newest)
+        self.older = doc["version"] != VERSION
+        if not self.older and since_block({**doc, "newest_login": self.login}) is None:
+            self.broken.append("changes of the roster")
         self.bad_files = [r["file"] for r in results if r["error"]]
         self.roster, self.roster_text, _cmd = modes_pages._roster(app, name)
         at = self.read(doc, "next_daily", (int, type(None)), None, "time of the next reset")
@@ -624,7 +692,7 @@ class _Day:
         good = [r for r in good if not _over(r, now)]
         ahead = {r["first"] + n for r in good if r["mode"] == "stage-line" and "why" not in r for n in range(r["done"], r["cap"])}
         self.tries = line_tries(app.site.saved(ahead), modes.read_crystals(Path(root).parent / "web" / modes.STARTS_FILE) if root else ())
-        self.rows = join(good, results, self.roster, now, self.newest, self.stated, self.tries)
+        self.rows = join(good, results, self.roster, now, self.newest, self.stated, self.tries, self.since)
         if getattr(app, "facts", None) is not None:
             app.facts.ensure(results)  # the stored battles' times, filled in the background
 
@@ -696,7 +764,18 @@ class _Day:
         """The battle that a kill of the boss opens, with its team."""
         follows = {**row, **row["next"], "next": None, "now": row["next"]["state"]}
         name = modes_pages.boss_label(self.app, self.names, follows["boss"]) or modes_pages.UNKNOWN
-        return f"<h4>After the kill: {e(name)}</h4>{self.team(follows)}"
+        return f"<h4>After the kill: {e(name)}</h4>{self.team(follows)}{self.start(follows)}"
+
+    def start(self, row):
+        """Where the search for a Dream Realm level starts when no file of `tools.starts write` is from a shared lineup, in one sentence."""
+        root, before = getattr(self.app, "modes_root", None), f"dream-realm-L{row['level']}-"
+        try:
+            names = [p.name for p in (Path(root) / self.name / f"starts-{row['date']}").iterdir()] if root else []
+        except OSError:  # most days before the first run have no folder
+            names = []
+        kinds = {kind for kind in START for name in names if name.startswith(before + kind) and name.endswith(".json")}
+        said = "" if "share" in kinds else next((START[k] for k in ("example", "strongest") if k in kinds), "")
+        return f'<p class="muted" data-start="1">{said}</p>' if said else ""
 
     def standing(self, row):
         """Whether a team is ready for every floor, in one sentence, and what stops it."""
@@ -782,6 +861,7 @@ class _Day:
             after = f" The next floor opens on {_day_text(datetime.date.fromisoformat(later))}." if later else ""
             return f"{head}<p>{'There is no other open floor' if swept else 'You have passed every open floor'}.{after}</p>"
         best = [t[2]["result"] for t in row["teams"] if t[2] is not None]
+        best = [{**r, "login_ms": max(r["login_ms"], self.newest)} if r["login_ms"] and age(r, self.newest, self.since) == NEW else r for r in best]  # no note
         out = (modes_pages._tower_table(self.app, self.names, row["mode"], self.name, best, self.roster, self.newest)
                if best else "")
         lacking = {}
@@ -828,6 +908,7 @@ class _Day:
         body += f"<p><b>{e(said)}</b></p>" if said else ""
         body += (self.progress(row) + self.line(row) if row["mode"] == "stage-line" else
                  self.progress(row) + self.floors(row) if "teams" in row else self.team(row))
+        body += self.start(row) if row["mode"] == "dream-realm" else ""
         body += self.after(row) if row.get("next") else ""
         return f'<section class="day" data-mode="{e(row["mode"])}" data-state="{e(row["state"])}">{body}</section>'
 
@@ -923,6 +1004,18 @@ def _reset_in(at, now):
     return at - now if at > now else DAY - (now - at) % DAY
 
 
+def _resets(app, reset, now, claims):
+    """The part with the daily reset, carried on from `reset`, and the drawn `claims`. A hosted copy (WEB-15) names the time of
+    day, and static/reset.js counts down to it by the reader's clock: a countdown of the export would be wrong an hour later."""
+    left = _reset_in(reset, now)
+    if not pages.hosted(app):
+        return _part("resets", f"Resets in {_span(left)}", claims)
+    at = (now + left) % DAY
+    title = f'Resets <span id="reset" data-at="{at}">at {at // 3600:02d}:{at % 3600 // 60:02d} UTC</span>'
+    return (f'<section class="part" id="resets"><h2>{title}</h2>{claims}</section>'
+            '<script src="/static/reset.js" defer></script>')
+
+
 def _claims(doc, now, sure=True):
     items = []
     for c in doc["counters"]:
@@ -994,6 +1087,9 @@ def _banner(day, today, shown):
     elif day.newer:
         said.append(("login", f"You have logged in since it was made ({levels.ms_text(day.newer)}), so bosses, floors and counts may "
                               "have changed."))
+    if day.older:
+        said.append(("version", "It was made by an older version of this site, so a team may be called old although nothing changed for it. The site makes "
+                                "a new one by itself."))
     if day.lost:
         said.append(("rows", f"{day.lost} row{'' if day.lost == 1 else 's'} of it could not be drawn."))
     if day.broken:
@@ -1045,7 +1141,44 @@ def _body(app, name, doc, now):
     return (f'{old}<p class="muted">{_day_text(today)}, as of {"your login of " + e(day.login_text) if day.login else "an unknown login"}.</p>'
             + counts + _part("play", title, play) + others + _part("ends", "Ends soon", ends)
             + _part("upgrade", "Upgrade now", _upgrade(app, name, now))
-            + _part("resets", f"Resets in {_span(_reset_in(day.reset, now))}", claims) + _tech(day, doc, lines))
+            + _resets(app, day.reset, now, claims) + _tech(day, doc, lines))
+
+
+RUNNER = {"running": "The PC is at work", "waiting": "The runs on the PC are waiting", "idle": "The PC has nothing to run now",
+          "held": "The runs on the PC are on hold", "no-answer": "The PC does not answer", "stopped": "The runs on the PC have stopped"}
+
+
+def _gone(root, name):
+    """Whether no runner holds its lock: one that was killed, or a computer that restarted, leaves its last state behind."""
+    try:
+        import fcntl
+        with open(Path(root) / f"{name}-daily.lock", "rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except (ImportError, BlockingIOError):  # no such locks on Windows, where no runner is
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def runner_note(root, name):
+    """The paragraph on the state of the daily runner, from the `<name>-run.json` that `scripts/daily.py` writes; "" without one that
+    can be used."""
+    try:
+        with open(Path(root) / f"{name}-run.json", encoding="utf-8") as f:
+            doc = json.load(f)
+        if doc["version"] != 1:
+            return ""
+        if doc["state"] != "stopped" and doc["pid"] is not None and _gone(root, name):  # `once` ends without a pid
+            doc = {**doc, "state": "stopped", "fix": f"scripts/daily.py --acct {name} run --detach",
+                   "text": f"the runner is gone and left no word. It was {doc['state']}: {doc['text']}"}
+        said = f"{RUNNER[doc['state']]} since {levels.ms_text(doc['since'])}{', run ' + doc['run'] if doc.get('run') else ''}: {doc['text']}."
+        login = doc["login"]["text"] if doc.get("login") else ""
+        said, fix, login = (CJK.sub("?", text) for text in (said, doc.get("fix") or "", login))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError):
+        return ""
+    return (f'<p class="{"banner" if doc["state"] in ("stopped", "no-answer") else "muted"}" data-runner="{doc["state"]}">{e(said)}'
+            + (f" Try: <code>{e(fix)}</code>." if fix else "") + (f" Last login: {e(login)}." if login else "") + "</p>")
 
 
 def today_page(app):
@@ -1054,11 +1187,11 @@ def today_page(app):
     body = None
     if doc is not None:
         try:
-            body = CSS + _body(app, name, doc, modes_pages._now(app))
+            body = CSS + runner_note(app.today_root, name) + _body(app, name, doc, modes_pages._now(app))
         except Exception as err:  # noqa: BLE001 - whatever a sheet file can cause
             why = f"a sheet that cannot be drawn ({type(err).__name__})"
     if body is None:
         print(f"web: no day sheet: {why}", file=sys.stderr)
         body = f"<p>There is no sheet for today to show. Run <code>{e(_command(name))}</code>.</p>"
     note = modes_pages.refresh_note(app, name)  # asking starts the refresh; it says that the page updates by itself
-    return pages.layout(TITLE, modes_pages._live(note[0] + body, 4 if note[1] else modes_pages.REFRESH_SECONDS), app.banners)
+    return pages.layout(TITLE, modes_pages._live(note[0] + body, 4 if note[1] else modes_pages.REFRESH_SECONDS, pages.hosted(app)), app.banners)

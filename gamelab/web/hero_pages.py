@@ -19,7 +19,7 @@ import re
 import struct
 
 from gamelab.web import richtext, synergy_pages
-from gamelab.web.pages import e, layout
+from gamelab.web.pages import e, hosted, layout
 
 NOT_TRANSLATED = "not translated in the language table"
 SHOWN = ("en", "split", "plain")
@@ -336,6 +336,8 @@ def stats_page(app, query):
             f'<button type="submit">Compare</button></form>'
             f'<p class="muted">Stored points: level {", ".join(map(str, levels))} (season level 0); season level '
             f'{", ".join(map(str, eps))} (hero level {LEVEL_CAP}). A point that is not stored shows level {DEFAULT_LEVEL}.</p>')
+    if hosted(app):  # WEB-15: a copy holds the default level only
+        form = '<p class="muted">Other levels and qualities can be compared on the Mac\'s site.</p>'
     body = (f'<h2>Compare heroes</h2>{form}<p>Quality {q}, {e(grid_point(lv, ep))}. A hero below this quality shows "-".</p>'
             f'<table>{head}{"".join(lines)}</table><h2>Attributes</h2>'
             '<p class="muted">The client abbreviates large numbers (K, M, B); this site writes them in full.</p>'

@@ -12,6 +12,7 @@ from unittest import mock
 from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
 
 from tools import lineup
+from tools.info import scan_logins
 
 U32, I64, F32, MSG, BOOL = 13, 3, 2, 11, 8
 ONE, MANY = 1, 3
@@ -537,6 +538,7 @@ class RealSessions(unittest.TestCase):
         from gamelab.server import codec
         key = codec.request_key()
         cap_logins = lineup.scan_captures(caps, pool, key)[0]
+        self.assertEqual(scan_logins(caps, pool, key), cap_logins)
         fields = lambda u: {f.name for f, _ in u.ListFields()}  # noqa: E731
         checked = 0
         for d in sessions:

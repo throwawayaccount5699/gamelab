@@ -18,8 +18,7 @@ A few rules keep the project safe to host:
   to leave out of new text, is in
   [docs/data-policy.md](docs/data-policy.md#results-stay-private).
 - **Live servers**: allowed since the maintainer's decision of 2026-12-06, with requests built by the client's own
-  code path (AGENTS.md, section 1). FairPlay decryption and certificate-pinning are out of scope. Keys are never committed. See [AGENTS.md](AGENTS.md#1-hard-rules) for the full
-  protection scope and maintainer decisions.
+  code path ([AGENTS.md](AGENTS.md#hard-limits)). FairPlay decryption and certificate-pinning are out of scope. Keys are never committed.
 - Short excerpts needed to explain a format (a few header bytes, one record layout) are fine in docs and comments.
 
 ## Before you start
@@ -31,7 +30,7 @@ A few rules keep the project safe to host:
    `git rebase --apply`, and the author that a cherry-pick or rebase copies, are caught at push, not at commit.
 2. Collaborators claim the work by opening a draft pull request: the work ID, or a one-line description for something without one, in
    its title, and your plan in its text. Check the open pull requests for the same item first. (The maintainer's own
-   sessions claim in a private coordination issue instead: [AGENTS.md](AGENTS.md#4-claim-before-you-start).)
+   work is queued privately.)
 3. Found something that needs doing but won't do it yourself? Say so in a pull request comment, starting
    `finding: <one line>`, with where it is and why it matters.
 4. When two pull requests overlap anyway, the one that lands first is merged and the other is asked to rebase or
@@ -41,7 +40,7 @@ A few rules keep the project safe to host:
 
 - Work IDs: `PROTO-n` (protocol catalog), `SRV-n` (offline server), `SIM-n` (battle simulator), `LD-n` (open
   questions, kept in the maintainer's private notes).
-- Tests run without game data (see [AGENTS.md](AGENTS.md#6-test-without-the-game-first)). A test that needs real
+- Tests run without game data (see [AGENTS.md](AGENTS.md#before-you-say-done)). A test that needs real
   data looks in `afk-game/` / `afk-work/` beside the repo (`gamelab.paths`) and skips when it is not there. Never copy or commit those files.
 - A new rule goes into its contract table with how it was confirmed: protocol rules in
   `docs/protocol/transport.md` or `messages.md`, battle formulas in `docs/sim/rules.md`, parser rules in

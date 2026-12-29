@@ -1,0 +1,350 @@
+{
+ "about": "The contract between gamelab/web/export.py, which writes the hosted copy, and hosting/worker, which serves it (WEB-15). Both sides test against this file. Every value here is made up.",
+ "rules": {
+  "address": "The raw path and query of a request, as the client sent them after the URL parser. The fragment is dropped. The path is what is before the first '?'; the query is what is after it.",
+  "key": "The JSON text of [segments, pairs], written as JSON.stringify writes it: no spaces, non-ASCII characters unescaped. segments: the path without its first '/', split at '/', then each segment percent-decoded once ('+' stays '+'). pairs: the query split at '&', empty pieces dropped, each split at its first '=' (none: a blank value), '+' read as a space, then percent-decoded once; sorted by name, then value, by UTF-16 code units (JavaScript's own < on strings).",
+  "no_key": "An escape that is not two hex digits, or bytes that are not UTF-8, give no key: decodeURIComponent throws. Such an address is not in the copy. Do not use URLSearchParams: it accepts them.",
+  "digest": "SHA-256 of the key's UTF-8 bytes, lower-case hex: the full copy, for a request with a session.",
+  "public_digest": "SHA-256 of 'public:' followed by the key: the copy for a request without a session. Only these exist for the open pages and the pictures and static files they load. A digest that is not found is the only sign that an address is not public; never fall back from it to the full digest.",
+  "folder": "Every file is below PREFIX/, 32 lower-case hex characters. The export uses 32 zeros while no prefix is set; that one must never be deployed.",
+  "file": "A reply whose address has one of file_segments as its first segment is the file PREFIX/f/DIGEST, its bytes sealed (rules.cipher). Its type is image/webp when the last segment ends in .webp, else image/png. No other address is a file, and no file is in a pack.",
+  "pack": "Every other reply is in PREFIX/p/ABC.bin, ABC the first 3 characters of its digest: sealed (rules.cipher); opened, it is a 4-byte big-endian length N; N bytes of JSON {digest: [offset, length, type]}; then the bodies. offset counts from the first byte after the JSON. A body is one gzip stream. Full and public replies share the packs.",
+  "all_packs": "All 4096 packs always exist, an unused one with the header {}. So a missing pack is damage (500), and a digest that is not in its pack is an address that is not in the copy (404).",
+  "search": "GET /search with any query is the page of the address /search. Its script reads the query itself and loads the address titles.",
+  "not_found": "The body to send with status 404, for a request with a session, is the page of the address not_found.",
+  "copy": "The address copy is a script with the date of the export, which every page loads; no other reply holds the date, so an unchanged page keeps its bytes. It is an ordinary static file, with a full and a public copy. Send it with no-store.",
+  "public_pages": "public_pages are regular expressions over the path, for the reader: which paths the export may render a public copy of. The query is only g=m or g=f (and page=N on a talk page). /lore/unlisted is not one of them.",
+  "cipher": "Every stored file is sealed, packs and pictures, public replies too; there is no plain file and no fallback to one. Stored: 5 header bytes (53 42 45 01, then the key's id, 1 to 255), the nonce (12 bytes), the AES-256-GCM ciphertext, the tag (16 bytes): 33 bytes more than the plain file. name: the path below PREFIX/, as stored. Associated data: the 5 header bytes, then name in ASCII. File key: HKDF-SHA256 of the 32-byte master key, empty salt, info 'stage-browser file v1 enc', 32 bytes. Nonce key: the same with info 'stage-browser file v1 nonce'; it never leaves the machine that exports. Nonce: the first 12 bytes of HMAC-SHA256 under the nonce key over the length of the associated data (2 bytes, big-endian), the associated data and the plain file. A file under 33 bytes, with other first bytes, with an id that is not known, or whose tag is wrong, is damage (500).",
+  "asset_keys": "The Worker's secret ASSET_KEYS is JSON text: {id in decimal: file key in lower-case hex}. It holds no master key and no nonce key."
+ },
+ "file_segments": [
+  "art",
+  "modes-card",
+  "pic",
+  "share",
+  "stage-card"
+ ],
+ "special": {
+  "search": "/search",
+  "titles": "/search/titles.json",
+  "not_found": "/404",
+  "copy": "/static/copy.js"
+ },
+ "public_pages": [
+  "/glossary",
+  "/lore",
+  "/lore/archive",
+  "/lore/archive/[^/]+",
+  "/lore/cases",
+  "/lore/story",
+  "/lore/chapter/[0-9]+",
+  "/lore/line/[0-9]+",
+  "/lore/talk/[0-9]+/[^/]+",
+  "/lore/plot/[0-9]+"
+ ],
+ "keys": [
+  {
+   "case": "the root is one empty segment",
+   "address": "/",
+   "key": "[[\"\"],[]]",
+   "digest": "dc6e8846b66004a575484e464cc6c9097832fa3065a52eebd5d86feaa623a52e",
+   "public_digest": "4c87cbedbbededd2174ea8bc113f5da0b549c165532e10d9d415db53bed81579"
+  },
+  {
+   "case": "a page",
+   "address": "/stage/101",
+   "key": "[[\"stage\",\"101\"],[]]",
+   "digest": "1a7ff7e89c1ee1d48b0e32d43ae201b089abeeba85061c9caed49e95aa4c76a3",
+   "public_digest": "b32fb71e579106c54468c7d25271b34c545cda3d5fc6d143165d79dc90c1c98b"
+  },
+  {
+   "case": "query pairs are sorted: one order",
+   "address": "/stats?sort=power&desc=0",
+   "key": "[[\"stats\"],[[\"desc\",\"0\"],[\"sort\",\"power\"]]]",
+   "digest": "9042abd6c5bba5841cbf147a90dfc28ed68559271e8d1b28fa9d49f30f57e2ab",
+   "public_digest": "2bb64a8b7332aa73e20ab40fdfb04843671839054430128a0d5aefcb970cbc4b"
+  },
+  {
+   "case": "query pairs are sorted: the other order, the same key",
+   "address": "/stats?desc=0&sort=power",
+   "key": "[[\"stats\"],[[\"desc\",\"0\"],[\"sort\",\"power\"]]]",
+   "digest": "9042abd6c5bba5841cbf147a90dfc28ed68559271e8d1b28fa9d49f30f57e2ab",
+   "public_digest": "2bb64a8b7332aa73e20ab40fdfb04843671839054430128a0d5aefcb970cbc4b"
+  },
+  {
+   "case": "a repeated name keeps both pairs, sorted by value",
+   "address": "/heroes?job=2&job=1",
+   "key": "[[\"heroes\"],[[\"job\",\"1\"],[\"job\",\"2\"]]]",
+   "digest": "2f868b724ea8199c85406bcb394137eca88743169fc18140a7bfc4e6e411b070",
+   "public_digest": "9dcaa17053877b8af2b352499a3cbfab668efdd8d25daad8157671055f76df15"
+  },
+  {
+   "case": "a blank value is kept",
+   "address": "/stage/101?view=",
+   "key": "[[\"stage\",\"101\"],[[\"view\",\"\"]]]",
+   "digest": "ccfadd202312f86e632012cf3fdac3da7c1a979f5a5b69eeaf071542aa1cd96b",
+   "public_digest": "55d457ad81ebe95831b5a3a6a2e46007d35b73be3d7eedd66cb8a87780fd0c71"
+  },
+  {
+   "case": "a name without = has a blank value",
+   "address": "/stage/101?view",
+   "key": "[[\"stage\",\"101\"],[[\"view\",\"\"]]]",
+   "digest": "ccfadd202312f86e632012cf3fdac3da7c1a979f5a5b69eeaf071542aa1cd96b",
+   "public_digest": "55d457ad81ebe95831b5a3a6a2e46007d35b73be3d7eedd66cb8a87780fd0c71"
+  },
+  {
+   "case": "empty pieces of a query are dropped, an empty query is none",
+   "address": "/stage/101?&",
+   "key": "[[\"stage\",\"101\"],[]]",
+   "digest": "1a7ff7e89c1ee1d48b0e32d43ae201b089abeeba85061c9caed49e95aa4c76a3",
+   "public_digest": "b32fb71e579106c54468c7d25271b34c545cda3d5fc6d143165d79dc90c1c98b"
+  },
+  {
+   "case": "only the first = splits a pair",
+   "address": "/x?a=b=c",
+   "key": "[[\"x\"],[[\"a\",\"b=c\"]]]",
+   "digest": "ee13f25b564433efac17ee80aff8f8674440240c2555b36e302295da0e865ea4",
+   "public_digest": "92f41b74e805aa8ef161bd510fb0ed691da94dc227bc8f20b9b02c2cb32cf596"
+  },
+  {
+   "case": "+ in a query is a space",
+   "address": "/x?q=a+b",
+   "key": "[[\"x\"],[[\"q\",\"a b\"]]]",
+   "digest": "7a323152a41de5747d34acdfe143468828a5009ad8c7caee076a39023e3fcba8",
+   "public_digest": "cffc47f2547838bab92fd7f02f15aff6daad4f3a310c7f9fd95922e1bc602e12"
+  },
+  {
+   "case": "%20 in a query is a space, the same key",
+   "address": "/x?q=a%20b",
+   "key": "[[\"x\"],[[\"q\",\"a b\"]]]",
+   "digest": "7a323152a41de5747d34acdfe143468828a5009ad8c7caee076a39023e3fcba8",
+   "public_digest": "cffc47f2547838bab92fd7f02f15aff6daad4f3a310c7f9fd95922e1bc602e12"
+  },
+  {
+   "case": "%2B in a query is a plus sign",
+   "address": "/x?q=a%2Bb",
+   "key": "[[\"x\"],[[\"q\",\"a+b\"]]]",
+   "digest": "d2a0e1c575bf99c245e5ebeac65254822e1d41c4072564b78349f62e0007c8a6",
+   "public_digest": "9dfb63df68b0bd5dce44e595accd432939a64728c773e6876408db86c7e895f9"
+  },
+  {
+   "case": "+ in a path is a plus sign",
+   "address": "/lore/archive/a+b",
+   "key": "[[\"lore\",\"archive\",\"a+b\"],[]]",
+   "digest": "5290359630c3c140c695cdff31b7b6e5fef6a111cabdca62ba354536fbf16bdc",
+   "public_digest": "c3801113d2976d7d754803c5945297b9f6a7659dcd91bd2b41fa6f49b78d09f2"
+  },
+  {
+   "case": "a non-ASCII segment",
+   "address": "/lore/archive/%C3%A9%E4%B8%AD",
+   "key": "[[\"lore\",\"archive\",\"\u00e9\u4e2d\"],[]]",
+   "digest": "a0435b40ad3a81efb4a3ea12b42979ab68650b2dd1d08bc9b6e5620cfcec0833",
+   "public_digest": "91224e1b411a271e87d8294591701bd504a6820edd5b01006114c84416b095d6"
+  },
+  {
+   "case": "a non-ASCII segment, unescaped: the same key",
+   "address": "/lore/archive/\u00e9\u4e2d",
+   "key": "[[\"lore\",\"archive\",\"\u00e9\u4e2d\"],[]]",
+   "digest": "a0435b40ad3a81efb4a3ea12b42979ab68650b2dd1d08bc9b6e5620cfcec0833",
+   "public_digest": "91224e1b411a271e87d8294591701bd504a6820edd5b01006114c84416b095d6"
+  },
+  {
+   "case": "an encoded slash stays inside its segment",
+   "address": "/lore/archive/a%2Fb",
+   "key": "[[\"lore\",\"archive\",\"a/b\"],[]]",
+   "digest": "efcbc2e93c5160574cfe08520815bfe24ad12a7ab2f44334390e15e08ce76cf2",
+   "public_digest": "047b6f97366f579471f43027e6a5d190d5c90e5ea7d4925b3f84d2f35d18cda8"
+  },
+  {
+   "case": "a real slash makes two segments",
+   "address": "/lore/archive/a/b",
+   "key": "[[\"lore\",\"archive\",\"a\",\"b\"],[]]",
+   "digest": "ac18716ada2e295dfa43738154f9b9b0d4abf75c2b0a525d8fe57a99dc1ff11a",
+   "public_digest": "e5827315c93d18fb1f27d3c6732cf470a4271250ff0c4eb0474e680d048eadb2"
+  },
+  {
+   "case": "escapes are decoded once",
+   "address": "/lore/archive/a%252Fb",
+   "key": "[[\"lore\",\"archive\",\"a%2Fb\"],[]]",
+   "digest": "84948085e2284b40028b2b171b5817b76cb4cccfd054f221739fec2ebbfc163b",
+   "public_digest": "968d7b2d48e24be6e10040ce1cc394eb2b7b9d416f7e007c95cd0351c64e08b7"
+  },
+  {
+   "case": "a last slash is one more, empty segment",
+   "address": "/stage/101/",
+   "key": "[[\"stage\",\"101\",\"\"],[]]",
+   "digest": "3c7d921ac18a80548a94754950ab9ff7e43d311601c29429a5e97709f340a8a4",
+   "public_digest": "fc8cea7c8b53b31523d44ae3f26df46936ab224a4d0f686358676bfa3f19232b"
+  },
+  {
+   "case": "two first slashes are one more, empty segment",
+   "address": "//stage/101",
+   "key": "[[\"\",\"stage\",\"101\"],[]]",
+   "digest": "7bd1c3f1825e02285483f364018762fbabf38488f3951bd194d8717fb875bc89",
+   "public_digest": "615fae37a0e4af59b48632c228be4886b7d2e489754f49a1cf42b2c161e6d90c"
+  },
+  {
+   "case": "quotes and a control character, escaped as JSON.stringify does",
+   "address": "/x?q=%22%5C%1F%0A",
+   "key": "[[\"x\"],[[\"q\",\"\\\"\\\\\\u001f\\n\"]]]",
+   "digest": "7ef18b5253b36a19ee6c336e4ac7453765049b8abda5475969ea1b16c7984c0e",
+   "public_digest": "bf29b9f8834512ee1ebf2114aef21a022e0a01460219df592b98dc28c5ee74cc"
+  },
+  {
+   "case": "names sort by UTF-16 code units, so U+1F600 is before U+FF5E",
+   "address": "/x?%EF%BD%9E=1&%F0%9F%98%80=2",
+   "key": "[[\"x\"],[[\"\ud83d\ude00\",\"2\"],[\"\uff5e\",\"1\"]]]",
+   "digest": "b695502038a0b7461c24208a9844c0193f39148dc61d4378d14c939c260a13d6",
+   "public_digest": "12f0a95f0e48ff437cbefaefc2508fa7630ab016b62524ac76c9f354c562945f"
+  },
+  {
+   "case": "a fragment is not part of an address",
+   "address": "/glossary#k-x",
+   "key": "[[\"glossary\"],[]]",
+   "digest": "9540ed98fe79808b2fbca0a67399cc825a50de59144dd13a68a5d413989ab965",
+   "public_digest": "fc2d26a49d4d66a3be7cc6a1835da6413fac9c57985f87fc2b275fa0aeaf3d68"
+  }
+ ],
+ "no_key": [
+  {
+   "case": "an escape without two hex digits, in a path",
+   "address": "/lore/archive/%zz"
+  },
+  {
+   "case": "a cut escape, in a query",
+   "address": "/x?q=%2"
+  },
+  {
+   "case": "an escape that is not UTF-8",
+   "address": "/lore/archive/%E9"
+  },
+  {
+   "case": "an address that does not start with a slash",
+   "address": "stage/101"
+  }
+ ],
+ "files": [
+  {
+   "address": "/art/unit/5",
+   "file": true,
+   "type": "image/png"
+  },
+  {
+   "address": "/pic/some_key",
+   "file": true,
+   "type": "image/png"
+  },
+  {
+   "address": "/share/101/a.png",
+   "file": true,
+   "type": "image/png"
+  },
+  {
+   "address": "/stage-card/0123456789abcdef.webp",
+   "file": true,
+   "type": "image/webp"
+  },
+  {
+   "address": "/modes-card/name/0123456789abcdef.webp",
+   "file": true,
+   "type": "image/webp"
+  },
+  {
+   "address": "/static/site.css",
+   "file": false,
+   "type": null
+  },
+  {
+   "address": "/stage/101",
+   "file": false,
+   "type": null
+  }
+ ],
+ "pack": {
+  "about": "One whole pack file with two replies. Real packs hold only digests of one prefix; this one does not, to show both kinds.",
+  "base64": "AAAAzHsiMWE3ZmY3ZTg5YzFlZTFkNDhiMGUzMmQ0M2FlMjAxYjA4OWFiZWViYTg1MDYxYzljYWVkNDllOTVhYTRjNzZhMyI6WzAsMzIsInRleHQvaHRtbDsgY2hhcnNldD11dGYtOCJdLCIyYmI4ODUwZmYwNGRiYTNlYjdkZDNlNGQxNTU1ZjVhNjk5NDIwOGE0MTJjOWUzYWZmNWU2YjZhMTIzNjFiMjMyIjpbMzIsMzIsInRleHQvaHRtbDsgY2hhcnNldD11dGYtOCJdfR+LCAAAAAAAAhOzKbBLK83JsdEvsOMCACSjZnMMAAAAH4sIAAAAAAACE7MpsMsvSM2z0S+w4wIAw/91TwwAAAA=",
+  "entries": [
+   {
+    "address": "/stage/101",
+    "public": false,
+    "type": "text/html; charset=utf-8",
+    "body": "<p>full</p>\n"
+   },
+   {
+    "address": "/lore",
+    "public": true,
+    "type": "text/html; charset=utf-8",
+    "body": "<p>open</p>\n"
+   }
+  ]
+ },
+ "empty_pack_base64": "AAAAAnt9",
+ "cipher": {
+  "about": "Two made-up keys and files sealed with them. The last key of the key file writes, all of them open.",
+  "keys": [
+   {
+    "id": 1,
+    "master": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+    "file_key": "613eba404536ec1d35f002088998b863a86d7a9d8caa2fcfeae61317274779a9",
+    "nonce_key": "5e827d4632ab2cbd2367ff1d3a06c3ace6317585a562baf9091b7969c7bf004d"
+   },
+   {
+    "id": 200,
+    "master": "909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeaf",
+    "file_key": "289b1571bb08223d46c88f2441740878620a8eae4f1e5cfe7ba1ca716622cb63",
+    "nonce_key": "40fa4d9aa125bea9b810004978acc4dd95dc39282cdd86a87d28a7c7673d76af"
+   }
+  ],
+  "asset_keys": "{\"1\": \"613eba404536ec1d35f002088998b863a86d7a9d8caa2fcfeae61317274779a9\", \"200\": \"289b1571bb08223d46c88f2441740878620a8eae4f1e5cfe7ba1ca716622cb63\"}",
+  "files": [
+   {
+    "case": "a pack",
+    "name": "p/1a7.bin",
+    "key": 1,
+    "nonce": "2cee6202acf481a11d1cadbe",
+    "plain_base64": "AAAAzHsiMWE3ZmY3ZTg5YzFlZTFkNDhiMGUzMmQ0M2FlMjAxYjA4OWFiZWViYTg1MDYxYzljYWVkNDllOTVhYTRjNzZhMyI6WzAsMzIsInRleHQvaHRtbDsgY2hhcnNldD11dGYtOCJdLCIyYmI4ODUwZmYwNGRiYTNlYjdkZDNlNGQxNTU1ZjVhNjk5NDIwOGE0MTJjOWUzYWZmNWU2YjZhMTIzNjFiMjMyIjpbMzIsMzIsInRleHQvaHRtbDsgY2hhcnNldD11dGYtOCJdfR+LCAAAAAAAAhOzKbBLK83JsdEvsOMCACSjZnMMAAAAH4sIAAAAAAACE7MpsMsvSM2z0S+w4wIAw/91TwwAAAA=",
+    "stored_base64": "U0JFAQEs7mICrPSBoR0crb7o13TUlB1hS9xXFkgiOYCj2W6I+FS13cWKE9PvEiFEhluMBXmoUZW/3zbAJfrQ9hkc2YdLgusU69drfC4p5zDUNQ2Oj7AquSKB4lEQtSwZnqNKunRuXTC5+CuIAw8P+SUCEUtAVvCqSQ2fieUuK2jjsanf9LiAK8zduEHiexgccLHcCScvgqQnnJkTdEyJh7zfU7jwsAVIvF84bn8clekUNFqt39h5NBHv+WN7PXuibPUEs/G55D/CZMmiSdEJUCkrZV+FzNak52LKweb8oK9gCA7XhQoM+rQXRYCO5CkP0VizD2cgGTfsez3Sejwl2UsM0tgFFb+vQ8Wd9tVLV/b7FPWizszMagLmB83axgeGrZ2Cx7Fw7MNCs4ZaEXQK3Oo="
+   },
+   {
+    "case": "a picture",
+    "name": "f/c8a238b6e135415210febc5075af00610a83f14a561e6cddbd757f1ce02d5db1",
+    "key": 1,
+    "nonce": "fc7ce023a61c021f2a93af45",
+    "plain_base64": "iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAIAAAASFvFNAAAAEElEQVR4nGMQUDCAIAY4CwAV1AJBNIRtCgAAAABJRU5ErkJggg==",
+    "stored_base64": "U0JFAQH8fOAjphwCHyqTr0Vw0zu63VaF51nBDUwrRynRLN8PXtl17UTAFBpAJdhl2X45zZv+6PRISdl/1Bc8wZFHkqjeyWTc++Q8lmhPcBjqq9Sf+rgz6v8fA879qet7zh9cf9c+OMx7QA=="
+   },
+   {
+    "case": "an empty pack",
+    "name": "p/000.bin",
+    "key": 1,
+    "nonce": "bb5ced78b07f87ea903749b1",
+    "plain_base64": "AAAAAnt9",
+    "stored_base64": "U0JFAQG7XO14sH+H6pA3SbF7PgFrmCMtK9GXqY76FFGrKDLR4JXL"
+   },
+   {
+    "case": "the same bytes under another name: another nonce",
+    "name": "p/001.bin",
+    "key": 1,
+    "nonce": "ab363e5e8da2f7180c75f798",
+    "plain_base64": "AAAAAnt9",
+    "stored_base64": "U0JFAQGrNj5ejaL3GAx195hQSqaGvwQt5f/JESqSTO3DDbs61H8t"
+   },
+   {
+    "case": "the same file under another key",
+    "name": "p/000.bin",
+    "key": 200,
+    "nonce": "6980e4fea9497b656dc2e53e",
+    "plain_base64": "AAAAAnt9",
+    "stored_base64": "U0JFAchpgOT+qUl7ZW3C5T5IbflnmZwC9dsvzsRfQSD+uGAaXRG3"
+   },
+   {
+    "case": "an empty file",
+    "name": "p/002.bin",
+    "key": 200,
+    "nonce": "4a8c8367e8c86b357c6f25b2",
+    "plain_base64": "",
+    "stored_base64": "U0JFAchKjINn6MhrNXxvJbKANLijZVNXGHL10baO21fu"
+   }
+  ]
+ }
+}

@@ -557,6 +557,46 @@ def _raid_of(res, inputs):
     return out
 
 
+def made_with(inputs):
+    """(account, login, state, template, pack) a file of `tools.lineup` was played with, or None when it does not name them all. The
+    login is in it because the state leaves the heroes' levels out (READ IN CODE: tools.lineup `account_state`)."""
+    acct = inputs.get("account") if isinstance(inputs.get("account"), dict) else {}
+    out = acct.get("uid"), acct.get("login_ms"), acct.get("state"), inputs.get("template_hash"), inputs.get("pack_hash")
+    return out if all(isinstance(x, (int, str)) and x for x in out) and not (inputs.get("what_if") or inputs.get("tool")) else None
+
+
+def later_checks(results, folder):
+    """Count a tower result by the later check of its team: a file `tools.lineup --team --slots --flip --json` wrote to `folder`
+    plays the team as it is (`flip.<stage>.base`) on `--flip-seeds` battles. It must be the same stage, heroes and squares in
+    order, login, account state, template and pack, on more battles than the result's own. The file names no pet or artifact: both
+    come from the template (READ IN CODE: tools.lineup `run_flips`), so a result with an artifact of its own is left alone. Nor does it name the mode, the
+    standard level, `--ults` or `--score`, so a check played with other ones is not told apart (ASSUMED: checks use the defaults)."""
+    want = {}
+    for r in results:
+        if r["mode"] in TOWERS and r.get("made") and len(r["teams"]) == 1 and r["teams"][0]["template_artifact"]:
+            want.setdefault((r["made"], r["teams"][0]["stage"]), []).append(r)
+    for path in sorted(Path(folder).glob("*.json")) if want else ():
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+            for sid, f in (doc.get("flip") or {}).items():
+                wins, n, damage = f["base"]["wins"], f["seeds"], f["base"]["damage"]
+                for res in want.get((made_with(doc["inputs"]), int(sid)), ()):  # two files may hold the same team
+                    t = res["teams"][0]
+                    if [t["heroes"], t["slots"]] == [f["team"], f["slots"]] and n > t["seeds"] and 0 <= wins <= n:
+                        _count(res, wins, n, damage)
+                        t.update(wins=wins, seeds=n, damage=damage, plain=res["score_plain"], result=res["score_text"])
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+            continue  # another kind of file, or a half-written one
+    return results
+
+
+def _count(res, wins, seeds, damage):
+    """The score of a tower or Union Campaign result: `rank` is what `classify` ranks by (files hold 3 battles, or 13 for a checked team)."""
+    mean = damage / seeds
+    res.update(score=(wins, mean), rank=(wins / seeds, seeds, mean), score_plain=f"won {wins:g} of {seeds:g} test battles",
+               score_text=f"won {wins:g} of {seeds:g} test battles, {damage_text(mean)} damage on average")
+
+
 def _lineup(res, doc):
     inputs = doc["inputs"]
     battle = inputs.get("battle") if isinstance(inputs.get("battle"), dict) else {}
@@ -578,6 +618,7 @@ def _lineup(res, doc):
     if kind == "stellar-ascent" and raid is None:
         res["error"] = "no readable `inputs.raid`"
         return
+    res["made"] = made_with(inputs)
     pets_rule = inputs.get("pets") is True  # READ IN CODE tools/lineup.py `_play`: the rule adds the camp pet and its subordinate
     ids, wins, damage, seeds, stage_teams = [], 0, 0, 0, []
     for sid in sorted(doc["stages"], key=lambda s: (0, int(s)) if str(s).isdigit() and len(str(s)) < 12 else (1, str(s))):
@@ -612,10 +653,11 @@ def _lineup(res, doc):
         words = f"{won}, {value_text(mean, score)} on average"
         if inputs.get("score") in ("damage", "kills", "survival"):  # every played battle counts as a win there
             words = won = f"{value_text(mean, score)} on average of {w['seeds']:g} test battles"
+        unsure = any(p.get("sure") is False and p.get("order") == w["order"] for p in sdoc.get("placed") or ())  # `tools.floor_teams` says so
         stage_teams.append((sid, {"title": title, "heroes": heroes, "slots": slots, "pets": pets, "artifact": w["artifact"],
                                   "artifact_level": w["level"], "template_artifact": w["artifact"] is None,
                                   "pets_rule": pets_rule and not pets, "start": start_of({"cells": raid["squares"]} if raid else sdoc.get("start")),
-                                  **({"place": raid["place"]} if raid else {}),
+                                  **({"place": raid["place"]} if raid else {}), **({"sure": False} if unsure else {}),
                                   "result": words,
                                   "stage": int(sid) if str(sid).isdigit() and len(str(sid)) < 12 else None,
                                   "group": one_int(sdoc.get("group")), "rule": one_int(sdoc.get("rule")),
@@ -646,11 +688,7 @@ def _lineup(res, doc):
         res["role"] = "search"
         return
     res["key"] = (kind, tuple(ids), raid["date"] if raid else None)
-    mean = damage / seeds
-    res["score"] = (wins, mean)
-    res["rank"] = (wins / seeds, seeds, mean)  # what `classify` ranks by: files hold 3 battles, or 13 for a checked team
-    res["score_text"] = f"won {wins:g} of {seeds:g} test battles, {damage_text(mean)} damage on average"
-    res["score_plain"] = f"won {wins:g} of {seeds:g} test battles"  # the towers and the Union Campaign are won by speed, not damage
+    _count(res, wins, seeds, damage)  # the towers and the Union Campaign are won by speed: `score_plain` has no damage
     if res["tech"]:
         res["notes"].append("Some stages of this file could not be used (see Details).")
 
@@ -833,7 +871,8 @@ def stale(res, newest_login):
 def read_all(root, account):
     """Every file of one account folder, read now (not yet classified), its teams held against the crystals' squares."""
     side = Path(root).parent / "web" / STARTS_FILE
-    return mark_crystals([read(root, account, f) for f in files(root, account)], read_starts(side), read_crystals(side))
+    results = later_checks([read(root, account, f) for f in files(root, account)], Path(root).parent / "lineup")
+    return mark_crystals(results, read_starts(side), read_crystals(side))
 
 
 def load_account(root, account, roster=None, now=0):

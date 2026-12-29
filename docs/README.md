@@ -17,6 +17,9 @@ labels of a private work list: read them as opaque names.
 | [agent_collaboration.md](agent_collaboration.md) | How agents share results: message blocks, evidence tags, what an agent may do unattended. |
 | [emulator.md](emulator.md) | Live testing on the Android emulator (MuMuPlayer): setup, offline and own-session rules. |
 | [accounts.md](accounts.md) | ENV-2: the game account as an explicit choice: the registry in `WORK/keys`, `--acct`, `tools.accounts` and the contract per tool. |
+| [agents/issue-tracker.md](agents/issue-tracker.md) | For the engineering skills: where issues live, how to read them, and the draft file an agent writes instead of posting. |
+| [agents/triage-labels.md](agents/triage-labels.md) | For the engineering skills: the five triage labels. |
+| [agents/domain.md](agents/domain.md) | For the engineering skills: where the glossary and the decision records live, and how to use them. |
 
 ## Protocol (PROTO)
 

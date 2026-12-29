@@ -78,6 +78,12 @@ Stated floors are left out of both sides. The battle groups of the floors are no
 sheet file and no reply. A unit is a tower (`legend-N`, `dura-N`) or a phase of a raid (`ascent-RAID-PHASE`); the card on `/today` names it. A floor above the last open one is
 refused, one below the known one without `--lower` too, and then nothing is written. `/today` leaves the passed floors out at once.
 
+`plan` reads the sheet file, joins it to the saved results of now, and says which open target gets a run on the PC (`tools/today_plan.py`):
+the line of 5, a line for each open target without a run, and `runs: R planned, next NAME; open targets without a recipe: Z`. It writes
+`<main work>/today/<name>-plan.json` and starts nothing. How a mode is searched and what that may cost are the recipes in
+`<name>-daily.json`, which no tool writes; what was tried is in `<name>-ledger.json`.
+Exit codes: 1 no sheet, or one of an earlier day; 2 settings or a ledger that cannot be read.
+
 Every time printed is UTC.
 
 Exit codes: 0 every count is full, or the list or the sheet was printed; 1 no login of the account, no counter state (`list`: none
@@ -106,7 +112,7 @@ from gamelab.paths import InsideRepoError, ensure_outside_repo  # noqa: E402
 from gamelab.web import data  # noqa: E402
 from gamelab.web import modes as saved  # noqa: E402
 from gamelab.web import today as web_today  # noqa: E402
-from tools import accounts, capture_coverage, frontier, info, lineup, modes, today_rows, today_sheet  # noqa: E402
+from tools import accounts, capture_coverage, frontier, info, lineup, modes, share_starts, today_plan, today_roster, today_rows, today_sheet  # noqa: E402
 from tools.today_rows import Eval, Sighting  # noqa: E402
 
 EXIT_NONE, EXIT_SHORT = 1, 25
@@ -332,11 +338,10 @@ def _panel_replies(got, user):
     dirs = [str(d) for d in got.folders]
     dirs += [str(d) for d in modes.default_state(dirs)]
     with modes.quiet(), contextlib.redirect_stdout(io.StringIO()):  # it prints a line about the folders it leaves out
-        return {"dream-realm": modes.newest_reply(dirs, "dreamBoss", "openPanel", got.pool, got.key,
-                                                  usable=lambda r: len(r.bossCalendars) > 0, uid=user.uid),
-                "dura": modes.newest_reply(dirs, "idolTower", "openPanel", got.pool, got.key, uid=user.uid),
-                "legend-trial": modes.newest_reply(dirs, "tower", "openPanel", got.pool, got.key, uid=user.uid),
-                "stellar-ascent": modes.newest_reply(dirs, "towerRaid", "openPanel", got.pool, got.key, uid=user.uid)}
+        found = modes.newest_replies(dirs, {"dreamBoss": ("openPanel", lambda r: len(r.bossCalendars) > 0), "idolTower": ("openPanel", None),
+                                            "tower": ("openPanel", None), "towerRaid": ("openPanel", None)}, got.pool, got.key, user.uid)
+    return {"dream-realm": found["dreamBoss"], "dura": found["idolTower"], "legend-trial": found["tower"],
+            "stellar-ascent": found["towerRaid"]}
 
 
 def _targets(*args):
@@ -344,15 +349,15 @@ def _targets(*args):
         return today_sheet.targets(*args)
 
 
-def _saved_teams(name, login):
+def _saved_teams(name, login, since=None):
     """(results, roster, newest login in ms) of the account's saved teams, not ranked yet, the roster file the site checks them
-    by, and the later of `login` (seconds) and the results' own."""
+    by, and the later of `login` (seconds) and the results' own. `since`: `gamelab.web.today.since_block`'s."""
     root = capture_coverage.main_work() / "modes"
     roster = saved.read_roster(root, name)
     if roster is None:
         print("today: no roster file (python -m tools.web roster), so a team is not checked against the account's heroes",
               file=sys.stderr)
-    results, newest = web_today.read_results(root, name, login)
+    results, newest = web_today.read_results(root, name, login, since)
     return results, roster, newest
 
 
@@ -368,12 +373,12 @@ def _others(got, user, now, days):
     return today_sheet.others(user, names, lambda: today_sheet.newer_names(capture_coverage.main_work()), now, lines, days, starts)
 
 
-def _line_tries(user):
+def _line_tries(uid):
     """`gamelab.web.today.line_tries` of the account's stage results, in the folders `tools.frontier report` reads."""
     unlabelled = next((registry.load().get(n) for n, e in registry.settings().items() if e.get("unlabelled")), None)
     entries = [x for d in frontier.lineup_dirs(capture_coverage.main_work()) for x in data.saved_entries(d)[0]]
     return web_today.line_tries([x for x in entries if registry.result_is_of(
-        (x["inputs"] if isinstance(x["inputs"], dict) else {}).get("account"), user.uid, unlabelled)],
+        (x["inputs"] if isinstance(x["inputs"], dict) else {}).get("account"), uid, unlabelled)],
                                 saved.read_crystals(capture_coverage.main_work() / "web" / saved.STARTS_FILE))
 
 
@@ -406,10 +411,11 @@ def cmd_sheet(args, got, machine, out=print):
     counters = today_rows.detail_doc(got.name, board, *facts)
     events = today_sheet.read_events(args.folders, args.acct, args.at,
                                      capture_coverage.main_work() / "almanac" / f"list-{_file_name(got.name)}")
-    doc = today_sheet.sheet_doc(got.name, rows, counters, events, args.days, units, others)
+    doc = today_sheet.sheet_doc(got.name, rows, counters, events, args.days, units, others,
+                                today_sheet.login_facts(got.sources, clock.now, capture_coverage.main_work().parent), today_roster.since(logins))
     today_sheet.write(path, doc)
-    results, roster, newest = _saved_teams(got.name, ms // 1000)
-    joined = web_today.join(doc["rows"], results, roster, clock.now, newest, tries=_line_tries(user))
+    results, roster, newest = _saved_teams(got.name, ms // 1000, web_today.since_block(doc))
+    joined = web_today.join(doc["rows"], results, roster, clock.now, newest, tries=_line_tries(user.uid), since=web_today.since_block(doc, newest))
     head = today_rows.list_lines(got.name, board, *facts, "")[:2]
     for line in today_sheet.sheet_lines(head, joined, events, _shown(path), clock.now, ms // 1000):
         out(line)
@@ -426,6 +432,110 @@ def cmd_sheet(args, got, machine, out=print):
             out(line)
         good = good and equal
     return 0 if good else EXIT_NONE
+
+
+def _start_file(path):
+    """Whether a result file can be a start (`--teams`): teams with their heroes. How many a mode takes, its own tool says."""
+    try:
+        teams = json.loads(path.read_text(encoding="utf-8"))["teams"]
+        return isinstance(teams, list) and bool(teams) and all(t["heroes"] and all(type(h) is int for h in t["heroes"]) for t in teams)
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
+def _start_files(pattern):
+    """The files below the work folder that a pattern of a recipe finds, in name order. `{out_root}` makes one absolute."""
+    work = capture_coverage.main_work()
+    if Path(pattern).is_absolute():
+        if not Path(pattern).is_relative_to(work):
+            return []
+        pattern = str(Path(pattern).relative_to(work))
+    work = work.resolve()
+    return [str(p) for p in sorted(work.glob(pattern)) if p.is_file() and p.resolve().is_relative_to(work)]
+
+
+def _session(folder):
+    """(the whole path of a session folder below the work folder, what is wrong with it as a login for the PC or "")."""
+    path = capture_coverage.main_work() / folder
+    if not path.is_dir():
+        return str(path), "is not there"
+    if not web_today.FETCH.search(path.as_posix()):
+        return str(path), "is no session folder (fetch-<time>Z)"
+    travels = today_sheet.login_facts([(0, path)], 0, capture_coverage.main_work().parent)["login_folder"]
+    return str(path), "" if travels else "is in a folder that does not go to the PC"
+
+
+def _tickets(root):
+    """([{name, module, arguments, fetched}] of the runs that `scripts/pc.py` started from this machine, the names of those that cannot be read)."""
+    found, bad = [], []
+    for path in sorted(root.glob("*/ticket.json")):
+        try:
+            doc, done = json.loads(path.read_text(encoding="utf-8")), path.with_name("fetched")
+            if not isinstance(doc["module"], str) or not isinstance(doc["arguments"], list) or not all(isinstance(a, str) for a in doc["arguments"]):
+                raise ValueError("another shape")
+            word = done.read_text(encoding="utf-8").strip() if done.exists() else None
+            if word == "fetched" and json.loads(path.with_name("fetch.json").read_text(encoding="utf-8")).get("code") != 0:
+                word = "partial"  # it failed, was cut, or its results are not all here
+            found.append({"name": path.parent.name, "module": doc["module"], "arguments": doc["arguments"],
+                          "fetched": word})
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+            bad.append(path.parent.name)
+    return found, bad
+
+
+def _same_start(file, path):
+    """Whether two start files hold the same start. `path` is as a ticket has it, relative to a tree that may be gone: what counts is its
+    part below the work folder."""
+    work = capture_coverage.main_work().resolve()
+    _, below, rest = path.partition(f"{work.name}/")
+    there = (work / rest).resolve()
+    if not below or not there.is_relative_to(work):
+        return False
+    start = share_starts.there(there)
+    return start is not None and start == share_starts.there(Path(file))
+
+
+def cmd_plan(args, now, out=print):
+    """`plan`: which open target gets which run (`tools.today_plan`), from the sheet file. It loads no runtime and starts nothing."""
+    root, again = _today_root(), f"python -m tools.today sheet --acct {args.acct}"
+    try:
+        uid = registry.load().get(args.acct)
+        if uid is None:
+            raise registry.AccountError(f"{args.acct} is not registered: python -m tools.accounts list")
+        settings, ledger = today_plan.read_settings(root / f"{args.acct}-daily.json"), today_plan.read_ledger(root / f"{args.acct}-ledger.json")
+    except ValueError as e:  # AccountError is one
+        print(f"today: {e}", file=sys.stderr)
+        return 2
+    doc, why = web_today.load(root, args.acct)
+    if doc is None or doc["now"] < now // today_rows.DAY * today_rows.DAY:
+        print(f"today: {why or 'the sheet is of an earlier day'}: {again}", file=sys.stderr)
+        return EXIT_NONE
+    if doc["version"] != web_today.VERSION or "newest_ms" not in doc:
+        print(f"today: the sheet is of an older version: {again}", file=sys.stderr)
+        return EXIT_NONE
+    # A run plays the newest login that goes to the PC. Against a newer one that stays here no result would ever be new.
+    results, roster, newest = _saved_teams(args.acct, doc["newest_login"] if doc["login_ms"] is None else doc["login_ms"] // 1000,
+                                           web_today.since_block(doc))
+    if doc["login_ms"] is not None:
+        newest = doc["login_ms"] // 1000 * 1000
+    stated, _why = _stated(args.acct, now)
+    rows = web_today.join(doc["rows"], results, roster, now, newest, stated, _line_tries(uid), web_today.since_block(doc, newest))
+    folder = capture_coverage.main_work() / "modes" / args.acct
+    tickets, bad = _tickets(capture_coverage.main_work() / "pc-runs")
+    made = today_plan.plan(rows, settings, ledger, now, args.acct, (doc["login_ms"], doc["login_folder"], doc["newest_ms"]), str(folder),
+                           lambda file: _start_file(folder / file), _start_files, (doc.get("roster") or {}).get("key"), _session, tickets, _same_start)
+    made["lines"] = today_plan.lines(made)
+    if (doc["newest_ms"] or 0) > (doc["login_ms"] or 0):
+        used = f"the login of {_minute(doc['login_ms'])}" if doc["login_ms"] else "no login"
+        made["lines"].insert(0, f"planned from {used}: the newest, "
+                                f"{_minute(doc['newest_ms'])}, is in a folder that does not go to the PC")
+    if bad:
+        made["lines"].insert(0, f"tickets of runs that cannot be read, so not compared: {', '.join(bad)}")
+    made["lines"].insert(0, today_sheet.ready_line(rows))
+    today_sheet.write(args.out or root / f"{args.acct}-plan.json", made)
+    for line in made["lines"]:
+        out(line)
+    return 0
 
 
 def _today_root():
@@ -546,6 +656,10 @@ def build_parser():
     accounts.add_argument(p)
     p.add_argument("units", metavar="UNIT=FLOOR", nargs="+", help="the last finished floor of a tower, such as legend-1=5 (its card on /today names it)")
     p.add_argument("--lower", action="store_true", help="take a floor below the one that is known")
+    text = "which open targets of the sheet get a run on the PC, in their order; it starts none"
+    p = sub.add_parser("plan", help=text, description=text)
+    accounts.add_argument(p)
+    p.add_argument("--out", metavar="FILE", type=info._work_arg, help="the plan file (default: WORK/today/NAME-plan.json)")
     return ap
 
 
@@ -556,9 +670,11 @@ def main(argv=None, now=None):
         if args.acct is None:
             ap.error("at needs --acct NAME")
         return cmd_at(args, int(time.time()) if now is None else now)
+    if args.command == "plan" and args.acct is None:
+        ap.error("plan needs --acct NAME")
     if not 1 <= getattr(args, "days", 1) <= 7:
         ap.error("--days must be 1 to 7")
-    for d in args.folders:
+    for d in getattr(args, "folders", ()):
         if not d.is_dir():
             ap.error(f"{d} is not a directory")
     if getattr(args, "out", None) is not None:
@@ -568,6 +684,8 @@ def main(argv=None, now=None):
             ap.error("--out must be outside the repository (docs/data-policy.md)")
         if args.out.is_dir():
             ap.error(f"--out {args.out} is a directory")
+    if args.command == "plan":
+        return cmd_plan(args, int(time.time()) if now is None else now)
     args.folders = args.folders or default_folders()
     try:
         got = info.load(args)

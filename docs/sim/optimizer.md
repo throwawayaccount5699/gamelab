@@ -1704,7 +1704,8 @@ the server ranks the whole battle, so the search is over the split. Nothing is p
   replayed with `--budget 0` and the battle's seed equals the server's record, and two runs are byte-identical (2 of 2).
 - **Recombination (OPT-64).** A split scores as a sum over fields of a number of one field and one team, so the best split
   over teams that are scored already is an exact selection, one team per field with no hero and no nonzero artifact twice,
-  and costs no battle (`team_split.recombine`, a branch and bound; `proven` unless its node cap cut it). `python -m
+  and costs no battle (`team_split.recombine`, a branch and bound that first cuts teams no best split can hold; `proven` unless its node cap
+  cut it). `python -m
   tools.hunt_mix best FILE...` runs it over result files and their team libraries. A team's value is its mean `reach_ms`
   over the seeds. It prints the bound (the best team of each field, conflicts ignored), the best split, whether that beats
   every split the files hold, and with `--top K --out-dir DIR` writes the K best as `mix-K.json`, `--teams` files. Re-score

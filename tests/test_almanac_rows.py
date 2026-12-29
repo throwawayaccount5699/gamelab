@@ -11,7 +11,6 @@ import re
 import tempfile
 import types
 import unittest
-from collections import Counter
 from pathlib import Path
 from unittest import mock
 
@@ -1043,7 +1042,7 @@ class Command(unittest.TestCase):
                 mock.patch("gamelab.server.codec.request_key", return_value=b"k"), \
                 mock.patch.object(info.registry, "load", return_value={"one": 11111111, "two": 22222222}), \
                 mock.patch.object(info.lineup, "account_folders", return_value=[]), \
-                mock.patch.object(info.lineup, "scan_captures", return_value=(two, [], Counter())):
+                mock.patch.object(info, "scan_logins", return_value=two):
             code, lines, err = self.run_main("check", default_folders=lambda: [Path("d")])
         self.assertEqual((code, lines), (2, []))
         self.assertIn("--acct", err)

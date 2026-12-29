@@ -15,7 +15,6 @@ import tempfile
 import time
 import types
 import unittest
-from collections import Counter
 from pathlib import Path
 from unittest import mock
 
@@ -629,7 +628,7 @@ class CommandAccounts(unittest.TestCase):
             with mock.patch.dict(os.environ, {"GAMELAB_WORK_DIR": str(work)}), \
                     mock.patch.object(info.capture_coverage, "main_work", lambda: work), \
                     mock.patch.object(info.mode_smoke, "use_hotupdate_pack", lambda: None), \
-                    mock.patch.object(info.lineup, "scan_captures", lambda *a: (rows, [], Counter())), \
+                    mock.patch.object(info, "scan_logins", lambda *a: rows), \
                     mock.patch("gamelab.sim.host.available", lambda: True), \
                     mock.patch("gamelab.sim.host.pool", lambda: POOL), \
                     mock.patch("gamelab.sim.host.new_runtime", a_client), \

@@ -11,6 +11,7 @@ from pathlib import Path
 
 from gamelab.web import check, modes, modes_pages
 from tests.test_web_server import SQUARES, Served, XSS
+from tests.web_writers import stop_first
 
 HERO_A, HERO_B, SUB = 1, 2, 55  # hero 1 gets the subordinate 55 (its name is the XSS string) in `setUp`
 
@@ -29,13 +30,13 @@ def hunt(group=9, kills=4, ms=200000, battles=100, val=None, fields=5, slots=Non
     return doc
 
 
-def lineup(kind, stage, damage, wins=3, login=1000, slots=(1, 7, 8), pets=(), std=0, artifact=8002, placed_=True, rule_pets=False):
+def lineup(kind, stage, damage, wins=3, login=1000, slots=(1, 7, 8), pets=(), std=0, artifact=8002, placed_=True, rule_pets=False, start=None):
     team = [HERO_A, HERO_B]
     placed = {"team": team, "order": team, "wins": wins, "seeds": 3, "damage": damage, "slots": list(slots),
               "pets": [{"tid": t, "slot": s, "row": 1} for t, s in pets]}
     arts = [{"order": team, "ranking": [{"artifact": artifact, "level": 25, "wins": wins, "seeds": 3, "damage": damage}]}]
     return {"inputs": {"battle": {"kind": kind, "std_level": std}, "account": {"login_ms": login}, "pets": rule_pets},
-            "stages": {str(stage): {"group": stage, "ranking": [{"team": team, "wins": wins, "seeds": 3, "damage": damage}],
+            "stages": {str(stage): {**({"start": {"artifact": start}} if start else {}), "group": stage, "ranking": [{"team": team, "wins": wins, "seeds": 3, "damage": damage}],
                                     "placed": [placed] if placed_ else [], "artifacts": arts if placed_ else []}}}
 
 
@@ -57,6 +58,7 @@ class ModesCase(Served):
         super().setUp()
         self.tmp2 = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp2.cleanup)
+        stop_first(self)
         self.root = Path(self.tmp2.name) / "modes"
         self.root.mkdir()
         self.keys = self.root.parent / "keys"  # the account registry: `begin` and `put` name the accounts of the test
@@ -1049,6 +1051,7 @@ class Pictures(ModesCase):
                           "9999": {"quality": 6, "low": 2, "high": 6, "gem": 0}}
         self.tmp3 = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp3.cleanup)
+        stop_first(self)
         base = Path(self.tmp3.name)
         (base / "art").mkdir()
         (base / "web").mkdir()
@@ -1589,6 +1592,7 @@ class Refresh(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
+        stop_first(self)
         self.work = Path(self.tmp.name)
         (self.work / "captures" / "streams" / "s1").mkdir(parents=True)
         (self.work / "modes" / "state").mkdir(parents=True)
@@ -1838,6 +1842,7 @@ class FactsCase(ModesCase):
         from gamelab.web import battle_facts
         self.tmpf = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmpf.cleanup)
+        stop_first(self)
         self.dbfile = Path(self.tmpf.name) / "battles.db"
         self.dbfile.write_bytes(b"")
         self.rows = {}
@@ -2208,13 +2213,16 @@ class Played(FactsCase):
         self.assertEqual((modes.STARTS_FILE, modes.STARTS_VERSION), (starts.FILE, starts.VERSION))
 
 
+START = [8002, 25]  # the artifact these made-up floors were played with
+
+
 class Grouped(Words):
     """Neighbouring floors of one tower won by one team are one row; floors the account has passed sit in a closed fold."""
 
     def files(self):
         for stage in (4101, 4102, 4103, 4105):
-            self.put("acct1", f"dura-t4-f{stage - 4100}.json", lineup("dura", stage, 5e9 + stage))
-        other = lineup("dura", 4104, 5e9)
+            self.put("acct1", f"dura-t4-f{stage - 4100}.json", lineup("dura", stage, 5e9 + stage, start=START))
+        other = lineup("dura", 4104, 5e9, start=START)
         for st in other["stages"].values():
             st["ranking"][0]["team"] = [HERO_A, 99]
             st["placed"][0].update(team=[HERO_A, 99], order=[HERO_A, 99])
@@ -2272,26 +2280,147 @@ class Grouped(Words):
         lst = visible(self.get("/modes")[2])
         self.assertNotIn("damage", lst.split("Test Treasure, floors")[0] + lst.split("Test Treasure, floors")[1][:200])
 
-    def test_the_page_of_a_floor_says_the_same_team_won_the_others_and_where_the_saved_placement_differs(self):
-        self.names()
-        self.files()
-        body = self.begin().get("/modes/acct1/dura-t4-f1")[2]
-        self.assertIn("The same team won floors 2 to 4 of Test Treasure.", visible(body))
-        self.assertIn("The squares and pet are the same on all of them.", visible(body))
-        self.put("acct1", "dura-t4-f3.json", lineup("dura", 4103, 5e9 + 4103, slots=(2, 7, 8)))
-        body = self.get("/modes/acct1/dura-t4-f1")[2]
-        self.assertIn("The squares or pet differ on floor 4.", visible(body))
-        self.assertNotIn("same on all of them", visible(body).split("The squares or pet differ")[0].split("The artifact")[-1])
+    SAME = "The same team won every test battle on floors {} of Test Treasure. The squares, pet and artifact are the same on all of them."
 
-    def test_unrecorded_squares_are_named_and_never_called_the_same(self):
+    def floors(self, **changed):
+        """Floors 1 to 5 of the made-up tower (stages 4101 to 4105, floors 2 to 6 in the game), alike but for `changed` {f3: keywords of `lineup`}."""
+        if not hasattr(self, "app"):
+            self.names()
+        for n in range(1, 6):
+            kw = {"pets": ((55, 9),), **changed.get(f"f{n}", {})}
+            wins, seeds = kw.pop("won", (3, 3))
+            doc = lineup("dura", 4100 + n, 5e9, wins=wins, **{"start": START, **kw})
+            for st in doc["stages"].values():
+                for row in (*st["ranking"], *st["placed"], *(r for a in st["artifacts"] for r in a["ranking"])):
+                    row["seeds"] = seeds
+            self.put("acct1", f"dura-t4-f{n}.json", doc)
+        if not hasattr(self, "app"):
+            self.begin()
+
+    def shown(self):
+        """[(the floors a row names, its result)] of /modes: the made-up tower begins at floor 2."""
+        rows = re.findall(r'<tr[^>]* data-result=.*?</tr>', self.get("/modes")[2], re.S)
+        return [(re.search(r"floors? (\d+(?: to \d+)?)", r).group(1), re.sub("<[^>]+>", "", re.findall(r"<td>.*?</td>", r, re.S)[1])) for r in rows]
+
+    def page(self, n):
+        return visible(self.get(f"/modes/acct1/dura-t4-f{n}")[2])
+
+    ALL = "one team, 3 of 3 test battles on every floor"
+
+    def test_equal_sure_floors_share_a_row_and_the_page_of_each_names_them(self):
+        self.floors()
+        self.assertEqual(self.shown(), [("2 to 6", self.ALL)])
+        for n in (1, 3, 5):
+            self.assertIn(self.SAME.format("2 to 6"), self.page(n))
+
+    def test_a_floor_with_another_square_pet_or_artifact_has_its_own_row(self):
+        for change in ({"slots": (2, 7, 8)}, {"slots": (7, 1, 8)}, {"slots": (1, 7, 9), "pets": ((55, 8),)}, {"pets": ((56, 9),)}, {"pets": ()},
+                       {"start": [8001, 25]}, {"start": [8002, 24]}, {"placed_": False}, {"start": None}):  # the last two: squares, artifact not known
+            with self.subTest(change=change):
+                self.floors(f3=change)
+                self.assertEqual(self.shown(), [("2 to 3", self.ALL), ("4", "won 3 of 3 test battles"), ("5 to 6", self.ALL)])
+                self.assertIn(self.SAME.format("2 to 3"), self.page(2))
+                self.assertNotIn("The same team", self.page(3))
+                self.assertIn(self.SAME.format("5 to 6"), self.page(4))
+
+    def test_a_floor_that_lost_a_battle_in_the_middle_shows_its_own_count_everywhere(self):
+        for won in ((5, 13), (0, 3)):
+            with self.subTest(won=won):
+                self.floors(f3={"won": won})
+                words = "won {} of {} test battles".format(*won)
+                self.assertEqual(self.shown(), [("2 to 3", self.ALL), ("4", words), ("5 to 6", self.ALL)])
+                self.assertIn(words, self.page(3))
+                self.assertNotIn("The same team", self.page(3))
+                self.assertNotIn("2 to 6", self.page(1) + self.page(5))
+
+    def test_floors_the_team_never_won_do_not_share_a_row(self):
+        self.floors(**{f"f{n}": {"won": (0, 3)} for n in range(1, 6)})
+        self.assertEqual(self.shown(), [(str(n), "won 0 of 3 test battles") for n in range(2, 7)])  # old results stay visible
+        self.assertNotIn("The same team", self.page(1))
+
+    def test_floors_won_on_unlike_numbers_of_battles_share_a_row_that_says_so(self):
+        self.floors(f2={"won": (13, 13)})
+        self.assertEqual(self.shown(), [("2 to 6", "one team, won every test battle on every floor (3 to 13 a floor)")])
+
+    def test_a_floor_its_file_calls_unsure_does_not_share_a_row(self):
+        self.floors()
+        doc = lineup("dura", 4103, 5e9, pets=((55, 9),), start=START)
+        doc["stages"]["4103"]["placed"][0]["sure"] = False
+        self.put("acct1", "dura-t4-f3.json", doc)
+        self.assertEqual([f for f, _w in self.shown()], ["2 to 3", "4", "5 to 6"])
+
+    def test_the_same_heroes_in_another_order_on_the_same_squares_are_one_formation(self):
+        self.floors()
+        doc = lineup("dura", 4103, 5e9, slots=(7, 1, 8), pets=((55, 9),), start=START)
+        for row in doc["stages"]["4103"]["placed"] + doc["stages"]["4103"]["artifacts"]:
+            row["order"] = [HERO_B, HERO_A]
+        self.put("acct1", "dura-t4-f3.json", doc)
+        self.assertEqual([f for f, _w in self.shown()], ["2 to 6"])
+
+    MADE = {"uid": 77, "login_ms": 1000, "state": "s1"}, "t1", "p1"
+
+    def checked(self, wins=13, seeds=13, team=(HERO_A, HERO_B), slots=(1, 7, 8), stage=4103, made=MADE, raw=None, **inputs):
+        """Floors 1 to 5 won 3 of 3, and a later check of floor 3's team as `tools.lineup --flip --json` writes it."""
+        self.floors()
+        for n in range(1, 6):
+            path = self.root / "acct1" / f"dura-t4-f{n}.json"
+            doc = json.loads(path.read_text())
+            doc["inputs"]["account"].update(self.MADE[0])
+            doc["inputs"].update(template_hash="t1", pack_hash="p1")
+            path.write_text(json.dumps(doc))
+        folder = self.root.parent / "lineup"
+        folder.mkdir(exist_ok=True)
+        (folder / "check.json").write_text(raw or json.dumps({
+            "inputs": {"stages": [stage], "what_if": [], "account": made[0], "template_hash": made[1], "pack_hash": made[2], **inputs},
+            "flip": {str(stage): {"team": list(team), "slots": list(slots), "seeds": seeds, "base": {"wins": wins, "damage": 2e9 * seeds},
+                                  "battles": 99, "down": False, "candidates": []}}}))
+        return self.shown()
+
+    def test_a_later_check_of_the_same_team_counts_whichever_way_it_went(self):
+        self.assertEqual(self.checked(), [("2 to 6", "one team, won every test battle on every floor (3 to 13 a floor)")])
+        self.assertIn("won 13 of 13 test battles", self.page(3))
+        self.assertEqual(self.checked(wins=5), [("2 to 3", self.ALL), ("4", "won 5 of 13 test battles"), ("5 to 6", self.ALL)])
+        self.assertIn("won 5 of 13 test battles", self.page(3))
+        self.assertNotIn("3 of 3", self.page(3))
+
+    def test_a_worse_check_counts_for_every_file_that_holds_the_team(self):
+        self.checked(wins=5)
+        path = self.root / "acct1" / "dura-t4-f3.json"
+        doc = json.loads(path.read_text())
+        other = json.loads(path.read_text())
+        for row in other["stages"]["4103"]["ranking"] + other["stages"]["4103"]["placed"]:
+            row.update(team=[HERO_A, 99], order=[HERO_A, 99], wins=1)
+        for before, after in (("a", "z"), ("z", "a")):  # read before and after the first file
+            self.put("acct1", f"{before}-again-t4-f3.json", doc)
+            self.put("acct1", f"{after}-again-t4-f3.json", other)  # another team on the floor
+            floors = [(f, w) for f, w in self.shown() if f == "4"]
+            self.assertIn(("4", "won 5 of 13 test battles"), floors)
+            self.assertNotIn(("4", "won 3 of 3 test battles"), floors)
+            self.assertNotIn(("2 to 6", self.ALL), self.shown())
+
+    def test_a_check_of_anything_else_does_not_count(self):
+        account, template, pack = self.MADE
+        for kw in ({"team": (HERO_A, 99)}, {"slots": (7, 1, 8)}, {"slots": (1, 7, 9)}, {"stage": 4109}, {"made": ({**account, "state": "s2"}, template, pack)},
+                   {"made": ({**account, "uid": 78}, template, pack)}, {"made": ({**account, "login_ms": 2000}, template, pack)}, {"made": (account, "t2", pack)}, {"made": (account, template, "p2")},
+                   {"made": (account, None, pack)}, {"what_if": ["1:q+1"]}, {"seeds": 3, "wins": 2}, {"seeds": 2, "wins": 0}, {"wins": 14},
+                   {"raw": "{"}, {"raw": "[]"}, {"raw": '{"inputs": {}, "flip": {"x": {}}}'}):
+            with self.subTest(**kw):
+                self.assertEqual(self.checked(**{"wins": 0, **kw}), [("2 to 6", self.ALL)])
+
+    def test_a_result_with_an_artifact_of_its_own_is_not_recounted(self):
+        self.checked()
+        path = self.root / "acct1" / "dura-t4-f3.json"
+        doc = json.loads(path.read_text())
+        doc["stages"]["4103"]["artifacts"][0]["ranking"][0]["damage"] = 9e9  # better with artifact 8002 than with the template's
+        path.write_text(json.dumps(doc))
+        self.assertIn("won 3 of 3 test battles", self.page(3))
+
+    def test_a_single_floor_has_its_own_count_and_no_word_of_others(self):
         self.names()
-        for stage in (4101, 4102, 4103):
-            self.put("acct1", f"dura-t4-f{stage - 4100}.json", lineup("dura", stage, 5e9 + stage, placed_=(stage == 4101)))
-        text = visible(self.begin().get("/modes/acct1/dura-t4-f1")[2])
-        self.assertIn("The same team won floors 2 to 4 of Test Treasure.", text)
-        self.assertIn("The squares and pet are not recorded for floors 3, 4.", text)
-        self.assertNotIn("same on all of them", text.split("The artifact")[0])  # only one floor is known: nothing to compare
-        self.assertNotIn("differ", text)
+        self.put("acct1", "dura-t4-f1.json", lineup("dura", 4101, 5e9))
+        self.begin()
+        self.assertEqual(self.shown(), [("2", "won 3 of 3 test battles")])
+        self.assertNotIn("The same team", self.page(1))
 
     def legend_files(self):
         for stage in (4201, 4202, 4203):
@@ -2341,23 +2470,6 @@ class Grouped(Words):
         self.assertEqual(prog["legend-trial"]["season"], 7)
         self.assertIn("Floors you've passed", self.begin().get("/modes")[2])
 
-    def test_one_sentence_when_squares_pet_and_artifact_are_the_same_on_every_floor(self):
-        from gamelab.web import modes_pages
-        self.names()
-        self.files()
-        real = modes_pages.recovered
-
-        def same(app, r, team):
-            t, note = real(app, r, team)
-            return {**t, "artifact": 7, "artifact_level": 3}, note
-        modes_pages.recovered = same
-        try:
-            text = visible(self.begin().get("/modes/acct1/dura-t4-f1")[2])
-        finally:
-            modes_pages.recovered = real
-        self.assertIn("The squares, pet and artifact are the same on all of them.", text)
-        self.assertNotIn("The artifact is the same on all of them.", text)
-
     def test_a_grouped_row_keeps_the_made_before_your_last_level_up_note(self):
         self.names()
         self.files()
@@ -2388,7 +2500,7 @@ class ModeList(ModesCase):
 
     def test_a_single_floor_and_a_group_show_the_portraits_of_their_team(self):
         for stage in (4101, 4102, 4105):
-            self.put("acct1", f"dura-t4-f{stage - 4100}.json", lineup("dura", stage, 5e9))
+            self.put("acct1", f"dura-t4-f{stage - 4100}.json", lineup("dura", stage, 5e9, start=START))
         rows = self.rows()
         self.assertEqual([(("floors" in text), heroes) for text, heroes in rows], [(True, [[1, 2]]), (False, [[1, 2]])])
         self.assertEqual(self.counted(), (["mode rows: 2 of 2 result rows with a team show its portraits"], True))

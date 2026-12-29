@@ -81,7 +81,9 @@ def a_user(done=0, season_open=DAY0 - 19 * DAY, schedules=None, lines=()):
         schedules = [schedule(501, DAY0 - 8 * DAY), schedule(900, OPENED)]
     return NS(uid=UID, base=NS(enterSeasonTs=season_open), schedules=schedules,
               idolTower=NS(baseInfos=[NS(id=1, maxFinishedFloor=done)]),
-              stages=[NS(season=SEASON, stageLineInfos=[NS(type=t, curStageID=cur, point=n) for t, cur, n in lines])])
+              stages=[NS(season=SEASON, stageLineInfos=[NS(type=t, curStageID=cur, point=n) for t, cur, n in lines])],
+              heroes=[], fairies=[NS(tid=8001, level=1)], jobEquips=[], epEquip=NS(jobEquips=[]), avatar=NS(gender=1, curSlotID=1, slotSets=[]),
+              campTalent=NS(campTalents=[]), campPet=NS(campPets=[]), magicTalent=NS(talents=[]))
 
 
 def a_panel(calendar=((DAY0, 31), (DAY0 + DAY, 32)), entries=((31, 2, ()),), ms=PANEL_MS, season=SEASON):
@@ -805,6 +807,33 @@ class Settle(unittest.TestCase):
         (self.root.parent / "pc-runs" / "r1" / "live.json").write_text("[1", encoding="utf-8")
         self.assertEqual(self.got["age"], "unknown")
 
+    def climb_login(self):
+        results, newest = web_today.read_results(self.root, "one", LOGIN_MS // 1000)
+        return next(r["login_ms"] for r in results if r["name"] == "a"), newest
+
+    def test_a_climb_beside_a_result_of_a_newer_login(self):
+        """The climb has the login it was given, and not the time in the folder's name, which is before it."""
+        self.climb("a.json", 3102)
+        self.climb("b.json", 3102)
+        self.ran("r1", "a.json", "fetch-20241004T005958Z")
+        self.ran("r2", "b.json", "fetch-20241004T090000Z")
+        got, newest = self.climb_login()
+        self.assertEqual((got // 1000, newest > LOGIN_MS + HOUR * 1000), (LOGIN_MS // 1000, True))
+
+    def test_the_ledger_names_the_login_of_a_climb(self):
+        """Also when the login is in a capture folder, whose name has no time."""
+        self.climb("a.json", 3102)
+        self.ran("r1", "a.json", "android-a1")
+        ledger = self.root.parent / "today" / "one-ledger.json"
+        ledger.parent.mkdir(exist_ok=True)
+        for more, want in (({"checked": True}, LOGIN_MS), ({"checked": True, "outcome": "failed"}, LOGIN_MS),
+                           ({"checked": True, "note": "the day of the run is over"}, LOGIN_MS), ({}, None), ({"outcome": "failed"}, None),
+                           ({"note": "login not checked"}, None), ({"checked": 1}, None)):
+            ledger.write_text(json.dumps({"version": 1, "runs": [{"name": "r1", "login_ms": LOGIN_MS, "outcome": "done", **more}]}), encoding="utf-8")
+            self.assertEqual(self.climb_login()[0], want)
+        ledger.write_text("[3", encoding="utf-8")
+        self.assertIsNone(self.climb_login()[0])
+
     def test_a_climb_of_a_newer_login_makes_the_other_results_older(self):
         self.floor("a", 5102)
         self.floor("b", 5103)
@@ -950,7 +979,7 @@ class StatedFloors(unittest.TestCase):
         self.sheet(self.UNITS)
 
     def sheet(self, units):
-        doc = {"version": 1, "account": "one", "rows": [], "counters": [], "events": {}, "newest_login": 1, "now": 1, "units": units}
+        doc = {"version": web_today.VERSION, "account": "one", "rows": [], "counters": [], "events": {}, "newest_login": 1, "now": 1, "units": units}
         (self.work / "today" / "one-sheet.json").write_text(json.dumps(doc), encoding="utf-8")
 
     def at(self, *args, now=NOW):
@@ -1051,17 +1080,17 @@ class Command(unittest.TestCase):
         sightings = [tt.seen(DAY0 + HOUR, 2), tt.seen(DAY0 + HOUR, 4, tt.MON0 - tt.WEEK, tt.B)] if sightings is None else sightings
         out, err = io.StringIO(), io.StringIO()
 
-        def newest_reply(dirs, module, body, pool=None, key=None, usable=None, uid=None):
+        def newest_replies(dirs, wanted, pool=None, key=None, uid=None):
             print("4 folders left out")
             os.write(1, b"the game's Lua\n")
-            return self.replies.get({"dreamBoss": "dream-realm", "idolTower": "dura"}.get(module))
+            return {module: self.replies.get({"dreamBoss": "dream-realm", "idolTower": "dura"}.get(module)) for module in wanted}
 
         def child(argv, env):
             return self.child(argv, env) if run is None or argv[2] == "tools.almanac" else run(argv, env)
 
         load = info.Loaded("one", self.logins, None, tt.POOL, [Path("/made-up/a")], b"k")
         with readers(), mock.patch.object(info, "load", lambda args: setattr(self, "asked", args) or load), \
-                mock.patch.object(modes, "newest_reply", newest_reply), \
+                mock.patch.object(modes, "newest_replies", newest_replies), \
                 mock.patch.object(modes, "default_state", lambda dirs: []), \
                 mock.patch.object(modes, "account_dirs", lambda dirs, *a: dirs), \
                 mock.patch.object(today, "read_sightings", lambda *a: today.Read(sightings, 0, 0, 0)), \
@@ -1237,13 +1266,14 @@ class Command(unittest.TestCase):
         self.assertEqual(self.run_main()[0], 0)
         doc = self.sheet()
         self.assertEqual((doc["version"], doc["account"], doc["days"], doc["now"], doc["newest_login"], doc["next_daily"],
-                          doc["next_weekly"]), (1, "one", 2, NOW, DAY0 + HOUR, DAY0 + DAY, tt.MON0))
+                          doc["next_weekly"]), (web_today.VERSION, "one", 2, NOW, DAY0 + HOUR, DAY0 + DAY, tt.MON0))
         self.assertEqual([(r["mode"], r["date"]) for r in doc["rows"]],
                          [(m, f"2024-10-0{d}") for d in (4, 5) for m in (*today_sheet.MODES, "legend-trial")])
         self.assertNotIn("team", doc["rows"][0])  # the page joins at the time it is asked for
         self.assertEqual([r["name"] for r in doc["counters"]], ["T_Alpha", "T_Beta"])
         self.assertEqual(doc["events"]["rows"], [{"kind": "closes", "time": DAY0 + 2 * DAY, "type": "T", "id": 9,
                                                   "text": "closes: Raid (id 9)"}])
+        self.assertEqual(doc["roster"]["since"], {"common": LOGIN_MS, "heroes": {}, "artifacts": {"8001": LOGIN_MS}})
         self.assertNotIn(str(UID), json.dumps(doc))
         self.assertEqual([p.name for p in (self.work / "today").iterdir()], ["one-sheet.json"])  # no temporary file
 

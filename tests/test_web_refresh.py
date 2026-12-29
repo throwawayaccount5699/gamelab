@@ -35,11 +35,11 @@ class Sheet(unittest.TestCase):
             self.sheet(argv[argv.index("--acct") + 1])
         return self.sheet_exit, "today: /some/path 123456" if self.sheet_exit else ""
 
-    def sheet(self, account="a1", days=0):
+    def sheet(self, account="a1", days=0, version=today.web_today.VERSION):
         """A sheet made `days` days from now, with as many days as the command writes without `--days`."""
         count = today.build_parser().parse_args(["sheet"]).days
         dates = [datetime.datetime.fromtimestamp(self.now + (days + k) * DAY, datetime.timezone.utc).date().isoformat() for k in range(count)]
-        (self.today / f"{account}-sheet.json").write_text(json.dumps({"rows": [{"mode": "dura", "date": d} for d in dates]}), encoding="utf-8")
+        (self.today / f"{account}-sheet.json").write_text(json.dumps({"version": version, "rows": [{"mode": "dura", "date": d} for d in dates]}), encoding="utf-8")
 
     def make(self, run=None, **kw):
         return refresh.Refresher(self.work, run=run or self.fake, cache_seconds=0, clock=lambda: self.now, log=self.log.append,
@@ -71,6 +71,23 @@ class Sheet(unittest.TestCase):
         self.ask(ref, cache_login=1000)
         self.assertEqual(self.calls, ["sheet"] * 3)
 
+    def test_a_sheet_of_an_older_version_is_made_again(self):
+        self.roster(5000, login=1000)
+        self.sheet(version=1)
+        ref = self.make()
+        self.ask(ref, cache_login=1000)
+        self.assertEqual(self.calls, ["sheet"])
+        self.now += 1000
+        self.ask(ref, cache_login=1000)
+        self.assertEqual(self.calls, ["sheet"])  # the new one stands
+
+    def test_a_sheet_of_a_newer_version_is_left(self):
+        """The command on disk may be newer than the site that runs: a new sheet would be of that version again."""
+        self.roster(5000, login=1000)
+        self.sheet(version=today.web_today.VERSION + 1)
+        self.ask(self.make(), cache_login=1000)
+        self.assertEqual(self.calls, [])
+
     def test_yesterdays_sheet_with_a_row_for_today_is_made_again(self):
         self.roster(5000, login=1000)
         self.sheet()
@@ -94,7 +111,7 @@ class Sheet(unittest.TestCase):
         os.utime(live / "x_dn.bin", (self.now - 600, self.now - 600))
         self.ask(self.make(), cache_login=500)
         self.assertEqual(self.calls, ["roster", "account", "sheet"])
-        self.assertIn(str(live), self.argvs[1][self.argvs[1].index("--account-from"):])
+        self.assertNotIn("--account-from", self.argvs[1])  # the command reads the folders of the roster command itself
 
     def test_at_most_one_try_per_gap(self):
         self.roster(5000, login=1000)
@@ -157,6 +174,170 @@ class Sheet(unittest.TestCase):
         self.ask(ref, cache_login=500)
         self.assertEqual(self.calls, ["roster", "account", "sheet"])
         self.assertEqual(self.ask(ref, cache_login=500)["state"], "failed")
+
+    # ---- the account child: what is written, and when it is tried again (WEB-17)
+    def account_exits(self, code, line="web: some line"):
+        """A `run` whose account child ends with `code`."""
+        def run(argv, timeout):
+            got = self.fake(argv, timeout)
+            return (code, line) if argv[3] == "account" else got
+        return run
+
+    def saved(self, **state):
+        """The state file of a try, with the keys of before WEB-17 and `state`."""
+        doc = {"stamp": self.now - 600, "started": self.now - 5000, "status": "failed", "error": "it took too long", "account_login": 1000,
+               "format_tried": False, "sheet_failed": None, **state}
+        (self.work / "modes" / "state" / "refresh-a1.json").write_text(json.dumps(doc), encoding="utf-8")
+
+    def test_the_exit_codes_of_the_account_child(self):
+        for code, status, remark in ((0, "done", None), (3, "done", "web: some line"), (1, "failed", None), (2, "failed", None), (124, "failed", None)):
+            with self.subTest(code):
+                self.calls.clear()
+                self.log.clear()
+                (self.work / "modes" / "state" / "refresh-a1.json").unlink(missing_ok=True)
+                self.roster(5000, login=1000)
+                self.sheet()
+                ref = self.make(self.account_exits(code))
+                self.ask(ref, cache_login=500)
+                self.assertEqual(self.calls, ["account"])
+                state = ref.state("a1")
+                self.assertEqual((state["status"], state["remark"], state["child"]), (status, remark, "account" if status == "failed" else None))
+                self.assertEqual(self.log, [f"refresh a1: account child exit {code}: web: some line"] if code else [])
+                got = self.ask(ref, cache_login=1000 if status == "done" else 500)
+                self.assertEqual((got["state"], bool(got["error"])), ("idle", False) if status == "done" else ("failed", True))
+
+    def test_a_failure_that_is_over_is_not_told(self):
+        self.roster(5000, login=1000)
+        self.sheet()
+        for state in ({}, {"child": "account", "server": 1.0, "remark": None, "account_error": "it took too long"}):  # a file from before WEB-17, and one of today
+            with self.subTest(state):
+                self.saved(**state)
+                self.assertEqual(self.ask(self.make(), cache_login=1000), {"state": "idle", "error": None})
+                self.assertEqual(self.calls, [])
+        self.now += DAY  # the sheet of the next day, alone: what is over is not carried on
+        ref = self.make()
+        self.ask(ref, cache_login=1000)
+        self.assertEqual((self.calls, ref.state("a1")["status"]), (["sheet"], "done"))
+
+    def test_a_failed_account_child_is_tried_once_more_by_each_server(self):
+        for state in ({}, {"child": "account", "server": 1.0, "remark": None, "account_error": "it took too long"}):
+            with self.subTest(state):
+                self.calls.clear()
+                self.roster(5000, login=1000)
+                self.sheet()
+                self.saved(**state)
+                for server in (1, 2):
+                    ref = self.make(self.account_exits(1))
+                    for _ in range(3):
+                        self.ask(ref, cache_login=500)
+                        self.now += 1000
+                    self.assertEqual(self.calls, ["account"] * server)
+                    self.assertEqual(self.ask(ref, cache_login=500)["state"], "failed")
+                self.ask(self.make(), cache_login=500)  # a server with the fix
+                self.assertEqual(self.calls, ["account"] * 3)
+                self.assertEqual(self.ask(self.make(), cache_login=1000), {"state": "idle", "error": None})
+                self.assertEqual(self.calls, ["account"] * 3)
+
+    def test_a_new_server_waits_for_the_gap(self):
+        self.roster(5000, login=1000)
+        self.sheet()
+        self.saved(started=self.now - refresh.MIN_GAP + 1)
+        ref = self.make()
+        self.assertEqual(self.ask(ref, cache_login=500)["state"], "failed")
+        self.now += 1
+        self.ask(ref, cache_login=500)
+        self.assertEqual(self.calls, ["account"])
+
+    def test_new_material_while_the_account_child_has_failed(self):
+        self.roster(5000, login=1000)
+        self.sheet()
+        ref = self.make(self.account_exits(1))
+        self.ask(ref, cache_login=500)
+        self.now += 5000
+        self.material(200)
+        self.ask(ref, cache_login=500)  # the same login: the account child had its try in this server
+        self.assertEqual(self.calls, ["account", "roster", "sheet"])
+        self.assertEqual(self.ask(ref, cache_login=500)["state"], "failed")  # the cache is still behind, so it stays told
+        self.now += 5000
+        self.login = 2000
+        self.material(200)
+        self.ask(ref, cache_login=500)
+        self.assertEqual(self.calls[3:], ["roster", "account", "sheet"])  # a new login has a try of its own
+
+    def test_a_failed_roster_child_is_not_settled_by_the_cache(self):
+        self.roster(5000, login=1000)
+        self.sheet()
+        self.material(600)
+        self.outcome = (2, "x")
+        ref = self.make()
+        self.ask(ref, cache_login=1000)
+        self.now += 1000
+        self.assertEqual(self.ask(ref, cache_login=1000)["state"], "failed")
+        self.assertEqual(self.ask(self.make(), cache_login=1000)["state"], "failed")
+        self.assertEqual((self.calls, ref.state("a1")["child"]), (["roster"], "roster"))
+
+    def test_a_roster_failure_in_between_keeps_the_account_childs(self):
+        self.roster(5000, login=1000)
+        self.sheet()
+        ref = self.make(self.account_exits(1))
+        self.ask(ref, cache_login=500)
+        for outcome, child in (((2, "x"), "roster"), (None, "account")):  # new material twice: the roster child fails, then runs well
+            self.now += 5000
+            self.material(200)
+            self.outcome = outcome
+            self.ask(ref, cache_login=500)
+            state = ref.state("a1")
+            self.assertEqual((state["status"], state["child"], bool(state["account_error"])), ("failed", child, True))
+        self.assertEqual(self.calls, ["account", "roster", "roster", "sheet"])
+        self.now += 1000
+        self.ask(self.make(), cache_login=500)  # a new server asks the account child once more
+        self.assertEqual(self.calls[4:], ["account"])
+
+    def test_a_roster_failure_in_between_is_told_until_it_is_settled_itself(self):
+        self.roster(5000, login=1000)
+        self.sheet()
+        self.saved(child="roster", server=1.0, remark=None, account_error="it took too long", error="x")
+        self.assertEqual(self.ask(self.make(), cache_login=1000), {"state": "failed", "error": "x"})  # the cache settles the other one only
+
+    def test_an_account_child_that_raises_has_had_its_try(self):
+        def run(argv, timeout):
+            got = self.fake(argv, timeout)
+            if argv[3] == "account":
+                raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "x")
+            return got
+        self.roster(5000, login=1000)
+        self.sheet()
+        for server in (1, 2):
+            ref = self.make(run)
+            for _ in range(4):
+                self.ask(ref, cache_login=500)
+                self.now += 1000
+            self.assertEqual(self.calls, ["account"] * server)
+            self.assertEqual((ref.state("a1")["child"], self.ask(ref, cache_login=500)["state"]), ("account", "failed"))
+        self.assertEqual(self.ask(ref, cache_login=1000), {"state": "idle", "error": None})
+
+    def test_two_questions_at_once_start_one_chain(self):
+        self.roster(5000, login=1000)
+        self.sheet()
+        self.saved()
+        go, gate = threading.Event(), threading.Barrier(2)
+
+        def slow(argv, timeout):
+            go.wait(10)
+            return self.fake(argv, timeout)
+        ref, got = self.make(slow), []
+
+        def ask():
+            gate.wait(10)
+            got.append(ref.status("a1", "a1", 500)["state"])
+        asks = [threading.Thread(target=ask) for _ in range(2)]
+        for t in asks:
+            t.start()
+        for t in asks:
+            t.join(10)
+        go.set()
+        ref.join()
+        self.assertEqual((got, self.calls), (["running"] * 2, ["account"]))
 
     def test_a_server_stopped_mid_try_makes_the_sheet_again(self):
         self.roster(5000, login=1000)

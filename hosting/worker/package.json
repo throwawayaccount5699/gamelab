@@ -1,0 +1,15 @@
+{
+  "name": "gamelab-hosting-worker",
+  "version": "1.0.0",
+  "description": "The Cloudflare Worker that serves the exported stage browser behind a passkey (WEB-15)",
+  "private": true,
+  "type": "module",
+  "engines": {"node": ">=22"},
+  "scripts": {
+    "test": "node --test",
+    "check": "node check.mjs"
+  },
+  "dependencies": {
+    "@simplewebauthn/server": "14.2.1"
+  }
+}

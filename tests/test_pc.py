@@ -1005,7 +1005,7 @@ class TestVerbTest(CodeBase):
             code, lines = self.verb("tests/test_a.py", what)
             self.assertEqual((code, len(lines)), (2, 1), what)
         for args in (["--junitxml=a"], ["--basetemp", "a"], ["-p", "a"], ["-c", "a"], ["-o", "a=b"], ["--rootdir=a"],
-                     ["--jobs", "0"], ["--jobs", "9"], ["--max", "0"]):
+                     ["--jobs", "0"], ["--jobs", "17"], ["--max", "0"]):
             with self.assertRaises(SystemExit) as e, contextlib.redirect_stderr(io.StringIO()):
                 self.verb("tests/test_a.py", *args)
             self.assertEqual(e.exception.code, 2, args)
@@ -2994,6 +2994,70 @@ class RefusalTest(RunBase):
         self.commit(self.mac, {"uv.lock": "lock 2\n"})
         self.refuse(6, *SEARCH, "--unchecked", command=STAGE, word="no parity record")
 
+    # What a dry start may write on the PC, as `look` and `inputs` do: the helper, the comparison's cache, and a run that is
+    # dead already, marked so, with its half-written result set aside.
+    BOOKKEEPING = (r"staging/helper-[0-9a-f]{12}\.py", r"staging/manifest-cache\.json",
+                   r"runs/dead/attempt-1\.json|runs/dead/broken/afk-work/modes/half\.json|afk-work/modes/half\.json")
+
+    def everything(self, folder):
+        """{path: (stamp, bytes)} of every file, folder and link below `folder`."""
+        return {p.relative_to(folder).as_posix(): (None, None) if p.is_dir() else (p.lstat().st_mtime_ns, p.read_bytes())
+                for p in folder.rglob("*")}
+
+    def dry(self, *options, code=0, name="dry-1"):
+        """A dry start: its lines, and the paths that it changed on the PC."""
+        far, runs = self.everything(self.root), self.everything(self.work / "pc-runs")
+        self.sent.clear()
+        got, lines = self.start(name, "--dry", *SEARCH, *options, command=STAGE)
+        self.assertEqual(got, code, lines)
+        self.assertEqual(self.everything(self.work / "pc-runs"), runs)
+        self.assertLessEqual(set(self.sent), {"runs", "look", "info", "compare"})
+        now = self.everything(self.root)
+        return lines, sorted(k for k in far.keys() | now.keys() if far.get(k) != now.get(k)
+                             and (far.get(k) or now.get(k)) != (None, None))
+
+    def test_a_dry_start_only_keeps_books(self):
+        for side in (self.work, self.root / "afk-work"):
+            (side / "modes").mkdir(parents=True, exist_ok=True)
+        (self.work / "modes" / "a.json").write_text("{}", encoding="utf-8")
+        self.assertEqual(self.pcpy("inputs", "--push")[0], 0)
+        passed = ["dry: dry-1 passed every check of a start; no run, ticket, code or input was sent"]
+        self.assertEqual(self.dry(code=6)[0], self.start("dry-1", *SEARCH, command=STAGE)[1])  # refused as a real start is
+        self.assertIn("no parity record", self.dry(code=6)[0][0])
+        self.give_record("parity")
+        self.give_record("tools.stage_pngs")
+        self.assertEqual(self.dry(), (passed, []))
+        for helper in self.root.glob("staging/helper-*.py"):
+            helper.unlink()
+        os.utime(self.root / "afk-work" / "modes" / "a.json", (1, 1))
+        lines, changed = self.dry()
+        self.assertEqual((lines, len(changed)), (passed, 2))
+        self.begin("dead", "(work / 'modes' / 'half.json').write_text('{')\nimport time; time.sleep(60)")
+        self.until((self.root / "afk-work" / "modes" / "half.json").exists)
+        os.killpg(self.record("dead")["pid"], signal.SIGKILL)
+        self.until(lambda: self.state("dead") == "died")
+        lines, more = self.dry()
+        self.assertEqual((lines, len(more)), (passed, 3))
+        for kind in self.BOOKKEEPING:  # each of the three was seen, and nothing else
+            self.assertTrue(any(re.fullmatch(kind, path) for path in changed + more), kind)
+        self.assertEqual([p for p in changed + more if not re.fullmatch("|".join(self.BOOKKEEPING), p)], [])
+        self.assertEqual(self.dry(), (passed, []))
+        self.assertEqual((sorted(self.root.glob("runs/dry-1*")), len(self.anchors)), ([], 1))
+
+    def test_a_dry_start_leaves_a_live_run_alone(self):
+        self.give_record("parity")
+        self.give_record("tools.stage_pngs")
+        self.assertEqual(self.pcpy("inputs", "--push")[0], 0)
+        self.begin("first", "(work / 'modes').mkdir(exist_ok=True)\n(work / 'modes' / 'new.json').write_text('{')\n"
+                            "import time; time.sleep(60)")
+        self.until((self.root / "afk-work" / "modes" / "new.json").exists)
+        for options, code, word in (([], 5, "--after first puts this run behind it (R5)"),
+                                    (["--after", "first"], 0, "dry: dry-1 passed every check")):
+            lines, changed = self.dry(*options, code=code)
+            self.assertIn(word, lines[0])
+            self.assertEqual([p for p in changed if p != "staging/manifest-cache.json"], [])
+        self.assertEqual(self.state("first"), "running")
+
     def test_bad_use(self):
         for args in (["start", "smoke-1"], ["start", "smoke-1", "--"], ["start", "smoke-1", "--workers", "0", "--", "x"]):
             with self.assertRaises(SystemExit) as e, contextlib.redirect_stderr(io.StringIO()):
@@ -3862,6 +3926,19 @@ class FetchTest(ResultBase):
                                   "broken 1"]))
             self.assertFalse((self.near / "modes" / f"{name}-half.json").exists())
             self.assertIn(f"; fetched, partial ({how})", self.pcpy("runs")[1][-1])
+
+    def test_fetch_partial_of_a_run_that_never_came_up(self):
+        """What scripts/daily.py asks for when the day of such a run is over (OPT-75); of a run that the PC does not know it is refused."""
+        with mock.patch.object(self.transport, "anchor"), mock.patch.object(pc, "START_WAIT", 0.2):
+            self.do("smoke-1", "")
+            code, lines = self.start("smoke-1", *SEARCH, command=FLOOR)
+        self.assertEqual(code, 3)
+        self.assertIn("no runner showed up", lines[-1])
+        code, lines = self.fetch("smoke-1", "--partial")
+        self.assertEqual((code, len(lines)), (1, 1), lines)
+        self.assertRegex(lines[0], r"^fetch smoke-1 \(partial, stopped\): 0 of 0 files verified")
+        self.assertFalse(self.is_open())
+        self.assertEqual(self.fetch("smoke-2", "--partial")[0], 2)
 
     def test_a_result_that_was_broken_and_is_written_again(self):
         """A file cut in attempt 1 and whole after attempt 2 is a result like any other, and is not counted broken."""
@@ -8415,6 +8492,29 @@ class PackTest(RunBase):
                     word="the default is the last day of the open phase, which tools.raid show prints (R2)")
         for n, more in enumerate((DATE, ["--date=2026-12-20"])):
             self.assertEqual(self.seen(f"a-raid-{n}", ["tools.raid", "search", *more], *SEARCH), self.hot)
+
+
+class StartPausesTest(unittest.TestCase):
+    """`begin` looks for the new runner after short pauses first, then every START_EVERY seconds."""
+
+    def begin(self, looks):
+        seen = iter(looks)
+        far = mock.Mock()
+        far.call.side_effect = lambda verb, **k: (next(seen), None)
+        said = []
+        with mock.patch.object(pc.time, "sleep") as sleep:
+            pc.begin(far, "run", 2, said.append)
+        return [c.args[0] for c in sleep.call_args_list], far, said
+
+    def test_the_first_pauses_are_short_and_the_later_ones_are_not(self):
+        none = {"attempt": 1, "runner": False}
+        there = {"attempt": 2, "runner": True, "state": "running", "seconds": 0, "exit": None, "after": None}
+        pauses, far, said = self.begin([none, {"attempt": 2, "runner": False}, none, none, none, there])
+        self.assertEqual(pauses, [*pc.START_FIRST, pc.START_EVERY, pc.START_EVERY])
+        self.assertLess(sum(pc.START_FIRST), pc.START_EVERY)
+        self.assertEqual(far.anchor.call_args.args, ("run", 2))
+        self.assertEqual(said, ["run: attempt 2 running for 0:00"])
+        self.assertEqual(self.begin([there])[0], [])                      # a runner that is there at once: no pause
 
 
 if __name__ == "__main__":

@@ -15,7 +15,7 @@ import re
 from urllib.parse import quote, urlencode
 
 from gamelab.web import build, hero_pages, richtext
-from gamelab.web.pages import e, layout
+from gamelab.web.pages import e, hosted, layout, public
 
 BUILD_LORE = "run `.venv/bin/python -m tools.web build --part lore`"
 SHOWN = hero_pages.SHOWN
@@ -97,19 +97,22 @@ def lore_page(app, query):
     pages_n = sum(len(d["pages"]) for _, _, _, d in texts)
     items = docs(app, "item")
     cases = docs(app, "case")
-    rows = (f'<tr><td>Hero stories</td><td class="n">{stories}</td><td>{with_stories} of {len(heroes)} heroes have '
-            f'stories (shown on <a href="/heroes">the hero pages</a>)</td></tr>'
-            f'<tr><td><a href="/lore/story?g={g}">Story</a></td><td class="n">{len(docs(app, "line"))}</td>'
+    # what only closed pages show is not named or counted for visitors
+    hero_row = "" if public(app) else (
+        f'<tr><td>Hero stories</td><td class="n">{stories}</td><td>{with_stories} of {len(heroes)} heroes have '
+        'stories (shown on <a href="/heroes">the hero pages</a>)</td></tr>')
+    unlisted_row = "" if public(app) else (
+        f'<tr><td><a href="/lore/unlisted?g={g}">Not yet listed in the game</a></td>'
+        f'<td class="n">{unlisted_count(app)}</td><td>conversations in the game files that the client\'s dialogue '
+        'index does not list</td></tr>')
+    rows = (f'{hero_row}<tr><td><a href="/lore/story?g={g}">Story</a></td><td class="n">{len(docs(app, "line"))}</td>'
             f'<td>story lines in {len(docs(app, "chapter"))} chapters</td></tr>'
             f'<tr><td><a href="/lore/archive?g={g}">Archive</a></td><td class="n">{len(texts)}</td><td>texts in '
             f'{len(groups)} groups, {pages_n} pages</td></tr>'
             f'<tr><td>Item stories</td><td class="n">{sum(1 for _, _, _, d in items if d["has_row"])}</td>'
             f'<td>of {len(items)} gallery items</td></tr>'
             f'<tr><td><a href="/lore/cases?g={g}">Investigation log</a></td><td class="n">{len(cases)}</td>'
-            f'<td>cases</td></tr>'
-            f'<tr><td><a href="/lore/unlisted?g={g}">Not yet listed in the game</a></td>'
-            f'<td class="n">{unlisted_count(app)}</td><td>conversations in the game files that the client\'s dialogue '
-            f'index does not list</td></tr>')
+            f'<td>cases</td></tr>{unlisted_row}')
     body = (toggle("/lore", g) + '<table><tr><th>Part</th><th class="n">Stored</th><th>Note</th></tr>'
             f'{rows}</table>')
     return layout("Lore", body, app.banners)
@@ -259,17 +262,18 @@ def plot_html(app, plot, step_plot, g):
     statements that are rows of this plot) are shown under that option only and left out of the main list."""
     row = app.db.execute("SELECT json FROM lore_plots WHERE plot=?", (plot,)).fetchone()
     doc = json.loads(row[0]) if row else {"lines": [], "choices": {}, "skip": None}
-    return plot_doc_html(app, plot, doc, step_plot, g)
+    return plot_doc_html(app, plot, doc, step_plot, g, link=bool(row and step_plot))
 
 
-def plot_doc_html(app, plot, doc, step_plot, g, heading_note=None):
+def plot_doc_html(app, plot, doc, step_plot, g, heading_note=None, link=False):
     """`plot_html` for a stored plot document `doc` ({"lines", "choices", "skip"}); `heading_note` (plain text) ends the
-    heading."""
+    heading. `link`: the heading has a link to the plot's own page, which nothing else links when a story step lists the plot."""
     des = step_plot.get("des") if step_plot else None
     outline = step_plot.get("outline") if step_plot else None
     out = [f'<div class="plot"><h4>Plot {plot}'
            + (f' <span class="muted">{show(app, des, g)}</span>' if present(des) else "")
-           + (f' <span class="muted">{e(heading_note)}</span>' if heading_note else "") + "</h4>"]
+           + (f' <span class="muted">{e(heading_note)}</span>' if heading_note else "")
+           + (f' <a href="/lore/plot/{plot}?g={g}">own page</a>' if link else "") + "</h4>"]
     if present(outline):
         out.append(f'<p class="summary">{show(app, outline, g)}</p>')
     if present(doc.get("skip")):
@@ -341,8 +345,9 @@ def story_page(app, query):
         body += ("<h2>Other conversations</h2>"
                  f'<p class="muted">{sum(len(v) for v in groups.values())} plots that no story step lists.</p>'
                  f'<table><tr><th>Group</th><th class="n">Plots</th></tr>{trs}</table>')
-    body += (f'<p class="muted">Dialogue that is in the game files but not in the client\'s dialogue index: '
-             f'<a href="/lore/unlisted?g={g}">not yet listed in the game</a>.</p>')
+    if not public(app):
+        body += (f'<p class="muted">Dialogue that is in the game files but not in the client\'s dialogue index: '
+                 f'<a href="/lore/unlisted?g={g}">not yet listed in the game</a>.</p>')
     return layout("Story", body, app.banners)
 
 
@@ -406,13 +411,19 @@ NO_CHAPTER = 0  # a plot gets its chapter from the first story line that lists i
 
 
 def listed_plots(app):
-    """{plot id: [line ids that list it]}, from the stored line documents."""
+    """{plot id: [line ids that list it]}, from the stored line documents. Read once for a hosted copy (WEB-15): its cache
+    does not change, and it has a page per plot."""
+    out = getattr(app, "listed_plots_cache", None)
+    if out is not None:
+        return out
     out = {}
     for lid, _, _, d in docs(app, "line"):
         for s in d["steps"]:
             for p in s["plots"]:
                 if lid not in out.setdefault(p["id"], []):
                     out[p["id"]].append(lid)
+    if hosted(app):
+        app.listed_plots_cache = out
     return out
 
 

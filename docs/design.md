@@ -114,6 +114,24 @@ mention "the other group" mean earlier work by this project's own author; it is 
      the strict detector (`gamelab/strict.py`), counts frames by channel, compares the IDs with the catalog, and with
      `--update --as-of DATE` writes the statuses and `decoded:` markers into `docs/protocol/messages.md`. It is the
      only writer of those cells; `scripts/pr_gate.py` prints its summary.
+   - `python -m tools.scrape ledger [--batch NAME] [--names]` (OPT-77): gives every request the client can send one class
+     (`read-only`, `changes`, `never`, `no data`, `unclear`, `not classified`) from the reviewed rows of
+     `gamelab/client/screens.py` and of the review batches in `gamelab/client/readings/`, prints the counts and the size of each
+     batch, and exits 1 while a request is unexplained. Offline; the full list goes to `WORK/snapshot/`.
+   - `python -m tools.scrape plan --acct NAME`, `run --acct NAME (--live | --to 127.0.0.1:PORT)`, `where --acct NAME
+     MODULE.ACTION` (OPT-77): one login that sends every request whose row is read-only by the client's code, with each argument
+     the config, the login or an earlier reply gives (`gamelab/client/scrape.py`), what is open today first. It stops as
+     `tools.snapshot run` does and never logs in again by itself; the same command goes on where a stopped run ended.
+     `WORK/snapshot/NAME/scrape.db` (`gamelab/client/ledger.py`) says what is on disk already. A reply that changes the account,
+     or a push that does while a request is open or that removes a mark, ends the run (exit 16), and that request is sent no more,
+     on any account, until `tools.scrape lift MODULE.ACTION --reason TEXT` after its row was read again.
+   - `python -m tools.scrape evidence [--names]` (OPT-77): the handler of a request shows what the client does, not what the
+     server does. This holds `gamelab/client/readings/replies.py` against every stored reply: no state override, and the marks
+     the server deletes by itself (`RedDotFlag.FlagDelType` 2) left alone by replies that came while they were set; it prints
+     how many replies each request has. Limits: a mark is matched to its panel by name, a clean reply proves little when the
+     mark was not set, and an override shows only what the server reports. `tools.scrape` and `tools.snapshot` send by this
+     one definition: what is not shown is sent only with `--with-few`, `--with-marks` or `--with-unseen`: the server may pay
+     out or clear something with those replies, that is not known. Run it after every pack update and every live run.
    - `python -m tools.catalog_doc` (PROTO-8): parses the catalog table (no game files), prints the totals and exits 1
      when the Totals paragraph disagrees with the table; `--fix-totals --as-of DATE` rewrites the paragraph.
    - `python -m tools.battle_catalog` (PROTO-11): `actions` lists the C->S, S->C and push actions whose payload reaches a
@@ -202,6 +220,7 @@ self-contained arm64 builds, none linked against Homebrew (`otool -L` shows syst
 | `ghidra/ghidra_12.1.4_PUBLIC/`, `ghidra/ghidra_12.2_PUBLIC/` | the release folders as they were, 12.1.4 with its self-built macOS decompiler | `~/ghidra` |
 | `bin/gh`, `bin/cpp2il` | release binaries (cpp2il ad-hoc signed) | `~/.local/bin/` |
 | `npm-cache/` | npm cache (`npm_config_cache`) holding `rea-agents@6.8.0`, so `npx` starts REA offline | set by `scripts/rea_mcp.sh` |
+| none: `hosting/wrangler/` in the repository | Cloudflare's deploy tool, `wrangler` 4.177.0 with a lockfile, installed by `npm ci --ignore-scripts --prefix hosting/wrangler` (WEB-15) | started by `gamelab/web/publish.py` |
 | `claude-memory/` | Claude Code's memory for a main checkout (worktrees keep theirs per Mac) | `~/.claude/projects/<the checkout's path, every character but letters and digits as ->/memory` |
 
 `sh scripts/setup_machine.sh TOOLS_DIR` makes the links (once per Mac, safe to run again; a real file in a link's place is
@@ -241,7 +260,7 @@ callers and data types. REA 6.8.0 runs Ghidra 12.1.x only: READ IN CODE (rea-age
 anything else "unsupported"). Ghidra 12.2 stays installed beside it for the imported project, which 12.1.4
 cannot open ("created with a newer version of Ghidra", MEASURED 1 run on a copy).
 
-The repository's `.mcp.json` starts `rea` through `scripts/rea_mcp.sh`, which sets the settings below for the
+Only the `reverser` agent has REA: `.claude/agents/reverser.md` starts it through `scripts/rea_mcp.sh`, which sets the settings below for the
 machine it runs on (`scripts/rea_mcp.sh --print-env` shows them; any already set in the environment win), and
 `.claude/settings.json` sets `MCP_TOOL_TIMEOUT`. The server reads them once at start, so restart the client after
 a change. Check from a session with `binary_session` `{}` (`result.tool_availability`), and from a terminal with
@@ -339,9 +358,15 @@ is built and counts as missing until its file exists.
 |---|---|
 | Session start | `scripts/session_start.py` |
 | Gate of a tree (PC first, then here; once per tree) | `scripts/gate.py` |
+| A step's check: only the tests a change can affect | `scripts/pr_gate.py --changed`; `scripts/affected.py --list` names them |
+| Where a command's time goes, as a flame graph | `scripts/flame.py run DIR -- CMD`, then `scripts/flame.py svg DIR OUT.svg` |
+| The map of what each test file uses, for the step's check (again after a full run, when it has grown old) | `scripts/flame.py run DIR --no-samples -- .venv/bin/python scripts/pytest_parts.py`, then `scripts/affected.py --learn DIR` |
 | Gate of this machine | `scripts/pr_gate.py` |
 | Tests in parts | `scripts/pytest_parts.py` |
 | Find a command | `scripts/cmds.py WORD` |
+| Which requests of the client nobody has read yet, after a pack update or for a review batch | `python -m tools.scrape ledger --names` |
+| Read everything the server gives an account in one login; how long that takes (`plan`) | `python -m tools.scrape run --acct NAME --live` |
+| Whether a request the client only stores from changes the account on the server | `python -m tools.scrape evidence` |
 | Quiet run | `scripts/q.py` |
 | A live battle gave another damage than the search | `tools.fetch_records run --own`, then `tools.own_records` (the engine) and `tools.primal back-test CAPTURES --records` (our input) |
 | Issue row and claim | `scripts/issue_row.py` |
@@ -365,6 +390,9 @@ is built and counts as missing until its file exists.
 | Counter rule check | `python -m tools.today check --acct NAME` |
 | State how far the account is in a tower, for the hours since its newest saved login (`/today` drops the passed floors) | `python -m tools.today at --acct NAME legend-1=5` |
 | Day sheet: today's and tomorrow's targets, the saved team for each, the floors to sweep, what ends soon (writes the file `/today` draws) | `python -m tools.today sheet --acct NAME` |
+| Which open target gets which run on the PC, and why the others get none (writes the plan that `scripts/daily.py` plays; starts nothing) | `python -m tools.today plan --acct NAME` |
+| Start files from the stored shared lineups (Dream Realm also from examples or the strongest heroes), for the score targets of the day sheet (the PC takes no `share:K`; `scripts/daily.py` calls it when its settings have `starts`) | `python -m tools.starts write --acct NAME` |
+| The day's runs on the PC, one after another, from the plan (`check` the evening before, `status` in the morning, `hold` and `release`) | `scripts/daily.py --acct NAME run` |
 | Which heroes of a list have no hero brief yet, before every search (`--out FILE` writes them one a line) | `python -m tools.briefs covered --file FILE` |
 | Re-score a saved lineup | `python -m tools.modes dream-hunt --teams FILE --budget 0` |
 | The best Dream Hunt split over all teams scored so far, without a battle (after each climb; then re-score each `mix-K.json`) | `python -m tools.hunt_mix best FILE... --top 5 --out-dir DIR [--undated]` |
@@ -391,6 +419,7 @@ is built and counts as missing until its file exists.
 | The squares, pets and artifact of mode results saved without them, derived and proven (after every batch of fetched results; `--prove-stages` widens the proof) | `python -m tools.starts` |
 | Fetch queue | `python -m tools.fetch_queue plan QUEUE` |
 | Site restart | `scripts/site_restart.py` |
+| Hosted copy: render and check, upload, a new device, ask the real site (WEB-15) | `python -m tools.web export`, `publish`, `gate invite`, `probe` |
 | Mode play by AdbAutoPlayer | `python -m tools.capture_run` |
 | Can AdbAutoPlayer's settings spend? (settings only: every `--online` run also refuses while a dialog's confirm button shows; what neither catches, see "Not covered" in [tools/autoplay.py](../tools/autoplay.py)) | `python -m tools.autoplay --check-settings` |
 | Capture peek | `python -m tools.emu capture peek NAME` |

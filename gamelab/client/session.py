@@ -24,7 +24,8 @@ account (13, ENV-2: the login reply's uid is not `expect_uid`, checked before an
 allowed only on a transport that is not `live`; also an sdk reply with `isNewAccount`, before the game login that would
 create a character), yidun (`needReportYiDunToken` in the login reply or in a push at any time: a captcha the client
 would show), mark (17, `stop_if_marked`: the login shows a flag that the panel about to be opened would use up),
-server (15, `SnapshotSession` only: an error code that is not a feature's own), timeout (no reply in
+server (15, `SnapshotSession` only: an error code that is not on the lists of codes that skip a row), override (16,
+`SnapshotSession` only: a reply or a push that changes the account), timeout (no reply in
 `reply_timeout`), budget (`max_requests` sent, logins included), error (10: any other failure, with the exception class
 name in `Outcome.detail`: a transport `send` that raised, a protobuf stand-in (`encode`/`decode`) that raised (the client
 calls no callback after its own "proto decode failed", so this stop replaces a 15 s wait), a frame the transport called a ProtocolError (len 0 or above
@@ -46,17 +47,63 @@ from gamelab import wire
 from gamelab.client.hosted import HostedRpc
 
 EXIT = {"refusal": 3, "signature": 4, "disconnect": 5, "control": 6, "yidun": 7, "timeout": 8, "budget": 9,
-        "error": 10, "state": 11, "weekly": 12, "account": 13, "server": 15,   # 14: tools.accounts.live_guard
-        "mark": 17}   # 16: OPT-77
+        "error": 10, "state": 11, "weekly": 12, "account": 13, "server": 15, "override": 16,   # 14: tools.accounts.live_guard
+        "mark": 17}
 SIGN_CHECK_FAILED = 1018   # errorx.Code.SignCheckFailed (WORK/protos/errorx_errorx.proto)
 # The error codes that say one feature is closed to the account, and nothing about the session. READ IN CODE (names:
 # WORK/protos errorx_errorx.proto; `ed.RpcHelper:HandleErrorCode`, hu_game_base.lua, takes what to do from the `ErrorCode`
 # table's AlertType): each is Tips, a message after which the client goes on. That alone is no proof: 1005
 # (MessageRateLimit) is Tips too. Not here: 1002 (UnknownRequest), on which the client quits, and 1017
 # (FunctionNotExist), because a server without the function means that the request or the pack is wrong.
-# ASSUMED: that the server answers a closed panel with one of these; any other code stops the run.
+# ASSUMED: that the server answers a closed panel with one of these; `SKIP_CODES` has the others a run passes over.
 FEATURE_CODES = {1009: "ModuleSwitchNotOpen", 62033: "GuildNotIn", 82002: "ScheduleClosed", 82010: "ScheduleNotActive"}
+# The other codes a run passes over, by name (errorx.Code), with what the pack's `ErrorCode` table notes for each: they say
+# that what one request asks for is not there for this account, and nothing about the server, the login or the account.
+# A list, not a rule: the table's AlertType says what the client shows, not whose fault it is (a rate limit, a server that
+# shuts down and a lost session are Tips or Alert too). A code that is not here stops the run, and joins the list only after
+# its row was read. READ IN CODE (the table's CodeNote and DisplayText; the features are those of `screens.ROWS`).
+SKIP_CODES = {
+    # the feature or its event is not open
+    "ModuleNotOpen": "feature not open", "ShopNotOpenToday": "this shop is not open today",
+    "ScheduleGuildWarNotOpened": "guild war not open", "TowerNotOpen": "tower not open", "AbyssNotOpen": "event not open",
+    "WzArenaScheduleNotOpen": "season arena not open yet", "IdolTowerTrialNotOpen": "trial not open",
+    "IdolTowerScheduleNotOpen": "trial event not open", "GuildBossNotOpen": "event not open",
+    "FishMarketNotOpen": "market event not open", "AnniversaryCelebrationClosed": "event is over",
+    "DisasterNotOpen": "not open", "DisasterBossNotOpen": "boss not open", "GuildWarScheduleNotOpen": "event not open",
+    "DeckNotOpen": "event not open", "CustomTrialNotOpen": "event not open", "TournamentNotOpen": "event not open",
+    "DarkInvasionAlreadyClosed": "event is over", "BingoTypeNotStart": "this game is not open",
+    "HSMidAutumnNotOpen": "event not open", "SpellMatrixNotActive": "event not open", "GuildVSNotOpen": "event not open",
+    "WorkshopNotOpen": "event not open", "GuildCoopBossNotOpen": "event not open, or not in this phase",
+    "GuildVoteClosed": "the vote is over", "HolmesGachaNotOpen": "event not open, or not in its active phase",
+    "CollabIdleNotEnabled": "this part of the event is not on",
+    # not unlocked, or not started, by the account
+    "ShopLocked": "shop not unlocked", "MazeNotStarted": "no maze begun", "HomesteadNotUnlocked": "homestead not unlocked",
+    "HomesteadSocialVisitLocked": "visits not unlocked", "FightPitGroupLocked": "this hall is not unlocked",
+    "DuelTourNotExist": "no such round, or not begun",
+    # in no guild, or in no match
+    "GuildVaultCantOpenWithoutGuild": "no guild", "GuildWarCantOpenWithoutGuild": "needs a guild",
+    "GuildVSNotInMatch": "no opponent was matched this time",
+    # the config row or the record does not exist
+    "CsvNotFound": "config row not found", "TycoonRecordNotFound": "no such record",
+    "HomesteadSocialVisitRecordNotFound": "no visit record", "GridArenaRecordNotFound": "no record of that round",
+}
+SKIP_ALERTS = frozenset({"Tips", "Alert", "Hide"})   # never `Quit` or `Banned`, on which the client ends the session
 CONTROL = 0x08             # flag bit of a control (close) frame (docs/protocol/transport.md)
+
+
+def skip_codes(lua, pool):
+    """The error codes of `SKIP_CODES`, as numbers of the pack in use. `lua`: a runtime with the client's Lua
+    (`Probe.lua`); `pool`: the pack's schemas. Raises ValueError when the pack does not hold a code of the list any more, or
+    its `ErrorCode` table cannot be read or makes one of them end the session: then the list must be read again."""
+    try:
+        numbers = {v.name: v.number for v in pool.FindEnumTypeByName("errorx.Code").values}
+        alert = lua.eval("function(c) return ed.getDataTable('ErrorCode')[c].AlertType end")
+        bad = sorted(n for n in SKIP_CODES if n not in numbers or alert(numbers[n]) not in SKIP_ALERTS)
+    except Exception as e:   # a Lua error, or a table of another shape
+        raise ValueError(f"the pack's ErrorCode table cannot be read ({type(e).__name__})") from None
+    if bad:
+        raise ValueError(f"the pack's ErrorCode table has changed for {', '.join(bad)}")
+    return frozenset(numbers[n] for n in SKIP_CODES)
 
 
 RECORD_GONE = 11009   # errorx.Code.BattleRecordNotFound: the server no longer holds the record of a `queryBtRecord` (MEASURED,
@@ -455,39 +502,106 @@ def snapshot_wire_ids(rows):
     return LOGIN_IDS | {r.id for r in rows}
 
 
+def overrides(message, data):
+    """(the names of the parts of the account that a message changes by itself, whether it removes a mark). `message`: the
+    descriptor of `cs.Dn` or `push.Push`. Field by field, so a message that is damaged elsewhere still shows them; "unreadable"
+    when the damage comes first, since a change cannot be ruled out."""
+    extra = message.fields_by_name["extra"]
+    override = extra.message_type.fields_by_name["override"]
+    flag = override.message_type.fields_by_name["flag"]
+    gone = flag.message_type.fields_by_name["rmFlags"].number
+    parts, removes = [], False
+    try:
+        for n, wt, body in wire.iter_fields(data):
+            if (n, wt) == (extra.number, 2):
+                for n2, wt2, v in wire.iter_fields(body):
+                    if (n2, wt2) == (override.number, 2):
+                        for n3, _, part in wire.iter_fields(v):
+                            f = override.message_type.fields_by_number.get(n3)
+                            parts.append(f.name if f else "unknown")
+                            removes = removes or n3 == flag.number and any(n4 == gone for n4, *_ in wire.iter_fields(part))
+    except (wire.WireError, TypeError):   # TypeError: a number where a message belongs
+        parts.append("unreadable")
+    return list(dict.fromkeys(parts)), removes
+
+
 class SnapshotSession(RecordsSession):
     """Send reviewed read requests (`gamelab.client.screens.Row`, only of kind `read-only`) after the logins, each once,
     or with `twice` the whole list a second time. `gates_of(login)` gives the gate names open for the account, from the
     login reply; a row is sent when all of its `gate` are among them.
 
     The allow list is the rows themselves: `_send` refuses any other module or body with `Forbidden` before it is
-    counted or queued. A row answered with one of `FEATURE_CODES` is skipped, and not asked again in the second pass; one
-    more than `max_refusals` stops the run with `refusal`. Every other error code (rate limit, duplicate login,
-    maintenance, a kicked or banned user, a code nobody has read) stops the run at once with `server`, the code in
-    `Outcome.detail`, and the row is not among the refused. A refused login, and every other stop rule, ends the run at
+    counted or queued. A row answered with one of `FEATURE_CODES` or of `skip` (numbers, from `skip_codes`; default
+    none) is skipped, and not asked again in the second pass. One more than `max_refusals` in a row (a row that answers
+    sets that count back to 0), or one more than `max_refused` in all, stops it with `refusal`;
+    `refused_before` are the keys of the rows refused in the stopped runs this one goes on from, which count too. Every other error
+    code (rate limit, duplicate login, maintenance, a server, account or role fault, a code nobody has read) stops the run
+    at once with `server`, the code in `Outcome.detail`, and the row is not among the refused. A refused login, and every other stop rule, ends the run at
     once as in `RecordsSession`.
 
-    Results, on `out`: `opened` {row key: times opened}, `refused` {row key: error code}, `closed` (keys whose gate is
-    not open), `gates_read` (False when the run stopped before the login reply was read)."""
+    A change of the account ends the run with `override` (`_decoded`: by a reply, or by a push). It is read before anything
+    else, `on_change(row, error code or None)` is told the row (for a push during a request also the row
+    before it) before the run ends, and the detail names it. When
+    another rule stops the run in the same moment, that rule's stop stays and the detail names the change too. When it cannot be
+    written down, `on_unwritten(row)` keeps it another way and gives the words for it; the detail and `out.unwritten` have them.
+
+    Results, on `out`: `changed` (keys of the rows that changed the account), `opened` {row key: times opened}, `refused`
+    {row key: error code}, `unwritten` (what became of a change that could not be written down, or ""),
+    `closed` (keys whose gate is not open), `gates_read` (False when the run stopped before the login
+    reply was read)."""
 
     def __init__(self, transport, request_key, sign_key, game_config, template, rows, *, gates_of, twice=False,
-                 max_refusals=2, **kw):
+                 max_refusals=10, max_refused=20, refused_before=(), skip=(), on_change=lambda row, code: None,
+                 on_unwritten=lambda row: "", **kw):
         rows = list(rows)
         for r in rows:
             if r.kind != "read-only":
                 raise Forbidden(f"{r.module}.{r.action} is {r.kind}, not read-only")
         super().__init__(transport, request_key, sign_key, game_config, template, rows * (2 if twice else 1), **kw)
-        self.rows, self.gates_of, self.max_refusals = rows, gates_of, max_refusals
+        self.rows, self.gates_of, self.max_refusals, self.max_refused = rows, gates_of, max_refusals, max_refused
+        self.skip = frozenset(skip) | frozenset(FEATURE_CODES)
+        self._in_a_row = 0   # refusals since the last row that answered
+        self._refused = set(refused_before)   # the rows that count for `max_refused`
         self._bodies = {r.module: [] for r in rows}
         for r in rows:
             self._bodies[r.module].append(r.body)
-        self.out.opened, self.out.refused = {}, {}
+        self.on_change, self.on_unwritten = on_change, on_unwritten
+        self._dn = None
+        self._open = False    # a request was sent and its answer is not there yet
+        self._now = self._last = self._before = None   # the row asked now, the one sent last, the one sent before that
+        self._pushed = False  # a push changed the account while a request was open: it may belong to the one before, too
+        self._changes = []    # what changed the account since then: "" or "a push: ", then the names of the parts
+        self.rpc.on_decode = self._decoded
+        self.out.opened, self.out.refused, self.out.changed = {}, {}, set()
+        self.out.unwritten = ""
         self.out.closed, self.out.gates_read = [], False
 
     def _logged_in(self, login):
         gates = self.gates_of(login)
         self.out.closed = [r.key for r in self.rows if not r.gate or not set(r.gate) <= set(gates)]
         self.out.gates_read = True
+
+    def _decoded(self, name, data):
+        """A message of the server, before anything else reads it. A change by the reply counts, and one by a push while a
+        request is open; between two requests one that removes a mark, which stops the run."""
+        if name not in ("cs.Dn", "push.Push"):
+            return
+        parts, removes = overrides(self.rpc._msg_class(name).DESCRIPTOR, data)
+        if parts and self._last and (self._open or removes):   # `_last`: what comes with the login is no request's doing
+            self._changes.append(("" if name == "cs.Dn" and self._open else "a push: ") + ", ".join(parts))
+            self._pushed = self._pushed or self._open and name != "cs.Dn"
+            if not self._open:
+                self._stop = self._stop or "override"
+
+    def _request(self, send):
+        def opened(on_reply):
+            self._before, self._last, self._open, self._changes = self._last, self._now, True, []
+            send(on_reply)
+        try:
+            self._dn = super()._request(opened)
+        finally:
+            self._open = False
+        return self._dn
 
     def _check(self, module, body):
         if body not in self._bodies.get(module, ()):
@@ -502,17 +616,59 @@ class SnapshotSession(RecordsSession):
         if row.key in out.closed or row.key in out.refused:
             return
         self._check(row.module, row.body)
+        self._now, self._dn = row, None
+        try:
+            self._ask_row(row)
+        except BaseException as e:   # the run ends by that rule; what changed the account is written down first
+            changed = self._write_change()
+            if changed and isinstance(e, Stop):
+                e.detail = "; ".join(filter(None, (changed, e.detail)))
+            raise
+        changed = self._write_change()
+        if changed:
+            raise Stop("override", changed)
+
+    def _write_change(self):
+        """Write down that the row sent last changed the account, or is the likely cause; the words for it, or "". A push that
+        came while it was open may be a late one of the row before: then both are suspects, and both are written down."""
+        if not self._changes:
+            return ""
+        rows = [self._last]
+        if self._pushed and self._before and self._before.key != self._last.key:
+            rows.append(self._before)
+        lost = []
+        for row in rows:
+            self.out.changed.add(row.key)
+            try:
+                self._changed(row, self._dn if row is self._now else None)
+            except Exception as e:   # a locked index, a full disk: the block must not be lost with it
+                lost.append(f"{row.module}.{row.action} is NOT WRITTEN DOWN as blocked ({type(e).__name__}); "
+                            + self.on_unwritten(row))
+        self.out.unwritten = "; ".join(lost)
+        names = " or ".join(f"{r.module}.{r.action}" for r in rows)
+        return "; ".join([f"{names}: {'; '.join(dict.fromkeys(self._changes))}", *lost])
+
+    def _changed(self, row, dn):
+        self.on_change(row, self.out.refused.get(row.key))
+
+    def _ask_row(self, row):
+        out = self.out
         try:
             self._request(lambda cb: self._send(row.module, row.body, cb))
         except Stop as s:
             if s.reason != "refusal":
                 raise
-            if self.refusal_code not in FEATURE_CODES:
+            if self.refusal_code not in self.skip:
                 raise Stop("server", f"code {self.refusal_code}") from None
             out.refused[row.key] = self.refusal_code
-            if len(out.refused) > self.max_refusals:
-                raise
+            self._in_a_row += 1
+            if self._in_a_row > self.max_refusals:
+                raise Stop("refusal", f"{self._in_a_row} in a row") from None
+            self._refused.add(row.key)
+            if len(self._refused) > self.max_refused:
+                raise Stop("refusal", f"{len(self._refused)} in all") from None
             return
+        self._in_a_row = 0
         out.opened[row.key] = out.opened.get(row.key, 0) + 1
 
 

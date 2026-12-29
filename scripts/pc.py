@@ -294,10 +294,13 @@ TO_ROOT = "../../../../"  # from a run tree, the current folder of a run, to the
 MAX_LOAD = 8
 MIN_DISK, MIN_MEMORY = 20 * 10**9, 12 * 10**9
 START_WAIT = 30  # seconds for the runner to show up
+# Seconds before the first looks for the runner, then START_EVERY between two. A runner is there within a tenth of a
+# second when the PC is near; one fixed half second was 240 s of the 2,160 s of tests/test_pc.py (MEASURED, 476 starts).
+START_FIRST, START_EVERY = (0.05, 0.1, 0.2), 0.5
 LIVE_EVERY = 90  # seconds between two rounds of `live`
 GATE_EVERY = 30  # seconds between two looks at a gate, which takes about half an hour
 REPLAYED = 32  # battles of a run that the PC plays again in a new process
-TEST_JOBS, TEST_JOBS_MOST = 4, 8  # processes of one `test` call; pc_remote.SLOTS is for all calls together
+TEST_JOBS, TEST_JOBS_MOST = 4, 16  # processes of one `test` call; pc_remote.SLOTS is for all calls together
 TEST_MAX, TEST_WAIT = 900, 120  # seconds that the tests may take, and that a call waits for room
 TEST_BUNDLE = 20 * 1000 * 1000  # bytes of a snapshot; the whole history is far smaller
 TEST_FOLDERS = ("gamelab", "tools", "tests", "scripts", "docs")  # where a file that HEAD has not may lie
@@ -1707,6 +1710,9 @@ def do_start(pc, args, say):
     able(facts)
     digests = mac_digests(top)
     agreed(args, kind, row_name, digests, top)
+    if getattr(args, "dry", False):
+        say(f"dry: {name} passed every check of a start; no run, ticket, code or input was sent")
+        return 0
     if send_code(pc, top) != commit:
         raise PcError("the tree's HEAD changed during the checks (R8)", 6)
     ticket = {"name": name, "kind": kind, "module": module, "row": row_name, "arguments": arguments, "commit": commit,
@@ -1794,11 +1800,11 @@ def begin(pc, name, attempt, say):
     """Anchor an attempt and wait until its runner shows up; if it does not, see to it that it never begins."""
     try:
         pc.anchor(name, attempt)
-        end = time.monotonic() + START_WAIT
+        end, pauses = time.monotonic() + START_WAIT, iter(START_FIRST)
         while (seen := pc.call("look", name=name)[0])["attempt"] < attempt or not seen["runner"]:
             if time.monotonic() > end:
                 raise PcError(f"no runner showed up within {START_WAIT} s; the attempt is stopped")
-            time.sleep(0.5)
+            time.sleep(next(pauses, START_EVERY))
     except PcError:
         pc.call("stop", name=name, attempt=attempt)
         raise
@@ -3197,6 +3203,7 @@ def main(argv, transport=Ssh, out=None):
                        help="one more path of the work folders that the run reads")
     start.add_argument("--audit", action="store_true", help="note every file of the work folders that the run reads")
     start.add_argument("--busy-ok", action="store_true", help="start although something else loads the PC")
+    start.add_argument("--dry", action="store_true", help="make every check of a start and begin nothing")
     start.set_defaults(do=do_start)
     for verb, do, text in (("look", do_look, "the state of a run and the end of its log"),
                            ("wait", do_wait, "look when the run is over"),

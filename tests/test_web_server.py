@@ -30,6 +30,7 @@ from tests.test_web_lore_pages import lore_data, seed as seed_lore
 from tests.test_web_levels import NUMBERS as HERO_NUMBERS
 from tests.test_card_rules import rec as card_rec, tables
 from tests.test_web_synergy_pages import seed_synergy
+from tests.web_writers import stop_first
 from tools import web
 
 HEROES = _wd.HEROES
@@ -53,6 +54,7 @@ class Served(_wd.WebData):
 
     def setUp(self):
         super().setUp()
+        stop_first(self)
         self.db.close()
         self.db = store.open_store(self.site_dir, check_same_thread=False)
         stages = [{"id": i, "season": 7, "line": 3, "grp": 1000 + i, "rule": 4, "chapter": 55} for i in (100, 101, 102)]

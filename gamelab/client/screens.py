@@ -8,8 +8,8 @@ and written it down here (`ROWS`). A candidate without a row is "not reviewed", 
 - **Universe**: every member of `cs.Up`'s oneof `req` times every member of its `Up_Union` (READ IN CODE, igame.pbe).
 - **Candidate**: a request whose name starts with a read verb (`CANDIDATE`).
 - **Row**: one reviewed candidate. `kind` is `read-only` (sent when a view opens or refreshes, no argument that names a
-  thing to take, a handler that only stores or fires a view event, no reward, cost or one-time report), `changes`, or
-  `unclear` with the reason in `evidence`. `gate` names what must be open: `enumx.Module` values
+  thing to take, a handler that only stores or fires a view event, no reward, cost or one-time report), `changes`,
+  `never` with a `why` of `NEVER_WHY`, or `unclear` with the reason in `evidence`. `gate` names what must be open: `enumx.Module` values
   (`ed.UnlockController:CheckModuleUnlocked`) or an `enumx.ScheduleType` value. `others`: the reply holds other
   players' data, their names included. `text`: it holds messages players wrote.
 - **Digest**: `gamelab.client.probe.Probe.digest` over the sender and the functions in `code`. A row whose sender, body,
@@ -18,6 +18,10 @@ and written it down here (`ROWS`). A candidate without a row is "not reviewed", 
   client's shared framework (views, toasts, red dots, the player, schedule and unlock models), a controller
   that the probe's client has under no field of `ed` (the evidence names it), and the values of upvalues, so a changed
   local function or table that a covered function only refers to does not make a row stale.
+- **Class** (`classify`, OPT-77): every request of the universe has one, a request without a row by a rule that never says
+  `read-only`: the developers' module, a reply without data, or a reward or cost type in the reply (`changes`, by the
+  schema alone: a reason not to send, not a reading). What no rule covers is `not classified`. The rows of the review
+  batches are in `gamelab.client.readings`.
 
 Evidence names functions of WORK/decompiled (hot-update 1463096), and lines where the first rows have them. "Handler" is
 the function the client gives to `ed.Rpc:Send`, inside the sender or in the caller named, with all it calls. What it asks
@@ -28,7 +32,14 @@ import re
 from collections import Counter
 from typing import NamedTuple
 
-KINDS = ("read-only", "changes", "unclear")
+KINDS = ("read-only", "changes", "unclear", "never")
+NEVER_WHY = ("no sender", "developers", "typed", "credential", "session state")
+CLASSES = ("read-only", "changes", "never", "no data", "unclear", "not classified")
+UNEXPLAINED = ("unclear", "not classified")
+DEVELOPERS = "gm"     # the module of the developers' own commands
+ALWAYS = "Always"     # the gate of a request whose view is open to every account
+VIEW = re.compile(r"(?<![\w.])[A-Z]\w*(View|Window|Popup|Node)\b")   # a view's class name, not a function's
+TAG = re.compile(r"(READ IN CODE|MEASURED|ASSUMED)\b")
 CANDIDATE = re.compile(r"(open|query|get|load|show|search|view|list|sync)(?=[A-Z0-9_]|$)")
 EMPTY = "msg.Empty"
 
@@ -56,6 +67,8 @@ class Row(NamedTuple):
     digest: str = ""
     others: bool = False
     text: bool = False
+    why: str = ""         # of a `never` row: one of NEVER_WHY
+    prime: str = ""       # Lua that sets stand-in fields on the client's objects, for a sender that reads its argument there
 
     @property
     def key(self):
@@ -1868,8 +1881,36 @@ def gates(pool):
                      for v in pool.FindEnumTypeByName(e).values if v.number)
 
 
-def validate(rows, uni, gate_names):
-    """[Problem] of the rows against the schemas; the client code is `drift`'s."""
+def _tag(row):
+    m = TAG.match(row.evidence)
+    return m[1] if m else ""
+
+
+def classify(uni, pool, rows):
+    """{key: (class of CLASSES, evidence tag)} of every request: its row's kind, else the class rules."""
+    from tools.snapshot import reward_types
+    kinds = {r.key: (r.kind, r.why or _tag(r)) for r in rows}
+    out = {}
+    for key, r in uni.items():
+        if key in kinds:
+            out[key] = kinds[key]
+        elif r.module == DEVELOPERS:
+            out[key] = "never", "developers"
+        elif CANDIDATE.match(r.action):   # a person reads these, whatever the reply holds
+            out[key] = "not classified", ""
+        elif r.reply in ("", EMPTY):
+            out[key] = "no data", "schema"
+        elif reward_types(pool, r.reply):
+            out[key] = "changes", "schema"
+        else:
+            out[key] = "not classified", ""
+    return out
+
+
+def validate(rows, uni, gate_names, readings=(), sourced=()):
+    """[Problem] of the rows against the schemas; the client code is `drift`'s. `readings`: the keys of rows from a
+    readings module, the only ones that may be for a request without a read verb. `sourced`: the keys of rows that a source feeds; the
+    source gives an argument set only when its state holds, so such a row may have no gate of its own."""
     out, seen = [], Counter(r.key for r in rows)
     for key, n in seen.items():
         if n > 1:
@@ -1881,20 +1922,31 @@ def validate(rows, uni, gate_names):
             bad(f"kind {r.kind!r}")
         if not r.evidence:
             bad("no evidence")
+        elif r.kind == "changes" and _tag(r) not in ("READ IN CODE", "ASSUMED"):
+            bad("the evidence of a changes row starts with READ IN CODE or ASSUMED")
+        elif r.kind == "read-only" and _tag(r) not in ("READ IN CODE", "MEASURED"):
+            bad("the evidence of a read-only row starts with READ IN CODE or MEASURED")
+        if r.kind == "never" and r.why not in NEVER_WHY:
+            bad(f"never with why {r.why!r}")
+        if r.kind != "never" and r.why:
+            bad(f"why {r.why!r} on a {r.kind} row")
         if not isinstance(r.body, dict) or list(r.body) != [r.action]:
             bad("the body's only key must be the action")
         if r.kind == "read-only":
             for name in ("sender", "gate", "digest"):
-                if not getattr(r, name):
+                if not getattr(r, name) and not (name == "gate" and r.key in sourced):
                     bad(f"read-only without {name}")
         for g in r.gate:
-            if g not in gate_names:
+            if g == ALWAYS:
+                if len(r.gate) > 1 or not VIEW.search(r.evidence):
+                    bad("the gate Always stands alone, on a row whose evidence names the view it opens from")
+            elif g not in gate_names:
                 bad(f"no gate {g}")
         req = uni.get(r.key)
         if req is None:
             bad("no such module" if all(m != r.module for m, _ in uni) else "no such action")
             continue
-        if not CANDIDATE.match(r.action):
+        if not CANDIDATE.match(r.action) and r.key not in readings:
             bad("not a candidate (no read verb)")
         if req.id != r.id:
             bad(f"ID {r.id}, the schemas say {req.id}")
@@ -1907,11 +1959,14 @@ def drift(rows, probe):
     """[Problem] ("stale") of the rows whose client code no longer does what the row says. A row without a sender
     (never a read-only one, `validate`) has nothing to compare."""
     from gamelab.client.probe import ProbeError
+    from gamelab.sim import host
     out = []
     for r in rows:
         if not r.sender:
             continue
         try:
+            if r.prime:
+                host.trusted(probe.lua, r.prime)
             sent = probe.emit(r.sender, r.args)
             if len(sent) != 1 or sent[0].how == "Notify" or (sent[0].module, sent[0].body) != (r.module, r.body):
                 out.append(Problem(r.key, "stale", f"{r.sender} sends something else"))

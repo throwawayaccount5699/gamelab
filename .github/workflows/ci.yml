@@ -52,5 +52,10 @@ jobs:
       # --locked: fail if pyproject.toml and uv.lock disagree, instead of resolving again.
       - run: uv sync --locked
       - run: uv run --locked python -m compileall -q gamelab tools tests scripts
+      # The hosted copy's Worker (WEB-15): tests/test_hosting_worker.py runs its tests under node, and skips without these two.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: npm ci --ignore-scripts --prefix hosting/worker
       # No game data on the runner: tests that need it skip when GAMELAB_WORK_DIR is unset.
       - run: uv run --locked python scripts/pytest_parts.py

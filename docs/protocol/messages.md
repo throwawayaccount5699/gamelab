@@ -33,8 +33,8 @@ new modules), marked "hot update 1463096 only" in Evidence, from `python -m tool
 WORK/protos-hotupdate-1463096 --base WORK/protos --note "hot update 1463096 only"` (PROTO-7). No shipped row
 changed.
 
-Totals: 3,034 table rows (1,446 C→S, 1,441 S→C, 147 push), 2,756 SCHEMA, 254 DECODED,
-24 IMPLEMENTED, 0 VERIFIED (recounted from the table on 2026-12-23; the rows come from the shipped and hot-update schema sets).
+Totals: 3,034 table rows (1,446 C→S, 1,441 S→C, 147 push), 2,754 SCHEMA, 256 DECODED,
+24 IMPLEMENTED, 0 VERIFIED (recounted from the table on 2026-12-26; the rows come from the shipped and hot-update schema sets).
 
 | ID | Name | Dir | Pair | Feature | Status | Evidence |
 |---|---|---|---|---|---|---|
@@ -1594,8 +1594,8 @@ Totals: 3,034 table rows (1,446 C→S, 1,441 S→C, 147 push), 2,756 SCHEMA, 254
 | `1116/4` | `share_lineup.cancel` (`msg.Empty`) | S→C | `1116/4` | share_lineup | SCHEMA | `cs/share_lineup/share_lineup.proto` |
 | `1116/5` | `share_lineup.queryHistory` (`share_lineup.Up_Key`) | C→S | `1116/5` | share_lineup | SCHEMA | `cs/share_lineup/share_lineup.proto` |
 | `1116/5` | `share_lineup.queryHistory` (`share_lineup.Dn_SelfShareHistory`) | S→C | `1116/5` | share_lineup | SCHEMA | `cs/share_lineup/share_lineup.proto` |
-| `1116/6` | `share_lineup.queryByUIDs` (`share_lineup.Up_QueryByUIDs`) | C→S | `1116/6` | share_lineup | SCHEMA | `cs/share_lineup/share_lineup.proto` |
-| `1116/6` | `share_lineup.queryByUIDs` (`share_lineup.Dn_Lineup`) | S→C | `1116/6` | share_lineup | SCHEMA | `cs/share_lineup/share_lineup.proto` |
+| `1116/6` | `share_lineup.queryByUIDs` (`share_lineup.Up_QueryByUIDs`) | C→S | `1116/6` | share_lineup | DECODED | `cs/share_lineup/share_lineup.proto`; decoded: yes |
+| `1116/6` | `share_lineup.queryByUIDs` (`share_lineup.Dn_Lineup`) | S→C | `1116/6` | share_lineup | DECODED | `cs/share_lineup/share_lineup.proto`; decoded: yes |
 | `1117/1` | `dungeon.openPanel` (`uint32`) | C→S | `1117/1` | dungeon | SCHEMA | `cs/dungeon/dungeon.proto` |
 | `1117/1` | `dungeon.openPanel` (`dungeon.Dn_OpenPanel`) | S→C | `1117/1` | dungeon | SCHEMA | `cs/dungeon/dungeon.proto` |
 | `1117/2` | `dungeon.create` (`dungeon.Up_Create`) | C→S | `1117/2` | dungeon | SCHEMA | `cs/dungeon/dungeon.proto` |

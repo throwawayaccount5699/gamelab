@@ -3,6 +3,7 @@
 The sheets are written by hand in the shape of `tools.today_sheet.sheet_doc`; one test makes them with it. Nothing is read
 from the work folder but in the last class."""
 import contextlib
+import fcntl
 import io
 import json
 import re
@@ -14,7 +15,7 @@ from unittest import mock
 
 from gamelab.web import modes, modes_pages, pages, today
 from tests import test_web_upgrades as tu
-from tests.test_web_modes import FORBIDDEN, HERO_A, HERO_B, MODE_NAMES, ModesCase, hunt, in_full, lineup, lord, roster_file, visible
+from tests.test_web_modes import FORBIDDEN, HERO_A, HERO_B, MODE_NAMES, START, ModesCase, hunt, in_full, lineup, lord, roster_file, visible
 from tests.test_web_server import XSS
 
 DAY, HOUR = 86400, 3600
@@ -23,6 +24,7 @@ NOW = DAY0 + 10 * HOUR
 LOGIN = DAY0 + 2 * HOUR
 ACCT = "acct1"
 STD, HUNT_STD = 700777, 700888
+ROSTER = {"key": "0" * 16, "since": {"common": LOGIN * 1000, "heroes": {}, "artifacts": {}}}
 HAN = "\u4e2d\u6587"
 
 
@@ -53,7 +55,7 @@ def event(text, at, kind="closes"):
 def sheet(rows=None, **kw):
     if rows is None:
         rows = [realm(attempts={"left": 7, "max": 10, "state": "seen"}), tower(), week(), realm("2024-10-05", 4002)]
-    return {"version": 1, "account": ACCT, "days": 2, "rows": rows, "counters": [], "now": LOGIN + 60, "clock": "machine clock",
+    return {"version": today.VERSION, "account": ACCT, "roster": ROSTER, "days": 2, "rows": rows, "counters": [], "now": LOGIN + 60, "clock": "machine clock",
             "clock_behind": 0, "newest_login": LOGIN, "newest_state": LOGIN, "next_daily": DAY0 + DAY, "next_weekly": DAY0 + 3 * DAY,
             "events": {"read": True, "why": "", "days": 7, "rows": []}, **kw}
 
@@ -97,7 +99,7 @@ class Fx(ModesCase):
         self.put(ACCT, "realm-a.json", lineup("dream-realm", 4001, 9e11, std=STD, login=(LOGIN + 9) * 1000))
         self.put(ACCT, "hunt-a.json", hunt(group=1, std=HUNT_STD))
         for floor in (4132, 4133):
-            self.put(ACCT, f"dura-{floor}.json", lineup("dura", floor, 8e9, login=(LOGIN + 9) * 1000))
+            self.put(ACCT, f"dura-{floor}.json", lineup("dura", floor, 8e9, login=(LOGIN + 9) * 1000, start=START))
 
 
 def part(html_, ident):
@@ -115,7 +117,8 @@ class Nothing(Fx):
     def test_no_file_another_accounts_or_a_bad_one(self):
         self.refused("no sheet file")
         self.refused("another account's sheet", sheet(account="other"))
-        self.refused("not a version 1 sheet", sheet(version=2))
+        for version in (today.VERSION + 1, 0, None, "x"):
+            self.refused("not a sheet of version 2 or older", sheet(version=version))
         with mock.patch.object(today, "_banner", mock.Mock(side_effect=KeyError("x"))):  # what no guard of a part catches
             self.refused("cannot be drawn", sheet())
         for raw in (b"", b"{", b"[]", b"\xff{}", b"[" * 200000):
@@ -213,7 +216,8 @@ class Nothing(Fx):
     def test_a_wrong_type_under_any_key_never_hides_the_page(self):
         good = self.page(sheet())[0]
         shown = {"rows": ("list of battles", {"play"}), "newest_login": ("login", {"play"}), "counters": ("counts left to claim", {"resets"}),
-                 "events": ("events", {"ends"}), "next_daily": ("time of the next reset", set())}
+                 "events": ("events", {"ends"}), "next_daily": ("time of the next reset", set()),
+                 "roster": ("changes of the roster", set())}
         for key in sheet():
             if key in ("version", "account"):
                 continue  # not a sheet, or not this account's: `test_no_file_another_accounts_or_a_bad_one`
@@ -353,11 +357,11 @@ class Page(Fx):
         self.assertIn("no team with a kill yet (closest try: 0 of 5 bosses beaten", html_)
 
     def test_the_next_floor_shows_its_heroes_once_alone_or_in_a_run(self):
-        self.put(ACCT, "a.json", lineup("dura", 4132, 8e9))
+        self.put(ACCT, "a.json", lineup("dura", 4132, 8e9, start=START))
         html_, _ = self.page(sheet([tower(floors=((33, 4132), (34, 4133)))]))
         self.assertIn("Test Treasure, floor 33", visible(html_))
         self.assertEqual(html_.count('<div class="mini-team">'), 1)
-        self.put(ACCT, "b.json", lineup("dura", 4133, 8e9))  # a run of floors has them in its row
+        self.put(ACCT, "b.json", lineup("dura", 4133, 8e9, start=START))  # a run of floors has them in its row
         html_, _ = self.page()
         self.assertEqual(html_.count('<div class="mini-team">'), 1)
 
@@ -437,6 +441,57 @@ class Page(Fx):
                 "group": 4258, "source": "login", "source_ms": LOGIN * 1000, "sweep": None, "next_unlock": None, "by": "server",
                 "floors": [list(f) for f in floors], **kw}
 
+    def stored(self, floor, group, wins=13, seeds=13, login=LOGIN):
+        """A file of `tools.floor_teams` (its `stage_doc` and `inputs`): the stored teams of one floor on 3 battles, then 10 fresh ones."""
+        team, slots = [HERO_A, HERO_B], [1, 7, 8]
+        score = {"wins": wins, "seeds": seeds, "damage": 8e9 * seeds}
+        first, sure = [min(wins, 3), 3], wins == seeds >= 13
+        fresh = [wins - 3, seeds - 3] if seeds > 3 else None
+        self.put(ACCT, f"floor-teams-legend-trial-2024-10-04-t1-f{floor}.json", {
+            "inputs": {"tool": "floor_teams", "seeds": 3, "fresh": 10, "seed_list": list(range(1, 14)), "size": 5, "stages": [group], "pets": False,
+                       "battle": {"kind": "legend-trial", "std_level": 0, "mode": 1}, "account": {"login_ms": login * 1000}},
+            "stages": {str(group): {
+                "line": "x", "name": str(group), "group": group, "rule": 1, "start": None, "ranking": [{"team": team, **score}],
+                "placed": [{"team": team, "order": team, **score, "orders": 0, "battles": seeds, "slots": slots, "pets": [], "sure": sure}],
+                "formations": [{"order": team, "slots": slots, "pets": [], "sources": [], **score, "host_errors": 0, "first": first, "fresh": fresh,
+                                "sure": sure}],
+                "records": {"formations": 1, "cases": {"ok": 1}, "forms": "0"}}}})
+
+    def test_a_floor_that_a_stored_team_made_sure_is_not_where_a_tower_stops(self):
+        three = self.legend(floors=((60, 4259), (61, 4260), (62, 4261)), cap=62)
+
+        def stop(since=None):
+            results, newest = today.read_results(self.root, ACCT, LOGIN)
+            row, = today.join([three], results, None, NOW, newest, since=since)
+            return row["state"], row["stop"] and row["stop"]["floor"]
+        self.stored(61, 4260)
+        self.assertEqual(stop(), ("missing", 60))  # the floor above it: the stop stays
+        self.put(ACCT, "a.json", lineup("legend-trial", 4259, 8e9, login=LOGIN * 1000))
+        self.assertEqual(stop(), ("unfinished", 62))  # and is passed over once the floor below is won
+        (self.root / ACCT / "a.json").unlink()
+        self.stored(60, 4259)  # the floor it stops at
+        self.assertEqual(stop(), ("unfinished", 62))
+        for wins, seeds in ((12, 13), (2, 3), (0, 3), (3, 3), (8, 8)):  # no sure team; the last two by the word of the file: too few fresh battles
+            self.stored(60, 4259, wins, seeds)
+            self.assertEqual(stop(), ("unfinished", 60), wins)
+        self.put(ACCT, "a.json", lineup("legend-trial", 4259, 8e9, login=LOGIN * 1000))  # the same floor by the ladder, sure
+        for wins, seeds in ((12, 13), (2, 3), (3, 3), (8, 8)):
+            self.stored(60, 4259, wins, seeds)
+            self.assertEqual(stop(), ("unfinished", 62), wins)
+        self.put(ACCT, "a.json", lineup("legend-trial", 4259, 8e9, wins=2, login=LOGIN * 1000))
+        self.stored(60, 4259)  # and the other way round
+        self.assertEqual(stop(), ("unfinished", 62))
+
+    def test_a_stored_team_of_an_older_roster_is_not_sure(self):
+        row = self.legend(floors=((60, 4259),), cap=60)
+        self.stored(60, 4259, login=LOGIN - 9)
+        then = (LOGIN - 9) * 1000
+        for hero, want in ((then, "ready"), (LOGIN * 1000, "stale")):
+            since = {"common": then, "heroes": {str(HERO_A): then, str(HERO_B): hero}, "artifacts": {"8001": then}}
+            results, newest = today.read_results(self.root, ACCT, LOGIN)
+            got, = today.join([row], results, None, NOW, newest, since=since)
+            self.assertEqual((got["state"], (got["stop"] or {}).get("floor")), (want, None if want == "ready" else 60))
+
     def test_a_tower_of_legend_trial(self):
         html_, err = self.page(sheet([self.legend(), realm()]))
         text = visible(html_)
@@ -446,7 +501,7 @@ class Page(Fx):
                      "floors 60 to 61; Dream Realm: ", "Not counted yet: the other open modes."):
             self.assertIn(want, text)
         login = (LOGIN + 9) * 1000
-        self.put(ACCT, "a.json", lineup("legend-trial", 4259, 8e9, login=login))
+        self.put(ACCT, "a.json", lineup("legend-trial", 4259, 8e9, login=login, start=START))
         self.assertIn("Sure teams for floor 60. Floor 61 has no sure team yet: the tests ended before it.", self.words())
         self.assertIn("1 not finished, 1 none yet. Not finished: Legend Trial", self.words())
         self.put(ACCT, "b.json", lineup("legend-trial", 4260, 8e9, wins=2, login=(LOGIN - 9) * 1000))
@@ -457,7 +512,7 @@ class Page(Fx):
         text = self.words()
         self.assertIn("Floor 61 has no sure team: a full round of tests found none (closest try won 2 of 3 test battles).", text)
         self.assertIn("Today: 0 of 2 ready, 1 blocked, 1 none yet. Blocked: Legend Trial", text)
-        self.put(ACCT, "b.json", lineup("legend-trial", 4260, 8e9, login=login))
+        self.put(ACCT, "b.json", lineup("legend-trial", 4260, 8e9, login=login, start=START))
         text = self.words()
         self.assertIn("A sure team for every open floor.", text)
         self.assertRegex(text, "one team, 3 of 3 test battles on every floor")
@@ -612,6 +667,34 @@ class Page(Fx):
         text = visible(html_)
         self.assertIn("Test Harvester, level 5 No saved team yet. After the kill: Test Harvester, Endless Best saved team", text)
         self.assertIn('data-state="missing"', html_)
+
+    def test_where_the_search_of_a_level_starts(self):
+        """`tools.starts write` names its files by their kind; a level with one from a shared lineup needs no word."""
+        doc = sheet([realm(boss=4002, level=1, next={"boss": 4001, "std_level": STD, "level": 2})])
+        example, strongest = today.START["example"], today.START["strongest"]
+        folder = self.root / ACCT / "starts-2024-10-04"
+        def said():
+            html_, err = self.page(doc)
+            self.assertEqual(err, "")
+            return re.findall(r'<p class="muted" data-start="1">(.*?)</p>', html_)
+        self.assertEqual(said(), [])  # no folder
+        folder.mkdir(parents=True)
+        self.assertEqual(said(), [])
+        for names, want in ((["L1-example-0a", "L2-strongest"], [example, strongest]), (["L2-share-0b"], [example]), (["L1-share-0c"], []),
+                            (["L20-example-0d"], [])):
+            for name in names:
+                (folder / f"dream-realm-{name}.json").write_text("{}", encoding="utf-8")
+            self.assertEqual(said(), want, names)
+        for path in folder.iterdir():
+            path.unlink()
+        (folder / "dream-realm-L2-mine.json").write_text("{}", encoding="utf-8")  # made by hand: nothing is known of it
+        (folder / "dream-realm-L1-strongest.json").write_text("{}", encoding="utf-8")
+        (folder / "dream-realm-L1-example-0a.json").write_text("{}", encoding="utf-8")
+        self.assertEqual(said(), [example])
+        self.assertLess(self.words().index(example), self.words().index("After the kill"))
+        real = Path.iterdir
+        with mock.patch.object(Path, "iterdir", lambda p: (_ for _ in ()).throw(PermissionError()) if p == folder else real(p)):
+            self.assertEqual(said(), [])  # it cannot be read
 
     def test_a_boss_team_from_before_the_login_is_shown_with_a_note(self):
         self.put(ACCT, "a.json", lineup("dream-realm", 4001, 9e11, std=STD, login=(LOGIN - 1) * 1000))
@@ -772,6 +855,34 @@ class Page(Fx):
         self.put(ACCT, "a.json", lineup("dream-realm", 4001, 9e11, std=STD, login=LOGIN * 1000))
         self.assertEqual(self.words().count("Made before your last level-up."), 1)
 
+    def test_a_result_of_an_older_login_that_changed_nothing_is_not_flagged(self):
+        self.put(ACCT, "a.json", lineup("dream-realm", 4001, 9e11, std=STD, login=(LOGIN - 1) * 1000))
+        self.put(ACCT, "f.json", lineup("dura", 4132, 8e9, login=(LOGIN - 1) * 1000))
+        then = {"common": LOGIN * 1000 - 5000, "heroes": {str(h): LOGIN * 1000 - 5000 for h in (HERO_A, HERO_B)}, "artifacts": {"8002": LOGIN * 1000 - 5000}}
+        text = self.words(sheet([realm(), tower()], roster={"key": "0" * 16, "since": then}))
+        self.assertNotIn("Made before your last level-up.", text)
+        self.assertNotIn("not rechecked since", text)
+        then["heroes"][str(HERO_B)] = LOGIN * 1000
+        text = self.words(sheet([realm(), tower()], roster={"key": "0" * 16, "since": then}))
+        self.assertEqual((text.count("Made before your last level-up."), text.count("not rechecked since; it may still work.")), (1, 2))
+
+    def test_a_sheet_of_an_older_version_is_drawn_with_a_note(self):
+        self.put(ACCT, "a.json", lineup("dream-realm", 4001, 9e11, std=STD, login=LOGIN * 1000))
+        old = sheet([realm()], version=1)
+        del old["roster"]
+        html_, err = self.page(old)
+        self.assertEqual((re.findall('class="banner" data-stale="([a-z ]+)"', html_), err), (["version"], ""))
+        self.assertIn("It was made by an older version of this site", html_)
+        self.assertEqual(part(html_, "play"), part(self.page(sheet([realm()]))[0], "play"))
+
+    def test_a_sheet_whose_roster_cannot_be_read_says_so_and_is_drawn(self):
+        self.put(ACCT, "a.json", lineup("dream-realm", 4001, 9e11, std=STD, login=(LOGIN - 1) * 1000))
+        for bad in (None, {"since": {"common": 1}}):
+            text = self.words(sheet([realm()], roster=bad))
+            self.assertIn("changes of the roster", text)
+            self.assertIn("not rechecked since", text)
+        self.assertNotIn("changes of the roster", self.words(sheet([realm()])))
+
     def test_what_ends_soon(self):
         rows = [event("closes: Made-up Raid - part 3 (id 99000005)", DAY0 + 2 * DAY), event("item 55 expires", DAY0 + DAY, "expires"),
                 event("the season ends", NOW + 60, "season ends"), event("opens: New (id 5)", DAY0 + DAY, "opens"),
@@ -846,6 +957,59 @@ class Page(Fx):
         self.assertIn("realm-a.json", details)
         self.assertIn("(searched by the row tools.modes dream-realm of scripts/pc.py)", details)
         self.assertNotIn('<details class="tech" open', html_)
+
+
+class Runner(Fx):
+    """The paragraph of the daily runner (OPT-75), from the file that scripts/daily.py writes."""
+
+    def setUp(self):
+        super().setUp()
+        self.today.mkdir(parents=True, exist_ok=True)
+        self.lock = open(self.today / f"{ACCT}-daily.lock", "a", encoding="utf-8")
+        self.addCleanup(self.lock.close)
+        fcntl.flock(self.lock, fcntl.LOCK_EX)
+
+    def note(self, raw=None, **kw):
+        doc = {"version": 1, "pid": 1, "state": "running", "since": NOW * 1000, "run": "d1004-lt-2-f7-a1", "text": "a made-up sentence",
+               "fix": None, "check": None, "login": None, **kw}
+        (self.today / f"{ACCT}-run.json").write_bytes(json.dumps(doc).encode() if raw is None else raw)
+        html_ = self.page(sheet())[0]
+        found = re.search(r'<p class="(\w+)" data-runner="([a-z-]+)">(.*?)</p>', html_)
+        self.assertIn('id="play"', html_)
+        return (found[1], found[2], found[3], html_) if found else None
+
+    def test_every_state(self):
+        for state, css in (("running", "muted"), ("waiting", "muted"), ("idle", "muted"), ("held", "muted"), ("no-answer", "banner"),
+                           ("stopped", "banner")):
+            got = self.note(state=state, fix="scripts/pc.py parity", login={"at": 1, "ok": False, "text": "the login failed"})
+            self.assertEqual(got[:2], (css, state))
+            for text in ("since 2024-10-04 10:00 UTC", "run d1004-lt-2-f7-a1", "a made-up sentence", "<code>scripts/pc.py parity</code>",
+                         "Last login: the login failed"):
+                self.assertIn(text, got[2])
+            self.assertLess(got[3].index("data-runner"), got[3].index('id="play"'))
+
+    def test_a_runner_that_is_gone(self):
+        self.lock.close()  # the number in the file may be another process's by now
+        for state in ("running", "held", "waiting", "no-answer", "idle"):
+            got = self.note(state=state)
+            self.assertEqual(got[:2], ("banner", "stopped"))
+            self.assertIn(f"left no word. It was {state}: a made-up sentence", got[2])
+            self.assertIn("run --detach</code>", got[2])
+        self.assertEqual(self.note(state="idle", pid=None)[:2], ("muted", "idle"))  # `once` ends so
+        (self.today / f"{ACCT}-daily.lock").unlink()
+        self.assertEqual(self.note(state="running")[:2], ("banner", "stopped"))
+
+    def test_what_it_says_is_escaped(self):
+        got = self.note(text=XSS + HAN, fix=XSS, run=XSS, login={"at": 1, "ok": True, "text": XSS + HAN})
+        self.assertNotIn(XSS, got[3])
+        self.assertNotIn(HAN, got[3])
+
+    def test_no_file_or_a_bad_one(self):
+        self.assertNotIn("data-runner", self.page(sheet())[0])
+        for raw in (b"", b"[]", b"{", b"\xff"):
+            self.assertIsNone(self.note(raw=raw), raw)
+        for bad in ({"version": 2}, {"state": "else"}, {"state": []}, {"login": 3}, {"text": None, "run": 3}):
+            self.assertIsNone(self.note(**bad), bad)
 
 
 class Upgrade(Fx):

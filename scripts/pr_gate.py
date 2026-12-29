@@ -71,6 +71,27 @@ def run_tests(jobs):
     return result.ok, f"pytest: {'PASS' if result.ok else 'FAIL'} {pytest_parts.line(result)}"
 
 
+def run_changed(base, jobs):
+    """The tests that the change since `base` can affect (scripts/affected.py). A step's check, never the gate of a tree:
+    its line says `changed only` and `no gate`, so that it cannot pass for the line of every test.
+    scripts/affected.py is loaded here and not at the top: the PC runs this file's compile lines in trees that have this
+    file alone (scripts/pc_remote.py COMPILE)."""
+    from scripts import affected
+    try:
+        tests, everything, _, changed, source, graph = affected.select(ROOT, base or None)
+    except RuntimeError as e:
+        return False, f"pytest (changed only): FAIL {e}"
+    if everything:
+        ok, line = run_tests(jobs)
+        return ok, f"{line}; every test, because {everything} changed"
+    if not tests:
+        return True, (f"pytest (changed only): PASS 0 of {len(graph.tests)} test files: no test reads the "
+                      f"{len(changed)} changed files, {source}; no gate")
+    result = pytest_parts.run(args=tests, jobs=jobs, python=PY, cwd=ROOT, say=now)
+    return result.ok, (f"pytest (changed only): {'PASS' if result.ok else 'FAIL'} {pytest_parts.line(result)}; "
+                       f"{len(tests)} of {len(graph.tests)} test files, {source}; no gate")
+
+
 def run_left(ids, jobs):
     """The tests the PC skipped. One that is skipped here too ran nowhere, which is a failure."""
     if not ids:
@@ -253,7 +274,12 @@ def main(argv=None):
                     help="pytest processes at a time (default here: %(default)s)")
     ap.add_argument("--after-pc", metavar="FILE", help="only the data check, the personal check and the tests whose ids are "
                     "in FILE, one a line: what a gate on the PC leaves for this machine")
+    ap.add_argument("--changed", nargs="?", const="", metavar="REF", help="a step's check, no gate: only the tests that "
+                    "the change since REF can affect (default: the merge base with origin/main), what is not committed "
+                    "included (scripts/affected.py)")
     a = ap.parse_args(argv)
+    if a.changed is not None and (a.no_tests or a.on_pc or a.after_pc is not None):
+        ap.error("--changed does not go with --no-tests, --on-pc or --after-pc")
     left = None
     if a.after_pc is not None:
         if a.sim or a.base or a.no_tests or a.on_pc:
@@ -280,7 +306,9 @@ def main(argv=None):
     if left is not None:
         done(run_left(left, a.jobs))
     else:
-        if not a.no_tests:
+        if a.changed is not None:
+            done(run_changed(a.changed, a.jobs))
+        elif not a.no_tests:
             done(run_tests(a.jobs))
         done(coverage())
 

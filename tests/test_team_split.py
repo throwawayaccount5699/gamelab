@@ -487,6 +487,43 @@ def brute(cands, top):
     return [(v, tuple(t for _, t in pick)) for v, pick in sorted(found)[:top]]
 
 
+def climbed(seed, splits=4, heroes=90, artifacts=18, fields=5):
+    """Made-up libraries as climbs leave them: every team tried on the way, for each field alone and for whole splits. The
+    fields like many of the same heroes, so the best teams of the fields share them."""
+    r = random.Random(seed)
+    liked = r.sample(range(heroes), 14)
+    cost = [[r.uniform(0, 1500) if h in liked and r.random() < .7 else r.uniform(1000, 9000) for h in range(heroes)]
+            for _ in range(fields)]
+    extra = [[r.uniform(0, 3000) for _ in range(artifacts + 1)] for _ in range(fields)]
+    base, got = [r.uniform(3000, 20000) for _ in range(fields)], [{} for _ in range(fields)]
+
+    def score(f, t):
+        k = (tuple(sorted(t[0])), t[1])
+        if k not in got[f]:
+            got[f][k] = int(base[f] + sum(cost[f][h] for h in t[0]) + extra[f][t[1]] + r.uniform(0, 2500))
+        return got[f][k]
+
+    def climb(f, t, held, taken):
+        while True:
+            now = score(f, t)
+            tries = [(t[0][:i] + (h,) + t[0][i + 1:], t[1]) for i in range(5) for h in range(heroes) if h not in t[0] and h not in held]
+            tries += [(t[0], a) for a in range(1, artifacts + 1) if a not in taken]
+            r.shuffle(tries)
+            better = next((u for u in tries if score(f, u) < now), None)
+            if better is None:
+                return t
+            t = better
+    for _ in range(splits):
+        hs, arts = r.sample(range(heroes), 5 * fields), r.sample(range(1, artifacts + 1), fields)
+        split = [(tuple(hs[5 * f:5 * f + 5]), arts[f]) for f in range(fields)]
+        for f in range(fields):
+            climb(f, split[f], (), ())
+        for f in range(fields):
+            others = split[:f] + split[f + 1:]
+            split[f] = climb(f, split[f], {h for t in others for h in t[0]}, {t[1] for t in others})
+    return [[(team(*t[0], squares=(1, 2, 3, 4, 5), artifact=t[1]), v) for t, v in g.items()] for g in got]
+
+
 class RecombineTests(unittest.TestCase):
     def best(self, cands, **kw):
         got = ts.recombine(cands, lambda s: s, **kw)
@@ -508,6 +545,68 @@ class RecombineTests(unittest.TestCase):
             none, some = none + (not want), some + bool(want)
         self.assertGreaterEqual(some, 40)                       # and the libraries without a split are compared too
         self.assertGreater(none, 0)
+
+    def small(self, seed):
+        """Five fields of up to 9 teams, whose best teams share heroes and artifacts; whole and broken values, and ties."""
+        r = random.Random(seed)
+        return [[(team(*r.sample(range(1, 25), r.randint(1, 4)), squares=(1, 2, 3, 4), artifact=r.randint(0, 9)),
+                  r.choice((r.randint(5, 20), r.random() * 30))) for _ in range(r.randint(5, 9))] for _ in range(5)]
+
+    def test_rounds_that_do_not_end_give_the_same_as_trying_everything(self):
+        cuts, real = [], ts._cut
+
+        def cut(fields, n, worst):
+            left, paid = real(fields, n, worst)
+            cuts.append(sum(map(len, fields)) - sum(map(len, left)))
+            return left, paid
+        for seed in range(150):
+            cands = self.small(seed)
+            want = brute(cands, 3)
+            for top in (1, 3):
+                with self.subTest(seed=seed, top=top), unittest.mock.patch.object(ts, "ROUND", 4), \
+                        unittest.mock.patch.object(ts, "PRICED", 2), unittest.mock.patch.object(ts, "_cut", cut):
+                    got, doc = self.best(cands, top=top)
+                    self.assertEqual((got, doc["proven"]), (want[:top], True))
+        self.assertGreater(sum(n > 0 for n in cuts), 100)     # it did cut, and not once or twice
+
+    def test_the_cut_loses_no_split_whatever_the_prices_are(self):
+        cut = 0
+        for seed in range(150):
+            r = random.Random(seed)
+            rows = [[(v, t, v, 0, [*t[0], *([30 + t[2]] if t[2] else [])]) for t, v in x] for x in self.small(seed)]
+            want = brute([[(x[1], x[0]) for x in f] for f in rows], 10 ** 6)
+            if not want:
+                continue
+            worst = want[min(len(want) - 1, r.choice((0, 0, 2, 9)))][0]
+            for prices in ([0.0] * 40, [r.uniform(0, 9) for _ in range(40)], [r.choice((0.0, 50.0)) for _ in range(40)],
+                           ts._prices(rows, 40, worst)):
+                with unittest.mock.patch.object(ts, "_prices", return_value=prices):
+                    left, _ = ts._cut(rows, 40, worst)
+                cut += sum(map(len, rows)) - sum(map(len, left))
+                for value, teams in want:
+                    if value <= worst:
+                        self.assertTrue(all(t in [x[1] for x in f] for t, f in zip(teams, left)), (seed, value, worst))
+        self.assertGreater(cut, 1000)
+
+    def test_skip_and_the_cut_go_together(self):
+        for seed in range(60):
+            cands = self.small(seed)
+            skip = lambda teams: sum(t[0][0] for t in teams) % 3 > 0
+            want = [x for x in brute(cands, 10 ** 6) if not skip(x[1])][:2]
+            with unittest.mock.patch.object(ts, "ROUND", 4):
+                self.assertEqual(self.best(cands, top=2, skip=skip)[0], want)
+
+    def test_libraries_as_climbs_leave_them_are_searched_to_the_end(self):
+        cands = climbed(2)
+        self.assertGreater(min(map(len, cands)), 5000)
+        with unittest.mock.patch.object(ts, "ROUND", 2000000):  # one round, no cut: the search of before
+            before = ts.recombine(cands, float)
+        self.assertEqual((before["proven"], before["nodes"]), (False, 2000000))
+        after = ts.recombine(cands, float)
+        self.assertTrue(after["proven"])
+        self.assertLess(after["nodes"], 200000)
+        self.assertLess(after["best"][0]["value"], before["best"][0]["value"])   # the good split came too late for it
+        self.assertEqual(after["bound"], before["bound"])
 
     def test_an_empty_field_raises_by_number(self):
         for rows in ([], [(team(3), None)]):

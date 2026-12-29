@@ -265,6 +265,7 @@ class HostedRpc:
         self._factory = message_factory
         self._pool = pool or host.pool()
         self.yidun_push = False   # a `push.Push` with needReportYiDunToken came: the client would show a captcha
+        self.on_decode = lambda name, data: None   # told the bytes of every message before it is decoded (OPT-77)
         self.push_errors = 0   # game push handlers that raised in state the headless client never built
         self.sdk_reply = None  # (svrID, iToken) of the last sdkLogin reply
         self.failure = None    # (stop reason, exception class name) of the first failure the Lua cannot show: the tick
@@ -359,7 +360,9 @@ class HostedRpc:
         return m.SerializeToString()
 
     def _decode(self, name, h):
-        m = self._msg_class(name).FromString(bytes.fromhex(h))
+        data = bytes.fromhex(h)
+        self.on_decode(name, data)
+        m = self._msg_class(name).FromString(data)
         if name == "push.Push" and m.needReportYiDunToken:
             self.yidun_push = True
         return self._lua.table_from(host.lua_shape(m), recursive=True)

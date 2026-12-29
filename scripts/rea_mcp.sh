@@ -1,7 +1,7 @@
 #!/bin/sh
 # Starts the REA MCP server with the Ghidra settings from docs/design.md ("REA with Ghidra").
 #
-# Why: .mcp.json can only pass fixed strings and ${VAR} expansions. The paths here differ per machine and per
+# Why: an agent's `mcpServers` entry can only pass fixed strings and ${VAR} expansions. The paths here differ per machine and per
 # checkout, so they are worked out at start. Any variable already set in the environment wins over these
 # defaults. Nothing here is a key or game data.
 #

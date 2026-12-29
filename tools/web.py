@@ -3,6 +3,10 @@
     .venv/bin/python -m tools.web build [--dir DIR] [--rebuild] [--part stages|heroes|skills|synergy|lore|search|all] [--stage S ...] [--limit N] [--hero ID ...]
     .venv/bin/python -m tools.web check [--dir DIR] [--replay N]
     .venv/bin/python -m tools.web cards [--dir DIR]                 # what the stage and mode pages can show (WEB-13, WEB-14)
+    .venv/bin/python -m tools.web export [--dir DIR] [--out DIR] [--jobs N]     # the hosted copy, into WORK/hosting/ (WEB-15)
+    .venv/bin/python -m tools.web publish [--dry-run] [--new-key | --forget-old-keys]   # export, upload, probe (WEB-15)
+    .venv/bin/python -m tools.web gate invite|list|remove ID|revoke | probe             # the hosted copy's passkeys; ask the real site
+    .venv/bin/python -m tools.web takedown [--database]                                 # delete the hosted copy at Cloudflare
     .venv/bin/python -m tools.web account CAPTURES... [--dir DIR] [--uid N] [--account-from ...] [--rule R]
     .venv/bin/python -m tools.web serve [--dir DIR] [--port N] [--build]     # 127.0.0.1 only; GET, HEAD and the replay POST
 
@@ -31,9 +35,10 @@ battle template's) on the lowest stage of that rule, as the engine builds it at 
 table in one transaction (gamelab/web/account.py). The roster is the newest login among CAPTURES (as `tools.lineup`
 reads it) and needs a stage battle of the same account there. It needs the `stages` part, and it stores the pack and
 engine it ran on. It prints counts only: no uid, name or hero id. Exit 1 when a hero failed twice (the old rows stay); 2
-for a usage error, with nothing changed. Rows are version 2 (WEB-10): a row's level, season level and quality are the
+for a usage error, with nothing changed; 3 when the rows were written and some hero's season power is two or more off the
+login's (a line on standard error says how many; one off is the last digit of a ceil and no miss, WEB-17). Rows are version 2 (WEB-10): a row's level, season level and quality are the
 login's, and `played` holds the unit's. The same transaction stores every login of the account found in CAPTURES and the
-account folders (`tools.lineup.account_folders`) as meta key `account_levels` (gamelab/web/levels.py), and the command
+account folders (the `roster` command's: `_roster_folders`) as meta key `account_levels` (gamelab/web/levels.py), and the command
 prints `levels:` (how often the engine played the login's values) and `logins:` (counts). Exit 1 too when the newest
 stored login is not the one the probe used; exit 2 when `msg.Hero` lacks a field the levels reader needs; nothing is
 written then. Run it again after a new capture.
@@ -43,7 +48,7 @@ written then. Run it again after a new capture.
 with the pack's `msg.Hero` class, else the login list) and fails when a tile's level or frame, a `data-levels` tag or a record
 differs. It takes about 130 s on the real cache (87 s before). Without a login list it passes only when no tile shows a level.
 
-Exit codes: 0 done; 1 some stage's probe failed twice or a hero's grid raised (counted by error text, left unbuilt); 2 usage, a cache of
+Exit codes: 0 done; 3 `account` only: written, with a remark; 1 some stage's probe failed twice or a hero's grid raised (counted by error text, left unbuilt); 2 usage, a cache of
 another pack, engine or probe version (move the file aside or give `--rebuild`), or a path inside the repository.
 GAMELAB_WORK_DIR unset selects the hot-update pack when it exists, as tools/names.py does.
 """
@@ -567,9 +572,10 @@ def _account(args, db, account, store):
     from gamelab import accounts as registry
     from gamelab.web.data import resolve_account
     from tools import accounts
+    folders = _roster_folders(args)  # the roster command's: both children of the site's refresh read the same logins (WEB-17)
     try:
         acc = accounts.read_account(args.captures, host.pool(), codec.request_key(), acct=args.acct, uid=args.uid,
-                                    account_from=args.account_from or "auto")
+                                    account_from=folders)
         if acc["name"] is None and registry.load():  # a registry exists: the cache names its account
             raise registry.AccountError(f"{acc['note']} is not registered: python -m tools.accounts add NAME")
     except registry.AccountError as e:  # the wrapper's texts carry no uid
@@ -604,7 +610,7 @@ def _account(args, db, account, store):
     rules = [r[0] for r in db.execute("SELECT DISTINCT rule FROM stages WHERE rule IS NOT NULL ORDER BY rule")]
     ep_map = account.use_ep_map(rules)
     use_ep = ep_map[rule]
-    extra = lineup.account_folders(args.captures, args.account_from or "auto")
+    extra = lineup.account_folders(args.captures, folders)
     scanned = lineup.scan_captures(args.captures, host.pool(), codec.request_key())[0]
     scanned_extra = lineup.scan_captures(extra, host.pool(), codec.request_key())[0] if extra else []
     logins = account.account_logins(scanned, scanned_extra, acc["uid"])
@@ -641,11 +647,15 @@ def _account(args, db, account, store):
     had = resolve_account(before)[0] if "account_login_ms" in before else None
     if "account_login_ms" in before and had != acc["name"]:
         print(f"replaced the account rows of {had or 'an unnamed account'}")
-    return 1 if account.other_misses(docs) else 0
+    misses = account.other_misses(docs)
+    if misses:  # written all the same: a remark, not a failure (WEB-17)
+        print(f"web: written, with a remark: the season power of {misses} of {len(docs)} heroes is not the login's", file=sys.stderr)
+        return 3
+    return 0
 
 
 def _roster_folders(args):
-    """The folders the roster command reads login replies from (beside CAPTURES): `--account-from` when given, else the `auto`
+    """The folders the roster and account commands read login replies from (beside CAPTURES): `--account-from` when given, else the `auto`
     folders (`tools.lineup.account_folders`) plus every session folder under `<work>/modes/state/` (the live fetches, OPT-30)
     and `<work>/snapshot/streams/` (the live sessions of `tools.snapshot`, which the day sheet reads too, SRV-19), minus offline-server runs, so a fetch made after the last capture is read without naming it."""
     from tools import lineup
@@ -805,6 +815,108 @@ def cmd_check(args):
         db.close()
 
 
+def _clean_commit():
+    """The commit of this checkout, None when a tracked or new file differs from it (the lore pages are then rendered again)."""
+    import subprocess
+    root = str(Path(__file__).resolve().parent.parent)
+    try:
+        head, status = (subprocess.run(["git", "-C", root, *cmd], capture_output=True, text=True, check=True).stdout.strip()
+                        for cmd in (("rev-parse", "HEAD"), ("status", "--porcelain")))
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    return head if head and not status else None
+
+
+def cmd_export(args):
+    import shutil
+    import signal
+    import time
+
+    def stop(*_):  # the processes and the copy of the cache must go too
+        raise KeyboardInterrupt
+    for name in ("SIGTERM", "SIGHUP"):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), stop)
+    from gamelab.paths import InsideRepoError, WORK_DIR_NAME, ensure_outside_repo, main_checkout, work_dir
+    from gamelab.web import export, store
+    _setup_work()
+    work, main_work, now = _art_root().parent, main_checkout().parent / WORK_DIR_NAME, int(time.time())
+    try:
+        source, out = store.site_dir(args.dir) / "site.db", ensure_outside_repo(Path(args.out) if args.out else work / "hosting")
+        export.read_prefix(work)
+        export.read_cipher(work)
+        if not source.is_file():
+            raise store.StoreError(f"no site cache at {source}: run `.venv/bin/python -m tools.web build` first")
+        live = export.open_ro(source)  # never written: the live site may be running on it
+        try:
+            version = live.execute("PRAGMA user_version").fetchone()[0]
+            if version != store.VERSION:
+                raise store.StoreError(f"{source} has user_version {version}, this code reads {store.VERSION}")
+            out.mkdir(parents=True, exist_ok=True)
+            copy = out / "site.db"  # one state for every process, whatever the live site stores meanwhile
+            copy.unlink(missing_ok=True)
+            db = sqlite3.connect(copy)
+            live.backup(db)
+        finally:
+            live.close()
+        db.execute("PRAGMA journal_mode=DELETE")
+    except (store.StoreError, InsideRepoError, OSError, ValueError, sqlite3.Error) as e:
+        print(f"web: {e}", file=sys.stderr)
+        return 2
+    try:
+        art = _art_root()
+        export.seed_cards(work / "share-modes", out / "cards")
+        spec = {"db": str(copy), "art": str(art), "modes": str(work / "modes"), "cards": str(out / "cards"), "now": now,
+                "hosted": export.date_text(now), "ladder": str(main_work / "ladder"), "push": str(main_work / "push"),
+                "today": str(main_work / "today"), "upgrades": str(work_dir("upgrades"))}
+        try:
+            banners = export.site_apps(spec).app.banners
+        except ValueError as e:  # gamelab.accounts.AccountError: the registry is bad or `adopt` has not run
+            print(f"web: {e}", file=sys.stderr)
+            return 2
+        return export.export(export.site_apps, spec, db, out, work, jobs=args.jobs, commit=_clean_commit(), banners=banners,
+                             say=lambda t: print(t, flush=True), note=lambda t: print(t, file=sys.stderr, flush=True))
+    except KeyboardInterrupt:
+        shutil.rmtree(out / "assets.new", ignore_errors=True)
+        print("web: export stopped, nothing written", file=sys.stderr)
+        return 1
+    finally:
+        db.close()
+        copy.unlink(missing_ok=True)
+
+
+def cmd_hosted(args):
+    """`publish`, `gate`, `probe` and `takedown` (gamelab/web/publish.py)."""
+    from gamelab.web import publish
+    _setup_work()
+    work = _art_root().parent
+    try:
+        if args.cmd == "gate":
+            publish.gate(work, args.action, args.id)
+            return 0
+        if args.cmd == "takedown":
+            publish.takedown(work, database=args.database)
+            return 0
+        if args.cmd == "publish":
+            publish.Settings(work)  # what is missing is said before the long part, and before a key is made
+            if args.new_key:
+                print(f"key {publish.add_key(work)} made in WORK/keys/: it writes every file from now on")
+            if not args.forget_old_keys:
+                code = cmd_export(args)
+                if code:
+                    return code
+            publish.publish(work, dry_run=args.dry_run, forget=args.forget_old_keys)
+            if args.dry_run:
+                return 0
+        return 0 if publish.probe(work, note=lambda t: print(t, file=sys.stderr)) else 1
+    except publish.PublishError as e:
+        print(f"web: {e}", file=sys.stderr)
+        return e.code
+    except KeyboardInterrupt:
+        print("web: stopped", file=sys.stderr)
+        return 1
+
+
 def cmd_cards(args):
     from gamelab.web import battle_facts, mode_cards, modes_pages, stage_cards
     app, db = _open_app(args)
@@ -947,6 +1059,24 @@ def main(argv=None):
     c.add_argument("--job-timeout", type=int, default=300, metavar="S")
     k = sub.add_parser("cards", help="count the saved teams whose design A card builds from the cache files, and the mode results shown as played; draws nothing")
     k.add_argument("--dir", help="folder of site.db (default: web/ beside the history store)")
+    x = sub.add_parser("export", help="render the hosted copy into WORK/hosting/assets and check it; uploads nothing (WEB-15)")
+    x.add_argument("--dir", help="folder of site.db (default: web/ beside the history store)")
+    x.add_argument("--out", metavar="DIR", help="write there instead of WORK/hosting")
+    x.add_argument("--jobs", type=int, default=6, metavar="N", help="processes that render and check (default 6; 0: this one)")
+    u = sub.add_parser("publish", help="export the hosted copy, upload it with its Worker and probe the site (WEB-15)")
+    u.add_argument("--dir", help="folder of site.db (default: web/ beside the history store)")
+    u.add_argument("--jobs", type=int, default=6, metavar="N", help="processes that render and check (default 6; 0: this one)")
+    how = u.add_mutually_exclusive_group()
+    how.add_argument("--dry-run", action="store_true", help="export, then print what would be uploaded; wrangler is not started")
+    how.add_argument("--new-key", action="store_true", help="make a new key first and write every file with it")
+    how.add_argument("--forget-old-keys", action="store_true", help="no export: drop the older keys, when no published file needs one")
+    u.set_defaults(out=None)
+    g = sub.add_parser("gate", help="the passkeys of the hosted copy (WEB-15)")
+    g.add_argument("action", choices=("invite", "list", "remove", "revoke"))
+    g.add_argument("id", nargs="?", help="for remove: the first characters of a passkey's id")
+    sub.add_parser("probe", help="ask the hosted copy without a session: everything private must be refused (WEB-15)")
+    t = sub.add_parser("takedown", help="delete the hosted copy's Worker at Cloudflare, at once and without a question (WEB-15)")
+    t.add_argument("--database", action="store_true", help="delete the database of its passkeys too")
     r = sub.add_parser("roster", help="write the account's roster and hires for /modes (WEB-12)")
     r.add_argument("captures", nargs="+", help="capture folders holding a login reply of the account")
     r.add_argument("--uid", type=int, help="the account when the captures hold several")
@@ -970,7 +1100,8 @@ def main(argv=None):
             lineup.check_account_from(args.account_from)
         except ValueError as e:
             ap.error(str(e))
-    return {"build": cmd_build, "serve": cmd_serve, "check": cmd_check, "account": cmd_account, "roster": cmd_roster, "cards": cmd_cards}[args.cmd](args)
+    return {"build": cmd_build, "serve": cmd_serve, "check": cmd_check, "account": cmd_account, "roster": cmd_roster, "cards": cmd_cards, "export": cmd_export,
+            "publish": cmd_hosted, "gate": cmd_hosted, "probe": cmd_hosted, "takedown": cmd_hosted}[args.cmd](args)
 
 
 if __name__ == "__main__":

@@ -14,7 +14,6 @@ import tempfile
 import time
 import types
 import unittest
-from collections import Counter
 from pathlib import Path
 from unittest import mock
 
@@ -428,7 +427,7 @@ class Load(unittest.TestCase):
         for d in dirs:
             for ms, user in self.logins[Path(d).name]:
                 rows.append((ms, len(rows) + 1, str(d), user))
-        return rows, [], Counter()
+        return rows
 
     def switch(self):
         self.events.append(("switch",))
@@ -441,7 +440,7 @@ class Load(unittest.TestCase):
         with mock.patch.dict(os.environ, {"GAMELAB_WORK_DIR": str(self.work)}), \
                 mock.patch.object(info.capture_coverage, "main_work", lambda: self.work), \
                 mock.patch.object(info.mode_smoke, "use_hotupdate_pack", self.switch), \
-                mock.patch.object(info.lineup, "scan_captures", self.scan), \
+                mock.patch.object(info, "scan_logins", self.scan), \
                 mock.patch("gamelab.sim.host.available", lambda: self.pack), \
                 mock.patch("gamelab.sim.host.pool", lambda: POOL), \
                 mock.patch("gamelab.sim.host.new_runtime", lambda: cfg), \

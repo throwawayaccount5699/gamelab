@@ -25,7 +25,6 @@ import html
 import json
 import re
 import sys
-import time
 from collections import Counter
 from pathlib import Path
 
@@ -440,7 +439,8 @@ def _days(doc, now):
 
 
 def _body(app, name, doc):
-    w, now = _Words(app, doc), time.time()
+    from gamelab.web import modes_pages
+    w, now = _Words(app, doc), modes_pages._now(app)  # a hosted copy has one time for all its pages
     top = f'<p>For {e(name)} as of the login of <b>{e(levels.ms_text(doc["stamp"].get("login_ms")))}</b>.</p>'
     reasons = _reasons(app, name, doc, now)
     newer = ('<p class="banner" data-stale="newer">A newer game version is downloaded than the one this plan was made with. The costs '
@@ -474,4 +474,4 @@ def upgrades_page(app):
         print(f"web: no upgrade plan: {why}", file=sys.stderr)
         body = f"<p>There is no upgrade plan to show. Run <code>python -m tools.upgrades all --acct {e(name or 'NAME')}</code>.</p>"
     note = modes_pages.refresh_note(app, name)  # asking starts the refresh; it says that the page updates by itself
-    return pages.layout(TITLE, modes_pages._live(note[0] + body, 4 if note[1] else modes_pages.REFRESH_SECONDS), app.banners)
+    return pages.layout(TITLE, modes_pages._live(note[0] + body, 4 if note[1] else modes_pages.REFRESH_SECONDS, pages.hosted(app)), app.banners)

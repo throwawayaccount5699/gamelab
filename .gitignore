@@ -63,3 +63,9 @@ CLAUDE.local.md
 *.sqlite3
 *.pkl
 *.joblib
+# the hosted copy's Worker (WEB-15): its library is fetched by `npm ci`
+node_modules/
+.wrangler/
+
+# Skills that only the agents read, installed by scripts/agent_skills.py
+.claude/agent-skills/

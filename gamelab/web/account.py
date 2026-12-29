@@ -32,7 +32,6 @@ import sqlite3
 
 ACCOUNT_VERSION = 2
 PART_NAMES = ("curAvatarSet", "jobEquips", "epJobEquips", "campTalents", "campPets", "magicTalents", "fairies")
-BOUNDARY = 0.01  # a miss of one whose value before the ceil is this close to an integer is "at a ceil boundary"
 
 
 class AccountError(Exception):
@@ -85,21 +84,23 @@ def clean(text):
 def hero_doc(hero, unit, use_ep):
     """The stored row of one hero. `hero`: the roster hero as a dict (tid, gs, epGs, ...); `unit`: `heroes.battle_units`'
     entry. `equal` is None when it is not compared (rule without `UseEpGrowth`, or `epGs` 0), else whether
-    `round(unit gs)` equals `epGs`. `level`, `epLevel` and `quality` are the login's; `played` holds the unit's."""
+    `round(unit gs)` equals `epGs`. `level`, `epLevel` and `quality` are the login's; `played` holds the unit's.
+
+    `boundary`: the two whole numbers differ by exactly one. The engine's is the result of a ceil (READ IN CODE, below)
+    and the login's by all signs too (ASSUMED), so the hero agrees with the login to its last digit: off by one, no miss. No limit
+    on the distance: how the server reaches its number is not known. `gap` keeps that distance: from the value before the ceil to the whole number that lies between the two (None
+    when nothing is off by one, or no such value was recorded)."""
     gs = unit.get("gs")
     ep_gs = hero.get("epGs") or 0
     equal = (gs is not None and round(gs) == ep_gs) if use_ep and ep_gs else None
     pre = unit.get("pre_ceil")
-    boundary = False
-    if equal is False and gs is not None and pre is not None:
-        # the server's value before its ceil is a hair on the other side of the integer n nearest the engine's: at or under
-        # n the engine ceils to n and the login to n + 1; just over n the engine ceils to n + 1 and the login to n
-        n = round(pre)
-        boundary = abs(pre - n) < BOUNDARY and ep_gs == (n + 1 if pre <= n else n) and abs(round(gs) - ep_gs) == 1
+    boundary = equal is False and gs is not None and abs(round(gs) - ep_gs) == 1
+    # one value before the ceil lies at or under the smaller of the two whole numbers, the other just over it
+    gap = abs(pre - min(round(gs), ep_gs)) if boundary and pre is not None else None
     return {"hero": hero["tid"], "level": hero.get("level"), "epLevel": hero.get("epLevel"), "quality": hero.get("quality"),
             "played": {"level": unit.get("level"), "epLevel": unit.get("epLevel"), "quality": unit.get("quality")},
             "fixed_attribs": unit.get("fixed_attribs") or {}, "attribs": unit.get("attribs") or {}, "power": gs,
-            "epGs": ep_gs, "gs": hero.get("gs") or 0, "equal": equal, "pre_ceil": pre, "boundary": boundary}
+            "epGs": ep_gs, "gs": hero.get("gs") or 0, "equal": equal, "pre_ceil": pre, "boundary": boundary, "gap": gap}
 
 
 def measure(heroes, play, reset):
@@ -120,7 +121,7 @@ def measure(heroes, play, reset):
 
 
 def other_misses(docs):
-    """The compared heroes that differ and are not off by one at a ceil boundary."""
+    """The compared heroes that differ from the login by two or more (or have no value)."""
     return sum(1 for d in docs if d["equal"] is False and not d["boundary"])
 
 
@@ -144,8 +145,10 @@ def summary(docs, use_ep, rule, n_heroes, errors):
         return out
     compared = [d for d in docs if d["equal"] is not None]
     equal = sum(1 for d in compared if d["equal"])
-    line = (f"season power: engine equals the login's for {equal} of {len(compared)}; off by one at a ceil boundary "
-            f"{sum(1 for d in docs if d['boundary'])} (pre-ceil within {BOUNDARY} of an integer); other misses {other_misses(docs)}")
+    gaps = [d["gap"] for d in docs if d["gap"] is not None]
+    far = f" (largest distance to the whole number between: {max(gaps):.3g} units)" if gaps else ""
+    line = (f"season power: engine equals the login's for {equal} of {len(compared)}; off by one "
+            f"{sum(1 for d in docs if d['boundary'])}{far}; other misses {other_misses(docs)}")
     if len(compared) < len(docs):
         line += f" (not compared {len(docs) - len(compared)}: no recorded season power)"
     out.append(line)

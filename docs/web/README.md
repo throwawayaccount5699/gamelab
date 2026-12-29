@@ -412,7 +412,7 @@ tailscale serve reset            # undo
   `https://box.example.ts.net`. No wildcard, no CORS; the CSP and `no-store` are unchanged. `serve` exits 2 for an empty
   name or one with a scheme, slash, space, wildcard, port, or an IP address.
 - Use your own name from `tailscale status`; never commit it.
-- `scripts/site_restart.py` moves the site's worktree to `origin/main` and starts the site with this machine's Tailscale name, read at run time and never printed or stored; it replaces the hand start above.
+- `scripts/site_restart.py` moves the site's worktree to `origin/main` and starts the site with this machine's Tailscale name, read at run time and never printed or stored; it replaces the hand start above. Between the stop and the start it waits until the port can be bound, at most `--wait` seconds: connections that were just closed hold it for about half a minute (WEB-17).
 - **Do not use `tailscale funnel`.** It publishes to the open internet, and the site shows game data (docs/data-policy.md).
 - The layout has a viewport meta tag, and below 40 rem a wide table scrolls inside itself, so a phone does not scroll the page sideways.
 
@@ -606,6 +606,15 @@ fewer folders drops the logins of the others, and a team whose file lists a fold
 (with the reason on the page) instead of showing another folder's values. Run it again after every new capture. A cache that still holds version 1 rows makes the check's `roster:` line fail until it is run once; a cache with
 no `account_levels` key makes `levels:` print `no login list in the cache` and pass as long as no tile shows a level or a
 frame. The store version is unchanged (7).
+
+The folders and the exit code (WEB-17). Without `--account-from` the command reads the folders of `tools.web roster`
+(`_roster_folders` in `tools/web.py`): the captures, `records/sessions`, `modes/state` and `snapshot/streams`, minus
+offline-server runs. The season power is compared as two whole numbers, the engine's from a ceil (READ IN CODE) and the login's probably too (ASSUMED): a hero that is one off agrees with the login
+to its last digit and is counted as `off by one`, however far the engine's value before its ceil is from the whole number
+between the two (the largest distance is printed, and each row keeps its own as `gap`); two or more off is an `other miss`. How the server reaches its number is
+not known, so no limit on the distance is set. Exit 0: written; 3: written, and some hero is two or more off (one line on
+standard error); 1: not written (a hero failed twice, or the newest login is not the one probed); 2: bad use, or a cache that
+cannot take it.
 
 The check's `roster:` line (printed before `levels:`). `roster_lines` renders `/account` once and compares every row's quality,
 level and season level with the newest roster of the login list, which the rows did not come from. The shape:
@@ -809,12 +818,12 @@ The stage page is a header, a card column and folding panels. Everything is buil
 - **Made before your last level-up.** A lineup result whose `inputs.account.login_ms` is before the account's newest login (the files' own, and the cache's `account_login_ms` when the cache is this account's) says so. Dream Hunt plays standard levels and never says it. A Dream Realm result also carries a standard level; the rule follows the maintainer's wording and exempts Dream Hunt only.
 - **Extra units.** The first squares of a team are its heroes'; the rest are the heroes' subordinates in hero order (`heroes.subs` in the cache; ASSUMED order) and the pets (each pet carries its own slot). A square with no known unit is drawn as "extra unit" with a sentence.
 - **Safety.** GET and HEAD only, the loopback host check, the site's CSP. The URL never reaches the file system: account and result are looked up in the folder listing, and only a listed name is opened from the listing's own path (`../`, `%2f`, a name with `.json`, an unlisted name: 404). The pages refresh every 30 s through `static/live.js` (a same-origin `fetch` and `<script src>`, allowed by `default-src 'self'; script-src 'self'`): it swaps `#live` when it changed and keeps the scroll position and the open `<details>`. A `<meta refresh>` would lose the scroll position.
-- **Roster refresh by itself.** When the saved sessions (`captures/streams/*`, `modes/state/fetch-*`, `records/sessions/*`) hold material newer than an account's roster file and than the last try, `serve` runs `tools.web roster --acct NAME` in a background child (`gamelab/web/refresh.py`, one child chain at a time for all accounts), and `tools.web account --acct NAME ... --account-from <fetch folders>` after it when the roster's login changed and the site cache is that account's. Local files only: no login, no adb. The page says "Updating your heroes from your latest login" and refreshes every 4 s while it runs; a failure is said in plain words and its stamp is kept in `modes/state/refresh-NAME.json`, so it is not retried until newer material arrives. The server loads no lupa. `tools.web roster` also reads the fetch folders of the work folder by default (`--account-from` overrides), minus offline-server runs.
+- **Roster refresh by itself.** When the saved sessions (`captures/streams/*`, `modes/state/fetch-*`, `records/sessions/*`) hold material newer than an account's roster file and than the last try, `serve` runs `tools.web roster --acct NAME` in a background child (`gamelab/web/refresh.py`, one child chain at a time for all accounts), and `tools.web account --acct NAME ...` after it, which reads the same folders, when the roster's login changed and the site cache is that account's. Local files only: no login, no adb. The page says "Updating your heroes from your latest login" and refreshes every 4 s while it runs; a failure is said in plain words and its stamp is kept in `modes/state/refresh-NAME.json`, so it is not retried until newer material arrives, with two exceptions for the account child (WEB-17): each new server process asks it once more for the same login, and its failure is not told any more once the cache holds that login. Its exit 3 counts as written: the remark stays in the state file and the server log. The server loads no lupa. `tools.web roster` also reads the fetch folders of the work folder by default (`--account-from` overrides), minus offline-server runs.
 - **The crystal's square (OPT-76).** In a battle of pattern Defend the engine puts the crystal on one of the player's squares, and the battle ends when a unit of that square dies (`tools.lineup.defend_squares`). `tools.starts` writes the square of every such group of the config into `mode_starts.json` (`crystals`); `modes.read_all` holds every saved team against it. A result with a unit there is listed with the warning "wrong: a hero stands on the crystal's square; do not use this formation", one whose squares no file gives with "squares not known, may be wrong", and neither is ever the best team. A side file from before this key checks nothing: run `tools.starts` once.
 - **Stored battles (battle times, recovered squares).** `gamelab/web/battle_facts.py` (evidence in its docstring) asks the history store, read only, through the index `battles_by_uid (uid, grp, rule, result)`: one query per floor, in a background thread, when a result file names a floor not asked about; the answer is folded per team (sorted hero ids) and account state into `WORK/web/battle_facts.json`, which the pages read (no page queries the store). A tower or Union Campaign row says "average winning battle X s" (the mean `battle_secs` of the stored winning battles of that team: more than the file's own test battles, so the number is a different sample; where damage is not the score the fastest win is the best team, but the ranking key in `tools/lineup.py` is unchanged). A result saved without squares gets its squares, pet and artifact back only when every stored winning battle of that team on that floor agrees on one arrangement and one artifact; the page says so, otherwise the answer of `tools.starts` is next (above). A floor is asked again when its result file is newer than the time it was last asked, so a rerun shows by itself.
 - **The list (WEB-14).** Every row, also of one floor, of an "Other results" fold and of a multi-field entry, shows the portraits of its team: one line per distinct hero list. `tools.web cards` counts it on the rendered page: `mode rows: N of N result rows with a team show its portraits`, exit 1 when one does not. A folder of `WORK/modes` is an account when `WORK/keys/<name>.uid` is a regular file (`gamelab/accounts.py`: one file per account; only the names are read, never a content), so `state` and folders of start teams are not listed; without a `keys` folder there are no accounts and the page says so. Under Dura's table each of its towers in `mode_names` that has no saved result reads "<name>: not simulated yet", and one whose results are all under "Other results" reads "<name>: no saved result that can be played now; see Other results".
-- **Floors of one tower in one row.** In Dura's Trials and Legend Trial, neighbouring floors of one tower won by the same team (same heroes and artifact) are one row, with the team's portraits and a link to the first floor's page. Floors at or below the account's finished floor (`progress` of the roster file, read by `tools.web roster` the way `tools.modes` reads it: the newest `tower` panel reply's `towerEntries`, Dura's `maxFinishedFloor`) go in a closed "Floors you've passed" fold; a run is cut where the finished floor falls; with no progress nothing is folded. The tower id of a range is the `tid` of the `mode_names` towers.
-- **Towers are won by speed.** A Dura's Trials, Legend Trial or Union Campaign result says "won N of M test battles, average winning battle X s" (the time when the stored battles are known) in the list, the page head and the picture's line; the damage is in Details. Dream Realm keeps damage. A floor of a run says "The same team won floors A to B" and whether the squares, pet and artifact are the same on all of them or which floors differ. A grouped row shows 48 px portraits side by side (one line also at 390 px, where its cells stack).
+- **Floors of one tower in one row.** In Dura's Trials and Legend Trial, neighbouring floors of one tower are one row, with the team's portraits and a link to the first floor's page, only when the heroes, their squares, the pet and the artifact are the same on all of them and the team won every test battle on each. Every other floor has a row of its own with its own count: another square, pet or artifact, a lost test battle, too few fresh battles by the file's own word, or squares or an artifact that are not known. Floors at or below the account's finished floor (`progress` of the roster file, read by `tools.web roster` the way `tools.modes` reads it: the newest `tower` panel reply's `towerEntries`, Dura's `maxFinishedFloor`) go in a closed "Floors you've passed" fold; a run is cut where the finished floor falls; with no progress nothing is folded. The tower id of a range is the `tid` of the `mode_names` towers.
+- **Towers are won by speed.** A Dura's Trials, Legend Trial or Union Campaign result says "won N of M test battles, average winning battle X s" (the time when the stored battles are known) in the list, the page head and the picture's line; the damage is in Details. Dream Realm keeps damage. A floor of a run says "The same team won every test battle on floors A to B"; a floor outside a run says nothing of the others. A later check of a floor's team counts instead of the floor's own test battles, whether it went better or worse (`modes.later_checks`): a file in `WORK/lineup` that `tools.lineup --team --slots --flip --json` wrote for the same stage, heroes, squares, login, account state, template and pack, with more battles. A floor that lost a test battle reads the same on `/today`, `/modes` and its own page: its count, "won 5 of 13 test battles". A grouped row shows 48 px portraits side by side (one line also at 390 px, where its cells stack).
 - **Check line.** `tools.web check` prints `modes: N of M result files render`: each file is requested as a page (`check.modes_lines`); it renders when the file has no error of its own and its page holds a team card. A file that does not is named with its reason and the check exits 1; an account's files are read once, and a file that is not valid JSON and was saved less than 10 s ago (a search writing it) is left out and counted (`; S being written, skipped`). Numbers past 1e30 and ids past 2**31 count as not numbers, so no value can overflow a page. Tests: `tests/test_web_modes.py` (made-up ids in a temporary folder).
 - **Words, not ids (WEB-12, round 3).** Outside one closed `Details` fold at the bottom of each page, every word is one a player knows: no file name, group, rule, seed, square number, standard level or unit id (a test renders every page from made-up files and fails on any of them). Titles read `Legend Trial: <tower name>, floor 999`, `Dura's Trials: <tower name>, floor 888`, `Dream Realm: <boss name>, Endless` (the top level of a boss) or `..., level 5`, and `Dream Hunt: <the five bosses>` with each field headed by its boss. Damage reads `123 billion damage (average of 10 fresh test battles)` (floors and damage made up). The names are built into the cache by `tools.web build` (the `mode_names` meta key, `build.read_mode_names` / `mode_names_meta`; READ IN CODE configs `DreamBoss`, `BattleGroupName`, `BossRaceSchedule` with the monster of each field via `BattleField` and `BattleMonsterWave`, `Tower` with `TowerFloor`, `IdolTower` with `IdolTowerFloor`; a tower stage id is its range's first id plus the floor offset), translated through `gamelab.names`; the server only reads the key. An id with no name says "name not known yet" and the id sits in `Details`. Accounts `acctN` read "Account N".
 - **Twins, turrets, illusions.** `gamelab/web/extra_units.py` (evidence in its docstring): unit 84 is Elijah (blue ring, left half of the shared portrait) and 5016 is Lailah (pink ring, right half), because the game's art map gives both the same file; Zanie's 5021 and 5027 are "Turret 1" and "Turret 2" with a line that the game does not show which is which; 5013 is "Phraesto's illusion"; any other extra unit is "<hero>'s second unit". The real portrait has blue hair on its left half and pink on its right (tested when the art is in the work folder).
@@ -899,6 +908,45 @@ again (`gamelab/web/refresh.py`) after a new login and when its first day is not
   Dream Hunt has standard levels, so its teams do not age. The newest login is the later of the sheet's and the result files'. A climb file names
   no login: it gets that of the second machine's run that wrote it, else the card says that the login is not known. `tools.today sheet` prints the
   same as `open targets ready`. The open modes that are not on the page yet are named below the count.
+- **A login alone makes no team old (OPT-75).** A result counts as of the newest login while nothing that its team takes into a battle has
+  changed since its own: the team's heroes, its artifact, and the player-wide parts that `tools.lineup.refresh_account` takes from a login.
+  The sheet's `roster` says since when each of them is as it is (`tools/today_roster.py`: a hero by its whole entry, so a team may be called old
+  too often, never too seldom), and its `key` stays the same over a login that changed none of them. A hero or an artifact that is gone
+  makes the team old. *Blocked* rests on a search over the whole roster, so it holds only while no hero, artifact or part changed. A result of a login
+  after the sheet's, or a sheet without a usable `roster`, brings the plain rule back: only the newest login counts. A result that names no login keeps
+  its rule. Sheets are of version 2 since then: the site makes one of an older version again, and until it is there the page shows the old one with a note.
+- **The PC's runner (OPT-75).** With a `today/<account>-run.json`, which `scripts/daily.py` writes, one paragraph above the cards says
+  what the runs on the PC are doing and since when, the run, the last login try, and the command that may help. It is a warning when
+  they have stopped, the PC does not answer, or the runner's process is gone. Without the file, with a bad one, or without a sheet that can be drawn, there is no paragraph.
+- **Where a search starts (OPT-75).** The card of a Dream Realm boss says so when the day's folder has no start file from a shared
+  lineup (`tools.starts write`, by the names of its files): from example teams, or from the account's strongest heroes.
+- **The plan of the runs (OPT-75).** `tools.today plan --acct NAME` turns the open targets into runs for the PC (`tools/today_plan.py`, its
+  docstring has the rules) and ends with `runs: R planned, next NAME; open targets without a recipe: Z`. It knows no mode: how one is
+  searched is a recipe in `today/<account>-daily.json`, version 2, which a person writes. A new start, tree or mode is an entry there:
+
+  ```json
+  {"id": "dura", "mode": "dura", "when": ["missing", "unfinished"], "class": "must", "minutes": 40, "runs": 3,
+   "decided": ["who said that this may run, and what for", "2024-10-01"],
+   "argv": ["tools.modes", "dura", "{folders}", "{login}", "--acct", "{acct}", "--date", "{date}",
+            "--tower", "{tower}", "--from-floor", "{from}", "--to-floor", "{to}", "--extra", "4"]}
+  ```
+
+  | Key | What it does |
+  |---|---|
+  | `id`, `mode`, `unit`, `when` | 1 to 8 of a-z and 0-9; the row's mode; a pattern on its unit; the states it is for (`ready` only with the class `long`: an improvement run) |
+  | `argv` | the command; `{folders}`, `{login}` and `{files:PATTERN}` stand alone, other keys are filled from the run (`acct`, `date`, `name`, `out_root`, `best`, `budget`, `file`, `stem`, `from`, `to`) or the row |
+  | `each` | a pattern below the work folder: one run for each file, `{file}` and `{stem}` |
+  | `{files:PATTERN}` | every file that the pattern (with keys, below the work folder) finds, in name order; with none it is left out, and so is an option that had only such lists. Put it right after its own option: a flag without a value before it would go with it |
+  | `login` | a session folder below the work folder that `{login}` names whatever login is newer; no run when it is not there or does not go to the PC |
+  | `cut` | what follows a run that died: `resume` (also without the key) goes on with it, `next` fetches what it has and gives the recipe a new attempt, whose `{files:...}` can find that |
+  | `after` | the recipe that needs a `done` run first; with `"mode": null` it is a check, once a day and only when it is needed |
+  | `minutes`, `rate`, `min_minutes`, `span` | the longest time; battles a second, for `{budget}`; the shortest time before a close; the most floors of one run |
+  | `runs`, `class`, `decided` | the most runs for one target, start file and roster; `must` or `long`; the decision and its date |
+  | `tree`, `pc`, `start` | the PC tree, else the file's; `own` or `tree`, whose `scripts/pc.py` is called; options of `pc.py start` (`--unchecked`, `--audit`, `--canary V`, `--needs P`, `--adopt G`) |
+
+  A recipe that cannot be used ends the command with exit 2 and a sentence. A key without a value, a missing start file or a close that is too near is a line for
+  the target. Runs are counted for one roster (the sheet's `roster.key`), or for one login when the sheet has none; those of a recipe
+  with its own `login`, for that folder. In the plan file each run has `cut` and `login_folder`, the folder that it was given or null.
 - **Progress.** A tower's finished floor is the newest of the login, the tower's screen and what the maintainer states with
   `python -m tools.today at --acct NAME UNIT=FLOOR`; the card names the source, its time and the command. A stated floor holds for its season
   and until a newer login. A higher stated floor
@@ -910,3 +958,74 @@ again (`gamelab/web/refresh.py`) after a new login and when its first day is not
 - **Ends soon** leaves out an event whose next round opens at the same moment.
 - **No sheet.** No root, no file, one `check_doc` refuses, or another account's: the page holds only the command, and stderr gets
   one line with the reason.
+
+## Hosted copy (WEB-15)
+
+A copy of the site on the internet, readable with this computer off. This machine renders and encrypts the pages; a Cloudflare Worker
+(`hosting/worker/`) serves them. Visitors read the lore and the glossary, everything else needs a passkey. Nothing here holds
+the domain: it is a file of `WORK/keys/`.
+
+```sh
+.venv/bin/python -m tools.web export [--out DIR]   # render, encrypt and check the copy in WORK/hosting/; uploads nothing
+.venv/bin/python -m tools.web publish [--dry-run]  # export, upload, probe
+.venv/bin/python -m tools.web gate invite          # a code for one new device, 10 minutes
+.venv/bin/python -m tools.web gate list            # the passkeys; `gate remove ID` for a lost device, `gate revoke` ends every session
+.venv/bin/python -m tools.web probe                # ask the real site without a session
+.venv/bin/python -m tools.web takedown             # delete the site at Cloudflare, at once and without a question
+```
+
+| Rule | What | How confirmed |
+|---|---|---|
+| Format | `hosting/vectors.json`: addresses, packs, encryption. The export and the Worker both test against it | `tests/test_web_export.py`, `hosting/worker/test/` |
+| What is in it | Every address reached by links from `/` and every search title, from the site's own router. No file of the work folder is copied | A search title without a page, a page that fails or one that is still drawing fails the export |
+| Public pages | `PUBLIC_PAGES` of `gamelab/web/export.py`, rendered a second time by an app that can read three tables and raises for all else. `/lore/unlisted` stays closed: the client has no index for that dialogue | One private use, one link to a closed address, or any script but the date's or form fails the export |
+| The check | Every stored file is opened and read, uncompressed, for each value of `WORK/keys/` and each entry of the personal list. No key file or no list: nothing is written | A planted hit is found in every part of the files |
+| Two exceptions | A listed decimal inside a longer number, on game-data pages behind the login; a text of the game itself, on the lore pages: a line of `WORK/keys/hosting.allow` whose text is a whole entry of the language table | On any other or unknown page both still count |
+| Encryption | Every stored file, public ones too: AES-256-GCM under a key of `WORK/keys/site.cipher`. The nonce follows from name and content, so an unchanged file keeps its bytes and is not uploaded again | Byte-equal second export; a wrong key opens none |
+| Folder name | 32 random hex characters in `WORK/keys/site.prefix`; `publish` refuses a copy without it or without a key | `export.deployable` |
+| Date | Only in `/static/copy.js`; the reset on `/today` is counted by the reader's browser | One day later only that script and `/today` differ |
+
+**The keys.** `site.cipher` holds a line per key, the last one writes. `publish --new-key` adds one and uploads every file once;
+the first publish needs it. Do this when the key file, the token or the folder name may have been seen, not on a schedule.
+When the probe is right, `publish --forget-old-keys` removes the older ones here and at Cloudflare; it refuses while a
+published file still needs one. Versions kept at Cloudflare stay under their old key: after an exposure delete the Worker, then
+publish.
+
+**What encryption does not cover.** Cloudflare, the account and the token: the Worker holds the file keys. A fault in the gate: the
+Worker opens files for whoever passes it. It covers files that are served or listed without the Worker. Sizes, and which files
+did not change, can be seen.
+
+**What is not printed.** Wrangler's output is captured. `WORK/hosting/publish.log` keeps the last call with every file name, the
+domain, the folder name, the ids and the token replaced. The keys go to wrangler on standard input. One exception: a `takedown`
+that cannot read `site.host` or `cloudflare.database` cannot replace that value in the log. It then prints wrangler's exit code and
+the log's path only; the log is readable by this user alone.
+
+**Files of `WORK/keys/`.** `site.host`, `site.prefix`, `site.cipher` (made by `--new-key`), `cloudflare.account`,
+`cloudflare.database` (the id that `wrangler d1 create stage-browser-gate` prints), `cloudflare.token`. A missing one ends the
+command with exit 2 and its name, except `site.prefix` and `site.cipher`: without one of them the export still runs, and `publish` then
+refuses the copy with exit 1 and names the file. Any of them with wrong content: exit 2. Two are optional: `hosting.allow` (the rule
+above) and `cloudflare.analytics` (a token that only section 3 of `hosting/after-deploy.md` reads).
+
+**Set up once.** Node 22.19 or newer. Put the account and the token in `WORK/keys/` first; from the repository root:
+
+```sh
+npm ci --ignore-scripts --prefix hosting/worker && npm ci --ignore-scripts --prefix hosting/wrangler
+K=../afk-work/keys                        # WORK/keys
+w() { CLOUDFLARE_API_TOKEN=$(cat "$K/cloudflare.token") CLOUDFLARE_ACCOUNT_ID=$(cat "$K/cloudflare.account") \
+  WRANGLER_SEND_METRICS=false WRANGLER_WRITE_LOGS=false hosting/wrangler/node_modules/.bin/wrangler "$@"; }
+w d1 create stage-browser-gate            # the id it prints goes into WORK/keys/cloudflare.database
+w d1 execute stage-browser-gate --remote --yes --file hosting/schema.sql    # the tables; again after a change of the file
+```
+
+Without the tables nobody can sign in: every sign-in request answers 503.
+
+**The first publish is the switch-over.** Note the DNS records of both names before it (`hosting/after-deploy.md`, section 0). It takes the domain and its `www` name from any Worker that has them, and replaces DNS
+records in the way, without asking (READ IN CODE: wrangler 4.177.0 does so when its output is not a terminal). The way back is in
+the same file.
+
+**What the copy lacks.** Replay and live updates, the text search (titles only), other levels on `/stats`, pictures of saved teams
+other than the best and the other search's best.
+
+**Take it down.** `tools.web takedown` deletes the Worker with its files, versions and secret; a probe that finds a private page
+open prints this command. `takedown --database` deletes the passkeys and sessions too. After a deployment follow
+`hosting/after-deploy.md`.

@@ -13,6 +13,7 @@ from unittest import mock
 
 from gamelab import wire
 from gamelab.client import screens
+from gamelab.client.readings import replies
 from gamelab.client.screens import Row, validate
 from gamelab.paths import REPO_ROOT, InsideRepoError
 from tests.pack_state import hot_update_pack
@@ -316,6 +317,27 @@ class Selection(unittest.TestCase):
         send, left = self.select(refused={("charms", "listBag"): {}})
         self.assertEqual((send, left["listBag"]), (["openPanel"], "refused earlier"))
 
+    def test_a_row_that_changed_an_account_is_skipped_whatever_was_asked(self):
+        key = "charms", "listBag"
+        for kw in ({}, {"only": {key}}, {"earlier": {key}}, {"with_messages": True}):
+            with self.subTest(**kw):
+                send, left = self.select(changed={key}, **kw)
+                self.assertEqual(("listBag" in send, left["listBag"]), (False, "changed the account"))
+
+    def test_a_row_of_a_left_out_group_is_not_sent_and_has_its_group_as_the_reason(self):
+        send, left = self.select(left_groups={("charms", "listBag"): replies.MARK})
+        self.assertEqual((send, left["listBag"]), (["openPanel"], "mark not cleared"))
+
+    def test_both_tools_take_the_same_options(self):
+        from tools import scrape
+        for tool in (snapshot, scrape):
+            for given, want in (([], set()), (["--with-few"], {replies.FEW}), (["--with-marks"], {replies.MARK}),
+                                (["--with-unseen"], {replies.NO_REPLY}),
+                                (["--with-few", "--with-marks", "--with-unseen"], {replies.FEW, replies.MARK, replies.NO_REPLY})):
+                with self.subTest(tool=tool.__name__, given=given), mock.patch.object(tool, "fetch_command") as go:
+                    tool.main(["plan", "--acct", "acct1", *given])
+                    self.assertEqual(set(replies.OPTIONS) - replies.off(go.call_args.args[1]), want)
+
     def test_a_stale_or_invalid_row_is_not_sent_and_is_counted(self):
         for kind in ("stale", "invalid"):
             send, left = self.select(problems=[screens.Problem(("charms", "listBag"), kind, "x")])
@@ -327,13 +349,51 @@ class Selection(unittest.TestCase):
 
     def test_the_result_line_counts_every_candidate_once(self):
         rows, left = snapshot.select(self.rows, self.uni, ())
-        out = mock.Mock(opened={("charms", "openPanel"): 1}, refused={}, closed=[("charms", "listBag")])
+        out = mock.Mock(opened={("charms", "openPanel"): 1}, refused={}, changed=set(), closed=[("charms", "listBag")])
         done = snapshot.results(rows, left, out)
         self.assertEqual(set(done), set(screens.candidates(self.uni)))
         self.assertEqual(snapshot.fetched_line(done), "fetched 1 of 1 read-only requests of open features; not open 1, "
                          "changes 1, unclear 1, not reviewed 1, refused 0, player text 1")
         out.closed, out.refused = [], {("charms", "listBag"): 1002}
         self.assertIn("fetched 1 of 2 ", snapshot.fetched_line(snapshot.results(rows, left, out)))
+
+    def test_a_run_is_finished_only_when_nothing_that_can_be_read_is_left_out(self):
+        ended = mock.Mock(stop=None, detail=None)
+        line = lambda **kw: snapshot.stopped_line(ended, kw)   # noqa: E731
+        self.assertEqual(line(a="fetched", b="fetched earlier"), "stopped: no; finished: read 2, nothing left out")
+        done = {"a": "fetched", "b": "not open", "c": "changes", "d": "changes"}
+        self.assertEqual(line(**done), "stopped: no; finished: read 1; left out: changes 2, not open 1")
+        for why in ("unclear", "not reviewed", "stale", "not reached", "refused", "refused earlier", "player text", "not asked for"):
+            with self.subTest(why=why):
+                got = line(**done, x=why, y=why)
+                self.assertIn("; not finished: read 1; left out: ", got)
+                self.assertIn(f"{why} 2", got)
+        self.assertEqual(snapshot.stopped_line(mock.Mock(stop="server", detail="code 1005"), done), "stopped: server (code 1005)")
+        self.assertEqual(snapshot.stopped_line(mock.Mock(stop="timeout", detail=None), done), "stopped: timeout")
+
+    def test_the_next_run_goes_on_only_from_a_stopped_run_of_the_same_kind(self):
+        hour, now = 3600, 10 ** 9
+        base = {"pack": "7", "live": True, "stop": "server", "at": now - hour, "since": now - 2 * hour, "rows": {
+            "a.x": {"result": "fetched"}, "b.x": {"result": "fetched earlier"}, "c.x": {"result": "not reached"},
+            "d.x": {"result": "refused"}, "e.x": {"result": "refused earlier"}}, "refused": ["d.x"]}
+        goes = snapshot.Before({("a", "x"), ("b", "x")}, {("d", "x")}, now - 2 * hour)
+        cases = (("stopped", {}, True), ("ended", {"stop": None}, False), ("another pack", {"pack": "8"}, False),
+                 ("local", {"live": False}, False), ("too old", {"since": now - 6 * hour}, False), ("--only", {"since": None}, False))
+        for name, change, goes_on in cases:
+            with self.subTest(name), tempfile.TemporaryDirectory() as d:
+                (Path(d) / "fetch-1.json").write_text(json.dumps({**base, **change}), encoding="utf-8")
+                self.assertEqual(snapshot.before_a_stop(Path(d), True, "7", now), goes if goes_on else snapshot.Before())
+        with tempfile.TemporaryDirectory() as d:   # a newer run that ended closes the chain; reports of older versions have no time
+            old = {k: v for k, v in base.items() if k not in ("at", "since")}
+            for name, report in (("1", base), ("2", {**base, "stop": None, "at": now}), ("3", old)):
+                (Path(d) / f"fetch-{name}.json").write_text(json.dumps(report), encoding="utf-8")
+            self.assertEqual(snapshot.before_a_stop(Path(d), True, "7", now), snapshot.Before())
+
+    def test_a_refused_row_is_asked_again_after_24_hours_unless_its_feature_is_closed(self):
+        day, now = 24 * 3600, 10 ** 9
+        refused = {"young": {"code": 5001, "at": now - day + 1}, "old": {"code": 5001, "at": now - day},
+                   "closed": {"code": 82002, "at": 0}, "closed, no time": {"code": 1009}}
+        self.assertEqual(set(snapshot.left_out(refused, now)), {"young", "closed", "closed, no time"})
 
     def test_open_gates_follow_the_login(self):
         # 1 in the login's list, 2 not in it, 3 unlocked by the client itself, 4 without a config row
@@ -481,7 +541,8 @@ class FetchArguments(unittest.TestCase):
             ("run", "--to", "127.0.0.1:9"), ("run", "--live"), ("plan",),              # no --acct
             ("run", *ok, "--only", "gem.nothing"), ("plan", "--acct", "acct1", "--only", "gem"),
             ("run", *ok, "--only", "localArena.openPanel"),                            # an unclear row
-            ("run", *ok, "--max-refusals", "11"), ("run", *ok, "--max-refusals", "-1"),
+            ("run", *ok, "--max-refusals", "51"), ("run", *ok, "--max-refusals", "-1"),
+            ("run", *ok, "--max-refused", "101"), ("run", *ok, "--max-refused", "-1"),
             ("run", *ok, "--pace", "1.9"), ("run", *ok, "--pace", "nan"),
             ("run", *ok, "--max-requests", "601"), ("run", *ok, "--max-requests", "0"),
         ):
@@ -592,14 +653,14 @@ class OnThePack(unittest.TestCase):
     def session(self, rows=None, gates=ALL_GATES, **opts):
         from gamelab.client import session as sess
         from tests import test_client_session as tc
-        now, kw = [0.0], {k: opts.pop(k) for k in ("twice", "max_refusals", "max_requests") if k in opts}
+        now, kw = [0.0], {k: opts.pop(k) for k in ("twice", "max_refusals", "max_requests", "max_refused", "refused_before", "skip", "expect_uid") if k in opts}
 
         def clock():
             now[0] += 0.05
             return now[0]
         t = snapshot_server()(clock, **opts)
         s = sess.SnapshotSession(t, tc.KEY, tc.SIGN_KEY, tc.CFG, tc.TEMPLATE, read_only() if rows is None else rows,
-                                 gates_of=lambda login: gates, pool=self.pool, pace=2.0, clock=clock, expect_uid=None, **kw)
+                                 gates_of=lambda login: gates, pool=self.pool, pace=2.0, clock=clock, **{"expect_uid": None, **kw})
         return s, t
 
     def sent_rows(self, t):
@@ -633,13 +694,142 @@ class OnThePack(unittest.TestCase):
         self.assertEqual((out.stop, out.refused), (None, {("tower", "openPanel"): 1009}))
         self.assertEqual(self.sent_rows(t), self.IDS + ["1129/1", "1083/1", "1084/1"])
 
-    def test_the_third_refusal_stops_with_exit_3(self):
-        for limit, sent_ in ((None, 3), (0, 1), (10, 4)):
-            with self.subTest(limit=limit):
-                s, t = self.session(refuse=self.IDS, **({} if limit is None else {"max_refusals": limit}))
+    def many(self, refused):
+        """(rows, their IDs, the IDs to refuse): one reviewed read-only row per letter of `refused`, `x` is refused."""
+        rows = [r for r in REVIEWED if r.kind == "read-only"][:len(refused)]
+        self.assertEqual(len(rows), len(refused))
+        return rows, [r.id for r in rows], tuple(r.id for r, c in zip(rows, refused) if c == "x")
+
+    def test_the_eleventh_refusal_in_a_row_stops_with_exit_3(self):
+        for refused, limit, sent_ in (("x" * 10, None, None), ("x" * 11 + ".", None, 11), ("x" * 9 + "." + "x" * 9, None, None),
+                                      ("x" * 10 + "." + "x" * 11 + ".", None, 22), (".x.", 0, 2), ("x" * 3, 2, 3)):
+            with self.subTest(refused=refused, limit=limit):
+                rows, ids, refuse = self.many(refused)
+                s, t = self.session(rows, gates={g for r in rows for g in r.gate}, refuse=refuse,
+                                    **({} if limit is None else {"max_refusals": limit}))
                 out = s.run()
-                self.assertEqual(self.sent_rows(t), self.IDS[:sent_])
-                self.assertEqual((out.stop, out.code), (None, 0) if limit == 10 else ("refusal", 3))
+                self.assertEqual(self.sent_rows(t), ids[:sent_])
+                self.assertEqual((out.stop, out.code), (None, 0) if sent_ is None else ("refusal", 3))
+
+    def code_of(self, name):
+        return self.pool.FindEnumTypeByName("errorx.Code").values_by_name[name].number
+
+    def codes(self):
+        from gamelab.client.session import skip_codes
+        return skip_codes(self.probe.lua, self.pool)
+
+    def table(self):
+        """{code: (name, AlertType, note and text)} of the pack's `ErrorCode` table."""
+        names = {v.number: v.name for v in self.pool.FindEnumTypeByName("errorx.Code").values}
+        rows = self.probe.lua.execute("""
+            local o = {}
+            for id, r in pairs(ed.getDataTable('ErrorCode')) do
+                o[#o + 1] = {id, r.AlertType, tostring(r.CodeNote) .. tostring(r.DisplayText and _T(r.DisplayText))}
+            end
+            return o""")
+        return {int(r[1]): (names.get(int(r[1]), ""), r[2], r[3]) for r in rows.values()}
+
+    # what a skipped code may never be about: words in the names, and in the table's notes (server, account, login, rate, ban)
+    FAULTS = (r"Svr|Server|Login|Account|Role|Ban|Kick|Freq|Rate[A-Z]|Limit|Token|Session|Auth|SignCheck|Cheat|User|U[Ii][Dd]|SDK|"
+              r"Rpc|Gterm|Aoi|^DB|^K[Vv]|Http|Redis|Time[Oo]ut|Deadline|Unknown|Panic|Transfer|Version")
+    NOTES = "\u670d\u52a1\u5668|\u8d26\u53f7|\u5e10\u53f7|\u767b\u5f55|\u767b\u9646|\u9891\u7387|\u5c01\u7981"
+
+    def test_no_skipped_code_speaks_about_the_server_the_login_or_the_account(self):
+        from gamelab.client.session import FEATURE_CODES, SKIP_CODES
+        table, codes = self.table(), self.codes()
+        self.assertEqual((len(codes), {table[c][0] for c in codes}), (len(SKIP_CODES), set(SKIP_CODES)))
+        self.assertTrue(all(SKIP_CODES.values()))
+        self.assertGreaterEqual(min(codes), 5000)
+        for code in codes | set(FEATURE_CODES):
+            name, alert, note = table[code]
+            with self.subTest(name=name):
+                self.assertNotRegex(name, self.FAULTS)
+                self.assertNotRegex(note, self.NOTES)
+                self.assertIn(alert, ("Tips", "Alert", "Hide"))
+
+    # one or more of each family of faults that the table marks `Tips` or `Alert`, as it does a closed event
+    STOPS = ("FreqLimitExceed", "AccountInfoNotMatch", "AccountUIDRecommendFail", "AccountRoleExceedLimit", "AccountRegisterNotOpen",
+             "SvrIDrNewFailed", "SvrCantCreateRole", "KVFlushDelayDBFailed", "DBCGetValueFailed", "RpcxAuthCheckFail",
+             "RpcxTimeoutRequest", "RpcxServerShutdown", "GtermSessionClosed", "ServerUnknown", "RedisKeyNotFound",
+             "ContextDeadlineExceeded", "SDKUserAPIFailed", "SDKAppIDInvalid", "MoveCheatCheckFailed", "HttpTimeout", "AoiLoginTimeOut",
+             "AoiActorInvalid", "GmSystemLocked", "BpPanic", "TransferNotOpen", "RevivalSvrIDInvalid")
+
+    def test_server_rate_and_account_faults_stop_at_once_though_the_client_goes_on(self):
+        table, codes = self.table(), self.codes()
+        for name in self.STOPS:
+            code = self.code_of(name)
+            with self.subTest(name=name):
+                self.assertIn(table[code][1], ("Tips", "Alert", "Hide"))
+                self.assertNotIn(code, codes)
+        self.assertEqual({c for c, (n, _, _) in table.items() if c // 1000 in (16, 38, 40, 41, 43, 55, 57, 74, 78, 98)} & codes, set())
+        for name in self.STOPS[:16]:
+            with self.subTest(sent=name):
+                s, t = self.session(refuse=("1137/1",), error=self.code_of(name), skip=codes)
+                out = s.run()
+                self.assertEqual((out.stop, out.code, out.refused, self.sent_rows(t)), ("server", 15, {}, self.IDS[:2]))
+
+    def test_a_code_on_the_list_refuses_the_row_and_the_next_is_sent(self):
+        codes = self.codes()
+        for name in ("CsvNotFound", "GuildVSNotInMatch", "GuildVSNotOpen", "TowerNotOpen"):   # Alert, Alert, Hide, Tips
+            code = self.code_of(name)
+            with self.subTest(name=name):
+                s, t = self.session(refuse=("1137/1",), error=code, skip=codes, twice=True)
+                out = s.run()
+                self.assertEqual((out.stop, out.refused), (None, {("tower", "openPanel"): code}))
+                self.assertEqual(self.sent_rows(t), self.IDS + ["1129/1", "1083/1", "1084/1"])   # not asked in the second pass
+                self.assertEqual(out.opened, {r.key: 2 for r in read_only() if r.module != "tower"})
+
+    def test_the_whole_run_has_a_limit_beside_the_one_in_a_row(self):
+        rows, ids, refuse = self.many("x." * 25)
+        gates = {g for r in rows for g in r.gate}
+        for limit, sent_ in ((None, 41), (0, 1), (24, 49), (25, None)):   # the 21st refusal is row 41
+            with self.subTest(limit=limit):
+                s, t = self.session(rows, gates=gates, refuse=refuse, **({} if limit is None else {"max_refused": limit}))
+                out = s.run()
+                self.assertEqual(self.sent_rows(t), ids[:sent_])
+                self.assertEqual((out.stop, out.code), (None, 0) if sent_ is None else ("refusal", 3))
+                if sent_:
+                    self.assertEqual(out.detail, f"{(sent_ + 1) // 2} in all")
+
+    def test_the_rows_refused_before_a_stop_count_for_the_limit(self):
+        before = {("other", f"q{i}") for i in range(3)}
+        for limit, sent_, stop in ((4, 2, "refusal"), (2, 1, "refusal"), (5, 4, None)):
+            with self.subTest(limit=limit):
+                s, t = self.session(refuse=self.IDS[:2], refused_before=before, max_refused=limit)
+                out = s.run()
+                self.assertEqual((out.stop, self.sent_rows(t)), (stop, self.IDS[:sent_]))
+        s, t = self.session(refuse=self.IDS[:1], refused_before={("dreamBoss", "openPanel")}, max_refused=1)
+        self.assertEqual((s.run().stop, self.sent_rows(t)), (None, self.IDS))   # the same row again is one row
+
+    def test_a_code_that_is_on_no_list_stops_at_once_and_writes_no_row(self):
+        codes, table = self.codes(), self.table()
+        ends = {c for c, row in table.items() if c >= 5000 and row[1] in ("Quit", "Banned")}
+        self.assertLessEqual({self.code_of("SvrIDInfoLose"), self.code_of("SvrIDInvalid")}, ends)   # the session's fault
+        self.assertNotIn(999999, table)
+        for code in (*sorted(ends), 1002, 1005, 1012, 1013, 1016, 4010, 4013, 999999):   # 1012: a second login
+            with self.subTest(code=code):
+                s, t = self.session(refuse=("1137/1",), error=code, skip=codes)
+                out = s.run()
+                self.assertEqual((out.stop, out.code, out.detail, out.refused), ("server", 15, f"code {code}", {}))
+                self.assertEqual(self.sent_rows(t), self.IDS[:2])
+
+    def test_the_session_stops_stand_with_the_skip_list(self):
+        from gamelab.client.transport import Refused
+        codes = self.codes()
+        s, t = self.session(skip=codes, expect_uid=1)
+        self.assertEqual((s.run().code, self.sent_rows(t)), (13, []))
+        s, t = self.session(skip=codes, control="1137/1")
+        self.assertEqual((s.run().code, self.sent_rows(t)), (6, self.IDS[:2]))
+        s, t = self.session(skip=codes)
+        send = t.send
+
+        def guard(body):
+            if len(t.seen) == 3:
+                raise Refused("a frame that is not allowed")
+            send(body)
+        t.send = guard
+        out = s.run()
+        self.assertEqual((out.code, out.detail, self.sent_rows(t)), (10, "Refused", self.IDS[:1]))
 
     def test_only_the_codes_of_a_closed_feature_are_skipped(self):
         from gamelab.client.session import FEATURE_CODES
@@ -728,7 +918,8 @@ class OnThePack(unittest.TestCase):
         self.assertEqual((code, ids), (0, ["11/1", "11/12", *self.IDS]), err)
         self.assertRegex(out.splitlines()[0], r"^pack \d+(-[0-9a-f]{8})?$")
         self.assertIn("fetched 4 of 4 read-only requests of open features; not open 0, changes 0, unclear 1, not reviewed ", out)
-        self.assertIn("stopped: no, finished", out)
+        todo = len(screens.candidates(screens.universe(self.pool))) - len(RUN_ROWS)
+        self.assertEqual(out.splitlines()[-1], f"stopped: no; not finished: read 4; left out: not reviewed {todo}, unclear 1")
         folder, = (work / "snapshot" / "local").iterdir()   # a local server's replies: where no other tool looks
         self.assertFalse((work / "modes").exists())
         self.assertEqual(len(list(folder.glob("*_dn.bin"))), 1)
@@ -750,12 +941,170 @@ class OnThePack(unittest.TestCase):
         code, out, _, ids = self.command("run", work=work)   # it answered: off the list
         self.assertEqual(ids[2:], self.IDS)
 
-    def test_a_server_error_leaves_no_row_in_the_refused_list(self):
+    def test_a_row_that_changes_the_account_stops_with_exit_16_and_is_never_sent_again(self):
+        from tests.test_scrape_session import changing_server
+        before, name = (".".join(r.key) for r in read_only()[:2])
+        both = f"{name} or {before}: a push: flag"   # a late push may be of the row before
+        for opts, detail in (({"changes": self.IDS[1]}, f"{name}: flag"), ({"pushes": self.IDS[1]}, both),
+                             ({"pushes": self.IDS[1], "refuse": (self.IDS[1],)}, both)):
+            with self.subTest(**opts):
+                work = self.work()
+                with mock.patch(f"{__name__}.snapshot_server", changing_server):
+                    code, out, err, ids = self.command("run", work=work, **opts)
+                self.assertEqual((code, ids[2:]), (16, self.IDS[:2]), err)
+                self.assertEqual(out.splitlines()[-1], f"stopped: override ({detail})")
+                snap = work / "snapshot"
+                report = json.loads(next((snap / "acct1").glob("fetch-*.json")).read_text(encoding="utf-8"))
+                self.assertEqual((report["stop"], report["rows"][name]["result"]), ("override", "changed the account"))
+                self.assertEqual(len(list((snap / "local").glob("*/*_dn.bin"))), 1)   # the replies are on disk
+                code, out, _, ids = self.command("run", "--retry-refused", work=work)
+                self.assertEqual((code, ids[2:]), (0, self.IDS[2:]))   # the first was read, the second never again
+                self.assertIn(f"changed the account {1 if detail != both else 2}", out)
+        (snap / "acct1").rename(snap / "acct2")   # another account did it
+        self.assertEqual(self.command("run", work=work)[3][2:], self.IDS[2:])
+
+    def test_a_block_that_the_index_does_not_take_is_named_and_recorded_before_the_next_run(self):
+        from gamelab.client import ledger
+        from tests.test_scrape_session import changing_server
+        work, name = self.work(), ".".join(read_only()[0].key)
+        with mock.patch(f"{__name__}.snapshot_server", changing_server), \
+                mock.patch.object(ledger.Index, "record", side_effect=OSError("disk full")):
+            code, _, err, _ = self.command("run", work=work, changes=self.IDS[0])
+        self.assertEqual(code, 16)
+        self.assertIn(f"{name} is NOT WRITTEN DOWN as blocked (OSError); kept as a file", err)
+        with mock.patch.object(ledger.Index, "block", side_effect=OSError("disk full")):
+            self.assertEqual(self.command("run", work=work)[0::3], (1, []))
+        self.assertEqual(self.command("run", work=work)[3][2:], self.IDS[1:])
+
+    def test_the_default_sends_no_row_of_a_group_and_each_option_adds_its_own(self):
+        """Over every reviewed row, with the groups of the pack in use; the same rows as `tools.scrape` takes."""
+        from gamelab.client import readings
+        from tools import scrape
+        of = replies.groups([r.key for r in REVIEWED], self.probe.lua, self.pool, {m for m, _ in screens.universe(self.pool)})
+        rows = [r for r in REVIEWED if r.kind == "read-only"]
+        self.assertEqual({of[r.key] for r in rows}, {replies.CLEAN, *replies.OPTIONS})   # each group has a row to leave out
+        with mock.patch.object(screens, "ROWS", REVIEWED):
+            laid = {r.key: r.kind for r in readings.rows()[0]}
+        self.assertEqual({laid[r.key] for r in rows}, {"read-only"})   # no row that the later reading calls something else
+        pack = snapshot.Pack("1", self.pool, self.probe)
+        with mock.patch.object(screens, "ROWS", REVIEWED), mock.patch.object(screens, "drift", lambda *a: []):
+            for given, more in (([], set()), (["--with-few"], {replies.FEW}), (["--with-marks"], {replies.MARK}),
+                                (["--with-unseen"], {replies.NO_REPLY})):
+                with self.subTest(given=given):
+                    args = []
+                    for tool in (snapshot, scrape):
+                        with mock.patch.object(tool, "fetch_command") as go:
+                            tool.main(["plan", "--acct", "acct1", "--with-messages", *given])
+                        args.append(go.call_args.args[1])
+                    args[1].tier, args[1].only = (), {r.key for r in rows}
+                    out = []
+                    send, left, need = snapshot.prepare(args[0], pack, {}, of)
+                    snapshot.print_plan(args[0], pack, send, left, need, of, out.append)
+                    want = {r.key for r in rows if of[r.key] in {replies.CLEAN, *more}}
+                    self.assertEqual({r.key for r in send}, want)
+                    self.assertEqual({r.key: left[r.key] for r in rows if r.key not in want},
+                                     {r.key: of[r.key] for r in rows if r.key not in want})
+                    self.assertEqual({u.row.key for u in scrape.Setup(args[1], pack).units}, want)
+                    named = [line for line in out if line.startswith("also sends")]
+                    self.assertEqual(len(named), len(more))
+                    self.assertTrue(all(".".join(k) in named[0] for k in want if of[k] in more))
+
+    def test_only_of_a_left_out_row_is_exit_1_before_a_socket(self):
+        with mock.patch.object(screens, "ROWS", REVIEWED):
+            code, _, err, ids = self.command("run", "--only", "stage.openPanel", work=self.work())
+        self.assertEqual((code, ids), (1, []))
+        self.assertIn("mark not cleared", err)
+
+    def test_an_index_that_cannot_be_read_makes_no_login(self):
         work = self.work()
-        code, out, _, ids = self.command("run", work=work, refuse=("1137/1",), error=1005)
-        self.assertEqual((code, ids[2:]), (15, self.IDS[:2]))
-        self.assertIn("stopped: server (code 1005)", out)
-        self.assertFalse((work / "snapshot" / "acct1" / "refused.json").exists())
+        (work / "snapshot" / "acct2").mkdir(parents=True)
+        (work / "snapshot" / "acct2" / "scrape.db").write_bytes(b"no database" * 99)
+        code, _, err, ids = self.command("run", work=work)
+        self.assertEqual((code, ids), (1, []))
+        self.assertIn("cannot run", err)
+
+    def test_a_push_that_changes_the_account_with_a_login_stops_nothing(self):
+        from tests.test_scrape_session import changing_server
+        with mock.patch(f"{__name__}.snapshot_server", changing_server):
+            for opts in ({"pushes": "11/12"}, {"pushes_after": "11/12"}):
+                with self.subTest(**opts):
+                    out = self.session(**opts)[0].run()
+                    self.assertEqual((out.stop, out.changed, len(out.opened)), (None, set(), 4))
+
+    def test_a_server_error_leaves_no_row_in_the_refused_list(self):
+        for name in ("MessageRateLimit", "SvrIDInfoLose", "FreqLimitExceed", "RpcxServerShutdown"):
+            error = self.code_of(name)
+            with self.subTest(error=error):
+                work = self.work()
+                code, out, _, ids = self.command("run", work=work, refuse=("1137/1",), error=error)
+                self.assertEqual((code, ids[2:]), (15, self.IDS[:2]))
+                self.assertIn(f"stopped: server (code {error} {name})", out)
+                self.assertFalse((work / "snapshot" / "acct1" / "refused.json").exists())
+
+    def test_the_run_after_a_stop_goes_on_where_it_ended(self):
+        work, error = self.work(), self.code_of("FreqLimitExceed")
+        run = lambda *argv, **kw: self.command("run", *argv, work=work, **kw)   # noqa: E731
+        code, _, _, ids = run(refuse=("1083/1",), error=error)
+        self.assertEqual((code, ids[2:]), (15, self.IDS[:3]))
+        code, out, _, _ = self.command("plan", work=work)
+        self.assertIn("rows: 4 read-only", out)   # `plan` is about live runs, and this one was local
+        code, out, _, ids = run("--only", "gem.openPanel")   # asks what it names, and changes nothing for the next
+        self.assertEqual((code, ids[2:]), (0, ["1084/1"]))
+        self.assertIn("not finished: read 1; left out: not asked for 3", out)
+        code, out, _, ids = run(refuse=("1084/1",), error=error)   # the row that stopped it first; a second stop
+        self.assertEqual((code, ids[2:]), (15, self.IDS[2:]))
+        self.assertIn("fetched earlier 2", out)
+        code, out, _, ids = run()   # what both runs had read is not asked
+        self.assertEqual((code, ids[2:]), (0, self.IDS[3:]))
+        self.assertIn("not finished: read 4; left out: not reviewed", out)
+        self.assertEqual(run()[3][2:], self.IDS)   # that one ended by itself: everything again
+
+    def test_a_run_after_a_refusal_stop_has_no_new_allowance_and_an_empty_one_says_what_is_left(self):
+        work, error = self.work(), self.code_of("CsvNotFound")
+        run = lambda *argv, **kw: self.command("run", "--max-refused", "1", *argv, work=work, error=error, **kw)   # noqa: E731
+        code, out, _, ids = run(refuse=self.IDS[:2])
+        self.assertEqual((code, ids[2:]), (3, self.IDS[:2]))
+        self.assertIn("stopped: refusal (2 in all)", out)
+        code, out, _, ids = run(refuse=self.IDS[3:])   # one more refusal is over the limit
+        self.assertEqual((code, ids[2:]), (3, self.IDS[2:]))
+        self.assertIn("stopped: refusal (3 in all)", out)
+        code, out, _, ids = run()
+        self.assertEqual((code, ids), (0, []))
+        self.assertIn("nothing to send: no login", out)
+        self.assertRegex(out.splitlines()[-1], r"^stopped: no; not finished: read 1; left out: not reviewed \d+, refused earlier 3, unclear 1$")
+
+    def test_a_row_refused_with_its_own_code_is_written_down_and_the_run_goes_on(self):
+        import time
+        work, error = self.work(), self.code_of("CsvNotFound")
+        code, out, _, ids = self.command("run", work=work, refuse=("1137/1",), error=error)
+        self.assertEqual((code, ids[2:]), (0, self.IDS))
+        self.assertIn("fetched 3 of 4 ", out)
+        path = work / "snapshot" / "acct1" / "refused.json"
+        entry = snapshot.read_refused(path, False)["tower", "openPanel"]
+        self.assertEqual(entry["code"], error)
+        self.assertLess(abs(time.time() - entry["at"]), 600)
+        for hours, asked in ((23, 3), (25, 4)):
+            with self.subTest(hours=hours):
+                snapshot.write_refused(path, False, {("tower", "openPanel"): {**entry, "at": int(time.time()) - hours * 3600}})
+                code, out, _, ids = self.command("run", work=work)
+                self.assertEqual((code, len(ids[2:])), (0, asked))
+        self.assertEqual(snapshot.read_refused(path, False), {})   # it answered
+
+    def test_an_error_table_that_cannot_be_read_is_exit_1_before_a_socket(self):
+        from types import SimpleNamespace
+        from gamelab.client.session import skip_codes
+        from lupa import LuaRuntime
+        for source in ("nil", "{}", "setmetatable({}, {__index = function() return {AlertType = 'Quit'} end})"):
+            with self.subTest(source=source):
+                lua = LuaRuntime()
+                lua.execute(f"ed = {{getDataTable = function() return {source} end}}")
+                with self.assertRaises(ValueError):
+                    skip_codes(lua, self.pool)
+        pack = snapshot.Pack("1", self.pool, SimpleNamespace(lua=lua))
+        with mock.patch.object(snapshot, "open_pack", return_value=pack):
+            code, _, err, ids = self.command("run", work=self.work())
+        self.assertEqual((code, ids), (1, []))
+        self.assertIn("ErrorCode table", err)
 
     def test_the_gates_come_from_the_login(self):
         code, out, _, ids = self.command("run", work=self.work(), modules=("Module_Gem",), schedule=False)
@@ -787,6 +1136,7 @@ class OnThePack(unittest.TestCase):
             code, out, _, ids = self.command("run", work=self.work())
         self.assertEqual((code, ids), (0, []))
         self.assertIn("nothing to send: no login", out)
+        self.assertRegex(out.splitlines()[-1], r"^stopped: no; not finished: read 0; left out: not reviewed \d+, stale 4, unclear 1$")
 
     def test_an_empty_session_folder_is_removed(self):
         import socket

@@ -184,14 +184,30 @@ def _messages(stream, pool, key, type_name):
             continue
 
 
+def _down(desc, type_name, _plans={}):
+    """{number of a field of `desc` that can lead to a message of `type_name`: whether it is repeated}, from the schemas."""
+    plan = _plans.get((desc, type_name))
+    if plan is None:
+        from tools.replay_battles import can_hold, message_fields
+        plan = _plans[(desc, type_name)] = {
+            f.number: f.label == f.LABEL_REPEATED for f in message_fields(desc)
+            if can_hold(f.message_type, type_name, lambda d: d.full_name == type_name)}
+    return plan
+
+
 def _find(m, type_name):
-    if m.DESCRIPTOR.full_name == type_name:
+    desc = m.DESCRIPTOR
+    if desc.full_name == type_name:
         yield m
         return
+    down = _down(desc, type_name)
+    if not down:
+        return
     for f, v in m.ListFields():
-        if f.message_type is None or f.message_type.GetOptions().map_entry:
+        repeated = down.get(f.number)
+        if repeated is None:
             continue
-        for x in (v if f.label == f.LABEL_REPEATED else [v]):
+        for x in (v if repeated else [v]):
             yield from _find(x, type_name)
 
 

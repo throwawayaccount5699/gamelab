@@ -2,6 +2,7 @@
 
     .venv/bin/python -m tools.starts                  # after every batch of fetched results
     .venv/bin/python -m tools.starts --prove-stages   # the same, and the proof also over the saved stage results
+    .venv/bin/python -m tools.starts write --acct NAME [--share K]   # start files for the day's runs: tools/share_starts.py
 
 Why: a result file saved before WEB-14 has no squares on its ranking rows, so its page cannot show what was played. The
 squares follow from the run's own inputs: the template it names, its hero pool, and the field. This command asks
@@ -350,6 +351,10 @@ def read_all(paths):
 
 
 def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["write"]:
+        from tools import share_starts
+        return share_starts.main(argv[1:])
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--prove-stages", action="store_true",
                     help="also derive for the saved stage results (WORK/lineup), for the proof only: nothing of them is written")
