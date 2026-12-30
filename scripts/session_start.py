@@ -70,7 +70,12 @@ def personal(*args):
 
 
 def hooks_state():
-    if run("git", "config", "core.hooksPath") == ".githooks":
+    """The setting may name the folder from the checkout, or by its full path here or in the main checkout: git runs the
+    hooks in each case."""
+    value = run("git", "config", "core.hooksPath")
+    folder = (ROOT / value).resolve()
+    known = {(top / ".githooks").resolve() for top in (ROOT, paths.main_checkout(ROOT))}
+    if value and folder in known and os.access(folder / "pre-commit", os.X_OK):
         return "hooks ok"
     return "hooks NOT installed (sh scripts/install_hooks.sh)"
 

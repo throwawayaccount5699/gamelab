@@ -380,6 +380,15 @@ class ItemTest(Base):
         self.assertEqual(self.git("rev-parse", "origin/main"), moved)
         self.refused(8, "rebase needed")
 
+    def test_a_branch_whose_changes_main_holds_already_needs_no_rebase(self):
+        tree = self.git("rev-parse", "env-9-thing^{tree}")
+        squashed = self.git("commit-tree", tree, "-p", self.root, "-m", "the same, as one commit")
+        self.git("update-ref", "refs/heads/main", squashed)
+        self.git("push", "-q", "origin", "main")
+        self.git("reset", "-q", "--hard")
+        self.git("update-ref", "refs/remotes/origin/main", squashed)
+        self.refused(2, "nothing to ship: main already holds the changes of env-9-thing")
+
     def test_main_that_moves_between_the_checks_and_the_push(self):
         real = publish.ready
 

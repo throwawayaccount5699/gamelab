@@ -136,6 +136,12 @@ def descends(commit, base):
     return run_git("merge-base", "--is-ancestor", base, commit).returncode == 0
 
 
+def held(commit, base):
+    """Whether a merge of `commit` into `base` would change nothing: its changes are there, under other commits."""
+    p = run_git("merge-tree", "--write-tree", base, commit)
+    return p.returncode == 0 and p.stdout.strip() == must(run_git("rev-parse", base + "^{tree}"))
+
+
 def fetch_main():
     """The finished fetch of the public `main`, which anyone may read: no token, and no question on the terminal. Its full
     name: for `main` alone git takes a tag of that name first."""
@@ -354,6 +360,8 @@ def ready(a, folder, again=False):
         raise Stop(2, "main is not an item")
     tip, main = commit_id(f"refs/heads/{branch}"), commit_id("refs/remotes/origin/main")
     if not descends(tip, main):
+        if held(tip, main):
+            raise Stop(2, f"nothing to ship: main already holds the changes of {branch}")
         raise Stop(8, f"rebase needed: {branch} does not descend from origin/main")
     parent = commit_id(f"refs/remotes/origin/{branch}") if a.fix else main
     if not descends(parent, main):

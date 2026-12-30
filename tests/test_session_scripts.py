@@ -42,6 +42,25 @@ class SessionScripts(unittest.TestCase):
         self.assertIn("SIM-1", rows[0])
         self.assertIn("in progress", rows[0])
 
+    def test_hooks_are_installed_however_the_setting_spells_their_folder(self):
+        with tempfile.TemporaryDirectory() as d:
+            main = Path(d).resolve() / "checkout"
+            tree = main / ".claude" / "worktrees" / "a"
+            for folder in (main, tree):
+                (folder / ".githooks").mkdir(parents=True)
+                (folder / ".analysis-root").touch()
+                (folder / ".githooks" / "pre-commit").touch(mode=0o755)
+            (main / "other").mkdir()
+            good = [".githooks", ".githooks/", str(main / ".githooks"), str(tree / ".githooks")]
+            bad = ["", "/dev/null", "other", str(main / "other"), str(main / "none" / ".githooks")]
+            with mock.patch.object(session_start, "ROOT", tree):
+                for value in good + bad:
+                    with self.subTest(value), mock.patch.object(session_start, "run", lambda *_, v=value: v):
+                        self.assertEqual(session_start.hooks_state() == "hooks ok", value in good)
+                (tree / ".githooks" / "pre-commit").chmod(0o644)  # git passes over a hook that is not executable
+                with mock.patch.object(session_start, "run", lambda *_: ".githooks"):
+                    self.assertIn("NOT installed", session_start.hooks_state())
+
     def test_pc_line_counts_the_runs_not_fetched(self):
         with tempfile.TemporaryDirectory() as d:
             work, config = Path(d).resolve() / "afk-work", Path(d) / "pc.json"
