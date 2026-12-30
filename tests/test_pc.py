@@ -1005,7 +1005,7 @@ class TestVerbTest(CodeBase):
             code, lines = self.verb("tests/test_a.py", what)
             self.assertEqual((code, len(lines)), (2, 1), what)
         for args in (["--junitxml=a"], ["--basetemp", "a"], ["-p", "a"], ["-c", "a"], ["-o", "a=b"], ["--rootdir=a"],
-                     ["--jobs", "0"], ["--jobs", "17"], ["--max", "0"]):
+                     ["--jobs", "0"], ["--jobs", "x"], ["--max", "0"]):
             with self.assertRaises(SystemExit) as e, contextlib.redirect_stderr(io.StringIO()):
                 self.verb("tests/test_a.py", *args)
             self.assertEqual(e.exception.code, 2, args)
@@ -1098,15 +1098,29 @@ class TestVerbTest(CodeBase):
 
     def test_slots_used_up(self):
         self.assertEqual(self.verb()[0], 0)
-        slots = [self.far / "slots" / f"{n:02}" for n in range(pc_remote.SLOTS)]
-        with pc_remote.held(slots, 13, 0, "busy"):
-            self.assertEqual(self.pc.call("info", tests=str(self.far))[0]["tests"], 13)
-            code, lines = self.verb("tests/test_a.py", "--wait", "1")  # 4 are not free
+        n = pc_remote.test_slots(self.root)
+        slots = [self.far / "slots" / f"{i:02}" for i in range(n)]
+        with pc_remote.held(slots, n - 1, 0, "busy"):
+            self.assertEqual(self.pc.call("info", tests=str(self.far))[0]["tests"], n - 1)
+            code, lines = self.verb("tests/test_a.py", "--wait", "1", "--jobs", "2")  # 2 are not free
             self.assertEqual((code, len(lines)), (5, 1))
             self.assertIn("no room", lines[0])
-            self.assertEqual(self.verb("tests/test_a.py", "--wait", "1", "--jobs", "3")[0], 0)
+            self.assertEqual(self.verb("tests/test_a.py", "--wait", "1", "--jobs", "1")[0], 0)
         self.assertEqual(self.pc.call("info", tests=str(self.far))[0]["tests"], 0)
         self.assertEqual(self.pc.call("info")[0]["tests"], 0)
+
+    def test_the_tests_take_what_the_cap_allows_and_everything_without_one(self):
+        root = self.tmp / "capped"
+        (root / pc_remote.CAP).parent.mkdir(parents=True)
+        with mock.patch.object(pc_remote.os, "cpu_count", lambda: 32):
+            for text, slots, half in ((None, 32, 16), ("16", 16, 8), ("1", 1, 1), ("0", 32, 16), ("64", 32, 16)):
+                with self.subTest(text):
+                    if text is not None:
+                        (root / pc_remote.CAP).write_text(text + "\n", encoding="ascii")
+                    self.assertEqual(pc_remote.test_slots(root), slots)
+                    self.assertEqual(pc_remote.test_jobs(None, slots), half)  # a call that names no number
+                    self.assertEqual(pc_remote.test_jobs(99, slots), slots)  # never more than there are
+                    self.assertEqual(pc_remote.test_jobs(1, slots), 1)
 
     def test_slots_are_taken_off_the_load(self):
         pc.quiet({"load": 20.0, "tests": 12}, {}, False)

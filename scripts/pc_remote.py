@@ -40,7 +40,7 @@ only reads, and follows no link.
 Tests (`pc.py test`). The verbs `t_*` run with this file installed in a second root, which has a clone and no work folder
 (tests_only()), so nothing they do can touch a run. mark_tests() makes that root before this file is installed there, and
 a folder without its mark is left alone. There, `trees/<key>.lock` belongs to one worktree of the Mac and
-`slots/` holds one file for each of SLOTS processes; both are held with flock, which ends with its holder. t_run() works
+`slots/` holds one file for each of test_slots() processes; both are held with flock, which ends with its holder. t_run() works
 while its caller waits: it writes a line break each second, so that a cut connection
 shows, and then ends the tests, those processes too that a test put in a session of their own: they are known by the
 TMPDIR of the call.
@@ -166,7 +166,6 @@ exec taskset -c 0-$((n-1)) %s "$@"
 """
 PASSES = 20  # of one walk over the processes, each over what the one before could not see
 LATER = 2  # seconds after which threads() looks again: a call that read the old number may still have been starting
-SLOTS = 16  # test processes of all `pc.py test` calls together
 UNUSED = 7 * 86400  # seconds after which the tree of a worktree that tests no more is removed
 TREE_KEY = r"[0-9a-f]{12}"
 TESTS_MARK = "TESTS_ROOT"  # in a tests root: no other folder is one, and nothing is changed there
@@ -2090,17 +2089,28 @@ def view_argv(run_root, folder, argv):
             *map(str, argv)]
 
 
+def test_slots(run_root):
+    """How many test processes all `pc.py test` calls may have together: the cap (`pc.py threads`), else every processor."""
+    return min(cap_of(run_root) or os.cpu_count(), os.cpu_count())
+
+
+def test_jobs(asked, slots):
+    """The processes of one call: what it asks for, at most all; without a number half of them, so that two calls fit."""
+    return min(asked, slots) if asked else max(1, slots // 2)
+
+
 def t_run(root, args, upload):
     """Test `commit` in the tree of `key`: the compile lines, then scripts/pytest_parts.py with `select`. The download is
     gzip JSON: the log, and the junit file or null."""
     tests_only(root, args["run_root"])
     for s in SIGNALS:
         signal.signal(s, leave)
-    key, jobs, tree = args["key"], args["jobs"], test_tree(root, args["key"])
+    key, most, tree = args["key"], test_slots(args["run_root"]), test_tree(root, args["key"])
+    jobs = test_jobs(args["jobs"], most)
     for name in ("trees", "slots"):
         (root / name).mkdir(exist_ok=True)
     lock, record, tmp = root / "trees" / f"{key}.lock", root / "trees" / f"{key}.json", root / "tmp" / key
-    slots = [root / "slots" / f"{n:02}" for n in range(SLOTS)]
+    slots = [root / "slots" / f"{n:02}" for n in range(most)]
     for other in tree_locks(root):  # a killed call gave its slots back, but its tests may go on
         if (root / "trees" / f"{other.stem}.json").exists():
             with contextlib.suppress(Refused), held([other], 1, 0, "in use"):
@@ -2122,7 +2132,7 @@ def t_run(root, args, upload):
         env = environment(PATH=f"{os.path.dirname(uv)}{os.pathsep}{os.environ.get('PATH', os.defpath)}", PYTHONUTF8="1",
                           TMPDIR=str(test_tmp(root, key)),
                           PYTEST_ADDOPTS=shlex.join([f"--junitxml={junit}", *args["options"]]))
-        with held(slots, jobs, args["wait"], f"no room for {jobs} more test processes on the PC, which takes {SLOTS}"), \
+        with held(slots, jobs, args["wait"], f"no room for {jobs} more test processes on the PC, which takes {most}"), \
                 open(tmp / "log.txt", "wb") as log:
             began = time.monotonic()
             codes = []

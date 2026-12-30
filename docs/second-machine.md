@@ -760,6 +760,13 @@ a runner that was killed `stopped`.
 
 ### A cap on the processors
 
+It is a switch, and `pc.py check` says how it stands. No document or tool sets a limit beside it:
+
+```sh
+.venv/bin/python scripts/pc.py threads 0     # no limit: runs, gates and tests may use every processor
+.venv/bin/python scripts/pc.py threads 16    # hold all of it to 16, live runs too
+```
+
 `pc.py threads N` holds everything of ours on the PC to the first N processors, by CPU affinity, and prints
 `cap N of P processors; K of K processes of ours on them`. A process on fewer of these processors counts as on them, one
 with a thread on any other does not (`test_a_process_on_fewer_processors_is_on_them`). Exit 1 when that count is not
@@ -915,9 +922,10 @@ files count, ignored ones do not. It is for the tests of one step. **It is not a
   it, and no work folder may lie in it: move one away that a test made. Nothing of PCROOT is read, written or
   locked, so a live search and its results are left alone but for the processors.
   (`test_verb_tests_root`, `test_verb_only_in_a_marked_root`, `test_verb_a_link_out_of_the_tests_root`, `test_verb_beside_the_run_root`, `test_verb_environment`)
-- **How much it takes.** 4 processes a call (`--jobs`, at most 16) and 16 for all calls together, at normal priority. A call waits
+- **How much it takes.** All calls together have as many processes as `threads` allows, every processor without a cap, and one call takes
+  half of them (`--jobs N` for another number), at normal priority. A call waits
   up to 120 s (`--wait`) for room, and as long for another call of the same worktree, then exits 5. Different worktrees run
-  at once. (`test_slots_used_up`, `test_verb_same_worktree_twice`, `test_verb_two_worktrees_at_once`)
+  at once. (`test_the_tests_take_what_the_cap_allows_and_everything_without_one`, `test_slots_used_up`, `test_verb_same_worktree_twice`, `test_verb_two_worktrees_at_once`)
 - **How it ends.** After 900 s (`--max`) the tests are ended, exit 1. When the connection is cut they end too, and the call is
   given again. Processes that a test put in a session of their own end with it: they are known by a TMPDIR that is
   the call's or lies below it, which no run has. What a killed call left ends with the next call of any worktree. (`test_verb_time_limit`,

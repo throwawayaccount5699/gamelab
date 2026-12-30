@@ -300,7 +300,6 @@ START_FIRST, START_EVERY = (0.05, 0.1, 0.2), 0.5
 LIVE_EVERY = 90  # seconds between two rounds of `live`
 GATE_EVERY = 30  # seconds between two looks at a gate, which takes about half an hour
 REPLAYED = 32  # battles of a run that the PC plays again in a new process
-TEST_JOBS, TEST_JOBS_MOST = 4, 16  # processes of one `test` call; pc_remote.SLOTS is for all calls together
 TEST_MAX, TEST_WAIT = 900, 120  # seconds that the tests may take, and that a call waits for room
 TEST_BUNDLE = 20 * 1000 * 1000  # bytes of a snapshot; the whole history is far smaller
 TEST_FOLDERS = ("gamelab", "tools", "tests", "scripts", "docs")  # where a file that HEAD has not may lie
@@ -3262,8 +3261,8 @@ def main(argv, transport=Ssh, out=None):
     test.add_argument("-m", metavar="EXPR", help="as pytest's")
     test.add_argument("-x", action="store_true", help="each part of the tests stops at its first failure")
     test.add_argument("--tree", default=".", help="the tree on this machine (default: the one of the current folder)")
-    test.add_argument("--jobs", type=int, choices=range(1, TEST_JOBS_MOST + 1), default=TEST_JOBS,
-                      help=f"test processes at a time ({TEST_JOBS})")
+    test.add_argument("--jobs", type=whole_number, metavar="N",
+                      help="test processes at a time (half of what `threads` allows; at most all of it)")
     test.add_argument("--max", type=whole_number, default=TEST_MAX, metavar="S",
                       help=f"end the tests after S seconds ({TEST_MAX})")
     test.add_argument("--wait", type=whole_number, default=TEST_WAIT, metavar="S",

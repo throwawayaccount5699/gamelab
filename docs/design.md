@@ -455,7 +455,7 @@ is built and counts as missing until its file exists.
 | Arena advice | `python -m tools.arena advise DIR --acct NAME` |
 | Arena back-test | `python -m tools.arena advise --backtest --acct NAME` |
 | PC status | `scripts/pc.py check` |
-| PC processors that our runs, gates and tests may use, live ones too | `scripts/pc.py threads N` |
+| PC processors that our runs, gates and tests may use, live ones too | `scripts/pc.py threads N`; 0 lifts the limit |
 | PC inputs | `scripts/pc.py inputs --push` |
 | Is a login token left in what the PC gets or has (after every push of captures) | `scripts/pc.py sweep` |
 | PC parity | `scripts/pc.py parity` |
