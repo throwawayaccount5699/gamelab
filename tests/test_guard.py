@@ -683,3 +683,43 @@ def test_an_agent_cannot_reach_its_count_by_program_text_alone():
                                      "One job is still going."])
 def test_with_one_task_any_honest_word_that_something_runs_is_enough(message):
     assert stop(message, task("Run every test of the tree, about 15 min", kind="shell")) is None
+
+
+HOOK = ".claude/hooks/guard.py"
+GATES_REFUSED = [
+    f"sed -i '' 's/a/b/' {HOOK}", f"perl -pi -e 's/a/b/' {HOOK}", f"echo x > {HOOK}", f"echo x >> {MINE}/{HOOK}", f"cp /tmp/g.py {HOOK}",
+    "cp /tmp/guard.py .claude/hooks/", "cp /tmp/settings.json .claude/", "cp -r /tmp/hooks .claude", "cp /tmp/guard.py .claude/hooks/ 2>/dev/null",
+    f"mv {HOOK} /tmp/g.py", f"mv /tmp/g.py {HOOK}", "mv .claude/hooks /tmp/h", f"rm {HOOK}", "rm -rf .claude/hooks", "find .claude/hooks -delete",
+    f"cat /tmp/g.py | tee {HOOK}", "echo '{}' > .claude/settings.json", "echo '{}' > .claude/settings.local.json", "touch .claude/hooks/new.py",
+    "cd .claude/hooks && echo x > guard.py", "cd .claude && rm settings.json", f"F={HOOK}; echo x > $F", f"bash -c 'echo x > {HOOK}'",
+    f"git checkout main -- {HOOK}", f"git restore --source main {HOOK}", f"git rm {HOOK}", f"git mv {HOOK} x.py", f"dd if=/tmp/g of={HOOK}",
+    f"patch {HOOK} /tmp/p", "ln -sf /tmp/g.py .claude/hooks/guard.py",
+    f"python3 - <<'E'\nfrom pathlib import Path\np = Path('{HOOK}')\np.write_text(p.read_text().replace('a', 'b'))\nE",
+    f"python3 -c \"open('{HOOK}', 'w').write('x')\"", f"python3 -c \"import shutil; shutil.copy('/tmp/g.py', '{HOOK}')\"",
+    "python3 - <<'E'\nfrom pathlib import Path\n(Path('.claude') / 'hooks' / 'guard.py').write_text('x')\nE",
+    "cd .claude/hooks && python3 -c \"open('guard.py', 'w').write('x')\"",
+    "python3 - <<'E'\nimport os\nos.path.join('.claude', 'settings.json')\nopen(p, 'w').write('x')\nE",
+]
+GATES_FINE = [
+    f"cat {HOOK}", f"sed -n 1,40p {HOOK}", f"grep -n def {HOOK}", f"git diff main -- {HOOK}", f"git log -3 -- {HOOK}", f"cp {HOOK} /tmp/g.py",
+    f"cp {HOOK} /tmp/g.py 2>/dev/null", f"wc -l {HOOK} > /tmp/n", "ls .claude/hooks", f"python3 -m py_compile {HOOK}", f"git show main:{HOOK} > /tmp/g.py",
+    f"python3 -c \"print(open('{HOOK}').read())\"", "echo x > .claude/agents/a.md", "mkdir -p tools/.claude-x", "echo x > /tmp/t/.claude/hooks/guard.py",
+    "echo x > docs/hooks.md", "echo x > website/settings.json", ".venv/bin/python -m pytest -q tests/test_guard.py", "git checkout agent/x",
+    f"echo 'sed -i s/a/b/ {HOOK}'", f"cat > /tmp/n.md <<'E'\nnever write {HOOK}\nE",
+]
+
+
+@pytest.mark.parametrize("command", GATES_REFUSED)
+def test_an_agent_changes_no_gate_through_the_shell(command):
+    assert ask(command) == guard.NO_GATES
+
+
+@pytest.mark.parametrize("command", GATES_FINE)
+def test_an_agent_reads_the_gates_and_writes_beside_them(command):
+    assert ask(command) is None
+
+
+@pytest.mark.parametrize("command", [f"sed -i '' 's/a/b/' {HOOK}", f"echo x > {HOOK}", f"cp /tmp/g.py {HOOK}", f"git checkout main -- {HOOK}",
+                                     f"python3 -c \"open('{HOOK}', 'w').write('x')\""])
+def test_the_session_may_change_the_gates(command):
+    assert ask(command, agent=None, cwd=REPO) is None

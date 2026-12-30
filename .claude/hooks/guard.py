@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """PreToolUse gate: refuses what agents must never do, whatever the permission mode.
 
-Why: rules in prose were broken. The chat history of this project (2026-12-29) holds 174 kill-by-name commands, one of
-which closed the maintainer's editor, 1,960 sleeps of 30 s or more and 1,393 polling loops. Agents never push, merge,
-deploy or write to a live database (maintainer decision 2026-12-29).
+Why: rules in prose were broken: a kill by name can close the maintainer's editor, and long sleeps and polling loops hold a
+session up. Agents never push, merge, deploy or write to a live database (maintainer decision 2026-12-29).
 
 This stops mistakes, not a program that hides what it does: a script file can still call git. The read-only GitHub token
 is the barrier for that. Runs under the system's Python 3.9, standard library only. Reads the hook's JSON on stdin and
@@ -17,7 +16,8 @@ A variable is read when the same command sets it to plain text, and a path that 
 by them; any other variable cannot be read here and is refused as a target. A stored credential is not read by its
 file either: by a command that reads files, by program text that gives the file's name to a call, or by the Read tool.
 Where a call comes from is the hook's `cwd`; `cd` inside one command is followed. What a started program does to files
-(a formatter, an installer) is not seen here.
+(a formatter, an installer) is not seen here. A subagent changes no gate: neither the hooks nor the settings, by the edit
+tools, by a shell command that names them as its target, or by program text that writes and names them.
 """
 import json
 import os
@@ -73,6 +73,8 @@ NO_SECRET = "Agents never read a stored credential."
 NO_ESTIMATE = ("This may run for over 10 minutes. Say in the command's description how long and why, with a number "
                "(for example: 'about 15 min: every test of the tree'), and start it in the background.")
 NO_GATES = "A subagent may not change the gates that hold it. Report what should change."
+GATE = re.compile(r"/\.claude/(?:hooks(?:/|$)|settings[^/]*$)")
+GATE_TEXT = re.compile(r"\.claude\W{1,12}(?:hooks|settings)")  # in program text, its parts joined or apart
 BUDGET = "gamelab-agent-budget"  # the folder where agent_limit.py counts a subagent's calls
 NO_DELETE = ("Delete only inside the folder you work in or a temporary folder, by a path written out (no variable that this "
              "command does not set). What you did not make is not yours to remove: say what should go and why.")
@@ -127,6 +129,36 @@ def foreign(word, cwd):
     if path is None:
         return True
     return within(path, CALL["repo"]) and not within(path, CALL["own"]) and not TEMPORARY.search(path)
+
+
+def is_gate(word, cwd):
+    """For a subagent: `word` is one of the hooks or settings files, or their folder. A copy in a temporary folder is none."""
+    path = place(word, cwd) if CALL["agent"] else None
+    return path is not None and bool(GATE.search(path)) and not TEMPORARY.search(path)
+
+
+def gate_reason(name, words, args, outs, cwd):
+    """A subagent's command that writes, moves, deletes or restores a gate. One that reads it passes."""
+    if not CALL["agent"]:
+        return None
+    plain = [w for w in args if not w.startswith("-")]
+    targets = list(outs)
+    if name in DELETERS or name in ("tee", "touch", "mkdir", "patch", "chmod"):
+        targets += plain
+    elif name in COPIERS and plain:
+        into = plain[-1].rstrip("/")
+        targets += [into, *(into + "/" + w.rstrip("/").rsplit("/", 1)[-1] for w in plain[:-1])]
+        targets += plain[:-1] if name == "mv" else []
+    elif name == "dd":
+        targets += [w[3:] for w in plain if w.startswith("of=")]
+    elif name == "find":
+        targets += find_deletes(args) or []
+    elif name in ("sed", "perl") and any(re.match(r"-[a-zA-Z]*i|--in-place", w) for w in args):
+        targets += plain[1:]
+    elif name == "git":
+        verb, cwd = git_parts(words, cwd)
+        targets += verb[1:] if verb[0] in ("checkout", "restore", "rm", "mv", "clean") else []
+    return NO_GATES if any(is_gate(w, cwd) for w in targets) else None
 
 
 def redirects(words):
@@ -225,6 +257,8 @@ def folder_reason(name, words, cwd):
         return None
     args, outs, _ = redirects(words if re.match(r"(?:\d*|&)[<>]", words[0]) else words[1:])
     plain = [w for w in args if not w.startswith("-")]
+    if gate_reason(name, words, args, outs, cwd):
+        return NO_GATES
     if any(foreign(w, cwd) for w in outs):
         return NO_FOLDER
     if name in DELETERS and any(not_mine(w, cwd) for w in plain):
@@ -474,6 +508,8 @@ def code_folder(code, cwd):
     path there."""
     if not CALL["agent"] or CALL["cwd"] is None or not WRITE_SIGN.search(code):
         return None
+    if GATE_TEXT.search(code) or is_gate(".", cwd):
+        return NO_GATES
     if foreign(".", cwd):
         return NO_FOLDER
     for path in re.findall(r"['\"]((?:/|\.\./|~/)[^'\"\n\s{}$%*\\]*)['\"]", code):
