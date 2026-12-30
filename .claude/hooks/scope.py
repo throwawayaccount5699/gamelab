@@ -20,7 +20,7 @@ def context(prompt):
 if __name__ == "__main__":
     try:
         text = context(str(json.load(sys.stdin).get("prompt", "")))
-    except ValueError:
+    except (ValueError, AttributeError):  # no JSON, or JSON that is no object: say nothing, never block
         text = ""
     if text:
         print(text)
