@@ -81,7 +81,7 @@ def _no_private_files(tmp_path_factory):
     """The personal check's list, values file and notes folder of this machine are out of reach."""
     empty = tmp_path_factory.mktemp("private")
     names = {"GAMELAB_PERSONAL_LIST": "personal.list", "GAMELAB_ACCOUNT_VALUES": "account-values.txt",
-             "GAMELAB_REPLY_VALUES": "reply-values.txt", "GAMELAB_NOTES_DIR": "afk-notes"}
+             "GAMELAB_REPLY_VALUES": "reply-values.txt", "GAMELAB_NOTES_DIR": "no-notes"}
     old = {name: os.environ.get(name) for name in (*names, "GAMELAB_TEST_WORK_DIR")}
     os.environ.update({name: str(empty / file) for name, file in names.items()})
     os.environ["GAMELAB_TEST_WORK_DIR"] = "a test planted this work folder and its data is made up"

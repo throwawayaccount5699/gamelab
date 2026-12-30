@@ -10,6 +10,7 @@ pages of output to find the counts. This runs them all and prints only the resul
     .venv/bin/python scripts/pr_gate.py --sim --base   # + the same on origin/main, for the before count
     .venv/bin/python scripts/pr_gate.py --report       # + three lines: branch, changed files, tests added (ENV-4)
     .venv/bin/python scripts/pr_gate.py --after-pc FILE  # only what a gate on the PC leaves for this machine (ENV-11)
+    .venv/bin/python scripts/pr_gate.py --changed [REF]  # a step's check: the tests the change can affect, on the PC
 
 Each result line is printed to stdout when its step ends. Lines that start with `now: ` go to stderr while it runs: which
 step started, and how far the tests are.
@@ -17,6 +18,14 @@ step started, and how far the tests are.
 The tests run in parts, several pytest processes at a time (scripts/pytest_parts.py, ENV-11), and every collected test
 must report. A failing pytest line names the failing tests (`failed: path::name`, at most 8) and says how many did not
 report, so a failure needs no second run.
+
+--changed is a step's check and no gate. Its tests run on the PC (`scripts/pc.py test`, which sends the tree as it is,
+with what is not committed), because a wide step took this machine 11 to 14 minutes a commit, MEASURED (3 runs). The
+tests that the PC skipped, the ones that need this machine's files or macOS, then run here, and the line counts both. One
+that fails alone runs again with its whole file (a test may need the ones before it), and that result counts.
+When the PC gives no count (not reachable, no config, no room, a refusal, its time limit) every chosen test runs here
+and the line says why. --here asks for that. When the change means every test, they run here too: `pc.py test` takes
+chosen tests only.
 
 --after-pc runs the data check, the personal check and the tests whose ids are in FILE, one a line: the ones the PC
 skipped. A test that is skipped here too ran nowhere, so it fails the line.
@@ -63,6 +72,8 @@ PY = str(ROOT / ".venv" / "bin" / "python")
 OLDEST = "3.11"  # the oldest Python in CI's matrix and in pyproject.toml's requires-python
 SOURCES = ["gamelab", "tools", "tests", "scripts"]  # as CI
 NEW_TEST = r"^\+\s*(?:async\s+)?def test_"  # an added test function in a `git diff -U0`
+PC_COUNT = re.compile(r"^tests on the PC: (?:nothing ran: )?(\d+) passed, (\d+) skipped, (\d+) failed of (\d+) in (\d+) s",
+                      re.M)
 
 
 def run_tests(jobs):
@@ -71,9 +82,108 @@ def run_tests(jobs):
     return result.ok, f"pytest: {'PASS' if result.ok else 'FAIL'} {pytest_parts.line(result)}"
 
 
-def run_changed(base, jobs):
+def pc_tests(tests):
+    """`tests` on the PC, through scripts/pc.py test: ((passed, skipped, failed, total, seconds), the ids that failed, the
+    ids left for this machine), or (None, why there is no count, []). The command is its own process: it ends itself at
+    its time limit, and nothing of it is loaded in a tree that has not got it. A count is used only when it is whole and
+    every skipped test has its id: an id that was lost would be a test that ran nowhere."""
+    if not (ROOT / "scripts" / "pc.py").is_file():
+        return None, "this tree has no scripts/pc.py", []
+    now(f"tests on the PC started: {len(tests)} test files")
+
+    def ended(number, frame):  # subprocess.run ends its child when an exception passes through it, not at a signal
+        raise SystemExit(128 + number)
+    before = signal.signal(signal.SIGTERM, ended)
+    try:
+        p = subprocess.run([PY, "scripts/pc.py", "test", "--tree", str(ROOT), *tests], cwd=ROOT, stdin=subprocess.DEVNULL,
+                           capture_output=True, text=True, errors="replace")
+    finally:
+        signal.signal(signal.SIGTERM, before)
+    lines = (p.stdout + p.stderr).strip().splitlines()
+    for text in lines:
+        now(text)
+    count = PC_COUNT.search(p.stdout)
+    if not count:
+        return None, f"exit {p.returncode}: {lines[-1] if lines else 'no output'}", []
+    passed, skipped, failed, total, seconds = map(int, count.groups())
+    left = []
+    if skipped:
+        from scripts import pc
+        try:
+            left = pc.skipped_ids(ROOT).read_text(encoding="utf-8").split("\n")[:-1]
+        except OSError:
+            return None, "the PC skipped tests and their ids could not be read here", []
+    if not passed and not failed:
+        return None, "the PC ran none of them", []
+    if passed + skipped + failed != total or (p.returncode and not failed) or len(set(left)) != skipped:
+        return None, f"exit {p.returncode} and a count that cannot be used: {count[0]}; {len(left)} ids of skipped tests", []
+    return (passed, skipped, failed, total, seconds), re.findall(r"^failed: (\S+::.*)$", p.stdout, re.M), left
+
+
+def files_of(ids):
+    return sorted({i.partition("::")[0] for i in ids})
+
+
+def states(result):
+    """{id: failed | skipped | missing | passed} of a run."""
+    found = dict.fromkeys(result.collected, "passed")
+    for state in ("skipped", "failed", "missing"):
+        found.update(dict.fromkeys(getattr(result, state), state))
+    return found
+
+
+def split_line(counts, bad, left, here, again=None):
+    """(ok, the counts of a run that the PC and this machine share). `here` is the Result of the `left` tests, run by
+    their ids, or None. `again` is the Result of the whole files of the ones that failed so, or None: a test may need
+    the ones before it in its file (MEASURED: 27 of 91 left tests failed alone and passed with their file), and what a
+    test does with its file is what a run of every test here would show. Another test of such a file that fails here,
+    though it passed on the PC, fails the step and is named."""
+    passed, skipped, failed, total, seconds = counts
+    text, more = f"on the PC {total - len(left)} in {seconds} s", []
+    if here is not None:
+        found, mine, spent = states(here), set(left), here.seconds
+        if again is not None:
+            found.update(states(again))
+            more, spent = [i for i in again.failed if i not in mine], spent + again.seconds
+        lost = [i for i in left if found.get(i, "missing") == "missing"]
+        error = here.error or (again.error if again is not None else None)
+        if lost or error:
+            return False, (f"{len(lost)} of {len(left)} tests left by the PC did not report here: "
+                           f"{pytest_parts.line(here if again is None or here.error else again)}"
+                           + (f"; failed on the PC: {pytest_parts.named(bad, 8)}" if bad else ""))
+        failed_here, still = [i for i in left if found[i] == "failed"], [i for i in left if found[i] == "skipped"]
+        passed, failed = passed + len(left) - len(failed_here) - len(still), failed + len(failed_here)
+        skipped, bad = skipped - len(left) + len(still), [*bad, *failed_here, *more]
+        text += f", here {len(left)} left by the PC in {round(spent)} s"
+        if again is not None:
+            text += f", {len(here.failed)} of them again with their {len(files_of(here.failed))} files"
+    detail = f"{passed} passed, {skipped} skipped, {failed} failed of {total}; {text}"
+    if more:
+        detail += f"; {len(more)} more failed here that passed on the PC"
+    if bad:
+        detail += f"; failed: {pytest_parts.named(bad, 8)}"
+    return bool(passed) and not failed and not more, detail
+
+
+SKIPS_ITSELF = re.compile(r"allow_module_level|importorskip|^raise\s+(?:\w+\.)?SkipTest", re.M)
+
+
+def skips_itself(tests):
+    """The test files that may skip themselves as a whole: such a file is in no count of the PC and has no id to run here."""
+    found = []
+    for name in tests:
+        try:
+            if SKIPS_ITSELF.search((ROOT / name).read_text(encoding="utf-8", errors="replace")):
+                found.append(name)
+        except OSError:
+            pass
+    return found
+
+
+def run_changed(base, jobs, here=False):
     """The tests that the change since `base` can affect (scripts/affected.py). A step's check, never the gate of a tree:
-    its line says `changed only` and `no gate`, so that it cannot pass for the line of every test.
+    its line says `changed only` and `no gate`, so that it cannot pass for the line of every test. They run on the PC,
+    and here what the PC skipped; all of them here with `here`, or when the PC gives no count.
     scripts/affected.py is loaded here and not at the top: the PC runs this file's compile lines in trees that have this
     file alone (scripts/pc_remote.py COMPILE)."""
     from scripts import affected
@@ -87,9 +197,20 @@ def run_changed(base, jobs):
     if not tests:
         return True, (f"pytest (changed only): PASS 0 of {len(graph.tests)} test files: no test reads the "
                       f"{len(changed)} changed files, {source}; no gate")
-    result = pytest_parts.run(args=tests, jobs=jobs, python=PY, cwd=ROOT, say=now)
-    return result.ok, (f"pytest (changed only): {'PASS' if result.ok else 'FAIL'} {pytest_parts.line(result)}; "
-                       f"{len(tests)} of {len(graph.tests)} test files, {source}; no gate")
+    end = f"{len(tests)} of {len(graph.tests)} test files, {source}; no gate"
+    whole = [] if here else skips_itself(tests)
+    counts, bad, left = (None, "--here", []) if here else \
+        (None, f"a file may skip itself as a whole: {pytest_parts.named(whole, 3)}", []) if whole else pc_tests(tests)
+    if counts is None:
+        result = pytest_parts.run(args=tests, jobs=jobs, python=PY, cwd=ROOT, say=now)
+        return result.ok, (f"pytest (changed only): {'PASS' if result.ok else 'FAIL'} {pytest_parts.line(result)}; "
+                           f"all here, not on the PC ({bad}); {end}")
+    mine = pytest_parts.run(ids=left, jobs=jobs, python=PY, cwd=ROOT, say=now) if left else None
+    again = None
+    if mine is not None and mine.failed and not mine.error:  # alone they fail: with their files, as a run of every test has them
+        again = pytest_parts.run(args=files_of(mine.failed), jobs=jobs, python=PY, cwd=ROOT, say=now)
+    ok, detail = split_line(counts, bad, left, mine, again)
+    return ok, f"pytest (changed only): {'PASS' if ok else 'FAIL'} {detail}; {end}"
 
 
 def run_left(ids, jobs):
@@ -277,7 +398,10 @@ def main(argv=None):
     ap.add_argument("--changed", nargs="?", const="", metavar="REF", help="a step's check, no gate: only the tests that "
                     "the change since REF can affect (default: the merge base with origin/main), what is not committed "
                     "included (scripts/affected.py)")
+    ap.add_argument("--here", action="store_true", help="with --changed: every chosen test on this machine, none on the PC")
     a = ap.parse_args(argv)
+    if a.here and a.changed is None:
+        ap.error("--here goes with --changed only")
     if a.changed is not None and (a.no_tests or a.on_pc or a.after_pc is not None):
         ap.error("--changed does not go with --no-tests, --on-pc or --after-pc")
     left = None
@@ -307,7 +431,7 @@ def main(argv=None):
         done(run_left(left, a.jobs))
     else:
         if a.changed is not None:
-            done(run_changed(a.changed, a.jobs))
+            done(run_changed(a.changed, a.jobs, a.here))
         elif not a.no_tests:
             done(run_tests(a.jobs))
         done(coverage())

@@ -183,6 +183,104 @@ for part in (lambda: gate.step("compileall", [gate.PY, "-m", "compileall", "-q",
 sys.exit(not all(good))
 """
 
+# Shows folders to a command, and to all that it starts, read-only at VIEW/<name>: the kernel refuses each write there,
+# whatever program makes it, and no other process sees the mounts. Arguments: VIEW, which must be new, the folders, `--`,
+# the command. VIEW itself is read-only too, and cannot be renamed. It needs no root, and refuses it: a user namespace
+# that maps the user to itself allows the mounts, and the rights that come with it end when the command starts, but for
+# root they would not. A failure is one line that names the step and exit 97, without the command and without VIEW.
+# It guards VIEW and the paths below it only: the folders stay writable under their own paths, for a link in them too,
+# and a folder above VIEW can be renamed.
+VIEW = """
+import ctypes, errno, os, re, signal, sys
+NEWNS, NEWUSER = 0x20000, 0x10000000
+RDONLY, REMOUNT, BIND, REC, PRIVATE = 1, 32, 4096, 16384, 1 << 18
+DETACH = 2
+KEPT = 2 | 4 | 8  # nosuid, nodev, noexec: the same bits in statvfs and mount; a remount may not drop them
+view, *rest = sys.argv[1:]
+cut = rest.index("--")
+folders, command = rest[:cut], rest[cut + 1:]
+step, made = "platform", []
+def call(name, *args):
+    if getattr(libc, name)(*args):
+        raise OSError(ctypes.get_errno(), os.strerror(ctypes.get_errno()))
+def mount(source, target, flags):
+    call("mount", source and os.fsencode(source), os.fsencode(target), None, ctypes.c_ulong(flags), None)
+def write(path, text):
+    with open(path, "w") as f:
+        f.write(text)
+def seal(place):
+    global step
+    step = f"read-only {place}"
+    mount(None, place, REMOUNT | BIND | RDONLY | os.statvfs(place).f_flag & KEPT)
+    step = f"check {place}"
+    if not os.statvfs(place).f_flag & RDONLY:  # asked first, so that the write below cannot reach the folder
+        raise OSError("the mount is not read-only")
+    probe = os.path.join(place, f".pc-view-{os.getpid()}")
+    try:
+        os.close(os.open(probe, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+    except OSError as e:
+        if e.errno != errno.EROFS:
+            raise
+    else:
+        os.unlink(probe)
+        raise OSError("a write went through")
+def undo():  # only what this call made, and only empty folders: a mount that is still there makes rmdir fail
+    for act, *args in ([call, "umount2", os.fsencode(view), DETACH], *([os.rmdir, f] for f in reversed(made))):
+        try:
+            act(*args)
+        except OSError:
+            pass
+try:
+    if sys.platform != "linux":
+        raise OSError("only Linux has mount namespaces")
+    step = "user"
+    if 0 in (os.getuid(), os.geteuid()):
+        raise OSError("root could make the folders writable again")
+    step = "folders"
+    with open("/proc/self/mountinfo", "rb") as f:
+        mounts = [re.sub(rb"\\\\([0-7]{3})", lambda m: bytes([int(m[1], 8)]), line.split()[4]) for line in f]
+    folders = [f for f in folders if os.path.lexists(f)]
+    if not folders:
+        raise OSError("none of them exists")
+    for folder in folders:
+        if os.path.islink(folder):
+            raise OSError(f"{folder} is a link")
+        below = os.fsencode(os.path.realpath(folder)) + b"/"
+        if any(m.startswith(below) for m in mounts):
+            raise OSError(f"{folder} holds a mount")
+    libc, uid, gid = ctypes.CDLL(None, use_errno=True), os.geteuid(), os.getegid()
+    step = "view folder"
+    os.mkdir(view)
+    made.append(view)
+    step = "unshare"
+    call("unshare", NEWUSER | NEWNS)
+    step = "id maps"
+    write("/proc/self/setgroups", "deny")
+    write("/proc/self/uid_map", f"{uid} {uid} 1")
+    write("/proc/self/gid_map", f"{gid} {gid} 1")
+    step = "private mounts"
+    mount(None, "/", REC | PRIVATE)
+    step = "bind the view folder"
+    mount(view, view, BIND)
+    for folder in folders:
+        place = os.path.join(view, os.path.basename(folder))
+        step = f"bind {folder}"
+        os.mkdir(place)
+        made.append(place)
+        mount(folder, place, BIND)
+        seal(place)
+    seal(view)
+    step = "command"
+    for ignored in (signal.SIGPIPE, signal.SIGXFSZ):  # by this Python, and the command would inherit it
+        signal.signal(ignored, signal.SIG_DFL)
+    os.execvp(command[0], command)
+except Exception as e:
+    if made:
+        undo()
+    print(f"view: {step}: {e}", file=sys.stderr)
+    sys.exit(97)
+"""
+
 
 class Refused(Exception):
     """A rule said no: one line for the user, the detail for the log, and pc.py's exit code."""
@@ -1984,6 +2082,12 @@ def guarded(argv, tree, env, log, record, end):
             record.unlink(missing_ok=True)
             for s, handler in zip(SIGNALS, before):
                 signal.signal(s, handler)
+
+
+def view_argv(run_root, folder, argv):
+    """`argv` started by VIEW: it finds the work folders of `run_root` read-only in `folder`, which must not exist yet."""
+    return [sys.executable, "-I", "-c", VIEW, str(folder), *(str(Path(run_root) / name) for name in WORK_FOLDERS), "--",
+            *map(str, argv)]
 
 
 def t_run(root, args, upload):

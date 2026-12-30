@@ -69,7 +69,7 @@ ROWS = (
         "the reply to RankBoardModel.ReloadStepData, which stores. The reply has the fields of openPanel's",
         sender="RankProxy.ReqGetAllRankBoardData", args=(107, [1], SCROLL_DOWN), gate=_GATE,
         code=("RankBoardModel.GetSendParams",), digest="bcb88d7960df0037", others=True),
-    next(r for r in screens.ROWS if r.key == ("share_lineup", "queryByUIDs"))._replace(
+    screens.BY_KEY["share_lineup", "queryByUIDs"]._replace(
         kind="read-only", body={"queryByUIDs": {"type": 6, "id": 1, "uids": [1]}}, args=(6, 1, [1]), gate=_GATE,
         evidence="READ IN CODE: sender hu_game_common1.lua 226124-226154, caller ShareRankListData.RequestUIDInfo (module "
                  "docstring); the caller adds the lineups to its list. `unclear` in screens.ROWS for its arguments, which "

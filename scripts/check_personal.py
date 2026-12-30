@@ -74,8 +74,8 @@ Of that file only the number of lines it allowed is printed. --ci does not read 
 allowance.
 
 The notes files hold results and stay out of this repository, but a line of them can be copied into it. The notes
-folder is --notes, else $GAMELAB_NOTES_DIR, else `afk-notes/` beside the main checkout; never a folder inside a source
-tree. Every mode that reads files, commits or a text reports each line that equals a line of a notes file there, as
+folder is --notes, else $GAMELAB_NOTES_DIR, else the notes folder beside the main checkout; never a folder inside a
+source tree. Every mode that reads files, commits or a text reports each line that equals a line of a notes file there, as
 `where:line [notes line]`: lines of 60 or more characters that hold a digit, in any case and spacing. Without the
 default folder it prints `notes: not available` and checks the rest.
 
@@ -135,6 +135,7 @@ ALLOWED = {
 NOTES_PATHS = ("docs/findings.md", "docs/journal.md", "docs/leads.md", "docs/leads/*", "docs/sim/history-plan.md",
                "docs/sim/speed-roadmap.md", "docs/mod/*", "docs/plans/*", "docs/reviews/*", "docs/split/*",
                "docs/*[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*")
+NOTES_DIR_NAME = "gamelab-notes"  # as in gamelab.paths, which -I cannot import
 NOTES_ID = "g10"
 NOTES_IN_TEXT = "|".join([*(re.escape(p) for p in NOTES_PATHS if "*" not in p), "docs/leads/",
                           r"docs/[\w./-]*[0-9]{4}-[0-9]{2}-[0-9]{2}"])
@@ -608,7 +609,7 @@ def notes_dir(explicit=None):
     clone of the archive does. A test holds the two to the same answers."""
     folder = explicit or os.environ.get("GAMELAB_NOTES_DIR")
     folder = os.path.realpath(os.path.expanduser(folder) if folder
-                              else os.path.join(os.path.dirname(main_checkout()), "afk-notes"))
+                              else os.path.join(os.path.dirname(main_checkout()), NOTES_DIR_NAME))
     above = os.path.dirname(folder)
     while folder != os.path.realpath(main_checkout()) and not os.path.isfile(os.path.join(above, ".analysis-root")):
         if above == os.path.dirname(above):
@@ -1390,7 +1391,7 @@ def run(args, local, allow, values, allowed_lines=frozenset(), account_data=Fals
         print(e, file=sys.stderr)
         return 2
     if (with_notes and args.require_notes or account_data) and not (notes and notes.lines):
-        print("no notes (--notes, GAMELAB_NOTES_DIR, or afk-notes beside the repository). "
+        print("no notes (--notes, GAMELAB_NOTES_DIR, or the notes folder beside the main checkout). "
               f"Run, with the folder that holds the notes: {SET_NOTES}", file=sys.stderr)
         return 3
     if not with_notes:

@@ -143,6 +143,53 @@ class Stages(WebData):
         self.simple("a.json")
         self.assertEqual(s.stage(1)["status"], "every seed")
 
+    def test_held_lists_once(self):
+        self.simple("a.json")
+        s = self.site()
+        with s.held():
+            self.result("b.json", stage={"5": {"ranking": [], "phase1": {}}})
+            self.assertEqual(s.stages_saved(), [1])
+        self.assertEqual(s.stages_saved(), [1, 5])
+
+    def test_held_lists_afresh_at_entry(self):
+        self.simple("a.json")
+        s = self.site()
+        s.ttl = 60
+        s.stages_saved()
+        s.stages_saved()  # the first listing records no time: only from the second on do the 60 s apply
+        self.result("b.json", stage={"5": {"ranking": [], "phase1": {}}})
+        self.assertEqual(s.stages_saved(), [1])  # the cache is recent
+        with s.held():
+            self.assertEqual(s.stages_saved(), [1, 5])
+
+    def test_held_reads_the_reports_afresh_at_entry(self):
+        self.simple("a.json")
+        s = self.site()
+        s.ttl = 60
+        team = s.stage(1)["best"]["winner"]
+        s.now_report()
+        s.now_report()  # as above: the 60 s apply from here at the latest
+        self.report("r.json", 1, "a.json", team, "fewer", 1)
+        self.assertIsNone(s.now_report())  # the cache is recent
+        with s.held():
+            self.assertEqual([t["new_wins"] for t in (s.now_report() or {}).values()], [1])
+
+    def test_held_restores_ttl_after_an_error(self):
+        s = self.site()
+        s.ttl = 60
+        with self.assertRaises(ZeroDivisionError), s.held():
+            raise ZeroDivisionError
+        self.assertEqual(s.ttl, 60)
+
+    def test_held_keeps_the_reports(self):
+        self.simple("a.json")
+        s = self.site()
+        team = s.stage(1)["best"]["winner"]
+        with s.held():
+            self.report("r.json", 1, "a.json", team, "fewer", 1)
+            self.assertIsNone(s.now_report())
+        self.assertEqual([t["new_wins"] for t in s.now_report().values()], [1])
+
 
 class Match(WebData):
     def test_matched_units_come_from_the_stored_battle(self):

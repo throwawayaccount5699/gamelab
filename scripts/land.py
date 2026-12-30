@@ -78,7 +78,7 @@ def personal_check(commits, *flags):
     if not PERSONAL.is_file():
         return subprocess.CompletedProcess([], 2, "", f"{PERSONAL.name} is missing")
     return subprocess.run([sys.executable, "-I", str(PERSONAL), "--require-local", *flags, "--commits", commits],
-                          cwd=issue_row.ROOT, capture_output=True, text=True)
+                          cwd=issue_row.ROOT, env=clean_env(), capture_output=True, text=True)
 
 
 def data_check(commits):
@@ -126,8 +126,9 @@ def last_line(p):
 def push_head(pr, head, git, personal, data, credential, out):
     """Put `head` on main as a fast-forward. None when it is there, now or before, else the exit code; nothing was pushed
     then."""
-    # The pull request's head goes first: `FETCH_HEAD` names the first ref fetched; `main` updates origin/main.
-    p = git("fetch", "origin", f"pull/{pr}/head", "main")
+    # The pull request's head goes first: `FETCH_HEAD` names the first ref fetched; `main` updates origin/main. Its full
+    # name: for `main` alone git takes a tag of that name first.
+    p = git("fetch", "origin", f"pull/{pr}/head", "refs/heads/main")
     if p.returncode:
         print(f"#{pr}: git fetch failed: {last_line(p)}; nothing pushed", file=out)
         return 5

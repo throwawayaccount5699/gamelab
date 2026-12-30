@@ -224,7 +224,7 @@ class PushTest(unittest.TestCase):
         self.assertEqual(env.run(merge=True)[0], 0)
         head = "a" * 40
         self.assertEqual(env.git_calls, [
-            ("fetch", "origin", "pull/7/head", "main"), ("rev-parse", "--verify", "FETCH_HEAD"),
+            ("fetch", "origin", "pull/7/head", "refs/heads/main"), ("rev-parse", "--verify", "FETCH_HEAD"),
             ("merge-base", "--is-ancestor", head, "origin/main"), ("merge-base", "--is-ancestor", "origin/main", head),
             ("push", "--no-follow-tags", "origin", f"{head}:refs/heads/main")])
         self.assertEqual(env.ranges, [f"origin/main..{head}"])
@@ -473,6 +473,17 @@ class RealGitTest(unittest.TestCase):
         self.assertEqual((code, env.merged), (8, []), out)
         self.assertIn("rebase needed", out)
         self.assertEqual(self.main_log(), [moved, self.root])
+
+    def test_a_public_tag_named_main_is_not_taken_for_the_branch(self):
+        head = self.commit("1")
+        self.git("push", "-q", "../origin.git", f"{self.root}:refs/tags/main", cwd="fork")
+        self.git("checkout", "-q", "-b", "other", self.root, cwd="fork")
+        moved = self.commit("another session's merge")
+        self.git("push", "-q", "../origin.git", "other:refs/heads/main", cwd="fork")  # the clone has not seen it
+        env, code, out = self.land(head)
+        self.assertEqual((code, env.merged), (8, []), out)
+        self.assertIn("rebase needed", out)
+        self.assertEqual(self.git("rev-parse", "refs/remotes/origin/main").stdout.strip(), moved)
 
 
 if __name__ == "__main__":

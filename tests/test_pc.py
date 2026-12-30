@@ -1480,6 +1480,10 @@ class TestVerbTest(CodeBase):
         file = self.work / "logs" / re.search(r"logs/(\S+)", lines[-2])[1]
         text = file.read_text(encoding="utf-8")
         self.assertRegex(text, r"^tests/test_skip\.py::T::test_s: needs PCTESTS/afk-simulator/\S+\n$")
+        ids = pc.skipped_ids(self.mac)  # what scripts/pr_gate.py --changed runs on this machine
+        self.assertEqual((ids.parent, ids.read_text(encoding="utf-8")), (file.parent, "tests/test_skip.py::T::test_s\n"))
+        code, lines = self.verb("tests/test_a.py")
+        self.assertEqual((code, ids.exists()), (0, False))  # a later call that skipped nothing leaves no older ids
         code, lines = self.verb("tests/test_skip.py")
         self.assertEqual(code, 1)
         self.assertRegex(lines[-1], "^tests on the PC: nothing ran: 0 passed, 1 skipped, 0 failed of 1 in .*; not a gate$")

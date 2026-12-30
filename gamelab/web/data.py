@@ -29,6 +29,7 @@ tests/test_web_data.py compares every copy with its original (`saved_entries`, `
 `template_artifact`, `team_rows`, `pack_hash`). If an original changes, that test fails: change the copy too.
 Thread use: every public method takes one lock; open `db` with `check_same_thread=False` when serving threads.
 """
+import contextlib
 import json
 import re
 import sqlite3
@@ -348,6 +349,25 @@ class Site:
                 self._saved_sig = sig
                 self._reset_layers(True)
         return self._saved
+
+    @contextlib.contextmanager
+    def held(self):
+        """Inside the block the saved results and the recheck reports stay as listed at its start: one fresh listing at
+        entry, none inside. A file saved meanwhile is seen after the block, by the rule of the old `ttl`.
+        Not for nested or overlapping use: an inner hold lists again, and two that overlap can leave the listing frozen."""
+        with self._lock:
+            old = self.ttl
+        try:
+            with self._lock:
+                self.ttl = 0
+                self._index()
+                self._merged_reports()
+                self._checked["saved"] = self._checked["reports"] = time.monotonic()  # a first listing sets no time
+                self.ttl = float("inf")
+            yield self
+        finally:
+            with self._lock:
+                self.ttl = old
 
     def saved(self, stages):
         """The saved entries (`saved_entries`) of these stages of the account."""

@@ -25,16 +25,19 @@ All commands from the repository root. `GAMELAB_WORK_DIR` unset selects the hot-
 - `check` exits 0 only when every pack stage renders with a lineup, no page holds a CJK character, the best team is shown
   on every stage that has one, and every sampled replay job is done and equals the newest recheck report of the current
   engine (a sample with no such report prints `compared 0` and still needs its jobs done). The other lines have their own
-  conditions, each in its section (`formation cards:` under Stage page).
+  conditions, each in its section (`formation cards:` under Stage page). It judges the saved results and recheck
+  reports as listed at its start; a file saved later is seen by the next check. The mode result files and the history
+  store are read live.
 - **After an update of the engine code or the pack.** `build --part stages` refuses a cache of another engine or pack, and
   `--rebuild --limit 0` clears it and builds no stage, so the site would be empty. In this order:
-  1. Copy the folder `WORK/web` to a second folder, COPY, outside the repository.
-  2. `tools.web build --rebuild --dir COPY`, without `--part` and `--limit`.
-  3. `tools.web account CAPTURES --acct NAME --dir COPY`: the rebuild cleared the account's rows.
-  4. `tools.card_tables --check`: the pet, charm-set and suit rules against the client's own functions.
-  5. `tools.starts`. It writes `WORK/web/mode_starts.json`; copy that file and `battle_facts.json` to COPY.
-  6. Swap the two folders and restart the site at once.
-  7. `tools.web cards`, then `tools.web check`. Both read the card files of `WORK/web` even with `--dir`, so they come after
+  1. `scripts/site_rebuild.py CAPTURES... --acct NAME [--copy DIR] [--dry-run]` builds a copy, COPY (default `WORK/web-next`): the
+     copy, `build --rebuild`, `account`, `card_tables --check`, `starts` (which writes the live `mode_starts.json` too).
+     Rows that the live site writes between the copy and the swap are not in COPY. An account name that is not registered is
+     refused before the copy.
+  2. Only when the script ended with exit code 0 and COPY holds the file `rebuild-ready`, swap the two folders and restart the site at once
+     (`scripts/site_restart.py --force`). The script writes that file last; a stopped or failed run leaves a COPY without it.
+     The file alone is not enough: a folder that was live before still holds the one of its own build.
+  3. `tools.web cards`, then `tools.web check`. Both read the card files of `WORK/web` even with `--dir`, so they come after
      the swap.
 
   When neither the engine digest nor the pack changed, `tools.web build --part stages --limit 0` (new keys and card files, no

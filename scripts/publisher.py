@@ -38,16 +38,16 @@ LOGIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*")
 GITHUB = re.compile(r"https://github\.com/([^/\s]+/[^/\s]+?)(?:\.git)?/?")
 
 
-def login():
-    """The login as WORK/keys/publish.login has it, or None without that file; Stop(5) when it holds something else."""
+def login(name="publish"):
+    """The login as WORK/keys/NAME.login has it, or None without that file; Stop(5) when it holds something else."""
     try:
-        text = (paths.work_dir("keys") / "publish.login").read_text(encoding="utf-8").strip()
+        text = (paths.work_dir("keys") / f"{name}.login").read_text(encoding="utf-8").strip()
     except FileNotFoundError:
         return None
     except (OSError, ValueError) as e:  # ValueError: not UTF-8, or a work folder inside the source tree
-        raise Stop(5, f"WORK/keys/publish.login cannot be read ({type(e).__name__})") from None
+        raise Stop(5, f"WORK/keys/{name}.login cannot be read ({type(e).__name__})") from None
     if not LOGIN.fullmatch(text):
-        raise Stop(5, "WORK/keys/publish.login does not hold one login")
+        raise Stop(5, f"WORK/keys/{name}.login does not hold one login")
     return text
 
 

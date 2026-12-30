@@ -926,8 +926,9 @@ files count, ignored ones do not. It is for the tests of one step. **It is not a
 - **Old trees.** A call removes the test trees that no call used for 7 days, and names them with their size. One whose lock is
   held stays, and so does everything else on the PC. (`test_verb_removes_unused_trees`)
 - **What it says.** The compile lines that did not pass, at most 20 failed ids, how many tests were skipped, and the count. The log
-  is `WORK/logs/pc-test-<key>.log`, the skipped ids with their reasons `pc-test-<key>-skipped.txt` beside it; the next call of
-  the worktree replaces both. Exit 0 needs a test that passed and none that failed. (`test_verb_failures`,
+  is `WORK/logs/pc-test-<key>.log`, the skipped ids with their reasons `pc-test-<key>-skipped.txt` beside it, and the ids alone, one a line,
+  `pc-test-<key>-skipped-ids.txt`, which `scripts/pr_gate.py --changed` runs on the Mac; the next call of
+  the worktree replaces all three. Exit 0 needs a test that passed and none that failed. (`test_verb_failures`,
   `test_verb_skips`, `test_verb_test_without_a_status`, `test_verb_compile_failure`)
 
 **What a pass does not show.** Tests on game data, keys or captures skip there, and so do the macOS-only ones. The macOS side

@@ -7,10 +7,11 @@ Both folders default to siblings of the repository, whose own folder name is fre
     ├── afk-game/        your builds: .apk, .ipa, the Windows install folder (read-only)
     └── afk-work/        everything the tools write
 
-GAMELAB_GAME_DIR / GAMELAB_WORK_DIR override them for one machine; they are never committed.
+GAMELAB_GAME_DIR / GAMELAB_WORK_DIR override them for one machine, as GAMELAB_NOTES_DIR does for the notes folder below;
+they are never committed.
 
-The maintainer's private notes (findings, journal, leads, plans, reviews) are a git checkout of their own, `afk-notes/`
-beside the repository or GAMELAB_NOTES_DIR, because this repository holds no results (ENV-7). Nobody needs it to build
+The maintainer's private notes (findings, journal, leads, plans, reviews) are a git checkout of their own, the notes
+folder (`scripts/notes.py where` prints it), because this repository holds no results (ENV-7). Nobody needs it to build
 or test: without it `notes_dir()` is None. `scripts/notes.py` writes there.
 
 "Beside the repository" means beside the session's own checkout, also from a temporary worktree inside it
@@ -29,7 +30,7 @@ WORK_DIR_ENV = "GAMELAB_WORK_DIR"
 NOTES_DIR_ENV = "GAMELAB_NOTES_DIR"
 GAME_DIR_NAME = "afk-game"
 WORK_DIR_NAME = "afk-work"
-NOTES_DIR_NAME = "afk-notes"
+NOTES_DIR_NAME = "gamelab-notes"
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BUILD_SUFFIXES = (".apk", ".ipa", ".xapk", ".apks")
 
@@ -90,9 +91,10 @@ def work_dir(sub=None):
 
 
 def notes_dir():
-    """GAMELAB_NOTES_DIR, else `afk-notes/` beside the repository; None when that folder does not exist. Raises
-    InsideRepoError for the repository itself and for anything inside a source tree. The notes folder may hold the
-    marker itself: a clone of the archive does, so only its parents are checked for one."""
+    """The notes folder (`scripts/notes.py where` prints it): GAMELAB_NOTES_DIR, else NOTES_DIR_NAME beside the
+    repository; None when that folder does not exist. Raises InsideRepoError for the repository itself and for
+    anything inside a source tree. The notes folder may hold the marker itself: a clone of the archive does, so only
+    its parents are checked for one."""
     folder = _folder(NOTES_DIR_ENV, NOTES_DIR_NAME)
     if folder == main_checkout().resolve():
         raise InsideRepoError(f"refusing {folder} as the notes folder: it is this repository")

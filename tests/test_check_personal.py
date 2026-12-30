@@ -79,7 +79,7 @@ SAMPLES = {
              "https://raw.githubusercontent.com/gogo/r/main/docs/roadmap-2026-12-16.md",
              "https://example.com,docs/roadmap-2026-12-16.md", "https://example.com|docs/roadmap-2026-12-16.md",
              "https://example.com;docs/roadmap-2026-12-16.md", "https://example.com/\ndocs/roadmap-2026-12-16.md",
-             "afk-notes/docs/roadmap-2026-12-16.md", "/repo/docs/roadmap-2026-12-16.md"],
+             "notes-folder/docs/roadmap-2026-12-16.md", "/repo/docs/roadmap-2026-12-16.md"],
             ["NOTES/docs/findings.md", "NOTES/docs/leads/LD-3.md", "findings.md", "docs/leads", "docs/design.md",
              "docs/findings/x", "NOTES/docs/sim/history-plan.md", "NOTES/docs/sim/speed-roadmap.md",
              "NOTES/docs/roadmap-2026-12-16.md", "NOTES/docs/sim/exploration-2026-12-05.md", "history-plan.md",
@@ -928,6 +928,7 @@ class Notes(Case):
 
     def test_the_folder_is_the_one_gamelab_uses(self):
         from gamelab import paths
+        self.assertEqual(cp.NOTES_DIR_NAME, paths.NOTES_DIR_NAME)
         marked, outer = self.tmp / "marked", self.tmp / "outer"
         for folder in (marked, outer / "notes"):
             folder.mkdir(parents=True)

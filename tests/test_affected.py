@@ -248,8 +248,9 @@ def test_the_command_learns_a_map_and_then_uses_it(tmp_path, monkeypatch, capsys
 def test_the_real_tree_reads_and_a_test_file_chooses_itself():
     out = subprocess.run([sys.executable, str(Path(affected.__file__)), "--static", "--files", "tests/test_affected.py", "--list"],
                          capture_output=True, text=True, check=True).stdout.splitlines()
-    # the personal check's test reads every file of the tree, so it comes with any change
-    assert out[:-1] == ["tests/test_affected.py", "tests/test_check_personal.py"] and out[-1].startswith("affected: 2 of ")
+    # the tests of the personal check and of the notes folder's name read every file of the tree: they come with any change
+    assert out[:-1] == ["tests/test_affected.py", "tests/test_check_personal.py", "tests/test_notes_names.py"]
+    assert out[-1].startswith("affected: 3 of ")
     assert "tests/test_affected.py" in subprocess.run(
         [sys.executable, str(Path(affected.__file__)), "--static", "--files", "tools/names.py", "--list"],
         capture_output=True, text=True, check=True).stdout.splitlines()     # and this file reads every source file

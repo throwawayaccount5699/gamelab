@@ -10,7 +10,8 @@ holds a CJK character, the best team is shown on every stage that has one, and e
 compared battle equals the new outcome of the merged recheck reports of the current engine. A sample passes only when
 every job replayed at least one battle of the current pack (not only `other pack`, `hash differs`, ...) and at least one
 battle was compared: a sample no report covers prints `compared 0` and fails. A stage that is in the pack and not in the cache is a failed page; a
-page that raises is a failed page, counted with its stage.
+page that raises is a failed page, counted with its stage. The check judges the saved results and reports as listed at its
+start (`Site.held`); a file saved later is seen by the next check.
 """
 import contextlib
 import json
@@ -2166,86 +2167,87 @@ def run_check(app, pack_stages, replay=0, runner=None, out=print, pack_heroes=No
     """Print the five lines, then (with `pack_heroes`) the three hero lines; returns the exit code. `hero_decode` (bytes to
     the nine fields of a `msg.Hero`, from the pack's protobuf class) is what the `levels:` line decodes stored records with; `use_ep` (`{rule: bool}` from the pack) is what it compares the
     login list's season-growth flags with (None compares nothing)."""
-    st, failures = render_all(app, pack_stages, pack_heroes=pack_heroes)
-    summary = app.site.summary()
-    jobs = done = compared = equal = unplayed = 0
-    if replay:
-        jobs, done, compared, equal, unplayed = run_replays(app, runner, replay)
-    out(f"stage pages: {st['ok']} of {st['stages']} render with the engine's enemy lineup (failed {len(failures)})")
-    for s, why in failures[:20]:
-        out(f"  failed: {s}: {why}")
-    out(f"english: {st['cjk_pages']} of {st['pages']} pages hold a CJK character")
-    for f, n in sorted(st["fields"].items()):
-        out(f"  {n} pages from {f}")
-    out(f"saved winners: best shown on {st['shown']} of {st['expected']} stages that have one")
-    out(f"replayable: {summary['replayable']} of {summary['with_winner']} best winners matched to stored battles")
-    out(f"replay sample: {done} of {replay} jobs finish; compared {compared} battles, {equal} equal"
-        + (f"; {unplayed} jobs replayed no battle of this pack" if unplayed else ""))
-    hero_ok = True
-    if pack_heroes is not None:
-        lines, hero_ok = hero_lines(app, st, pack_heroes)
-        for t in lines:
+    with app.site.held():
+        st, failures = render_all(app, pack_stages, pack_heroes=pack_heroes)
+        summary = app.site.summary()
+        jobs = done = compared = equal = unplayed = 0
+        if replay:
+            jobs, done, compared, equal, unplayed = run_replays(app, runner, replay)
+        out(f"stage pages: {st['ok']} of {st['stages']} render with the engine's enemy lineup (failed {len(failures)})")
+        for s, why in failures[:20]:
+            out(f"  failed: {s}: {why}")
+        out(f"english: {st['cjk_pages']} of {st['pages']} pages hold a CJK character")
+        for f, n in sorted(st["fields"].items()):
+            out(f"  {n} pages from {f}")
+        out(f"saved winners: best shown on {st['shown']} of {st['expected']} stages that have one")
+        out(f"replayable: {summary['replayable']} of {summary['with_winner']} best winners matched to stored battles")
+        out(f"replay sample: {done} of {replay} jobs finish; compared {compared} battles, {equal} equal"
+            + (f"; {unplayed} jobs replayed no battle of this pack" if unplayed else ""))
+        hero_ok = True
+        if pack_heroes is not None:
+            lines, hero_ok = hero_lines(app, st, pack_heroes)
+            for t in lines:
+                out(t)
+            sk_lines, sk_ok = skills_lines(app, pack_heroes)
+            for t in sk_lines:
+                out(t)
+            syn_lines, syn_ok = synergy_lines(app, st, pack_heroes)
+            for t in syn_lines:
+                out(t)
+            lore_out, lore_ok = lore_lines(app, st, pack_heroes)
+            for t in lore_out:
+                out(t)
+            story_out, story_ok = story_lines(app, st)
+            for t in story_out:
+                out(t)
+            pic_out, pic_ok = picture_lines(app)
+            for t in pic_out:
+                out(t)
+            reg_out, reg_ok = regions_lines(app, st)
+            for t in reg_out:
+                out(t)
+            head_out, head_ok = head_lines(app, st)
+            for t in head_out:
+                out(t)
+            unl_out, unl_ok = unlisted_lines(app, st)
+            for t in unl_out:
+                out(t)
+            sea_out, sea_ok = search_lines(app, st)
+            for t in sea_out:
+                out(t)
+            hero_ok = hero_ok and sk_ok and syn_ok and lore_ok and story_ok and pic_ok and reg_ok and head_ok and unl_ok and sea_ok
+        acct_out, acct_ok = account_lines(app)
+        for t in acct_out:
             out(t)
-        sk_lines, sk_ok = skills_lines(app, pack_heroes)
-        for t in sk_lines:
+        try:
+            roster_out, roster_ok = roster_lines(app)
+        except Exception as ex:  # a value that raises is a failed line, not a crash
+            roster_out, roster_ok = [f"roster: not shown: the check raised {type(ex).__name__}"], False
+        for t in roster_out:
             out(t)
-        syn_lines, syn_ok = synergy_lines(app, st, pack_heroes)
-        for t in syn_lines:
+        try:
+            levels_out, levels_ok = levels_lines(app, st, hero_decode, use_ep)
+        except Exception as ex:  # a page or a value that raises is a failed line, not a crash
+            levels_out, levels_ok = [f"levels: not shown: the check raised {type(ex).__name__}"], False
+        for t in levels_out:
             out(t)
-        lore_out, lore_ok = lore_lines(app, st, pack_heroes)
-        for t in lore_out:
+        board_out, board_ok = board_lines(app, st, pack_board)
+        for t in board_out:
             out(t)
-        story_out, story_ok = story_lines(app, st)
-        for t in story_out:
+        card_ok = True
+        if pack_cards is not None:
+            card_out, card_ok = formation_lines(app, st, pack_cards)
+            second_out, second_ok = second_lines(app, st)
+            card_ok = card_ok and second_ok
+            for t in card_out + second_out:
+                out(t)
+        modes_out, modes_ok = modes_lines(app)
+        for t in modes_out:
             out(t)
-        pic_out, pic_ok = picture_lines(app)
-        for t in pic_out:
-            out(t)
-        reg_out, reg_ok = regions_lines(app, st)
-        for t in reg_out:
-            out(t)
-        head_out, head_ok = head_lines(app, st)
-        for t in head_out:
-            out(t)
-        unl_out, unl_ok = unlisted_lines(app, st)
-        for t in unl_out:
-            out(t)
-        sea_out, sea_ok = search_lines(app, st)
-        for t in sea_out:
-            out(t)
-        hero_ok = hero_ok and sk_ok and syn_ok and lore_ok and story_ok and pic_ok and reg_ok and head_ok and unl_ok and sea_ok
-    acct_out, acct_ok = account_lines(app)
-    for t in acct_out:
-        out(t)
-    try:
-        roster_out, roster_ok = roster_lines(app)
-    except Exception as ex:  # a value that raises is a failed line, not a crash
-        roster_out, roster_ok = [f"roster: not shown: the check raised {type(ex).__name__}"], False
-    for t in roster_out:
-        out(t)
-    try:
-        levels_out, levels_ok = levels_lines(app, st, hero_decode, use_ep)
-    except Exception as ex:  # a page or a value that raises is a failed line, not a crash
-        levels_out, levels_ok = [f"levels: not shown: the check raised {type(ex).__name__}"], False
-    for t in levels_out:
-        out(t)
-    board_out, board_ok = board_lines(app, st, pack_board)
-    for t in board_out:
-        out(t)
-    card_ok = True
-    if pack_cards is not None:
-        card_out, card_ok = formation_lines(app, st, pack_cards)
-        second_out, second_ok = second_lines(app, st)
-        card_ok = card_ok and second_ok
-        for t in card_out + second_out:
-            out(t)
-    modes_out, modes_ok = modes_lines(app)
-    for t in modes_out:
-        out(t)
-    if pack_cards is not None:
-        for t in mode_team_lines(app):
-            out(t)
-    ok = (card_ok and hero_ok and board_ok and modes_ok and acct_ok and roster_ok and levels_ok and st["ok"] == st["stages"] and not failures and st["cjk_pages"] == 0 and st["shown"] == st["expected"]
-          and jobs == replay and done == replay and unplayed == 0 and equal == compared
-          and (replay == 0 or compared > 0))
-    return 0 if ok else 1
+        if pack_cards is not None:
+            for t in mode_team_lines(app):
+                out(t)
+        ok = (card_ok and hero_ok and board_ok and modes_ok and acct_ok and roster_ok and levels_ok and st["ok"] == st["stages"] and not failures and st["cjk_pages"] == 0 and st["shown"] == st["expected"]
+              and jobs == replay and done == replay and unplayed == 0 and equal == compared
+              and (replay == 0 or compared > 0))
+        return 0 if ok else 1

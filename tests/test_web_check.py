@@ -675,6 +675,32 @@ class BoardLine(Checked):
         code, last, lines = self.board()
         self.assertEqual((code, last), (0, BOARD_LINE))
 
+    def check_with_a_late_winner(self):
+        """`run_check` while stage 100 gets its first winner: the file is saved as the first page (stage 1) renders."""
+        real, late = pages.stage_page, []
+
+        def save_then_render(*a, **k):
+            if not late:
+                late.append(1)
+                rank, placed = self.win()
+                self.result("late.json", [rank], [placed], stage="100")
+            return real(*a, **k)
+        with mock.patch.object(pages, "stage_page", save_then_render):
+            code, lines = self.run_check()
+        self.assertEqual(late, [1])
+        return code, lines
+
+    def test_a_first_winner_saved_while_the_check_runs_is_no_failure(self):
+        code, lines = self.check_with_a_late_winner()
+        self.assertEqual((code, lines[-1]), (0, BOARD_LINE), lines)
+        self.assertIn("saved winners: best shown on 1 of 1 stages that have one", lines)
+
+    def test_the_next_check_sees_it(self):
+        self.check_with_a_late_winner()
+        code, lines = self.run_check()
+        self.assertEqual(code, 0, lines)
+        self.assertIn("saved winners: best shown on 2 of 2 stages that have one", lines)
+
     def test_an_empty_art_map_fails(self):
         store.set_meta(self.db, art=art.art_meta({}, {}, {}, 0))
         self.db.commit()

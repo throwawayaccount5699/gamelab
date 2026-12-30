@@ -65,6 +65,7 @@ FILE_NAME = re.compile(r"(?:[\w.-]+/)*(\w+\.py)")
 CODE = ("gamelab/", "tools/", "scripts/")
 WALKS = {
     "tests/test_check_personal.py": ("",),              # the check reads every tracked file
+    "tests/test_notes_names.py": ("",),                 # it looks for the notes folder's name in every tracked file
     "tests/test_no_battle.py": CODE,                    # looks for battle calls in every module
     "tests/test_lineup_acct.py": CODE,                  # tools.accounts.audit parses every module
     "tests/test_tools_accounts.py": CODE,

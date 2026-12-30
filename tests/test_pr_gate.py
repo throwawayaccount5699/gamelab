@@ -90,7 +90,9 @@ class MainTest(unittest.TestCase):
         out = io.StringIO()
         ok = (True, "x: PASS")
         self.tests = mock.Mock(return_value=result(passed=1))
+        self.pc = mock.Mock(return_value=getattr(self, "pc_says", (None, "exit 3: the PC did not answer", [])))
         with contextlib.ExitStack() as st:
+            st.enter_context(mock.patch.object(pr_gate, "pc_tests", self.pc))
             step = st.enter_context(mock.patch.object(pr_gate, "step", return_value=ok))
             st.enter_context(mock.patch.object(pr_gate, "compile_oldest", return_value=ok))
             st.enter_context(mock.patch.object(pr_gate, "coverage", return_value=ok))
@@ -161,6 +163,129 @@ class MainTest(unittest.TestCase):
             ok, line = pr_gate.run_changed("", 1)
         self.assertFalse(ok)
         self.assertTrue(line.startswith("pytest (changed only): FAIL "), line)
+
+    def pytest_line(self, lines):
+        (line,) = [x for x in lines if x.startswith("pytest")]
+        return line
+
+    def test_changed_runs_on_the_pc_and_nothing_here_when_the_pc_skipped_nothing(self):
+        self.pc_says = ((5, 0, 0, 5, 7), [], [])
+        code, lines, _ = self.changed((["tests/test_a.py", "tests/test_c.py"], None, []))
+        self.pc.assert_called_once_with(["tests/test_a.py", "tests/test_c.py"])
+        self.tests.assert_not_called()
+        self.assertEqual((code, self.pytest_line(lines)), (0, "pytest (changed only): PASS 5 passed, 0 skipped, 0 failed of 5; "
+                         "on the PC 5 in 7 s; 2 of 3 test files, map of abc; no gate"))
+
+    def shared(self, counts, bad, left, *here, tests=("tests/test_a.py",)):
+        """run_changed with a PC that gave `counts`, and this machine's runs: of the left ids, then of the files again."""
+        self.pc, self.tests = mock.Mock(return_value=(counts, bad, left)), mock.Mock(side_effect=list(here))
+        self.base = mock.Mock(return_value=(list(tests), None, [], ["x.py"], "map of abc",
+                                            mock.Mock(tests=["tests/test_a.py", "tests/test_b.py", "tests/test_c.py"])))
+        with mock.patch.object(pr_gate, "pc_tests", self.pc), mock.patch.object(pr_gate.pytest_parts, "run", self.tests), \
+                mock.patch.object(affected, "select", self.base):
+            return pr_gate.run_changed("", 2)
+
+    def test_what_the_pc_skipped_runs_here_by_its_ids_and_both_are_counted(self):
+        left = ["tests/test_a.py::T::test_mac", "tests/test_b.py::test_nowhere"]
+        here = pr_gate.pytest_parts.Result(collected=left, passed=1, skipped=left[1:], parts=1, jobs=2, seconds=3.2)
+        ok, line = self.shared((5, 2, 0, 7, 7), [], left, here)
+        self.assertEqual(self.tests.call_count, 1)
+        self.assertEqual((self.tests.call_args.kwargs["ids"], self.tests.call_args.kwargs["jobs"]), (left, 2))
+        self.assertEqual((ok, line), (True, "pytest (changed only): PASS 6 passed, 1 skipped, 0 failed of 7; on the PC 5 in 7 s, "
+                                            "here 2 left by the PC in 3 s; 1 of 3 test files, map of abc; no gate"))
+
+    def test_a_left_test_that_fails_alone_runs_again_with_its_file_and_that_result_counts(self):
+        left = ["tests/test_a.py::T::test_needs_first", "tests/test_a.py::T::test_bad", "tests/test_b.py::test_mac"]
+        first = "tests/test_a.py::T::test_first"  # passed on the PC; here it only prepares what the next one needs
+        alone = pr_gate.pytest_parts.Result(collected=left, passed=1, failed=left[:2], parts=1, jobs=2, seconds=3.0)
+        whole = pr_gate.pytest_parts.Result(collected=[first, *left[:2]], passed=2, failed=left[1:2], parts=1, jobs=2, seconds=4.0)
+        ok, line = self.shared((5, 3, 0, 8, 7), [], left, alone, whole)
+        self.assertEqual([c.kwargs.get("ids") or c.kwargs.get("args") for c in self.tests.call_args_list], [left, ["tests/test_a.py"]])
+        self.assertEqual((ok, line), (False, "pytest (changed only): FAIL 7 passed, 0 skipped, 1 failed of 8; on the PC 5 in 7 s, "
+                                             "here 3 left by the PC in 7 s, 2 of them again with their 1 files; "
+                                             "failed: tests/test_a.py::T::test_bad; 1 of 3 test files, map of abc; no gate"))
+        whole.failed, whole.passed = [], 3
+        ok, line = self.shared((5, 3, 0, 8, 7), [], left, alone, whole)
+        self.assertEqual((ok, line), (True, "pytest (changed only): PASS 8 passed, 0 skipped, 0 failed of 8; on the PC 5 in 7 s, "
+                                            "here 3 left by the PC in 7 s, 2 of them again with their 1 files; "
+                                            "1 of 3 test files, map of abc; no gate"))
+
+    def test_a_test_that_passed_on_the_pc_and_fails_here_with_its_file_fails_the_step_and_is_not_counted_twice(self):
+        left, other = ["tests/test_a.py::test_mac"], "tests/test_a.py::test_first"
+        alone = pr_gate.pytest_parts.Result(collected=left, failed=left, parts=1, jobs=2, seconds=0.4)
+        whole = pr_gate.pytest_parts.Result(collected=[other, *left], passed=1, failed=[other], parts=1, jobs=2, seconds=0.6)
+        ok, line = self.shared((5, 1, 0, 6, 7), [], left, alone, whole)
+        self.assertEqual((ok, line), (False, "pytest (changed only): FAIL 6 passed, 0 skipped, 0 failed of 6; on the PC 5 in 7 s, "
+                                             "here 1 left by the PC in 1 s, 1 of them again with their 1 files; 1 more failed here that "
+                                             "passed on the PC; failed: tests/test_a.py::test_first; 1 of 3 test files, map of abc; no gate"))
+
+    def test_a_left_test_that_is_gone_from_the_second_run_fails_the_step(self):
+        left = ["tests/test_a.py::test_mac"]
+        alone = pr_gate.pytest_parts.Result(collected=left, failed=left, parts=1, jobs=2, seconds=1.0)
+        for whole in (pr_gate.pytest_parts.Result(collected=left, missing=left, parts=1, jobs=2, seconds=1.0),
+                      pr_gate.pytest_parts.Result(collected=left, passed=1, parts=1, jobs=2, seconds=1.0, error="a part died")):
+            ok, line = self.shared((5, 1, 0, 6, 7), [], left, alone, whole)
+            self.assertFalse(ok)
+            self.assertIn("tests left by the PC did not report here", line)
+
+    def test_a_file_that_may_skip_itself_as_a_whole_keeps_the_step_here(self):
+        marks = ["import pytest\npytest.skip('x', allow_" + "module_level=True)\n", "import pytest\nnp = pytest.import" + "orskip('np')\n",
+                 "import unittest\nraise unittest.SkipTest('x')\n", "from unittest import SkipTest\nraise SkipTest('x')\n"]
+        fine = ["import unittest\n\n\nclass T(unittest.TestCase):\n    def test_a(self):\n        raise unittest.SkipTest('x')\n",
+                "import pytest\npytestmark = pytest.mark.skipif(True, reason='x')\n", "def test_a():\n    pass\n"]
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(pr_gate, "ROOT", Path(tmp)):
+            for i, text in enumerate(marks + fine):
+                Path(tmp, f"t{i}.py").write_text(text, encoding="utf-8")
+            names = [f"t{i}.py" for i in range(len(marks) + len(fine))]
+            self.assertEqual(pr_gate.skips_itself([*names, "gone.py"]), names[:len(marks)])
+        with mock.patch.object(pr_gate, "skips_itself", return_value=["tests/test_a.py"]):
+            ok, line = self.shared((5, 0, 0, 5, 7), [], [], result(passed=1))
+        self.pc.assert_not_called()
+        self.assertEqual(self.tests.call_args.kwargs["args"], ["tests/test_a.py"])
+        self.assertIn("; all here, not on the PC (a file may skip itself as a whole: tests/test_a.py); ", line)
+
+    def test_a_failure_on_the_pc_fails_the_step_and_is_named(self):
+        self.pc_says = ((4, 0, 1, 5, 7), ["tests/test_a.py::test_bad"], [])
+        code, lines, _ = self.changed((["tests/test_a.py"], None, []))
+        self.assertEqual((code, self.pytest_line(lines)), (1, "pytest (changed only): FAIL 4 passed, 0 skipped, 1 failed of 5; "
+                         "on the PC 5 in 7 s; failed: tests/test_a.py::test_bad; 1 of 3 test files, map of abc; no gate"))
+
+    def test_a_left_test_that_does_not_report_here_fails_the_step_and_a_failure_on_the_pc_stays_named(self):
+        left = ["tests/test_a.py::test_mac"]
+        for here in (result(passed=0, missing=left), result(passed=1), result(passed=0, skipped=left, error="a part died")):
+            with self.subTest(here=here):
+                ok, line = self.shared((5, 1, 1, 7, 7), ["tests/test_b.py::test_bad"], left, here)
+                self.assertFalse(ok)
+                self.assertIn(" tests left by the PC did not report here: ", line)
+                self.assertIn("; failed on the PC: tests/test_b.py::test_bad; ", line)
+
+    def test_nothing_passed_anywhere_is_no_pass(self):
+        self.assertEqual(pr_gate.split_line((0, 1, 0, 1, 2), [], [], None)[0], False)
+
+    def test_without_a_count_from_the_pc_every_chosen_test_runs_here_and_the_line_says_why(self):
+        code, lines, _ = self.changed((["tests/test_a.py"], None, []))
+        self.pc.assert_called_once()
+        self.assertEqual(self.tests.call_args.kwargs["args"], ["tests/test_a.py"])
+        self.assertEqual(code, 0)
+        self.assertIn("; all here, not on the PC (exit 3: the PC did not answer); 1 of 3 test files, map of abc; no gate",
+                      self.pytest_line(lines))
+
+    def test_here_asks_for_this_machine_and_the_pc_is_not_called(self):
+        self.pc_says = ((5, 0, 0, 5, 7), [], [])
+        code, lines, _ = self.changed((["tests/test_a.py"], None, []), ["--changed", "--here"])
+        self.pc.assert_not_called()
+        self.assertEqual(self.tests.call_args.kwargs["args"], ["tests/test_a.py"])
+        self.assertIn("; all here, not on the PC (--here); ", self.pytest_line(lines))
+        with self.assertRaises(SystemExit) as e, contextlib.redirect_stderr(io.StringIO()):
+            pr_gate.main(["--here"])
+        self.assertEqual(e.exception.code, 2)
+
+    def test_every_test_and_no_test_do_not_call_the_pc(self):
+        self.pc_says = ((5, 0, 0, 5, 7), [], [])
+        self.changed((["tests/test_a.py"], "uv.lock", []))
+        self.pc.assert_not_called()
+        self.changed(([], None, ["x.txt"]))
+        self.pc.assert_not_called()
 
     def test_changed_does_not_go_with_the_other_ways_to_choose_tests(self):
         for argv in (["--changed", "--no-tests"], ["--changed", "--on-pc"]):
@@ -438,6 +563,73 @@ class CommandTest(unittest.TestCase):
         for jobs in ("0", "-3", "x"):
             with self.subTest(jobs=jobs):
                 self.assertIn("--jobs", self.refused("--jobs", jobs))
+
+
+
+class PcTestsTest(unittest.TestCase):
+    """pr_gate.pc_tests: what `scripts/pc.py test` printed, read as counts or as the reason why there are none."""
+    COUNT = "tests on the PC: {} passed, {} skipped, {} failed of {} in 41 s; 4 at a time; snapshot of 2 changed files; not a gate\n"
+
+    def call(self, code, out, ids=None, err=""):
+        with tempfile.TemporaryDirectory() as tmp:
+            file = Path(tmp) / "ids.txt"
+            if ids is not None:
+                file.write_text("".join(f"{i}\n" for i in ids), encoding="utf-8")
+            done = subprocess.CompletedProcess([], code, out, err)
+            with mock.patch.object(pr_gate.subprocess, "run", return_value=done) as run, \
+                    mock.patch("scripts.pc.skipped_ids", return_value=file), mock.patch.object(pr_gate, "now"):
+                found = pr_gate.pc_tests(["tests/test_a.py", "tests/test_b.py"])
+            self.argv = run.call_args.args[0]
+            return found
+
+    def test_the_tree_and_the_chosen_files_go_to_the_test_verb(self):
+        self.assertEqual(self.call(0, self.COUNT.format(9, 0, 0, 9)), ((9, 0, 0, 9, 41), [], []))
+        self.assertEqual(self.argv, [pr_gate.PY, "scripts/pc.py", "test", "--tree", str(pr_gate.ROOT), "tests/test_a.py",
+                                     "tests/test_b.py"])
+
+    def test_failed_tests_are_named_and_the_line_of_more_is_none(self):
+        out = "failed: tests/test_a.py::T::test_x[a b]\nfailed: 3 more; log: logs/pc-test-ab.log in the work folder\n"
+        self.assertEqual(self.call(1, out + self.COUNT.format(8, 0, 1, 9)), ((8, 0, 1, 9, 41), ["tests/test_a.py::T::test_x[a b]"], []))
+
+    def test_the_skipped_ids_are_read_from_the_file_of_this_tree(self):
+        ids = ["tests/test_a.py::test_s", "tests/test_b.py::test_p[x: y]"]
+        self.assertEqual(self.call(0, self.COUNT.format(8, 2, 0, 10), ids), ((8, 2, 0, 10, 41), [], ids))
+
+    def test_no_count_gives_the_exit_code_and_the_last_line(self):
+        for code, text in ((3, "pc: the PC did not answer\n"), (2, "pc: no usable config\n"), (5, "pc: no room for 4 more\n"),
+                           (4, "pc: 1 files hold a login token\n"),
+                           (1, "tests on the PC: ended at the time limit of 900 s, no count; snapshot of 0 changed files\n")):
+            counts, why, left = self.call(code, "", err=text) if code != 1 else self.call(code, text)
+            self.assertEqual((counts, why, left), (None, f"exit {code}: {text.strip()}", []))
+        self.assertEqual(self.call(3, ""), (None, "exit 3: no output", []))
+
+    def test_a_count_that_cannot_be_trusted_is_no_count(self):
+        for code, numbers, ids in ((0, (7, 1, 0, 9), ["a::b"]),        # one test did not report
+                                   (1, (9, 0, 0, 9), None),            # a compile line failed there
+                                   (1, (0, 2, 0, 2), ["a::b", "c::d"]),  # nothing ran there
+                                   (0, (7, 1, 0, 8), ["a::b", "c::d"]),  # more ids than skips: the file of another call
+                                   (0, (5, 3, 0, 8), []),              # ids lost: three tests would run nowhere
+                                   (0, (5, 3, 0, 8), ["a::b"]),
+                                   (0, (6, 2, 0, 8), ["a::b", "a::b"])):  # the same id twice is one test
+            with self.subTest(numbers=numbers):
+                self.assertIsNone(self.call(code, self.COUNT.format(*numbers), ids)[0])
+        counts, why, _ = self.call(0, self.COUNT.format(7, 1, 0, 8))   # skipped, and no file with the ids
+        self.assertEqual((counts, why), (None, "the PC skipped tests and their ids could not be read here"))
+
+    def test_a_signal_during_the_call_ends_the_command_and_the_handler_is_put_back(self):
+        before = pr_gate.signal.getsignal(pr_gate.signal.SIGTERM)
+
+        def run(*args, **kwargs):
+            pr_gate.signal.getsignal(pr_gate.signal.SIGTERM)(pr_gate.signal.SIGTERM, None)  # as if the signal came now
+        with mock.patch.object(pr_gate.subprocess, "run", run), mock.patch.object(pr_gate, "now"), self.assertRaises(SystemExit) as e:
+            pr_gate.pc_tests(["tests/test_a.py"])
+        self.assertEqual((e.exception.code, pr_gate.signal.getsignal(pr_gate.signal.SIGTERM)), (128 + pr_gate.signal.SIGTERM, before))
+
+    def test_a_tree_without_the_pc_script_runs_here(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(pr_gate, "ROOT", Path(tmp)), \
+                mock.patch.object(pr_gate.subprocess, "run") as run:
+            self.assertEqual(pr_gate.pc_tests(["tests/test_a.py"]), (None, "this tree has no scripts/pc.py", []))
+        run.assert_not_called()
 
 
 if __name__ == "__main__":

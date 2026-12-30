@@ -1847,6 +1847,9 @@ ROWS = (
         sender="GridArenaProxy.ReqQueryRecordDetail", args=(1,),
         digest="d3fa774a89d4ecb5", others=True),
 )
+# For a module that builds rows of its own from these when it is imported: made here, so that a test that swaps `ROWS`
+# for a few rows cannot change what that module gets.
+BY_KEY = {r.key: r for r in ROWS}
 
 
 def _type(f):

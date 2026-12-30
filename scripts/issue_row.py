@@ -77,6 +77,9 @@ class GhFailed(Stop):
     """gh ran, is signed in and failed."""
 
 
+SAID = 200  # characters of what a failed gh says that are shown
+
+
 def run_gh(folder, args, input=None, env=None):
     """Run gh for the repository of the checkout `folder` and return its stdout; exit code 5 when it is missing, signed
     out or fails. GH_REPO would name one repository for both checkouts, so it does not count here; `env` adds
@@ -88,7 +91,10 @@ def run_gh(folder, args, input=None, env=None):
         raise Stop(5, "gh is not installed") from None
     if p.returncode:
         signed_out = p.returncode == 4 or "gh auth login" in p.stderr
-        raise (Stop if signed_out else GhFailed)(5, f"gh {' '.join(args[:2])} failed: {p.stderr.strip()[:200]}")
+        what, said = f"gh {' '.join(args[:2])} failed: ", p.stderr.strip()
+        error = (Stop if signed_out else GhFailed)(5, what + said[:SAID])
+        error.uncut = what, said  # for publish.py: a token must be hidden before the cut, which can go through it
+        raise error
     return p.stdout
 
 

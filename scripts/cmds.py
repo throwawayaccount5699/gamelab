@@ -8,8 +8,9 @@ that each chore in the table "Repeated work and its command" of docs/design.md h
     .venv/bin/python scripts/cmds.py --chores         # `chores with a command: N of M`, then the missing rows
 
 Exit codes: 0 found (or all chores have a command), 1 no hit (or chores missing), 2 bad use or the table missing.
-Reads files with `ast`; imports nothing. A chore's command exists when its first word names a file (`scripts/x.py`,
-or `python -m tools.x` for `tools/x.py`) and every lowercase subcommand or `--flag` after it appears in that file.
+Reads files with `ast`; imports nothing. A command exists when its first word names a file (`scripts/x.py`, or
+`python -m tools.x` for `tools/x.py`) and every lowercase subcommand or `--flag` after it appears in that file. A row
+may name several commands, each in its own code span (`commands`); all of them must exist.
 """
 import ast
 import re
@@ -57,34 +58,51 @@ def table_rows(text):
     for line in body.splitlines():
         if not line.startswith("|"):
             continue
-        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        cells = [c.strip().replace(r"\|", "|") for c in re.split(r"(?<!\\)\|", line.strip().strip("|"))]
         if len(cells) < 2 or cells[0].lower() == "chore" or set(cells[0]) <= set("-: "):
             continue
-        rows.append((cells[0], cells[1].strip("` ")))
+        rows.append((cells[0], cells[1]))
     return rows
 
 
-def command_exists(cmd, root=ROOT):
-    """True when the command's file exists and its subcommands and flags appear in it."""
-    words = cmd.replace("`", "").split()
-    if words[:2] == ["python", "-m"] or words[:2] == [".venv/bin/python", "-m"]:
-        words = words[2:]
-    elif words and words[0] in ("python", ".venv/bin/python"):
-        words = words[1:]
-    if not words:
-        return False
-    first = words[0]
-    if re.fullmatch(r"(tools|gamelab)(\.\w+)+", first):
-        path = root / (first.replace(".", "/") + ".py")
-    else:
-        path = root / first
+def commands(cell):
+    """[(file, words after it)] of a command cell: each code span that names a file is one command, and a span that names
+    none (`publish`, `--plan`) says more about the command before it. A cell without code spans is one command; text
+    between the spans is prose, but a `--flag` in it belongs to the command before it too. A span or flag with nothing
+    before it counts as a command, so that it is looked for."""
+    found = []
+    parts = re.split(r"`([^`]+)`", cell)  # prose, span, prose, ...
+    for i, part in enumerate(parts):
+        if i % 2 or len(parts) == 1:
+            words = part.replace("|", " ").split()
+        else:
+            words = re.findall(r"(?<![\w-])--[a-z][a-z-]*", part)
+        if words and words[0] in ("python", ".venv/bin/python"):
+            words = words[2:] if words[1:2] == ["-m"] else words[1:]
+        if not words:
+            continue
+        if re.fullmatch(r"(tools|gamelab)(\.\w+)+", words[0]):
+            found.append((words[0].replace(".", "/") + ".py", words[1:]))
+        elif "/" in words[0] or not found:
+            found.append((words[0], words[1:]))
+        else:
+            found[-1][1].extend(words)
+    return found
+
+
+def words_exist(rel, words, root=ROOT):
+    """True when the file `rel` exists and holds the subcommands and flags among `words`."""
+    path = root / rel
     if not path.is_file():
         return False
     text = path.read_text(encoding="utf-8", errors="replace")
-    for w in words[1:]:
-        if re.fullmatch(r"-{0,2}[a-z][a-z-]*", w) and w not in text:
-            return False
-    return True
+    return not any(re.fullmatch(r"-{0,2}[a-z][a-z-]*", w) and w not in text for w in words)
+
+
+def command_exists(cell, root=ROOT):
+    """True when the cell names a command, and each one's file exists and holds its subcommands and flags."""
+    found = commands(cell)
+    return bool(found) and all(words_exist(rel, words, root) for rel, words in found)
 
 
 def chores(root=ROOT):

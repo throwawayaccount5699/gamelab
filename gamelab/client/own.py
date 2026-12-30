@@ -46,8 +46,6 @@ STOP_CODES = ("SvrIDInfoLose", "SvrIDInvalid")   # names of errorx.Code: about t
 MAX_REFUSALS = 2      # requests refused with a code of their own that a run passes over; the next one stops it
 QUERY_ID = "1019/1"
 
-_BY_KEY = {r.key: r for r in screens.ROWS}
-
 ROWS = (
     screens.Row(
         "megaBoss", "openPanel", "1118/1", "uint32", {"openPanel": 1}, "read-only",
@@ -62,8 +60,8 @@ ROWS = (
               "MegaBossModel.SetOpenPanelData", "MegaBossModel.UpdateOpenPanelBossData",
               "MegaBossModel.RefreshMegaBossRedDot"),
         digest="c4e7a4c59f364c73", others=True),
-    _BY_KEY["dreamBoss", "openPanel"],
-    _BY_KEY["bossRace", "openPanel"]._replace(evidence=(
+    screens.BY_KEY["dreamBoss", "openPanel"],
+    screens.BY_KEY["bossRace", "openPanel"]._replace(evidence=(
         "READ IN CODE: sender hu_game_module8.lua 122819-122915; the handler stores (BossRaceModel.SetOpenPanelData) and "
         "the reply has no reward field. `unclear` in screens.ROWS for what its callers do next: they take a waiting rank "
         "reward from the reward hub by a request of its own (BossRaceController.TryShowLastSettlePopup). "
@@ -79,8 +77,8 @@ ROWS = (
         code=("BossRushModel.UpdateBossRushOpenPanelData", "BossRushModel.SetMaxDamage", "BossRushModel.SetSelfSpanRank",
               "BossRushModel.SetSelfGroupRank", "BossRushModel.UpdateBoostData", "BossRushModel.GetBossRushSpanID"),
         digest="cca3000d47c6c687", others=True),
-    _BY_KEY["disaster", "openPanel"],
-    _BY_KEY["guildCoopBoss", "openPanel"],
+    screens.BY_KEY["disaster", "openPanel"],
+    screens.BY_KEY["guildCoopBoss", "openPanel"],
 )
 BY_MODULE = {r.module: r for r in ROWS}
 # Sent only when the run names it: the reply to `bossRace.openPanel` can remove a flag of the account

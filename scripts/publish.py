@@ -42,19 +42,24 @@ every commit it merges must carry the identity that `item` gives: one that was a
 example, was read by no one. `comment` is `scripts/pr_open.py comment`.
 
 Exit codes: 0 done; 1 a check found something, no report for this tree, or BRANCH is public with another commit; 2 bad
-use, a checkout that is not clean or not of the public repository, or a plain
+use, a checkout that is shallow, not clean or not of the public repository, or a plain
 git or gh would use the credential of publish.login; 3 no WORK/keys/publish.login, or a check that had nothing to compare
 with; 5 the keychain gave no token for that login, or git or gh failed; 8 rebase needed. `land` leaves with the codes of
 scripts/land.py.
 """
 import argparse
+import base64
 import json
+import os
+import re
 import subprocess
 import sys
 import tempfile
+import unicodedata
 from pathlib import Path
 from time import sleep  # a name of its own: a test that replaces it leaves subprocess alone
 from typing import NamedTuple
+from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import carry  # noqa: E402
@@ -71,21 +76,44 @@ EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"  # git knows it in every
 HELPER = ("-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential")  # it reads GH_TOKEN
 SHIP = "gamelab-ship"  # the keychain and the service in it
 PERSON = 300  # seconds for typing the password of the keychain
+# git without what can stand in for a commit or its parents (`git replace`, grafts): neither goes along with a push. The
+# commands set it for themselves, so the checks they start see the same commits.
+NO_STAND_INS = {"GIT_NO_REPLACE_OBJECTS": "1", "GIT_GRAFT_FILE": os.devnull}
 MAX_TITLE = 256  # ASSUMED: GitHub's limit; refused here, because gh would refuse it after the push
+
+
+BLANK = "\u115f\u1160\u3164\uffa0\u2800"  # letters and a symbol that show nothing
+
+
+def plain(text):
+    """`text` with every character that a terminal would act on, hide or not show written out: the view must show all of
+    it. `isprintable` is false for the categories C* and Z*, but for the plain space."""
+    return "".join(c if c in "\n\t" or c.isprintable() and unicodedata.category(c) not in ("Mn", "Me") and c not in BLANK
+                   else ascii(c)[1:-1] for c in text.replace("\r\n", "\n"))
+
+
+def hide(text, token):
+    """`text` without `token`: as it is, URL-encoded, or in base64, also in the middle of it and over a line's end."""
+    raw, forms = token.encode("utf-8"), [re.escape(token), re.escape(quote(token, safe=""))]
+    for encode in (base64.b64encode, base64.urlsafe_b64encode):
+        for before in range(3):  # where the token starts in a group of three bytes; the characters that only it decides
+            whole = encode(bytes(before) + raw).decode("ascii")[(before * 8 + 5) // 6:(before + len(raw)) * 8 // 6]
+            forms.append(r"\s*".join(map(re.escape, whole)))
+    return re.sub("|".join(forms), "(token)", text, flags=re.IGNORECASE)
 
 
 def run_git(*args, env=None, text=None):
     """The finished process, in this checkout."""
     try:
-        return subprocess.run(["git", *args], cwd=issue_row.ROOT, env={**clean_env(), **(env or {})}, input=text,
-                              capture_output=True, encoding="utf-8", errors="surrogateescape")
+        return subprocess.run(["git", *args], cwd=issue_row.ROOT, input=text, capture_output=True, encoding="utf-8",
+                              errors="surrogateescape", env={**clean_env(), **NO_STAND_INS, **(env or {})})
     except FileNotFoundError:
         raise Stop(5, "git is not installed") from None
 
 
 def must(p):
     if p.returncode:
-        raise Stop(5, f"git failed: {land.last_line(p)}")
+        raise Stop(5, f"git failed: {plain(land.last_line(p))}")
     return p.stdout.strip()
 
 
@@ -96,26 +124,99 @@ def commit_id(ref):
     return p.stdout.strip()
 
 
+def whole_history():
+    """Stop(2) in a shallow checkout: git takes a commit that .git/shallow or the file in GIT_SHALLOW_FILE lists for one
+    without parents, so the checks would pass over what is behind it."""
+    if "GIT_SHALLOW_FILE" in os.environ or must(run_git("rev-parse", "--is-shallow-repository")) != "false":
+        raise Stop(2, "the checkout is shallow (.git/shallow or GIT_SHALLOW_FILE), which hides commits from the checks: "
+                      "nothing pushed")
+
+
 def descends(commit, base):
     return run_git("merge-base", "--is-ancestor", base, commit).returncode == 0
 
 
 def fetch_main():
-    """The finished fetch of the public `main`, which anyone may read: no token, and no question on the terminal."""
-    return run_git("fetch", "--no-tags", "origin", "main", env={"GIT_TERMINAL_PROMPT": "0"})
+    """The finished fetch of the public `main`, which anyone may read: no token, and no question on the terminal. Its full
+    name: for `main` alone git takes a tag of that name first."""
+    return run_git("fetch", "--no-tags", "origin", "refs/heads/main", env={"GIT_TERMINAL_PROMPT": "0"})
 
 
-def target():
-    """(the login, OWNER/NAME of the public repository), when `origin` fetches from it and pushes to it."""
-    account = publisher.login()
-    if account is None:
-        raise Stop(3, "WORK/keys/publish.login is missing: it names the login that publishes")
-    urls = {publisher.ask(["git", "remote", "get-url", "--all", *push, "origin"], clean_env()).strip()
+def addresses(remote):
+    """What `remote` fetches from and pushes to, each as git lists it: several lines when it has several."""
+    return {publisher.ask(["git", "remote", "get-url", "--all", *push, remote], clean_env()).strip()
             for push in ((), ("--push",))}
-    remote = publisher.GITHUB.fullmatch(urls.pop())
-    if urls or not remote or remote[1].split("/")[0].casefold() != account.casefold():
-        raise Stop(2, "origin is not a repository of the login in WORK/keys/publish.login")
-    return account, remote[1]
+
+
+def fetched_main():
+    """The public `main` as the server gave it to this very fetch: neither refs/remotes/origin/main nor FETCH_HEAD is
+    believed, which others can move, and a tag of that name is not taken. Whether `origin` still names the public repository
+    is outside what this can know."""
+    ref = "refs/remotes/origin/main"
+    p = run_git("fetch", "--porcelain", "--verbose", "--no-tags", "--no-write-fetch-head", "origin",
+                f"+refs/heads/main:{ref}", env={"GIT_TERMINAL_PROMPT": "0"})
+    if p.returncode == 129:  # git's exit code for an option that it does not know
+        raise Stop(5, "git is too old: `git fetch --porcelain` needs git 2.41 or newer")
+    got = re.findall(rf" ([0-9a-f]+) {ref}$", must(p), re.M)  # flag, the id before, the id now, the ref
+    if len(got) != 1:
+        raise Stop(5, "git fetch did not say where the public main is")
+    return got[0]
+
+
+def push_address(repo):
+    """(the address that a push to `repo` names, the settings to give git with every use of it); Stop(2) when git's own
+    settings turn it into another: `url.*.insteadOf` and `pushInsteadOf`, or a remote whose name is the address, which a
+    push to an address looks up too. So git itself is asked about a remote of that name (`git ls-remote --get-url` does not
+    know the settings for a push). Asked before the question and again just before a push. The push must get the same
+    settings: an `includeIf "hasconfig:remote.*.url:..."` can depend on the remote that is added here."""
+    url = f"https://github.com/{repo}.git"
+    # The second one: NO_STAND_INS makes every git say that grafts are deprecated, which is no reason for a failed push.
+    settings = more_config({f"remote.{url}.url": url, "advice.graftFileDeprecated": "false"})
+    lines = publisher.ask(["git", "remote", "-v"], {**clean_env(), **settings}).splitlines()
+    if [line for line in lines if line.startswith(url + "\t")] != [f"{url}\t{url} ({way})" for way in ("fetch", "push")]:
+        raise Stop(2, "git's url settings turn the address of the repository into another one (git config --show-origin "
+                      "--get-regexp '^(url|remote)[.]'): nothing pushed")
+    return url, settings
+
+
+def config_count():
+    """How many settings the environment gives git; Stop(2) when that is no number that git would take at every call."""
+    count = os.environ.get("GIT_CONFIG_COUNT") or "0"
+    if not re.fullmatch(r"[0-9]{1,4}", count):
+        raise Stop(2, "GIT_CONFIG_COUNT is not a small whole number: nothing pushed")
+    return int(count)
+
+
+def more_config(pairs):
+    """The variables that give git the settings `pairs` after those that the environment gives it already."""
+    count = config_count()
+    env = {"GIT_CONFIG_COUNT": str(count + len(pairs))}
+    for n, (key, value) in enumerate(pairs.items(), count):
+        env.update({f"GIT_CONFIG_KEY_{n}": key, f"GIT_CONFIG_VALUE_{n}": value})
+    return env
+
+
+def target(remote="origin", name="publish"):
+    """(the login in WORK/keys/NAME.login, OWNER/NAME of its repository), when `remote` fetches from it and pushes to it.
+    Any other remote than `origin` must name another repository than `origin` does."""
+    account = publisher.login(name)
+    if account is None:
+        raise Stop(3, f"WORK/keys/{name}.login is missing: it names the login that publishes")
+    config_count()
+    urls = addresses(remote)
+    found = publisher.GITHUB.fullmatch(urls.pop())
+    if urls or not found or found[1].split("/")[0].casefold() != account.casefold():
+        raise Stop(2, f"{remote} is not a repository of the login in WORK/keys/{name}.login")
+    if remote != "origin":
+        public = "\n".join(addresses("origin")).casefold().split("\n")
+        if "" in public:
+            raise Stop(2, f"origin has no address to compare {remote} with")
+        # In any form, ssh too: only the end of an address names the repository.
+        if any(re.sub(r"(\.git)?/*$", "", url).endswith((f"/{found[1]}".casefold(), f":{found[1]}".casefold()))
+               for url in public):
+            raise Stop(2, f"{remote} is the same repository as origin")
+    push_address(found[1])
+    return account, found[1]
 
 
 def ship_token(account):
@@ -126,29 +227,44 @@ def ship_token(account):
 
 
 class Door:
-    """git and gh with the credential of publish.login, for `repo` only."""
+    """git and gh with the credential of WORK/keys/NAME.login, for `repo` only. `private` is for ship.py's private repository:
+    a plain git or gh may write there, and GitHub must call it private."""
 
-    def __init__(self, account, repo):
+    def __init__(self, account, repo, name="publish"):
         self.repo = repo
-        default = issue_row.code_gh("api", "user", "--jq", ".login").strip(), publisher.git_login(repo)
-        if account.casefold() in [login.casefold() for login in default]:
-            raise Stop(2, "a plain git or gh here uses the credential of WORK/keys/publish.login, so everything could write "
-                          "to the public repository: only this script may")
+        private = name == "private"
+        if not private:
+            default = issue_row.code_gh("api", "user", "--jq", ".login").strip(), publisher.git_login(repo)
+            if account.casefold() in [login.casefold() for login in default]:
+                raise Stop(2, "a plain git or gh here uses the credential of WORK/keys/publish.login, so everything could "
+                              "write to the public repository: only this script may")
         self._token = ship_token(account)
         if not self._token:
-            raise Stop(5, f"the {SHIP} keychain gave no token for the login in WORK/keys/publish.login: it is missing, "
+            raise Stop(5, f"the {SHIP} keychain gave no token for the login in WORK/keys/{name}.login: it is missing, "
                           "stayed locked, was not allowed, or has the login in another spelling")
         self.login, self.mail = carry.noreply(self.gh)
         if self.login.casefold() != account.casefold():
-            raise Stop(5, "the token of the keychain is not the one named in WORK/keys/publish.login")
+            raise Stop(5, f"the token of the keychain is not the one named in WORK/keys/{name}.login")
         if self.gh("api", "repos/{owner}/{repo}", "--jq", ".full_name").strip().casefold() != repo.casefold():
-            raise Stop(2, "GitHub answers for another repository than origin names")
+            raise Stop(2, f"GitHub answers for another repository than {'private' if private else 'origin'} names")
+        if private and self.gh("api", "repos/{owner}/{repo}", "--jq", ".visibility").strip() != "private":
+            raise Stop(2, "GitHub does not call the repository private")
 
     def gh(self, *args):
-        return issue_row.run_gh(issue_row.ROOT, args, env={"GH_TOKEN": self._token, "GH_REPO": self.repo})
+        try:
+            return issue_row.run_gh(issue_row.ROOT, args, env={"GH_TOKEN": self._token, "GH_REPO": self.repo})
+        except Stop as e:
+            what, said = getattr(e, "uncut", (str(e), ""))
+            raise type(e)(e.code, self.safe(what) + self.safe(said)[:issue_row.SAID]) from None
 
-    def git(self, *args):
-        return run_git(*HELPER, *args, env={"GH_TOKEN": self._token, "GIT_ASKPASS": ""})
+    def git(self, *args, env=None):
+        p = run_git(*HELPER, *args, env={**(env or {}), "GH_TOKEN": self._token, "GIT_ASKPASS": ""})
+        if p.returncode:  # what is shown of it: a hook or a helper can print the token
+            p.stdout, p.stderr = self.safe(p.stdout), self.safe(p.stderr)
+        return p
+
+    def safe(self, text):
+        return plain(hide(text, self._token))
 
 
 def check_read(branch, tree, parent):
@@ -173,6 +289,16 @@ def check_read(branch, tree, parent):
 
 def check_commit(commits, *flags):
     return land.personal_check(commits, "--require-notes", *flags)
+
+
+def check_range(commits, what):
+    """Stop unless both checks pass on every commit of the range `commits`; the message calls it `what`."""
+    for name, check, known in (("game data", land.data_check, (1,)), ("personal", check_commit, (1, 3))):
+        p = check(commits)
+        if p.returncode:
+            print((p.stdout + p.stderr).strip(), file=sys.stderr)
+            raise Stop(p.returncode if p.returncode in known else 2,
+                       f"the {name} check of {what} did not pass: nothing pushed")
 
 
 def check_head(door, branch, commits):
@@ -214,6 +340,7 @@ def ready(a, folder, again=False):
     """The Plan of `a`, with everything checked that needs no token; its texts are written to `folder`. With `again` a
     fix that is public already is planned once more, so that ship.py can go on with it."""
     account, repo = target()
+    whole_history()
     branch = a.branch
     texts = [("branch", branch.encode("utf-8")), ("message", pr_open.read_body(a.message, "the message"))]
     title = texts[1][1].decode("utf-8").split("\n")[0]
@@ -246,12 +373,7 @@ def ready(a, folder, again=False):
         raise Stop(8, f"rebase needed: main has moved, {branch} does not descend from it")
     who = identity(account)
     commit = build(tip, tree, parent, who, message)
-    for name, check, known in (("game data", land.data_check, (1,)), ("personal", check_commit, (1, 3))):
-        p = check(f"{parent}..{commit}")
-        if p.returncode:
-            print((p.stdout + p.stderr).strip(), file=sys.stderr)
-            raise Stop(p.returncode if p.returncode in known else 2,
-                       f"the {name} check of the commit did not pass: nothing pushed")
+    check_range(f"{parent}..{commit}", "the commit")
     return Plan(account, repo, branch, title, main, parent, commit, tree, who, files, counts)
 
 
@@ -283,8 +405,8 @@ def send(a, plan, door, find=True):
         raise Stop(8, f"main has moved past the published {branch}: publish it under a new name" if there == commit else
                    f"rebase needed: main has moved, {branch} does not descend from it: nothing pushed")
     if there != commit:
-        must(door.git("push", "--no-follow-tags", f"https://github.com/{plan.repo}.git",
-                      f"{commit}:refs/heads/{branch}"))
+        url, settings = push_address(plan.repo)
+        must(door.git("push", "--no-follow-tags", url, f"{commit}:refs/heads/{branch}", env=settings))
     must(run_git("update-ref", f"refs/remotes/origin/{branch}", commit))  # a push to an address does not do it
     print(f"pushed: {branch} at {commit[:8]}, 1 commit on {plan.parent[:8]}")
     if a.fix:
@@ -320,7 +442,13 @@ def item(a):
 
 
 def merge(a, door=None):
-    door = door or Door(*target())
+    """The exit code of land.py. `a.held` says whether the last check before the push stopped it, so that this run
+    pushed nothing to main. Another run can have moved it meanwhile."""
+    a.held = False
+    if not door:
+        account, repo = target()
+        whole_history()
+        door = Door(account, repo)
 
     def gh(*args):  # land.py knows a gh that fails as SystemExit, also after the push
         try:
@@ -336,11 +464,19 @@ def merge(a, door=None):
         return check_commit(commits)
 
     def last():  # Door has made sure whose credential it is; this is the last step before the push
+        a.held = True
         try:
             branch = json.loads(door.gh("pr", "view", a.number, "--json", "headRefName"))["headRefName"]
         except (ValueError, KeyError, TypeError):
             raise Stop(5, "gh did not name the branch of the pull request") from None
         check_head(door, branch, checked[-1])
+        try:  # the wait for CI lies between the first look at the addresses and this push, which goes to `origin`
+            now = target()
+        except Stop as e:
+            raise Stop(5, str(e).removesuffix(": nothing pushed")) from None  # land.py says that too
+        if now[1] != door.repo:
+            raise Stop(5, "origin is another repository than before")
+        a.held = False
     return land.land(a.number, merge=True, timeout=a.timeout, gh=gh, git=door.git, personal=personal, credential=last)
 
 
@@ -372,6 +508,7 @@ def main(argv=None):
     p.add_argument("number", type=pr_open.number, metavar="N")
     p.add_argument("body_file", metavar="FILE")
     a = ap.parse_args(argv)
+    os.environ.update(NO_STAND_INS)
     try:
         return a.run(a)
     except (Stop, carry.Stop) as e:

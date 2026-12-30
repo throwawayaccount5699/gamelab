@@ -13,6 +13,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 import notes  # noqa: E402
+import queue_row  # noqa: E402
 from gamelab import paths  # noqa: E402
 
 JOURNAL, FINDINGS = "docs/" + "journal.md", "docs/" + "findings.md"
@@ -38,12 +39,16 @@ class NotesDir(unittest.TestCase):
         self.assertIn("notes folder: not available", paths.where())
 
     def test_beside_the_repository(self):
-        (self.tmp / "afk-notes").mkdir()
-        self.assertEqual(paths.notes_dir(), self.tmp / "afk-notes")
-        self.assertIn(f"notes folder: {self.tmp / 'afk-notes'} (beside the repository)", paths.where())
+        (self.tmp / paths.NOTES_DIR_NAME).mkdir()
+        self.assertEqual(paths.notes_dir(), self.tmp / paths.NOTES_DIR_NAME)
+        self.assertIn(f"notes folder: {self.tmp / paths.NOTES_DIR_NAME} (beside the repository)", paths.where())
+
+    def test_the_old_folder_is_not_found(self):
+        (self.tmp / ("afk" + "-notes")).mkdir()
+        self.assertIsNone(paths.notes_dir())
 
     def test_variable_wins_and_may_name_no_folder(self):
-        (self.tmp / "afk-notes").mkdir()
+        (self.tmp / paths.NOTES_DIR_NAME).mkdir()
         (self.tmp / "other").mkdir()
         os.environ[paths.NOTES_DIR_ENV] = str(self.tmp / "other")
         self.assertEqual(paths.notes_dir(), self.tmp / "other")
@@ -58,7 +63,7 @@ class NotesDir(unittest.TestCase):
                 paths.notes_dir()
 
     def test_a_clone_of_the_archive_holds_the_marker_itself(self):
-        folder = self.tmp / "afk-notes"
+        folder = self.tmp / paths.NOTES_DIR_NAME
         folder.mkdir()
         (folder / paths.MARKER).write_text("", encoding="utf-8")
         self.assertEqual(paths.notes_dir(), folder)
@@ -147,6 +152,17 @@ class Where(NotesCase):
         for argv in (["where"], ["add", "journal", "x"], ["push", "-m", "x"]):
             self.assertEqual(self.run_(*argv), 2)
             self.assertIn("refusing", self.out)
+
+
+class Check(NotesCase):
+    def test_counts_the_expected_paths(self):
+        for name in ("AGENTS.md", "queue.md", "decisions.md", "docs/plans/ENV-7.md", "docs/reviews/ENV-7-1.md"):
+            self.write(self.notes / name, "x\n")
+        self.assertEqual((self.run_("check"), self.out), (0, "notes: 7 of 7 expected paths\n"))
+        (self.notes / "queue.md").unlink()
+        self.assertEqual((self.run_("check"), self.out), (1, "notes: 6 of 7 expected paths\nmissing: queue.md\n"))
+        os.environ["GAMELAB_NOTES_DIR"] = str(self.tmp / "nope")
+        self.assertEqual(self.run_("check"), 3)
 
 
 class Add(NotesCase):
@@ -274,6 +290,103 @@ class Push(NotesCase):
         self.assertIn(JOURNAL, self.out)
         self.assertEqual((self.head(), self.status()), (head, before))
 
+    def test_an_edit_after_the_data_check_is_not_committed(self):
+        real = notes.data_check
+
+        def then_edit(folder):
+            result = real(folder)
+            with open(self.notes / JOURNAL, "a", encoding="utf-8", newline="\n") as f:
+                f.write("by hand\n")
+            return result
+
+        self.add()
+        with mock.patch.object(notes, "data_check", then_edit):
+            self.assertEqual(self.run_("push", "-m", "x"), 0, self.out)
+        self.assertEqual(self.git(self.origin, "show", f"main:{JOURNAL}"), "# Journal\n\n" + ENTRY.strip())
+        self.assertIn("by hand", (self.notes / JOURNAL).read_text(encoding="utf-8"))
+        self.assertEqual(self.add("findings"), 2)  # the hand edit is still there, and still not the tools' own
+
+    def during_the_data_check(self, act):
+        """`act()` runs, as in another terminal, once the data check has read the index and before the commit."""
+        real = notes.data_check
+
+        def then_act(folder):
+            result = real(folder)
+            act()
+            return result
+
+        return mock.patch.object(notes, "data_check", then_act)
+
+    def test_a_file_staged_after_the_data_check_stops_the_commit(self):
+        def stage():
+            self.write(self.notes / "hand.md", "by hand\n")
+            self.git(self.notes, "add", "hand.md")
+
+        head = self.head()
+        self.add()
+        with self.during_the_data_check(stage):
+            self.assertEqual(self.run_("push", "-m", "x"), 2, self.out)
+        self.assertRegex(self.out, r"\A[^\n]*index changed during the data check[^\n]*nothing committed[^\n]*\n\Z")
+        self.assertEqual((self.head(), self.head(self.origin)), (head, head))
+        self.assertEqual(self.git(self.notes, "diff", "--cached", "--name-only"), "hand.md")  # theirs stays staged
+        self.git(self.notes, "rm", "-q", "-f", "hand.md")
+        self.assertEqual(self.run_("push", "-m", "x"), 0, self.out)
+        self.assertEqual(self.git(self.origin, "show", "--format=", "--name-only", "main"), JOURNAL)
+
+    def side_branch(self):
+        """A branch `side` with a commit that no data check read; returns the commit."""
+        self.git(self.notes, "switch", "-q", "-c", "side")
+        self.write(self.notes / "side.md", "unread\n")
+        self.git(self.notes, "add", "side.md")
+        self.git(self.notes, "commit", "-q", "-m", "side")
+        self.git(self.notes, "switch", "-q", "main")
+        return self.git(self.notes, "rev-parse", "side")
+
+    def open_merge(self):
+        self.git(self.notes, "merge", "-q", "--no-commit", "-s", "ours", "side")
+
+    def test_an_open_merge_is_refused_by_every_writing_command(self):
+        self.write(self.notes / "queue.md", "## Accepted, not started\n\n| ID | Item | Status | Since then |\n"
+                   "|---|---|---|---|\n| ENV-3 | Flumph | accepted |  |\n")
+        self.git(self.notes, "add", "-A")
+        self.git(self.notes, "commit", "-q", "-m", "queue")
+        self.side_branch()
+        self.add()
+        self.open_merge()
+        head, before, sent = self.head(), self.status(), self.head(self.origin)
+
+        def queue(*argv):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                code = queue_row.main(list(argv))
+            self.out = out.getvalue()
+            return code
+
+        for name, command in (("add", lambda: self.add("findings")), ("push", lambda: self.run_("push", "-m", "x")),
+                              ("set", lambda: queue("set", "ENV-3", "half")),
+                              ("claim", lambda: queue("claim", "ENV-3")),
+                              ("done", lambda: queue("done", "ENV-3"))):
+            with self.subTest(name):
+                self.assertEqual(command(), 2, self.out)
+                self.assertRegex(self.out, r"\A[^\n]*a merge is in progress[^\n]*\n\Z")
+                self.assertEqual((self.head(), self.status(), self.head(self.origin)), (head, before, sent))
+
+    def test_an_open_cherry_pick_revert_or_rebase_is_refused(self):
+        self.write(self.notes / FINDINGS, "# Findings\nmain\n")
+        self.git(self.notes, "commit", "-q", "-a", "-m", "main")
+        side = self.side_branch()
+        folder = Path(self.git(self.notes, "rev-parse", "--absolute-git-dir"))
+        for name, word in (("CHERRY_PICK_HEAD", "cherry-pick"), ("REVERT_HEAD", "revert"),
+                           ("rebase-merge/head-name", "rebase"), ("rebase-apply/head-name", "rebase")):
+            with self.subTest(name):
+                file = self.write(folder / name, side + "\n")
+                self.assertEqual(self.add(), 2, self.out)
+                self.assertIn(f"a {word} is in progress", self.out)
+                self.assertEqual(self.status(), "")
+                file.unlink()
+                if file.parent != folder:
+                    file.parent.rmdir()
+
     def test_keys_folder_is_found_from_the_notes_checkout(self):
         self.write(self.tmp / "work/keys/made-up", "flumph-key-0001")
         os.environ["GAMELAB_WORK_DIR"] = os.path.relpath(self.tmp / "work")  # relative to here, not to the notes
@@ -332,6 +445,24 @@ class Push(NotesCase):
         (self.tmp / "away.git").rename(self.origin)
         self.assertEqual(self.run_("push", "-m", "unused"), 0, self.out)
         self.assertEqual(self.head(), self.head(self.origin))
+
+    def test_an_entry_added_during_the_push_asks_for_another_push(self):
+        real, late = notes.git, []
+
+        def git(folder, *args):
+            if args[0] == "fetch" and not late:  # after the commit, when the lock is free again
+                late.append(notes.main(["add", "findings", str(self.tmp / "entry.md")]))
+            return real(folder, *args)
+
+        self.other_pushes("docs/plans/ENV-7.md", "Another plan.\n")
+        self.add()
+        with mock.patch.object(notes, "git", git):
+            self.assertEqual(self.run_("push", "-m", "mine"), 4, self.out)
+        self.assertEqual(late, [0])
+        self.assertRegex(self.out, r"not pushed: a change arrived [^\n]*during the push[^\n]*run `push` again\n\Z")
+        self.assertNotIn("conflict", self.out)
+        self.assertEqual(self.run_("push", "-m", "late"), 0, self.out)
+        self.assertEqual((self.status(), self.head()), ("", self.head(self.origin)))
 
     def test_conflict_leaves_the_commit_and_no_rebase_behind(self):
         self.other_pushes("docs/plans/ENV-7.md", "Another plan.\n")

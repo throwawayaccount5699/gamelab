@@ -3044,6 +3044,16 @@ def selected(top, args):
     return [*(word for option, text in given.items() if text for word in (option, text)), *args.what]
 
 
+def test_key(top):
+    return hashlib.sha256(str(Path(top).resolve()).encode()).hexdigest()[:12]
+
+
+def skipped_ids(top):
+    """The file with the ids, one a line, of the tests that the last `test` of the tree at `top` skipped on the PC; it is
+    not there when none was. scripts/pr_gate.py --changed runs them on this machine."""
+    return paths.work_dir("logs") / f"pc-test-{test_key(top)}-skipped-ids.txt"
+
+
 def do_test(pc, args, say):
     top = Path(git(args.tree, "rev-parse", "--show-toplevel", code=2))
     select = selected(top, args)
@@ -3059,7 +3069,8 @@ def do_test(pc, args, say):
             say(f"files that are not committed and go along: {', '.join(map(q.clean, new[:NAMED]))}"
                 f"{more if len(new) > NAMED else ''}")
         send_snapshot(far, store, commit, search)
-    key = hashlib.sha256(str(top.resolve()).encode()).hexdigest()[:12]
+    key, ids = test_key(top), skipped_ids(top)
+    ids.unlink(missing_ok=True)  # before the call: a call that fails must not leave the ids of an older one
     data, download = far.call("t_run", timeout=CODE_TIMEOUT + 2 * args.wait + args.max + CALL_TIMEOUT, key=key,
                               commit=commit, run_root=pc.root, uv=pc.config["uv"], jobs=args.jobs, max=args.max,
                               wait=args.wait, select=select, options=["-x"] if args.x else [])
@@ -3109,8 +3120,9 @@ def do_test(pc, args, say):
     if passed + skipped + failed != total or (data["codes"][1] and not failed):  # a test or a part did not report
         say(q.clean(count[0]))
     if skipped:
-        keep(skips, "".join(f"{test_id(c)}: {' '.join((s.get('message') or '').split())}\n" for c in cases
-                            if (s := c.find("skipped")) is not None and s.get("type") != "pytest.xfail"))
+        left = [(test_id(c), s) for c in cases if (s := c.find("skipped")) is not None and s.get("type") != "pytest.xfail"]
+        keep(skips, "".join(f"{name}: {' '.join((s.get('message') or '').split())}\n" for name, s in left))
+        keep(ids, "".join(f"{name}\n" for name, _ in left))
         say(f"skipped {skipped}: they need this machine's files or macOS; scripts/gate.py runs them "
             f"(logs/{skips.name} in the work folder)")
     say(f"tests on the PC: {'' if passed or failed else 'nothing ran: '}{passed} passed, {skipped} skipped, "

@@ -1,10 +1,13 @@
 """scripts/pc_remote.py: the PC's half, imported and run on a temporary root (ENV-8)."""
 import ast
 import contextlib
+import functools
 import gzip
 import hashlib
 import json
 import os
+import re
+import shutil
 import signal
 import sqlite3
 import subprocess
@@ -696,6 +699,279 @@ class ClassTest(unittest.TestCase):
             self.assertEqual(pc_remote.classify(rel, adopt), want, rel)
         self.assertEqual(pc_remote.classify("afk-work/x/a/b", ["afk-work/x/**"]), "adopt")
         self.assertEqual(pc_remote.classify("afk-work/x", ["afk-work/x/**"]), "held")
+
+
+@functools.cache
+def no_namespaces():
+    """Why an ordinary user of this machine cannot make a mount namespace, or None. Asked of util-linux and not of the
+    launcher, so that a broken launcher fails and is not skipped."""
+    program = shutil.which("unshare")
+    if sys.platform != "linux" or not program:
+        return "no unshare program"
+    done = subprocess.run([program, "--user", "--map-root-user", "--mount", "true"], capture_output=True, text=True)
+    return f"unshare: exit {done.returncode}: {done.stderr.strip()}" if done.returncode else None
+
+
+class ViewTest(unittest.TestCase):
+    """The launcher VIEW. Commands of the view run in `tree` with TMPDIR, and see the work folder as $WORK."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.run_root, self.view, self.tree = self.root / "run", self.root / "view", self.root / "tree"
+        self.work = self.run_root / "afk-work"
+        for folder in (self.work / "sub", self.run_root / pc_remote.HOT, self.tree, self.root / "t"):
+            folder.mkdir(parents=True)
+        (self.work / "a.txt").write_text("old", encoding="utf-8")
+        with contextlib.closing(sqlite3.connect(self.work / "a.sqlite")) as db:
+            db.execute("create table t (x)")
+            db.commit()
+        self.env = {**os.environ, "WORK": str(self.view / "afk-work"), "TMPDIR": str(self.root / "t"), "LC_ALL": "C"}
+
+    def launch(self, argv):
+        return subprocess.run(argv, cwd=self.tree, env=self.env, capture_output=True, text=True, timeout=60)
+
+    def inside(self, *command):
+        if why := no_namespaces():
+            self.skipTest(why)
+        return self.launch(pc_remote.view_argv(self.run_root, self.view, command))
+
+    def python(self, code, *options):
+        """What `code` prints inside the view; W is the work folder there."""
+        head = "import errno, os, sqlite3, sys; W = os.environ['WORK']\n"
+        done = self.inside(sys.executable, *options, "-c", head + code)
+        self.assertEqual((done.returncode, done.stderr), (0, ""))
+        return done.stdout.strip()
+
+    def refused(self, statement, *options):
+        before = self.contents()
+        self.assertEqual(self.python(f"try:\n    {statement}\nexcept OSError as e:\n    print(errno.errorcode[e.errno])\n"
+                                     "else:\n    print('done')", *options), "EROFS")
+        self.assertEqual(self.contents(), before)
+
+    def contents(self):
+        """Every path of the run root with its mode, times, and bytes or names."""
+        return {str(p): (p.stat().st_mode, p.stat().st_mtime_ns, p.stat().st_ctime_ns,
+                         p.read_bytes() if p.is_file() else sorted(os.listdir(p)))
+                for p in [self.run_root, *self.run_root.rglob("*")]}
+
+    def not_started(self, done, step):
+        self.assertEqual((done.returncode, done.stdout), (97, ""))
+        self.assertRegex(done.stderr, rf"\Aview: {step}.*\n\Z")
+        self.assertFalse((self.tree / "started").exists())
+
+    def test_a_new_file(self):
+        self.refused("open(W + '/new', 'w')")
+
+    def test_write_over_a_file(self):
+        self.refused("open(W + '/a.txt', 'r+')")
+
+    def test_append(self):
+        self.refused("open(W + '/a.txt', 'a')")
+
+    def test_rename(self):
+        self.refused("os.rename(W + '/a.txt', W + '/b.txt')")
+
+    def test_delete(self):
+        self.refused("os.unlink(W + '/a.txt')")
+
+    def test_mkdir(self):
+        self.refused("os.mkdir(W + '/new')")
+
+    def test_chmod(self):
+        self.refused("os.chmod(W + '/a.txt', 0o600)")
+
+    def test_utime(self):
+        self.refused("os.utime(W + '/a.txt')")
+
+    def test_the_hot_update_folder_too(self):
+        self.refused("open(os.path.dirname(W) + '/afk-work-hotupdate/new', 'w')")
+
+    def test_sqlite(self):
+        before = self.contents()
+        self.assertEqual(self.python("db = sqlite3.connect(W + '/a.sqlite')\ntry:\n    db.execute('insert into t values (1)')\n"
+                                     "except sqlite3.OperationalError as e:\n    print(e.sqlite_errorname)"),
+                         "SQLITE_READONLY")
+        self.assertEqual(self.contents(), before)
+
+    def test_reading(self):
+        self.assertEqual(self.python("print(open(W + '/a.txt').read(), sorted(os.listdir(W)))"),
+                         "old ['a.sqlite', 'a.txt', 'sub']")
+
+    def test_tmpdir_and_the_tree_are_writable(self):
+        self.python("for folder in (os.environ['TMPDIR'], '.'):\n    open(folder + '/new', 'w').write('x')")
+        self.assertEqual([(self.root / name / "new").read_text(encoding="utf-8") for name in ("t", "tree")], ["x", "x"])
+
+    def test_a_shell(self):
+        before = self.contents()
+        done = self.inside("sh", "-c", 'echo x > "$WORK/new"')
+        self.assertNotIn(done.returncode, (0, 97))
+        self.assertIn("Read-only file system", done.stderr)
+        self.assertEqual(self.contents(), before)
+
+    def test_an_isolated_python(self):
+        self.refused("open(W + '/new', 'w')", "-I")
+
+    def test_children_of_the_command(self):
+        """A shell and an isolated python that a process in the view starts: the mounts go down to them."""
+        before = self.contents()
+        out = self.python("import subprocess\n"
+                          "code = 'import sys; open(sys.argv[1], \"w\")'\n"
+                          "for argv in (['sh', '-c', 'echo x > \"$WORK/new\"'], [sys.executable, '-I', '-c', code, W + '/new']):\n"
+                          "    done = subprocess.run(argv, capture_output=True, text=True)\n"
+                          "    print(done.returncode != 0, 'Read-only file system' in done.stderr)")
+        self.assertEqual(out.splitlines(), ["True True", "True True"])
+        self.assertEqual(self.contents(), before)
+
+    def test_the_user_is_the_same(self):
+        self.assertEqual(self.python("print(os.getuid(), os.geteuid(), os.getgid(), os.getegid())"),
+                         f"{os.getuid()} {os.geteuid()} {os.getgid()} {os.getegid()}")
+
+    def test_a_folder_that_does_not_exist(self):
+        (self.run_root / pc_remote.HOT).rmdir()
+        self.assertEqual(self.python("print(os.listdir(os.path.dirname(W)))"), "['afk-work']")
+
+    def test_a_folder_that_is_a_link(self):
+        self.work.rename(self.root / "elsewhere")
+        self.work.symlink_to(self.root / "elsewhere")
+        self.not_started(self.inside("touch", "started"), "folders: .* is a link")
+
+    def test_a_folder_that_holds_a_mount(self):
+        """The mount is the one that a view around this one makes, in a folder whose name needs an escape."""
+        outer = self.work / "sub" / "a b"
+        inner = pc_remote.view_argv(self.run_root, self.view, ["touch", "started"])
+        source = self.root / "other"
+        (source / "afk-work").mkdir(parents=True)
+        if why := no_namespaces():
+            self.skipTest(why)
+        self.not_started(self.launch(pc_remote.view_argv(source, outer, inner)), "folders: .* holds a mount")
+
+    def test_a_view_that_exists(self):
+        """It is refused and stays: the launcher removes only what it made."""
+        self.view.mkdir()
+        self.not_started(self.inside("touch", "started"), "view folder: ")
+        self.assertTrue(self.view.is_dir())
+
+    def test_root(self):
+        """Root keeps its rights through the start of the command and could mount the folders writable again."""
+        if why := no_namespaces():
+            self.skipTest(why)
+        argv = pc_remote.view_argv(self.run_root, self.view, ["touch", "started"])
+        self.not_started(self.launch(["unshare", "--user", "--map-root-user", *argv]), "user: ")
+        self.assertFalse(self.view.exists())
+
+    def test_no_folder_at_all(self):
+        self.run_root = self.root / "no-such-root"
+        self.not_started(self.inside("touch", "started"), "folders: ")
+        self.assertFalse(self.view.exists())
+
+    def test_the_view_folder_itself(self):
+        code = ("view = os.path.dirname(W)\n"
+                "for act in (lambda: open(view + '/new', 'w'), lambda: os.rename(W, view + '/other'),\n"
+                "            lambda: os.rename(view, view + '2')):\n"
+                "    try:\n        act()\n        print('done')\n"
+                "    except OSError as e:\n        print(errno.errorcode[e.errno])")
+        got = self.python(code).split()
+        self.assertEqual((got[0], got[2]), ("EROFS", "EBUSY"))
+        self.assertIn(got[1], ("EROFS", "EBUSY"))
+        self.assertEqual(sorted(p.name for p in self.view.iterdir()), ["afk-work", "afk-work-hotupdate"])
+
+    def test_signals_that_python_ignores(self):
+        done = self.inside("grep", "SigIgn", "/proc/self/status")
+        ignored = int(done.stdout.split()[1], 16)
+        self.assertEqual([s.name for s in (signal.SIGPIPE, signal.SIGXFSZ) if ignored >> (s - 1) & 1], [])
+
+    UNDO = """
+import ctypes
+libc = ctypes.CDLL(None, use_errno=True)
+def answer(failed):
+    print(errno.errorcode[ctypes.get_errno()] if failed else 'done')
+for place in (W, os.path.dirname(W)):
+    kept = os.statvfs(place).f_flag & 14
+    answer(libc.mount(None, place.encode(), None, ctypes.c_ulong(32 | 4096 | kept), None))
+    answer(libc.umount2(place.encode(), 2))
+try:
+    open(W + '/new', 'w')
+    print('done')
+except OSError as e:
+    print(errno.errorcode[e.errno])
+"""
+
+    def test_the_command_cannot_undo_the_view(self):
+        """Asked of the kernel: the mount program would refuse an ordinary user by itself."""
+        before = self.contents()
+        self.assertEqual(self.python(self.UNDO).split(), ["EPERM"] * 4 + ["EROFS"])
+        self.assertEqual(self.contents(), before)
+
+    def test_a_second_namespace_cannot_undo_the_view(self):
+        """Root of a namespace of its own may mount, but not change the mounts that it was given."""
+        before = self.contents()
+        done = self.inside("unshare", "--user", "--map-root-user", "--mount", sys.executable, "-c",
+                           "import errno, os; W = os.environ['WORK']\n" + self.UNDO)
+        self.assertEqual((done.returncode, done.stderr), (0, ""))
+        self.assertEqual(done.stdout.split(), ["EPERM", "EINVAL"] * 2 + ["EROFS"])
+        self.assertEqual(self.contents(), before)
+
+    def test_no_mount_from_outside_comes_in(self):
+        """A mount made later below the real folder would be writable in the view. So no mount in the view may be tied to
+        one outside, even where those are shared, as systemd makes them."""
+        if why := no_namespaces():
+            self.skipTest(why)
+        argv = pc_remote.view_argv(self.run_root, self.view, ["cat", "/proc/self/mountinfo"])
+        done = self.launch(["unshare", "--user", "--map-current-user", "--mount", "--propagation", "shared", *argv])
+        self.assertEqual((done.returncode, done.stderr), (0, ""))
+        lines = done.stdout.splitlines()
+        self.assertTrue(any(str(self.view) in line for line in lines))
+        self.assertEqual([line for line in lines if "shared:" in line or "master:" in line], [])
+
+    def broken(self, head=""):
+        """The launcher with its read-only remount left out, and `head` before it."""
+        text, n = re.subn(r"mount\(None, place, .*", "pass", pc_remote.VIEW)
+        self.assertEqual(n, 1)
+        if why := no_namespaces():
+            self.skipTest(why)
+        argv = pc_remote.view_argv(self.run_root, self.view, ["touch", "started"])
+        argv[argv.index(pc_remote.VIEW)] = head + text
+        self.not_started(self.launch(argv), "check .*")
+        self.assertFalse(self.view.exists())
+        self.assertEqual(sorted(os.listdir(self.work)), ["a.sqlite", "a.txt", "sub"])
+
+    def test_the_check_asks_the_mount(self):
+        before = self.contents()
+        self.broken()
+        self.assertEqual(self.contents(), before)
+
+    def test_the_check_writes(self):
+        """The mount says that it is read-only and is not."""
+        self.broken("import os, types\nreal = os.statvfs\n"
+                    "os.statvfs = lambda p: types.SimpleNamespace(f_flag=real(p).f_flag | 1)\n")
+
+    def test_nothing_is_left(self):
+        def mounts():
+            return Path("/proc/self/mountinfo").read_text(encoding="utf-8")
+        before = self.contents()
+        code = "print(sum(os.environ['WORK'].rpartition('/')[0] in line for line in open('/proc/self/mountinfo')))"
+        self.assertEqual(self.python(code), "3")  # the view folder and the two in it
+        self.assertEqual(self.contents(), before)
+        self.assertNotIn(str(self.view), mounts())
+        self.assertEqual([list(p.iterdir()) for p in sorted(self.view.iterdir())], [[], []])
+
+    def test_a_command_that_ends_by_a_signal_or_a_code(self):
+        self.assertEqual(self.inside("sh", "-c", "kill -TERM $$").returncode, -signal.SIGTERM)
+        self.view = self.root / "view2"
+        self.assertEqual(self.inside("sh", "-c", "exit 5").returncode, 5)
+
+    def test_a_command_that_does_not_exist(self):
+        self.not_started(self.inside("no-such-program"), "command: ")
+        self.assertFalse(self.view.exists())
+
+    def test_another_platform(self):
+        """macOS itself, or a Linux python that is told it runs there."""
+        argv = pc_remote.view_argv(self.run_root, self.view, ["touch", "started"])
+        argv[argv.index(pc_remote.VIEW)] = "import sys; sys.platform = 'darwin'\n" + pc_remote.VIEW
+        self.not_started(self.launch(argv), "platform: ")
+        self.assertFalse(self.view.exists())
 
 
 if __name__ == "__main__":

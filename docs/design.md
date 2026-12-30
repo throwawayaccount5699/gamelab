@@ -246,6 +246,15 @@ read -rs T
 printf 'add-generic-password -a LOGIN -s gamelab-ship -T "" -w %s "%s"\n' "$T" "$K" | security -i; unset T
 ```
 
+`scripts/ship.py private` needs a second entry in that keychain, for the login that owns the private repository. Write that
+login to `WORK/keys/private.login`, then run the `K=`, `read` and `printf` lines again with it as LOGIN and with its own
+token: a fine-grained one for the private repository only, with write access to contents and workflows. The checkout needs
+the remote, with one address, the plain `https` one that GitHub shows for cloning (no login or token in it, not ssh):
+
+```sh
+git remote add private ADDRESS
+```
+
 | Tool | Used for | Version used | Install | Output goes to |
 |---|---|---|---|---|
 | Python | everything | 3.11+ (3.12.16 used; 3.11.18 for the gate's second compile) | `uv sync` installs the version in `.python-version` if missing (AGENTS.md, section 3); `scripts/setup_machine.sh` adds 3.11 with `uv python install 3.11` for `scripts/pr_gate.py` | |
@@ -382,7 +391,9 @@ is built and counts as missing until its file exists.
 | Quiet run | `scripts/q.py` |
 | A live battle gave another damage than the search | `tools.fetch_records run --own`, then `tools.own_records` (the engine) and `tools.primal back-test CAPTURES --records` (our input) |
 | Issue row and claim | `scripts/issue_row.py` |
+| One row of the task queue in the private notes: read it, claim it, set its status, remove it, or the next free ID (then `scripts/notes.py push -m TEXT`) | `scripts/queue_row.py claim ID` |
 | Publish a batch of finished items (or one) as one commit with its pull request, and merge it (the maintainer runs it) | `scripts/ship.py BRANCH` |
+| Send unfinished branches, checked, to the private repository (the maintainer runs it) | `scripts/ship.py private BRANCH... [--replace]` |
 | The steps that `ship.py` uses, one by one (`item`, `land PR`), and a comment there | `scripts/publish.py comment PR FILE` |
 | Open, edit or comment a pull request of a private repository | `scripts/pr_open.py` |
 | CI wait | `scripts/land.py PR` |
@@ -431,6 +442,7 @@ is built and counts as missing until its file exists.
 | Tower floors (Dura's Trials, Legend Trial): how often the heroes of a floor's own records, or the team of the floor below, hold a winner of the full search, and how many records the account can play (after every batch of floors; plays nothing) | `python -m tools.floor_records check --acct NAME` |
 | The squares, pets and artifact of mode results saved without them, derived and proven (after every batch of fetched results; `--prove-stages` widens the proof) | `python -m tools.starts` |
 | Fetch queue | `python -m tools.fetch_queue plan QUEUE` |
+| Site build in a copy, after an update of the engine code or the pack (the swap stays by hand) | `scripts/site_rebuild.py CAPTURES... --acct NAME` |
 | Site restart | `scripts/site_restart.py` |
 | Hosted copy: render and check, upload, a new device, ask the real site (WEB-15) | `python -m tools.web export`, `publish`, `gate invite`, `probe` |
 | Mode play by AdbAutoPlayer | `python -m tools.capture_run` |

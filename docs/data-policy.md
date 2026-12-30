@@ -40,7 +40,7 @@ Outside the repository, in folders beside it (found by `gamelab/paths.py`, no se
   Two more of its folders must never reach the repository in any form: `keys/` (the asset
   key, see design.md "Imported work") and `completed-work/` (earlier work by the same author, holding game files; never committed).
 
-- `afk-notes/`: the maintainer's private notes checkout (override with `GAMELAB_NOTES_DIR`), see "Results stay private".
+- the notes folder (`scripts/notes.py where` prints it): the maintainer's private notes checkout (override with `GAMELAB_NOTES_DIR`), see "Results stay private".
   It is not needed to build, test or use anything.
 
 ## Results stay private
@@ -99,7 +99,7 @@ roadmaps, and any doc with a date in its name (`NOTES_PATHS` in `scripts/check_p
 | Review findings | `NOTES/docs/reviews/<ITEM>-<n>.md`; the public pull request says how many were reported and fixed | `scripts/notes.py add review:<ITEM> FILE` |
 | Claim, status, handoff | the coordination issue, in the private repository | `scripts/issue_row.py` |
 | Finished work with its pull request text | the public repository, one commit per batch of finished items, checked and read first | the maintainer: `scripts/ship.py BRANCH` |
-| Unfinished work | a branch of the private repository | `git push` |
+| Unfinished work | a branch of the private repository | the maintainer: `scripts/ship.py private BRANCH...` |
 
 `scripts/notes.py push -m TEXT` commits and pushes what `add` wrote. Without a notes checkout the plan goes in a draft pull
 request, and the pull request says what broke, the fix, and the totals.

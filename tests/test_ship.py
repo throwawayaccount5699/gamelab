@@ -89,7 +89,7 @@ class ShipTest(Base):
         self.assertEqual((len(self.calls("security")), len(self.calls("gh pr create"))), (1, 1))
         self.assertTrue(out.endswith(f"\nshipped: {BRANCH} is on main at {commit[:8]} (pull request 7)\n"), out)
         fetches = [line for line in self.lines if " fetch " in line]
-        self.assertEqual(fetches[-1], "git fetch --no-tags origin main []")  # the last look needs no token
+        self.assertEqual(fetches[-1], "git fetch --no-tags origin refs/heads/main []")  # the last look needs no token
         self.assertEqual(len(fetches), 4)  # before the question, before the push, for the merge, and that look
 
     def test_merged_elsewhere_is_not_shipped(self):
@@ -199,6 +199,40 @@ class ShipTest(Base):
                 self.assertNotIn("--fix", last)
             # a push whose answer was lost may have moved main: only then is "not merged" not known, and a look tells
             self.assertEqual(("not merged" in last, "publish.py land 7" in last), (code != 5, code == 5), last)
+
+    def test_a_failed_look_at_the_pull_request_says_what_is_not_known(self):
+        real = publish.issue_row.run_gh
+        for good in (0, 1):  # the views that work before one fails: the wait for CI, and the view the merge acts on
+            views = []
+
+            def run_gh(folder, args, input=None, env=None):
+                if args[:2] == ("pr", "view"):
+                    views.append(args)
+                    if len(views) > good:
+                        raise publish.issue_row.GhFailed(5, "gh pr view failed: HTTP 502")
+                return real(folder, args, input, env)
+            with mock.patch.object(publish.issue_row, "run_gh", run_gh):
+                code, out = self.ship()
+            self.assertEqual((code, self.public("main")), (5, self.root), out)
+            self.assertIn("gh pr view failed: HTTP 502\n", out)
+            self.assertEqual(out.splitlines()[-1], f"NOT KNOWN whether main moved: {BRANCH} is published. To look: "
+                                                   ".venv/bin/python scripts/publish.py land 7")
+
+    def test_a_push_to_main_whose_answer_was_lost(self):
+        real = publish.run_git
+
+        def run_git(*args, **kw):
+            p = real(*args, **kw)
+            if "push" in args and args[-1].endswith(":refs/heads/main"):
+                self.assertEqual(p.returncode, 0, p.stderr)  # it arrived
+                return subprocess.CompletedProcess(p.args, 128, "", "fatal: the remote end hung up unexpectedly\n")
+            return p
+        with mock.patch.object(publish, "run_git", run_git):
+            code, out = self.ship()
+        self.assertEqual((code, self.public("main")), (5, self.public()), out)
+        self.assertEqual(out.splitlines()[-1], f"NOT KNOWN whether main moved: {BRANCH} is published. To look: "
+                                               ".venv/bin/python scripts/publish.py land 7")
+        self.assertNotIn("pushed nothing to main", out)
 
     def test_merged_elsewhere_and_no_look_at_main(self):
         self.states = ["MERGED"]

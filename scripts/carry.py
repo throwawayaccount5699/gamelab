@@ -22,8 +22,8 @@ that this repository knows as a commit counts (a battle or engine digest looks t
 span or a code block stays as it is, so that a quoted command stays whole. The text goes through the check
 of pr_open.py first; a text it refuses is not printed.
 `commit` refuses conflicts, conflict markers and changes that are not staged. It runs the data check on the staged
-files and the personal check on them and on the message, compared with the notes folder ($GAMELAB_NOTES_DIR, else
-`afk-notes/` beside the main checkout), without which it refuses, then commits with the noreply identity of
+files and the personal check on them and on the message, compared with the notes folder
+(`scripts/notes.py where` prints it), without which it refuses, then commits with the noreply identity of
 `gh api user`, dated in UTC. Both are set in the environment of the child process only: no git config is written. It
 never pushes.
 

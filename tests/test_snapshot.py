@@ -4,6 +4,8 @@ import contextlib
 import functools
 import io
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -561,13 +563,74 @@ class FetchArguments(unittest.TestCase):
         self.assertIn("it is changes, not read-only", err.getvalue())
 
 
+class ImportOrder(unittest.TestCase):
+    def test_every_client_module_can_be_imported_while_a_test_has_other_rows(self):
+        """A test that swaps `screens.ROWS` may be the first to import a module that builds its own rows from the table."""
+        code = ("import importlib, pkgutil\n"
+                "from gamelab import client\n"
+                "from gamelab.client import screens\n"
+                "screens.ROWS, bad = (), []\n"
+                "names = [m.name for m in pkgutil.walk_packages(client.__path__, 'gamelab.client.')]\n"
+                "assert 'gamelab.client.own' in names\n"
+                "for name in names:\n"
+                "    try:\n"
+                "        importlib.import_module(name)\n"
+                "    except (KeyError, StopIteration) as e:\n"
+                "        bad.append(f'{name}: {e!r}')\n"
+                "print('; '.join(bad))\n")
+        r = subprocess.run([sys.executable, "-c", code], cwd=REPO_ROOT, capture_output=True, text=True, timeout=120)
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, ""), r.stderr)
+
+
+@contextlib.contextmanager
+def pack_of_the_rows():
+    """`hot_update_pack` whatever GAMELAB_WORK_DIR says: the rows are reviewed against that pack, and a command switches
+    to it only when the variable is unset, so on the plain work folder they would meet the older pack. Skips when the
+    variable is set and no hot-update pack lies beside the folder it names."""
+    from gamelab.paths import hotupdate_work_dir
+    with mock.patch.dict("os.environ"):
+        if os.environ.get("GAMELAB_WORK_DIR"):
+            hot = hotupdate_work_dir()
+            if not hot.is_dir():
+                raise unittest.SkipTest("GAMELAB_WORK_DIR names a folder without the hot-update pack beside it, which the "
+                                        "reviewed rows need: unset it")
+            os.environ["GAMELAB_WORK_DIR"] = str(hot)
+        with hot_update_pack():
+            yield
+
+
+class PackOfTheRows(unittest.TestCase):
+    """`pack_of_the_rows` on made-up folders: no pack is read."""
+
+    def chosen(self, value, hot=True):
+        """The folder in use inside `pack_of_the_rows` with the variable on `value`, below a folder of its own."""
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t).resolve()
+            for name in ("afk-work", *(["afk-work-hotupdate"] if hot else [])):
+                (root / name).mkdir()
+            with mock.patch.dict("os.environ", {"GAMELAB_WORK_DIR": str(root / value)}):
+                with pack_of_the_rows():
+                    inside = Path(os.environ["GAMELAB_WORK_DIR"]).name
+                self.assertEqual(os.environ["GAMELAB_WORK_DIR"], str(root / value))
+            return inside
+
+    def test_it_is_the_hot_update_pack_whatever_the_variable_says(self):
+        for value in ("afk-work", "afk-work-hotupdate"):
+            with self.subTest(value=value):
+                self.assertEqual(self.chosen(value), "afk-work-hotupdate")
+
+    def test_without_that_pack_a_set_variable_skips_with_its_name(self):
+        with self.assertRaisesRegex(unittest.SkipTest, "^GAMELAB_WORK_DIR .*hot-update pack"):
+            self.chosen("afk-work", hot=False)
+
+
 class OnThePack(unittest.TestCase):
     """The rows against the client's own Lua and schemas, offline."""
 
     @classmethod
     def setUpClass(cls):
         from gamelab.sim import host
-        cls.enterClassContext(hot_update_pack())
+        cls.enterClassContext(pack_of_the_rows())
         if not host.available():
             raise unittest.SkipTest("needs the decoded pack (tools.decode_pkg)")
         from gamelab.client.hosted import pool_from
