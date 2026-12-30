@@ -142,6 +142,13 @@ class PrivateTest(Base):
     def tracked(self, name):
         return self.git("for-each-ref", "--format=%(objectname)", f"refs/remotes/private/{name}")
 
+    def unseen(self, name, source=None):
+        """`name` is in the private repository and this checkout has no record of it. A newer git (seen: 2.56) records
+        a push to an address that a remote has, an older one (seen: 2.54) does not; the record goes either way."""
+        self.git("push", "-q", PRIVATE, f"{source or name}:refs/heads/{name}")
+        self.git("update-ref", "-d", f"refs/remotes/private/{name}")
+        self.assertEqual(self.tracked(name), "")
+
     def elsewhere(self, name, parent):
         """A commit on `name` of the private repository, which this checkout has not seen."""
         commit = self.git("commit-tree", parent + "^{tree}", "-p", parent, "-m", "from elsewhere", cwd=self.bare)
@@ -302,7 +309,7 @@ class PrivateTest(Base):
         self.unsent(4, f"REPLACES {moved[:8]}: 1 commit there is not in this branch", ONE, "--replace", question=True)
 
     def test_17b_a_branch_there_that_was_never_seen_or_is_gone(self):
-        self.git("push", "-q", PRIVATE, f"main:refs/heads/{ONE}")
+        self.unseen(ONE, "main")
         self.unsent(8, "run the same command again", ONE, asked=True)
         self.assertEqual(self.tracked(ONE), self.root)
         self.git("update-ref", "-d", f"refs/heads/{ONE}", cwd=self.bare)
@@ -363,7 +370,7 @@ class PrivateTest(Base):
         self.assertEqual([line for line in self.lines if line.startswith("gh ")], [])
 
     def test_21_there_already_but_never_seen_here(self):
-        self.git("push", "-q", PRIVATE, ONE)
+        self.unseen(ONE)
         out = self.unsent(0, f"sent: - | same: {ONE} at {self.tips[ONE][:8]} | replaced: -", ONE, asked=True)
         self.assertIn("new there", out)
         self.assertEqual(self.tracked(ONE), self.tips[ONE])
