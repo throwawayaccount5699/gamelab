@@ -249,6 +249,7 @@ class HereTest(Base):
         loop = self.root / "runs"
         loop.symlink_to(loop)
         self.looked("a link that leads to itself: runs")
+        self.assertEqual([pc.real(p) for p in (loop, loop / "below", self.root / "none")], [None, None, self.root.resolve() / "none"])
         loop.unlink()
         self.write_config({**self.config, "wsl_root": f"{self.tmp}/round"})
         (self.tmp / "round").symlink_to(self.tmp / "round")

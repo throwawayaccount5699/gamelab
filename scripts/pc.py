@@ -402,9 +402,12 @@ def texts(config):
 def real(path):
     """`path` with every link followed; None when a link leads to itself or a folder on the way cannot be read."""
     try:
-        return Path(path).resolve()
+        found = Path(path).resolve()
+        with contextlib.suppress(FileNotFoundError, NotADirectoryError, PermissionError):
+            found.stat()  # from Python 3.13 on resolve() leaves a link to itself in the path without an error
     except (OSError, RuntimeError):  # RuntimeError: a link to itself, before Python 3.13
         return None
+    return found
 
 
 def project_folders():
