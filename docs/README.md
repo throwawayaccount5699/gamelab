@@ -20,6 +20,7 @@ labels of a private work list: read them as opaque names.
 | [agents/issue-tracker.md](agents/issue-tracker.md) | For the engineering skills: where issues live, how to read them, and the draft file an agent writes instead of posting. |
 | [agents/triage-labels.md](agents/triage-labels.md) | For the engineering skills: the five triage labels. |
 | [agents/domain.md](agents/domain.md) | For the engineering skills: where the glossary and the decision records live, and how to use them. |
+| [agents/models.md](agents/models.md) | Which model does which work, and what an agent of another provider may do. |
 
 ## Protocol (PROTO)
 

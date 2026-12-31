@@ -41,7 +41,7 @@ A mistake that happened becomes a check with a test case, not a sentence here.
 | `designer` | the website's screens; the only one with the design skills | Opus, medium |
 | `trainer` | the neural net | Opus, high |
 
-A pstack panel may seat Fable, as the user's pstack rule sets.
+Other models and pstack panels: [docs/agents/models.md](docs/agents/models.md).
 
 Each builder, designer and trainer has its own worktree. `scripts/agent_skills.py` installs what the agents read.
 
