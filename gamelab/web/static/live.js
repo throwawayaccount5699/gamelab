@@ -1,5 +1,5 @@
 // The live pages (WEB-12): every 30 s fetch this page again and, when #live changed, swap its content; the scroll position,
-// the sideways scroll of tables and the open <details> stay. Whether it changed is judged on the page's own content, not on
+// the scroll inside tables and the open <details> stay. Whether it changed is judged on the page's own content, not on
 // which fold the reader opened or how far a table was scrolled. Same-origin script and fetch, so the site's
 // Content-Security-Policy allows it.
 (function () {
@@ -26,13 +26,13 @@
       if (!next || box.querySelector("[data-live-hold]") || plain(next) === plain(box)) return;  // held: a run's output is on the page
       var y = window.scrollY, x = window.scrollX, open = {}, side = {};
       box.querySelectorAll("details[data-key]").forEach(function (d) { open[d.getAttribute("data-key")] = d.open; });
-      box.querySelectorAll("*").forEach(function (el, i) { if (el.scrollLeft > 0) side[i] = el.scrollLeft; });
+      box.querySelectorAll("*").forEach(function (el, i) { if (el.scrollLeft > 0 || el.scrollTop > 0) side[i] = [el.scrollLeft, el.scrollTop]; });
       box.innerHTML = next.innerHTML;
       box.querySelectorAll("details[data-key]").forEach(function (d) {
         var k = d.getAttribute("data-key");
         if (k in open) d.open = open[k];
       });
-      box.querySelectorAll("*").forEach(function (el, i) { if (i in side) el.scrollLeft = side[i]; });
+      box.querySelectorAll("*").forEach(function (el, i) { if (i in side) { el.scrollLeft = side[i][0]; el.scrollTop = side[i][1]; } });
       window.scrollTo(x, y);
     }).catch(function () { /* the server is away: try again next time */ }).then(again);
   }

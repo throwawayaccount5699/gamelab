@@ -28,7 +28,8 @@
   "search": "/search",
   "titles": "/search/titles.json",
   "not_found": "/404",
-  "copy": "/static/copy.js"
+  "copy": "/static/copy.js",
+  "device": "/auth/device"
  },
  "public_pages": [
   "/glossary",

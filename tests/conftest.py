@@ -14,6 +14,9 @@
   values files or notes folder. GAMELAB_TEST_WORK_DIR holds the sentence with which `scripts/check_personal.py` accepts a
   made-up GAMELAB_WORK_DIR on a machine with account data (its `misled`). With malformed ones at the default places, 11 tests of 2 files failed (MEASURED, 1 run,
   2026-12-23).
+- **Without the React bundle, tests that draw a page skip**: on a machine without Node or its packages a test that asked
+  for a page and failed, however the failure looked, is reported as skipped with the reason that `ui.Missing` gives. A test
+  that passes stays passed; one that draws in a child process says so (`can_draw`). `scripts/pr_gate.py` fails on its `web ui` line then, so such a run is no pass.
 
 Why. A command owns its process, so it may set process-wide state and leave it; a test that calls the command
 in-process passes that state to every later test. Two measurements on the Mac workstation, 2026-12-22, before this
@@ -33,6 +36,8 @@ import os
 import signal
 
 import pytest
+
+from gamelab.web import ui
 
 _SIGNALS = tuple(getattr(signal, name) for name in ("SIGINT", "SIGTERM", "SIGHUP") if hasattr(signal, name))
 
@@ -112,3 +117,61 @@ def _process_state_of_the_test():
     snap = _snapshot()
     yield
     _restore(snap)
+
+
+_built, _undrawn = ui.built, []  # the pages asked for in vain since the test began
+
+
+_answers = {}  # {PATH: the reason}: the build script takes a moment to say it, and some tests ask for thousands of pages
+
+
+def _noted_built():
+    path = os.environ.get("PATH")
+    if path not in _answers:
+        try:
+            return _built()
+        except ui.Missing as e:
+            _answers[path] = str(e)
+    _undrawn.append(_answers[path])
+    raise ui.Missing(_answers[path])
+
+
+ui.built = _noted_built
+
+
+def _no_bundle():
+    """Why this machine cannot draw, or None. Asked again: a test may hide Node from itself."""
+    try:
+        _built()
+    except ui.Missing as e:
+        return str(e)
+    except ui.RenderError:
+        pass
+    return None
+
+
+def _skipped(why):
+    return f"no page can be drawn: {why}"
+
+
+@pytest.fixture
+def can_draw():
+    """For a test that draws in a process of its own, where the rule below cannot see it."""
+    why = _no_bundle()
+    if why:
+        pytest.skip(_skipped(why))
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtest_setup(item):
+    _undrawn.clear()
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_makereport(item, call):
+    report = yield
+    if report.failed and (_undrawn or call.excinfo and isinstance(call.excinfo.value, ui.Missing)):
+        why = _no_bundle()
+        if why:
+            report.outcome, report.longrepr = "skipped", (str(item.path), item.location[1] or 0, f"Skipped: {_skipped(why)}")
+    return report

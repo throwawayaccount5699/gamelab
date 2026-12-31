@@ -1,0 +1,15 @@
+{
+  "page": "Synergy",
+  "title": "Hero synergy",
+  "shell": {"audience": "site", "hosted": false, "current": "/synergy", "section": "/synergy", "banners": []},
+  "props": {
+    "says": "Measured over 30 stages with 3 of your heroes.", "newer": "Newer searches are not counted here yet.",
+    "groups": [{"label": "3 heroes, 30 stages", "on": true, "href": "/synergy"}], "lines": [{"label": "All", "on": true, "href": "/synergy"}, {"label": "Odd <x>", "on": false, "href": "/synergy?line=9"}],
+    "chance": "Of 3 pairs, about 0.2 would stand here by chance.",
+    "together": [{"heroes": [{"name": "Anna", "href": "/hero/7", "face": "/art/unit/7"}, {"name": "hero 9", "href": null}], "points": "+2.00", "range": "+1.00 to +3.00", "same": "2 of 3"}], "apart": [],
+    "heroes": [{"hero": {"name": "Anna", "href": "/hero/7"}, "points": "+5.00", "range": null, "clear": false}, {"hero": {"name": "hero 9", "href": null}, "points": "+1.00", "range": "+0.50 to +1.50", "clear": true}],
+    "teams": {"stages": 30, "rows": [{"heroes": [{"name": "Anna", "href": "/hero/7"}, {"name": "hero 9", "href": null}], "won": 7}]},
+    "all": {"heroes": ["Anna", "hero 9"], "rows": [{"hero": {"name": "Anna", "href": "/hero/7"}, "cells": [{"points": "", "clear": false}, {"points": "+2.00", "clear": true}]}, {"hero": {"name": "hero 9", "href": null}, "cells": [{"points": "+2.00", "clear": true}, {"points": "", "clear": false}]}]},
+    "details": ["How it was measured."]
+  }
+}

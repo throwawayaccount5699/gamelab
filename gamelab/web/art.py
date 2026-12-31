@@ -113,6 +113,12 @@ def url(art, root, kind, ident):
     return f"/art/{kind}/{int(ident)}"
 
 
+def of(app, kind, ident):
+    """The address of a picture for a page of `app`; None without a map, a path or a file."""
+    amap = getattr(app, "art", None)
+    return url(amap, getattr(app, "art_root", None), kind, ident) if amap else None
+
+
 def count(db_path, root):
     """The coverage lines for `--count`, or None when the cache has no `art` key."""
     db = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)

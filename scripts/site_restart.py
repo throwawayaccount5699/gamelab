@@ -12,9 +12,10 @@ exists, is detached and clean); finds the one listener on the port and stops it 
 line holds `-m tools.web serve`; `git checkout --detach <sha>` in the worktree, where `<sha>` is the commit the checks
 read as `origin/main` (when another session fetches in between, the worktree still lands on the commit that the
 `uv sync` decision, the output and the state file name); `uv sync --locked` there when `uv.lock` or `pyproject.toml`
-changed or its `.venv` is missing; waits until the port can be bound (WEB-17: the server does not reuse an address, so
+changed or its `.venv` is missing; `scripts/webui_build.py` there, which builds the React bundle when a source changed,
+with `--install` first when Node's packages are missing or of another version; waits until the port can be bound (WEB-17: the server does not reuse an address, so
 connections that were just closed hold the port for about half a minute, and `lsof` does not list them); starts
-`tools.web serve` detached; waits for a 200 from `/static/site.css`; writes
+`tools.web serve` detached; waits for a 200 from `/lore`, a drawn page; writes
 `WORK/web/serve-site.json` (pid, sha, port, started). The site's output goes to `WORK/web/serve-site.log`. When the
 state file, the listener, `origin/main` and the worktree already agree and the site answers, it prints
 ` (already current)` and stops nothing (`--force` restarts anyway).
@@ -57,7 +58,7 @@ TAILSCALE_APP = "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
 STOP_WAIT = 20  # seconds for the old process to exit and free the port after SIGTERM
 LOG_NAME = "serve-site.log"
 STATE_NAME = "serve-site.json"
-HEALTH = "http://127.0.0.1:{port}/static/site.css"
+HEALTH = "http://127.0.0.1:{port}/lore"  # a drawn page: a static file answers without the React bundle too
 RUN_TIMEOUT = 600  # one git, uv, lsof, ps or tailscale call
 
 
@@ -301,6 +302,15 @@ def restart(port=DEFAULT_PORT, force=False, fetch=True, wait=60, dry_run=False, 
         code, text = ops.run(["uv", "sync", "--locked"], tree)
         if code:
             return fail(f"uv sync --locked failed in the site worktree ({_last(text)}); the site is stopped")
+
+    build = [str(python), "scripts/webui_build.py"]
+    code, text = ops.run(build, tree)
+    if code == 3:  # the packages are missing or of another version
+        code, text = ops.run([*build, "--install"], tree)
+        if not code:
+            code, text = ops.run(build, tree)
+    if code:
+        return fail(f"scripts/webui_build.py failed in the site worktree ({_last(text)}); the site is stopped")
 
     # 8. allow-host
     name, shown = allow_host(ops, env)

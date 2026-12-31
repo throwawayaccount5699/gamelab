@@ -20,14 +20,17 @@ from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest import mock
 
+import pytest
+
 from gamelab.paths import REPO_ROOT
-from gamelab.web import export, pages, search, server, store, synergy_pages, upgrades
+from gamelab.web import export, pages, search, server, store, ui, upgrades
 from gamelab.web.data import Site
 from tests import test_web_server as _ws
 from tests.test_web_hero_pages import png_bytes
 from tests.test_web_lore_build import unlisted
 from tests.test_web_lore_pages import lore_data, seed as seed_lore
 from tests.test_web_today import ACCT, NOW, sheet
+from tests.web_nav import nav_links
 from tools import web
 
 VECTORS = json.loads((REPO_ROOT / "hosting" / "vectors.json").read_text(encoding="utf-8"))
@@ -38,8 +41,22 @@ COPY = export.FOOTER
 SNAPSHOT = r"^snapshot: (\d+) files, \1 of \1 open only with the key \(all zeros: this copy cannot be published\), {} hold a key or a personal pattern$"
 
 
+NAV = '<nav data-nav="public"><a href="/lore">Lore</a><a href="/glossary">Glossary</a><a href="/">Sign in</a></nav>'
+
+
+def drawn(body):
+    """A page of the site whose content is `body`, as it is: what no component would draw."""
+    page = ui.render({"page": "NotFound", "title": "T", "props": {"message": "BODY"}})
+    return re.sub("<main>.*</main>", lambda _: f"<main><h1>T</h1>{body}</main>", page)
+
+
 def html_page(body):
-    return pages.layout("T", body).encode("utf-8")
+    return drawn(body).encode("utf-8")
+
+
+def public_page(body):
+    with ui.request(NS(public=True, banners=()), "/nowhere"):  # so no entry of the navigation is marked
+        return drawn(body)
 
 
 class Vectors(unittest.TestCase):
@@ -60,7 +77,7 @@ class Vectors(unittest.TestCase):
             self.assertEqual(export.file_type(v["address"]), v["type"], v["address"])
         self.assertEqual(VECTORS["file_segments"], list(export.FILE_SEGMENTS))
         self.assertEqual(VECTORS["special"], {"search": export.SEARCH, "titles": export.TITLES, "not_found": export.NOT_FOUND,
-                                              "copy": export.COPY})
+                                              "copy": export.COPY, "device": export.DEVICE})
         self.assertEqual(VECTORS["public_pages"], list(export.PUBLIC_PAGES))
 
     def test_the_pack(self):
@@ -91,14 +108,40 @@ class OpenPages(unittest.TestCase):
     def test_a_link_to_a_closed_page_becomes_text(self):
         body = ('<p><a href="/lore/plot/1?g=m">open</a> <a class="x" href="/lore/unlisted?g=m">shut <b>it</b></a> '
                 '<a href="https://site.example/">out</a> <a href="//site.example/lore">out2</a> <a id="k-a"></a><a href="#k-a">here</a></p>')
-        out = export.publicise(html_page(body).decode(), "/glossary")
+        out = export.publicise(public_page("@").replace("@", body), "/glossary")  # the renderer itself refuses another host
         self.assertIn('<a href="/lore/plot/1?g=m">open</a> <span>shut <b>it</b></span> <span>out</span> <span>out2</span> '
                       '<a id="k-a"></a><a href="#k-a">here</a>', out)
-        self.assertEqual(out.count("<nav>"), 1)
-        self.assertIn(export.PUBLIC_NAV, out)
+        self.assertEqual(out.count("<nav"), 1)
+        self.assertIn(NAV, out)  # with its link to the sign-in, which is no open page
         self.assertNotIn("<form", out)
-        with self.assertRaises(ValueError):
-            export.publicise("<html></html>", "/lore")
+
+    def test_a_public_page_never_links_an_address_of_the_gate(self):
+        for a in ("/auth/device", "/auth/register", "/auth/device?g=m"):
+            self.assertFalse(export.is_public(a) or export.is_public_asset(a), a)
+            link = f'<a href="{a}">x</a>'
+            self.assertIn("<p><span>x</span></p>", export.publicise(public_page(f"<p>{link}</p>"), "/lore"))
+            self.assertEqual(export.closed_links(link + export.FOOTER, "/lore", {export.digest_of("/static/copy.js", True)}), [a])
+
+    def test_only_the_visitors_navigation_is_accepted(self):
+        page = public_page("<p>x</p>")
+        self.assertEqual(export.publicise(page, "/lore"), page)
+        marked = page.replace('<a href="/lore">', '<a href="/lore" aria-current="page">')
+        self.assertEqual(export.publicise(marked, "/lore"), marked)
+        site = html_page("<p>x</p>").decode()
+        bad = {"the site's": site, "the site's with the visitors' mark": site.replace('data-nav="site"', 'data-nav="public"'),
+               "none": page.replace(NAV, ""), "two": page.replace(NAV, NAV + NAV), "a second of another kind": page.replace("<p>", "<NAV class=x></NAV><p>"),
+               "a second that is not closed": page.replace("<p>", "<nav\n><p>")}
+        for name, (old, new) in {"one link more": ("</nav>", '<a href="/account">My roster</a></nav>'), "a text more": ("</nav>", "My roster</nav>"),
+                                 "a link less": ('<a href="/glossary">Glossary</a>', ""), "another label": (">Lore<", ">My roster<"),
+                                 "another address": ('href="/glossary"', 'href="/account"'), "a query": ('href="/lore"', 'href="/lore?x=1"'),
+                                 "an attribute": ('<a href="/lore">', '<a href="/lore" title="My roster">'),
+                                 "a text in the mark": ('<a href="/lore">', '<a href="/lore" aria-current="My roster">'),
+                                 "a label of the bar": ("<nav ", '<nav aria-label="My roster" '), "a comment": ("</nav>", "<!-- x --></nav>")}.items():
+            bad[name] = page.replace(NAV, NAV.replace(old, new))
+        for name, text in bad.items():
+            with self.subTest(name), self.assertRaisesRegex(ValueError, "navigation"):
+                self.assertNotEqual(text, page)
+                export.publicise(text, "/lore")
 
 
 class Base(_ws.Matched):
@@ -177,6 +220,15 @@ class Base(_ws.Matched):
 
 
 class Export(Base):
+    def test_every_signed_in_page_links_the_page_that_signs_out(self):
+        self.assertEqual(self.run_export(), 0, self.notes)
+        pages_seen = {"full": 0, "public": 0}
+        for (kind, a), body in self.replies().items():
+            if body.startswith(b"<!DOCTYPE"):
+                pages_seen[kind] += 1
+                self.assertEqual(body.count(b'href="/auth/device"'), int(kind == "full"), (kind, a))
+        self.assertTrue(all(pages_seen.values()), pages_seen)
+
     def test_the_copy_holds_every_linked_page_and_the_check_passes(self):
         self.assertEqual(self.run_export(), 0, (self.lines, self.notes))
         self.assertEqual(len(self.lines), 5)
@@ -186,7 +238,7 @@ class Export(Base):
         self.assertRegex(self.lines[3], r"^public: \d+ pages, \d+ pictures and static files; 0 private sources used; 0 links to a closed address$")
         self.assertRegex(self.lines[4], r"^time: ")
         got = self.replies()
-        for a in ("/", "/line/3", "/stage/1", "/stage/101", "/search", "/404", "/search/titles.json", "/static/site.css", "/static/search.js",
+        for a in ("/", "/lines", "/line/3", "/stage/1", "/stage/101", "/search", "/404", "/search/titles.json", "/static/ui.css", "/static/search.js",
                   "/hero/1?q=1", "/stats", "/account", "/modes", "/today", "/upgrades", "/synergy", "/guide", "/lore/unlisted?g=m"):
             self.assertIn(("full", a), got)
         self.assertEqual(len(list((self.out / "assets" / export.NO_PREFIX / "p").iterdir())), 4096)
@@ -197,6 +249,28 @@ class Export(Base):
                 self.assertTrue(body.endswith(COPY.encode() + export.END), a)
                 for absent in (b'id="replay"', b"live.js", b"site.js", b"data-refresh", b"refreshes itself", b"updates by itself"):
                     self.assertNotIn(absent, body, a)
+
+    def test_the_copy_holds_the_fonts_and_pictures_a_style_sheet_names(self):
+        static, real = self.base / "static", self.make
+        shutil.copytree(REPO_ROOT / "gamelab" / "web" / "static", static)
+        files = {"face.woff2": b"wOF2\x00\xff", "sky.webp": b"RIFF\x00\xffWEBP"}
+        for name, data in files.items():
+            (static / name).write_bytes(data)
+        with open(static / "ui.css", "a", encoding="utf-8") as f:
+            f.write('@font-face { src: url("/static/face.woff2") format("woff2") } b { background: url(sky.webp), url(data:x) }')
+
+        def make(_spec=None):
+            renderer = real()
+            renderer.app.static_root = renderer.public_app.static_root = static
+            return renderer
+        self.assertEqual(self.run_export(make), 0, (self.lines, self.notes))
+        got = self.replies()
+        for name, data in files.items():
+            for kind in ("full", "public"):
+                self.assertEqual(got[kind, f"/static/{name}"], data)
+        (static / "face.woff2").unlink()
+        self.run_export(make)
+        self.assertIn("/static/face.woff2", "".join(self.lines + self.notes))  # named as a dead link
 
     def test_every_quality_of_a_hero_is_there(self):
         self.assertEqual(self.run_export(), 0, self.notes)
@@ -323,6 +397,15 @@ class Export(Base):
         self.assertIn("  does not exist: /hero/999", self.notes)
         self.assertNotIn(("full", "/hero/999"), self.replies())
 
+    def test_the_workers_own_page_is_linked_and_not_followed(self):
+        self.with_page("/account", html_page('<a href="/auth/device">This device</a>'))
+        self.assertEqual(self.run_export(), 0, self.notes)
+        self.assertNotIn("/auth/", "\n".join(self.notes))  # not counted as a page that does not exist
+        self.assertFalse([a for _, a in self.replies() if a.startswith("/auth/")])
+        self.with_page("/account", html_page('<a href="/auth/devise">This device</a>'))
+        self.run_export()
+        self.assertIn("  does not exist: /auth/devise", self.notes)
+
     def test_a_link_with_a_bad_escape_or_a_dot_segment_is_a_failure(self):
         self.with_page("/account", html_page('<a href="/hero/%zz">x</a><a href="/a/%2e%2e/b">x</a><a href="/a\\b">x</a>'))
         self.assertEqual(self.run_export(), 1)
@@ -410,20 +493,48 @@ class Lore(Base):
         self.assertEqual(self.tree(self.out / "assets"), first)
 
 
+class Drawing(Base):
+    """How an export uses the renderer (gamelab/web/ui.py)."""
+
+    def test_the_not_found_page_is_drawn_for_the_copy_and_not_for_the_live_site(self):
+        renderer, shells = self.make(), []
+        real = ui._RENDERER.render
+        with mock.patch.object(ui._RENDERER, "render", side_effect=lambda doc: (shells.append(doc["shell"]), real(doc))[1]):
+            reply = renderer(False, export.NOT_FOUND)
+        self.assertEqual((reply.state, shells), ("ok", [{"audience": "site", "hosted": True, "current": "/404", "section": "", "banners": []}]))
+        self.assertIn(b">No such page.</p>", gzip.decompress(reply.body))
+
+    @pytest.mark.usefixtures("can_draw")
+    def test_the_bundle_is_built_before_the_processes_start_and_they_build_none(self):
+        self.addCleanup(setattr, export, "_RENDER", export._RENDER)
+        mine = ui.Renderer()
+        self.addCleanup(mine.close)
+        with mock.patch.object(ui, "_RENDERER", mine), mock.patch.object(ui, "built", side_effect=AssertionError("a process builds")):
+            export._start(lambda spec: None, None)
+            self.assertIn("<h1>T</h1>", drawn(""))
+        with mock.patch.object(ui, "built", side_effect=ui.Missing("no Node")), mock.patch.object(export, "_pool") as pool:
+            with self.assertRaisesRegex(ui.Missing, "no Node"):
+                self.run_export(jobs=2)
+        pool.assert_not_called()
+        self.assertFalse(self.out.exists())
+
+
 class Public(Base):
     def test_the_public_copy_is_the_open_pages_and_what_they_load(self):
         self.assertEqual(self.run_export(), 0, self.notes)
         got = self.replies()
         public = {a: body for (kind, a), body in got.items() if kind == "public"}
-        for a in ("/lore", "/lore?g=f", "/glossary", "/lore/archive/H?g=f", "/lore/cases?g=m", "/lore/story?g=m", "/static/site.css"):
+        for a in ("/lore", "/lore?g=f", "/glossary", "/lore/archive/H?g=f", "/lore/cases?g=m", "/lore/story?g=m", "/static/ui.css"):
             self.assertIn(a, public)
         self.assertTrue(any(a.startswith("/lore/plot/") for a in public))
         self.assertTrue(any(a.startswith("/lore/talk/") for a in public))
         for a, body in public.items():
             self.assertTrue(export.is_public(a) or export.is_public_asset(a), a)
             if export.is_public(a):
-                self.assertIn(export.PUBLIC_NAV.encode(), body, a)
-                for absent in (b"/lore/unlisted", b"<form", b'class="banner"', b"/account", b"/modes", b"/hero"):
+                self.assertEqual(nav_links(body.decode()), {"Lore": "/lore", "Glossary": "/glossary", "Sign in": "/"}, a)
+                self.assertIn(b' aria-current="', body, a)
+                self.assertEqual(body.count(b"<nav"), 1, a)
+                for absent in (b"/lore/unlisted", b"<form", b'class="stale"', b"/account", b"/modes", b"/hero"):
                     self.assertNotIn(absent, body, a)
         self.assertEqual({a for kind, a in got if kind == "full" and export.is_public(a)}, {a for a in public if export.is_public(a)})
         self.assertIn(b"/lore/unlisted", got["full", "/lore"])
@@ -433,7 +544,7 @@ class Public(Base):
         `publicise` had to turn into plain text would still say that the page exists."""
         self.assertEqual(self.run_export(), 0, self.notes)
         got = self.replies()
-        texts = (b"Hero stories", b"hero pages", b"heroes have stories", b"ot yet listed in the game", b"dialogue index")
+        texts = (b"Hero stories", b"page of each hero", b"ot yet listed in the game", b"game does not show")
         for text in texts:
             self.assertTrue(any(text in got["full", a] for a in ("/lore", "/lore/story?g=m")), text)
         for (kind, address), body in got.items():
@@ -442,7 +553,7 @@ class Public(Base):
                     self.assertNotIn(text, body, address)
                 status, _, own = self.renderer._get(self.renderer.public_app, address)
                 self.assertEqual(status, 200)
-                own = re.sub("<nav>.*?</nav>", "", own.decode(), flags=re.DOTALL)
+                own = re.sub("<nav.*?</nav>", "", own.decode(), flags=re.DOTALL)
                 closed = [to for attr, to in export.links(own, address) if attr != "src" and to and not (export.is_public(to) or export.is_public_asset(to))]
                 self.assertEqual(closed, [], address)
 
@@ -450,8 +561,8 @@ class Public(Base):
         store.set_meta(self.db, pack_hash="other")
         self.assertEqual(self.run_export(), 0, self.notes)
         got = self.replies()
-        self.assertIn(b'class="banner"', got["full", "/lore"])
-        self.assertNotIn(b'class="banner"', got["public", "/lore"])
+        self.assertIn(b'class="stale"', got["full", "/stats"])
+        self.assertNotIn(b'class="stale"', got["public", "/lore"])
 
     def test_a_table_that_is_not_open_fails_the_export_even_when_the_page_catches_it(self):
         def leak(app):
@@ -507,11 +618,11 @@ class Public(Base):
         self.assertFalse((self.out / "assets").exists())
 
     def test_what_counts_as_a_closed_link(self):
-        known = {export.digest_of(a, True): a for a in ("/static/site.css", export.COPY)}
-        for text, n in (('<a href="/">', 0), ('<a href="/lore?g=f">', 0), ('<a href="#x">', 0), ('<link href="/static/site.css">', 0),
+        known = {export.digest_of(a, True): a for a in ("/static/ui.css", export.COPY)}
+        for text, n in (('<a href="/">', 0), ('<a href="/lore?g=f">', 0), ('<a href="#x">', 0), ('<link href="/static/ui.css">', 0),
                         ('<img src="/static/other.css">', 1), ('<img src="/art/unit/1">', 1), ('<img src="/">', 1), ("<a href='/hero/1'>", 1),
                         ("<a href=/hero/1>", 1), ('<form action="/search">', 2), ('<form>', 1), ('<SCRIPT>x()</script>', 1),
-                        (export.FOOTER, 1), ('<script src="/static/site.css"></script>', 1), ('<iframe srcdoc="x">', 1), ('<a href="https://site.example/">', 1),
+                        (export.FOOTER, 1), ('<script src="/static/ui.css"></script>', 1), ('<iframe srcdoc="x">', 1), ('<a href="https://site.example/">', 1),
                         ('<a href="/lore/unlisted?g=m">', 1)):
             self.assertEqual(len(export.closed_links(text + export.FOOTER, "/lore", known)), n, text)
         self.assertEqual(export.closed_links("<p>no footer</p>", "/lore", known), ["another script or form"])
@@ -519,7 +630,7 @@ class Public(Base):
     def test_a_public_page_with_a_second_script_or_a_form_fails_the_export(self):
         for planted in ('<script src="/static/copy.js"></script>', "<script>1</script>", "<form></form>"):
             with self.subTest(planted):
-                self.with_page("/lore/cases", html_page(planted))
+                self.with_page("/lore/cases", public_page("@").replace("@", planted).encode())  # past the renderer, which refuses the second
                 self.assertEqual(self.run_export(), 1)
                 self.assertIn("; 2 links to a closed address", self.lines[3])  # both genders
         self.assertTrue(any("another script or form" in n for n in self.notes), self.notes)
@@ -912,7 +1023,7 @@ class HostedPages(Base):
         live, copy = self.body("/stage/1", hosted=False), self.body("/stage/1")
         self.assertIn('id="replay"', live)
         self.assertIn('data-refresh="', live)
-        self.assertIn("Replays run on the Mac's site.", copy)
+        self.assertIn("Running a team again works only on the site at home, not on this copy.", copy)
         for absent in ('id="replay"', "live.js", "site.js", "data-refresh"):
             self.assertNotIn(absent, copy)
         self.assertIn("/static/stage.js", copy)
@@ -921,14 +1032,24 @@ class HostedPages(Base):
         self.assertIn('name="lv"', self.body("/stats", hosted=False))
         copy = self.body("/stats")
         self.assertNotIn('name="lv"', copy)
-        self.assertIn("Other levels and qualities can be compared on the Mac's site.", copy)
+        self.assertIn("Other levels and qualities can be compared on the site at home.", copy)
 
     def test_search_is_the_title_page_for_any_query(self):
         copy = self.body("/search")
         self.assertEqual(self.body("/search?q=x&kind=hero&page=99"), copy)
-        self.assertIn('<script src="/static/search.js" defer></script>', copy)
+        self.assertIn('<script src="/static/search.js" defer=""></script>', copy)
         self.assertIn('action="/search"', self.body("/"))
         self.assertNotIn("search.js", self.body("/search", hosted=False))
+
+    def test_home_reads_its_dates_by_the_readers_clock_and_does_not_refresh(self):
+        live, copy = self.body("/", hosted=False), self.body("/")
+        self.assertEqual((live.count("/static/live.js"), live.count("/static/when.js")), (1, 0))
+        self.assertEqual((copy.count("/static/live.js"), copy.count("/static/when.js")), (0, 1))
+        self.assertNotIn("data-refresh", copy)
+        self.assertRegex(copy, r'<span data-when="age" data-at="\d+">')
+        self.assertEqual(copy, self.body("/"))  # at one fixed time the copy is one page, byte for byte
+        for address in ("/", "/lines"):
+            self.assertFalse(export.is_public(address))
 
     def test_the_mode_and_day_pages_do_not_refresh(self):
         for address in ("/modes", "/today", "/upgrades"):
@@ -953,10 +1074,12 @@ class HostedPages(Base):
             r.app.today_root, r.app.site.name = folder, ACCT
             return r
         self.make = make
-        self.assertRegex(self.body("/today", hosted=False), r"<h2>Resets in \d+ h \d+ min</h2>")
+        live = self.body("/today", hosted=False)
+        self.assertRegex(live, r'<p>Resets <span id="reset" data-at="\d+">at \d\d:\d\d UTC</span></p></header><div id="live"')  # outside of what live.js puts in anew
+        self.assertRegex(live, r"<h2>Before the reset at \d\d:\d\d UTC</h2>")
         copy = self.body("/today")
-        self.assertRegex(copy, r'<h2>Resets <span id="reset" data-at="\d+">at \d\d:\d\d UTC</span></h2>')
-        self.assertIn('<script src="/static/reset.js" defer></script>', copy)
+        self.assertRegex(copy, r'<h2>Resets <span id="reset" data-at="\d+" data-only="\d+">at \d\d:\d\d UTC</span></h2>')
+        self.assertIn('<script src="/static/reset.js" defer=""></script>', copy)
         self.assertNotIn("Resets in", copy)
         r = self.make()
         r.app.modes_now += 7200  # two hours later the page still says the same time
@@ -966,9 +1089,10 @@ class HostedPages(Base):
     @unittest.skipUnless(shutil.which("node"), "no node")
     def test_the_countdown_follows_the_readers_clock(self):
         script = (REPO_ROOT / "gamelab" / "web" / "static" / "reset.js").read_text(encoding="utf-8")
-        for at, clock, shown in ((0, 86400 * 9 + 79200, "in 2 h 0 min"), (0, 86400 * 9 + 86100, "in 5 min"), (0, 86400 * 9, "in 24 h 0 min"),
-                                 (3600, 86400 * 9 + 7200, "in 23 h 0 min"), (7200, 86400 * 9 + 3540, "in 1 h 1 min")):
-            page = (f'const box = {{textContent: "at", getAttribute: () => "{at}"}}; const document = {{getElementById: () => box}};'
+        for at, clock, shown, *only in ((0, 86400 * 9 + 79200, "in 2 h 0 min"), (0, 86400 * 9 + 86100, "in 5 min"), (0, 86400 * 9, "in 24 h 0 min"),
+                                 (3600, 86400 * 9 + 7200, "in 23 h 0 min"), (7200, 86400 * 9 + 3540, "in 1 h 1 min"),
+                                 (0, 86400 * 9 + 79200, "in 2 h 0 min", 86400 * 9), (0, 86400 * 10, "at", 86400 * 9)):  # a copy counts down on its own day alone
+            page = (f'const box = {{textContent: "at", getAttribute: name => ({{"data-at": "{at}", "data-only": {json.dumps(str(only[0]) if only else None)}}})[name]}}; const document = {{getElementById: () => box}};'
                     f'const setInterval = () => 0; Date.now = () => {clock * 1000};\n{script}\nconsole.log(box.textContent)')
             got = subprocess.run(["node", "-e", page], capture_output=True, text=True, timeout=60)
             self.assertEqual((got.stdout.strip(), got.stderr), (shown, ""))
@@ -999,7 +1123,7 @@ class HostedPictures(_ws.PictureView):
         self.assertIsNone(self.src(body))
         self.assertIn("<svg", body)
         self.assertIn("the hosted copy draws only the best team", body)
-        self.assertIsNotNone(self.src(self.page()))
+        self.assertIsNotNone(self.src(self.page().split("</section>")[0]))  # the best team's; the other search's follows
 
 
 for _n in dir(_ws.PictureView):  # its helpers without its tests

@@ -17,10 +17,9 @@ Rules (ours):
 - "Now" wins: from the newest recheck report whose engine and pack are the current ones, for the same file, stage, order,
   slots, artifact and level with a verdict kept, fewer, lost or more; else from `replays` when every battle key of the
   matched team has a row on the current engine and pack; else None. Saved wins are never shown as "now".
-- Best: highest rate (now wins when known, else saved wins, over the team's seeds), then a candidate with a "now" figure,
-  then a candidate saved with its battle time (`ms`, OPT-65) before one saved without, then the lower
-  time of a won battle (`search_key.secs`: `ms` over the saved wins it was summed over, never the "now" wins), then more
-  saved damage, then the file name. Within one file the order is `search_key.row_key`'s (`winners`).
+- Best: highest rate (now wins when known, else saved wins, over the team's seeds), then a candidate saved with its
+  battle time (`ms`, OPT-65) before one saved without, then the lower time of a won battle (`search_key.secs`: `ms` over the saved wins it was summed over, never the "now" wins), then more
+  saved damage, then the file name. A check confirms a rate; that a team has one lifts it over no other. Within one file the order is `search_key.row_key`'s (`winners`).
 - Match verdicts other than `matched` (and a file with no finished run, and a missing store) give a reason text and no
   replay.
 The server process must not load lupa or the host (WEB-1 design), and `tools.recheck`, `tools.stage_pngs` and
@@ -567,7 +566,7 @@ class Site:
             cands = [dict(c, now=self._now(c["entry"], c["winner"])) for c in base]
             for c in cands:
                 c["rate"] = (c["now"]["wins"] if c["now"] else c["saved_wins"]) / (c["seeds"] or 1)
-            cands.sort(key=lambda c: (-c["rate"], c["now"] is None, c["ms"] is None,
+            cands.sort(key=lambda c: (-c["rate"], c["ms"] is None,
                                       search_key.secs(c["winner"]) or 0, -c["damage"], c["file"]))
             self._cands[stage] = (entries, cands)
         return self._cands[stage]

@@ -1,0 +1,33 @@
+{
+  "page": "Hero",
+  "title": "Anna",
+  "shell": {"audience": "site", "hosted": false, "current": "/hero/7", "section": "/heroes", "banners": []},
+  "props": {
+    "id": 7, "name": "Anna", "face": "/art/unit/7", "title": "The First", "text": "She is made up.",
+    "account": {"label": "Main account", "fresh": {"line": [{"text": "From your login today."}], "warning": null, "reasons": [], "sources": [{"name": "Hero list", "login": "2 Jan", "renew": "Read anew after a login."}]}},
+    "facts": [["Faction", "Red & blue"], ["Class", "Mage"]],
+    "asked": "Quality 99 is not stored. This is quality 2.",
+    "own": {"state": "hired", "text": "Hired until 5 Jan", "command": "tool account", "copy": {
+      "quality": 2, "quality_name": "Rare", "level": 120, "season_level": 40, "power": {"text": "249K", "full": "249,710"}, "login": "2026-01-02 10:00 UTC", "rule": "4", "recorded": "249,710", "match": "equal",
+      "stale": true, "values": [{"name": "Life", "id": "attr-HP", "own": {"text": "10", "full": null}, "battle": {"text": "12", "full": null}}],
+      "unnamed": [{"name": "OddKey", "id": null, "own": {"text": "1", "full": null}, "battle": {"text": "2", "full": null}}]}},
+    "quality": {"shown": 2, "name": "Rare", "options": [{"label": "1", "on": false, "href": "/hero/7?q=1#stats"}, {"label": "2", "on": true, "href": "/hero/7#stats"}]},
+    "stats": {
+      "near": {"head": ["Power", "Life"], "rows": [{"point": "Level 120", "cells": [{"text": "249K", "full": "249,710"}, {"text": "10", "full": null}]}]},
+      "all": {"head": ["Power", "Life"], "rows": [{"point": "Level 1", "cells": [{"text": "1", "full": null}, {"text": "1", "full": null}]}]},
+      "fixed": [{"name": "Energy", "id": "attr-MP", "value": {"text": "1,000", "full": null}}], "first": [{"name": "Life", "id": "attr-HP", "value": {"text": "1", "full": null}}],
+      "unnamed": {"grid": {"head": ["OddKey"], "rows": [{"point": "Level 1", "cells": [{"text": "3", "full": null}]}]}, "first": [{"name": "OddKey", "id": null, "value": {"text": "3", "full": null}}]}
+    },
+    "stats_command": "tool heroes",
+    "skills": {"shown": "ep", "options": [{"label": "In the season", "on": true, "href": "/hero/7#skills"}, {"label": "Outside the season", "on": false, "href": "/hero/7?text=mn#skills"}],
+      "groups": [{"name": "Strike", "slot": "Slot 1", "rows": [{"level": "1", "unlock": "level 1", "name": null, "text": ["Hits for ", {"kind": "highlight", "nodes": ["5"]}]}, {"level": "2", "unlock": null, "name": null, "text": null}]},
+        {"name": null, "slot": "Slot 5 (exclusive weapon)", "rows": [{"level": "1", "unlock": null, "name": "A", "text": ["x"]}, {"level": "2", "unlock": null, "name": "B", "text": ["y"]}]}],
+      "seasons": [{"name": "First Season", "groups": [{"name": "Glow", "slot": "Slot 7 (season)", "rows": [{"level": "1", "unlock": "season level 5", "name": null, "text": ["Glows."]}]}]}]},
+    "skills_command": "tool skills",
+    "stories": {"state": "ok", "options": [{"label": "Male", "on": true, "href": "/hero/7#stories"}, {"label": "Female", "on": false, "href": "/hero/7?g=f#stories"}],
+      "stories": [{"unlock": "open from the start", "text": ["Once."]}], "command": "tool lore"},
+    "pairs": {"state": "in", "least": 20, "command": "tool synergy", "group": {"heroes": 14, "stages": 30, "href": "/synergy?pool=0", "points": "+1.00", "range": "+0.50 to +1.50",
+      "together": [{"hero": {"name": "Bert", "href": "/hero/8"}, "points": "+2.00", "range": "+1.00 to +3.00"}], "apart": [{"hero": {"name": "hero 9", "href": null}, "points": "-2.00", "range": null}]}},
+    "made": {"codename": "anna01", "units": "-", "gallery": true}
+  }
+}

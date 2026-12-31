@@ -1,0 +1,18 @@
+{
+  "name": "gamelab-webui",
+  "version": "1.0.0",
+  "description": "Draws the site's pages with React on the server (gamelab/web/ui.py); built by scripts/webui_build.py",
+  "private": true,
+  "type": "module",
+  "engines": {"node": ">=22"},
+  "dependencies": {
+    "@astryxdesign/core": "0.7.36",
+    "@astryxdesign/theme-neutral": "0.7.36",
+    "@fontsource-variable/wix-madefor-display": "6.0.2",
+    "@fontsource-variable/wix-madefor-text": "6.0.3",
+    "@stylexjs/stylex": "0.19.2",
+    "esbuild": "0.28.2",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  }
+}

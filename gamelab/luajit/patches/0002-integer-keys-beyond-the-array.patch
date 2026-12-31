@@ -1,0 +1,30 @@
+Compile the lookup of an integer key that is negative or huge in a table that also has an array part.
+
+LuaJIT gives up on such a mix (NYITMIX). The guard here is that the key, as an unsigned number, stays above the array part.
+
+diff --git a/src/lj_record.c b/src/lj_record.c
+index d510f1c..3e4e24b 100644
+--- a/src/lj_record.c
++++ b/src/lj_record.c
+@@ -1452,6 +1452,13 @@ static TRef rec_idx_key(jit_State *J, RecordIndex *ix, IRRef *rbref,
+     } else {
+       int64_t i64;
+       if (!lj_num2int_check(numV(&ix->keyv), i64, k)) k = LJ_MAX_ASIZE;
++      else if ((MSize)k >= LJ_MAX_ASIZE && t->asize != 0 && !tref_isk(key)) {
++	/* An int32 that is no array index: guard that, as an unsigned number, it stays above the array part. */
++	TRef ikey = lj_opt_narrow_index(J, key);
++	TRef asizeref = emitir(IRTI(IR_FLOAD), ix->tab, IRFL_TAB_ASIZE);
++	emitir(IRTGI(IR_ULE), asizeref, ikey);
++	goto hashpart;
++      }
+     }
+     if ((MSize)k < LJ_MAX_ASIZE) {  /* Potential array key? */
+       TRef ikey = lj_opt_narrow_index(J, key);
+@@ -1482,6 +1489,7 @@ static TRef rec_idx_key(jit_State *J, RecordIndex *ix, IRRef *rbref,
+   }
+ 
+   /* Otherwise the key is located in the hash part. */
++hashpart:
+   if (t->hmask == 0) {  /* Shortcut for empty hash part. */
+     /* Guard that the hash part stays empty. */
+     TRef tmp = emitir(IRTI(IR_FLOAD), ix->tab, IRFL_TAB_HMASK);

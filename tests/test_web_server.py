@@ -5,6 +5,7 @@ import http.client
 import io
 import json
 import re
+from urllib.parse import parse_qs
 import os
 import signal
 import socket
@@ -13,14 +14,15 @@ import subprocess
 import sys
 import threading
 import unittest
-from html import escape as html_escape
 from html import unescape
 from pathlib import Path
 from unittest import mock
 
+import pytest
+
 from gamelab import wire
 from gamelab.paths import REPO_ROOT
-from gamelab.web import art, build, extra_units, levels, mode_cards, pages, server, stage_cards, store
+from gamelab.web import board, art, build, home, levels, mode_cards, pages, server, stage_cards, store, ui
 from gamelab.web.data import Site
 from tests import test_web_data as _wd
 from tests import test_web_hero_pages as _hp
@@ -30,6 +32,7 @@ from tests.test_web_lore_pages import lore_data, seed as seed_lore
 from tests.test_web_levels import NUMBERS as HERO_NUMBERS
 from tests.test_card_rules import rec as card_rec, tables
 from tests.test_web_synergy_pages import seed_synergy
+from tests.web_nav import nav_links
 from tests.web_writers import stop_first
 from tools import web
 
@@ -51,6 +54,11 @@ def probe(lua, grp, rule):
 class Served(_wd.WebData):
     pack = "p"
     squares = True
+
+    def props(self, query="", stage=1):
+        """The plain data of a stage's page, as `/stage/<stage><query>` is drawn from."""
+        with self.app.lock:
+            return pages.stage_doc(self.app, stage, parse_qs(query.lstrip("?")))["props"]
 
     def setUp(self):
         super().setUp()
@@ -98,20 +106,24 @@ class Served(_wd.WebData):
 class Pages(Served):
     def test_index_line_and_stage_are_200_with_the_right_headers(self):
         self.start()
-        for path in ("/", "/line/3", "/stage/101", "/stage/100"):
+        for path in ("/", "/lines", "/line/3", "/stage/101", "/stage/100"):
             status, h, body = self.get(path)
             self.assertEqual(status, 200, path)
             self.assertEqual(h["Content-Type"], "text/html; charset=utf-8")
             self.assertEqual(h["Cache-Control"], "no-store")
             self.assertNotIn("Access-Control-Allow-Origin", h)
-        self.assertEqual(self.get("/static/site.css")[0], 200)
+        self.assertEqual(self.get("/static/ui.css")[0], 200)
 
     def test_stage_page_content(self):
         self.start()
-        _, _, body = self.get("/stage/101")
-        for want in ("regular AFK, left (ASSUMED; our label)", "stage 2 of", "stage ID 101", "chapter 55",
-                     "12345.5", "99.5", "All stats", "<svg", "battle group 1101"):
-            self.assertIn(want, body)
+        p = self.props(stage=101)
+        for want in ("regular AFK, left (ASSUMED; our label)", "stage 2 of", "stage ID 101", "chapter 55", "battle group 1101"):
+            self.assertIn(want, p["about"]["lines"][0])
+        made_up, foe = probe(None, 101, 1)["units"][0], p["foes"][0]
+        self.assertEqual((foe["health"], foe["attack"], foe["cell"]), (board.short(made_up["hp"]), board.short(made_up["attribs"]["ATK"]), made_up["cell"]))
+        body = self.get("/stage/101")[2]
+        self.assertIn("All stats of A", body)
+        self.assertIn('<svg class="board"', body)
 
     def test_names_are_escaped(self):
         self.start()
@@ -121,7 +133,7 @@ class Pages(Served):
 
     def test_unit_without_english_shows_codename_and_id_never_chinese(self):
         self.start()
-        for path in ("/stage/101", "/"):
+        for path in ("/stage/101", "/", "/lines"):
             self.assertNotRegex(self.get(path)[2], "[⺀-鿿]")
         self.assertIn("code56 (id 56)", self.get("/stage/101")[2])
 
@@ -137,17 +149,121 @@ class Pages(Served):
             self.assertNotIn("lore.js", body)
         for path in ("/lore/archive/nope", "/lore/archive/H/x", "/lore/nope", "/hero/abc", "/lore/archive/%00"):
             self.assertEqual(self.get(path)[0], 404, path)
-        self.assertIn('<a href="/lore">Lore</a>', self.get("/")[2])
-        _, _, css = self.get("/static/site.css")
+        self.assertEqual(nav_links(self.get("/")[2])["Lore"], "/lore")
+        _, _, css = self.get("/static/ui.css")
         for want in ("b.hl", "b.hl.dk", "b.st", ".ours"):
             self.assertIn(want, css)
+
+    def test_the_table_of_the_lines_has_a_row_for_each_with_its_counts(self):
+        """The counts that `/` showed before it was Home."""
+        self.start()
+        self.app.site.statuses()[101] = "every seed"
+        got = home.lines_doc(self.app)["props"]
+        self.assertEqual((got["mine"], [x["href"] for x in got["others"]]), ([], ["/line/3"]))
+        (row,) = got["others"]
+        self.assertEqual((row["counts"], row["stages"]), (["1", "0", "0", "2"], "3"))
+        self.assertIn("line 3, season", got["details"][-1])
+        html = self.get("/lines")[2]
+        for want in ("Stage lines", "All lines", "Won every test", 'href="/line/3"'):
+            self.assertIn(want, html)
+
+    def test_the_first_build_of_the_counts_does_not_hold_the_other_pages(self):
+        """It takes long, so it runs before the lock is taken: for the pages that show it, and Home does not."""
+        self.start()
+        held = []
+        real = self.app.site.statuses
+        with mock.patch.object(self.app.site, "statuses", side_effect=lambda: (held.append(self.app.lock.locked()), real())[1]):
+            for path, want in (("/lines", False), ("/line/3", False)):
+                held.clear()
+                self.assertEqual(self.get(path)[0], 200)
+                self.assertEqual(held[0], want, path)
+            held.clear()
+            self.assertEqual(self.get("/")[0], 200)
+        self.assertEqual(held, [])
 
     def test_line_filter_and_page(self):
         self.start()
         self.assertEqual(self.get("/line/3?filter=none&page=9")[0], 200)
-        self.assertIn("showing 3 stages", self.get("/line/3?filter=none")[2])
-        self.assertIn("showing 0 stages", self.get("/line/3?filter=every")[2])
+        self.assertIn("No stage of this line is like that.", self.get("/line/3?filter=every")[2])
         self.assertEqual(self.get("/line/99")[0], 404)
+        for query, shown, on in (({}, 3, "all"), ({"filter": ["none"]}, 3, "none"), ({"filter": ["every"]}, 0, "every"), ({"filter": ["zzz"]}, 3, "all")):
+            got = pages.line_doc(self.app, 3, query)["props"]
+            self.assertEqual((got["shown"], len(got["cells"]), [k["state"] for k in got["keys"] if k["on"]]), (shown, shown, [on]))  # S4: one key is marked
+        self.assertEqual([(k["state"], k["count"]) for k in got["keys"]], [("all", 3), ("every", 0), ("some", 0), ("nowinner", 0), ("none", 3)])
+        self.assertEqual((got["place"], got["next"], got["pager"]), ("unknown", None, None))
+
+    def test_a_line_has_the_name_it_has_on_the_page_of_all_lines(self):  # S9, S10
+        self.db.execute("INSERT INTO stages VALUES (900, 7, 4, 1, 'regular AFK', 'right', 'ASSUMED', 1, 4, 55)")
+        store.set_meta(self.db, seasons=json.dumps({"7": {"title": "Dawn Cup", "name": "Season 7"}}))
+        self.db.commit()
+        self.start()
+        got = pages.line_doc(self.app, 3, {})
+        self.assertEqual((got["title"], got["props"]["season"]), ("AFK stages, line 1 of 2", "Dawn Cup, Season 7"))
+        self.assertEqual({(x["name"], x["season"]) for x in home.lines_doc(self.app)["props"]["others"]},
+                         {("AFK stages, line 1 of 2", "Dawn Cup, Season 7"), ("AFK stages, line 2 of 2", "Dawn Cup, Season 7")})
+        drawn = self.get("/line/3")[2]
+        self.assertIn("ASSUMED; our label", drawn)
+        self.assertNotIn("ASSUMED", drawn.split('class="details"')[0])
+
+    def test_a_line_opens_on_the_page_of_the_next_stage(self):
+        self.db.executemany("INSERT INTO stages VALUES (?, 7, 5, ?, 'regular AFK', 'left', 'ASSUMED', 1, 4, 55)", [(5000 + n, n) for n in range(1, 402)])
+        self.db.commit()
+        self.start()
+        with mock.patch.object(home, "_places", lambda app, now: ({5: {"next": 250, "reach": 300, "meter": {"done": 249, "cap": 401, "reach": 300}, "team": []}}, None, None)):
+            got = pages.line_doc(self.app, 5, {})
+            self.assertEqual((got["title"], got["props"]["place"]), ("AFK stages, line 2 of 2, page 2 of 3", "next"))
+            self.assertEqual((got["props"]["next"], got["props"]["reach"]), ({"number": 250, "href": "/stage/5250"}, 300))
+            (mine,) = [x for x in home.lines_doc(self.app)["props"]["mine"]]
+            self.assertEqual((mine["next"], mine["passed"], mine["meter"]["done"]), ({"number": 250, "href": "/stage/5250"}, False, 249))
+            self.assertIn("Your next stage: 250", ui.render(home.lines_doc(self.app)))
+            self.assertEqual([c["number"] for c in got["props"]["cells"] if c["next"]], [250])
+            self.assertEqual(got["props"]["pager"], {"page": 2, "last": 3, "previous": "/line/5?page=1", "next": "/line/5?page=3", "jumps": [
+                {"page": 1, "href": "/line/5?page=1"}, {"page": 2, "href": "/line/5?page=2"}, {"page": 3, "href": "/line/5?page=3"}]})
+            other = pages.line_doc(self.app, 5, {"filter": ["none"], "page": ["1"]})["props"]
+            self.assertEqual((other["pager"]["next"], [c for c in other["cells"] if c["next"]]), ("/line/5?filter=none&page=2", []))
+            self.assertEqual(pages.line_doc(self.app, 5, {"page": ["x"]})["props"]["pager"]["page"], 2)
+            self.assertIn('id="next" data-state="none" title="Not searched" aria-label="Stage 250, not searched, your next stage"', ui.render(got))
+        with mock.patch.object(home, "_places", lambda app, now: ({5: {"next": None, "reach": None, "meter": None, "team": []}}, None, None)):
+            self.assertEqual(pages.line_doc(self.app, 5, {})["props"]["place"], "passed")
+
+
+class Lost(Served):
+    """What a reader gets for an address that shows no page."""
+
+    def links(self, path):
+        status, _, body = self.get(path)
+        self.assertEqual(status, 404, path)
+        return re.findall(r'<li><a href="([^"]*)">', body), body
+
+    def test_a_slash_too_many_or_a_capital_letter_leads_to_the_page(self):
+        self.start()
+        for path, to in (("/lines/", "/lines"), ("/Lines", "/lines"), ("/line/3//?page=1", "/line/3?page=1"), ("/LINE/3", "/line/3"), ("/HEROES/", "/heroes")):
+            status, headers, _ = self.get(path)
+            self.assertEqual((status, headers.get("Location")), (308, to), path)
+        for path in ("//other.example/", "/none/", "/line/99/", "/static/UI.css"):
+            self.assertEqual(self.get(path)[0], 404, path)
+
+    def test_a_page_that_is_not_there_names_the_list_it_would_be_in(self):
+        self.start()
+        self.assertEqual(self.links("/line/99")[0], ["/lines", "/", "/search"])
+        self.assertEqual(self.links("/none")[0], ["/", "/search"])
+
+    def test_a_part_that_is_not_there_leads_to_the_page(self):
+        self.start()
+        links, body = self.links("/stage/101?team=zzz")
+        self.assertEqual(links[0], "/stage/101")
+        self.assertIn("This page exists, but not the part of it", body)
+
+    def test_a_page_that_raises_is_a_page_with_a_way_on_and_no_words_of_the_error(self):
+        self.start()
+        with mock.patch.object(home, "lines_doc", side_effect=KeyError("secret")):
+            status, headers, body = self.get("/lines?a=1")
+        self.assertEqual((status, headers["Content-Type"]), (500, "text/html; charset=utf-8"))
+        self.assertIn('<a href="?a=1">Try again</a>', body)
+        self.assertIn("(KeyError)", body)
+        self.assertNotIn("secret", body)
+        with mock.patch.object(ui, "render", side_effect=ui.RenderError("x")):  # the renderer itself is down
+            self.assertEqual(self.get("/lines")[::2], (500, "error: RenderError\n"))
 
 
 class ZonePages(Served):
@@ -177,9 +293,12 @@ class ZonePages(Served):
     def test_named_group_is_escaped_with_the_note_and_same_season(self):
         self.zones(**{"55": {"name": XSS, "status": "en", "season": 7}})
         b = self.body()
-        self.assertIn('<span data-zone="55" data-zs="same">zone group <b>&lt;script&gt;alert(1)&lt;/script&gt;</b> (id 55)</span>', b)
+        self.assertIn('data-zone="55"', b)
+        self.assertIn("zone group &lt;script&gt;alert(1)&lt;/script&gt; (id 55)", b)
         self.assertNotIn(XSS, b)
-        self.assertIn("our reading of the stage row&#x27;s ChapterID (ASSUMED: no client script reads it)", b)
+        about = self.props(stage=101)["about"]
+        self.assertEqual(about["zone"], {"id": 55, "state": "same"})
+        self.assertIn("our reading of the stage row's ChapterID (ASSUMED: no client script reads it)", about["lines"][1])
         self.assertNotIn("a zone group of season", b)
 
     def test_name_not_shown(self):
@@ -187,24 +306,22 @@ class ZonePages(Served):
         self.assertIn("zone group 55 (name not translated in the language table)", self.body())
 
     def test_season_mismatch_and_unknown_season(self):
-        self.zones(**{"55": {"name": "V", "status": "en", "season": 8}})
-        b = self.body()
-        self.assertIn('data-zs="other"', b)
-        self.assertIn("; a zone group of season 8, this stage is season 7", b)
-        self.zones(**{"55": {"name": "V", "status": "en", "season": None}})
-        b = self.body()
-        self.assertIn('data-zs="unknown"', b)
-        self.assertNotIn("a zone group of season", b)
+        self.start()
+        for season, state in ((8, "other"), (None, "unknown")):
+            self.zones(**{"55": {"name": "V", "status": "en", "season": season}})
+            about = self.props(stage=101)["about"]
+            self.assertEqual(about["zone"]["state"], state)
+            self.assertEqual("; a zone group of season 8, this stage is season 7" in about["lines"][0], season == 8)
 
     def test_no_chapter_id(self):
-        from gamelab.web import pages
-        self.assertEqual(pages.chapter_label(None, {"55": {}}, 7), ("no chapter id", None))
-        self.assertEqual(pages.chapter_label(None, None, 7), ("no chapter id", None))
+        for groups in ({"55": {}}, None):
+            got = pages.chapter_facts(None, groups, 7)
+            self.assertEqual((got["text"], got["id"], got["state"]), ("no chapter id", None, None))
 
     def test_line_page_lists_each_label_once_with_one_note(self):
         self.zones(**{"55": {"name": "V", "status": "en", "season": 7}})
         b = self.body("/line/3")
-        self.assertEqual(b.count('data-zone="55"'), 1)
+        self.assertEqual(b.count("zone group V (id 55)"), 1)
         self.assertEqual(b.count("ASSUMED: no client script"), 1)
 
 
@@ -291,11 +408,11 @@ class Matched(Served):
         status, _, body = self.get("/stage/1")
         self.assertEqual(status, 200)
         self.assertIn("Team (placed order): " + ", ".join(f"Hero{t} (id {t})" if t > 1 else "Heroa (id 1)" for t in HEROES), body)
-        for want in ("saved 2 of 2" if False else "Saved: 2 of 2 seeds won", "Seed list: 7, 8", "Match to stored battles: matched",
-                     'class="tok own"', "<td>won</td>"):
+        for want in ("Saved: 2 of 2 seeds won", "Seed list: 7, 8", "Match to stored battles: matched"):
             self.assertIn(want, body)
-        self.assertEqual(body.count("<td>won</td>"), 2)  # one stored row per test battle (the seeds are in the About panel)
-        self.assertIn("won every seed (1)", self.get("/line/3")[2])
+        p = self.props()
+        self.assertEqual([b["won"] for b in p["battles"]], [True, True])  # one stored row per test battle (the seeds are in the closed fold)
+        self.assertEqual({k["state"]: k["count"] for k in pages.line_doc(self.app, 3, {})["props"]["keys"]}["every"], 1)
 
     def test_png_route(self):
         self.start()
@@ -330,30 +447,21 @@ class StageHead(Served):
         store.set_meta(self.db, seasons=json.dumps(rows))
         self.db.commit()
 
-    def head(self, path="/stage/101"):
-        _, _, body = self.get(path)
-        return body, body[:body.index("</header>")]
+    def nav(self, stage):
+        return self.props(stage=stage)["nav"]
 
     def test_season_line_rows(self):
-        f = pages.season_line
+        f = pages.season_facts
         mk = lambda **k: {"7": dict(self.A, **k)}
-        self.assertEqual(f(7, None), '<p class="season" data-season="7">Season id 7</p>')
-        self.assertIn("Season id 7", f(7, {"8": self.A}))
-        self.assertIn("Season id 7", f(7, mk(name="", title="")))
-        got = f(7, mk())
-        self.assertIn("<b>Dawn Cup</b> (Mossy Vale)", got)
-        self.assertIn('<time datetime="2001-09-09T01:46:40Z" title="2001-09-09 01:46 UTC">9 Sep 2001</time> to '
-                      '<time datetime="2001-09-19T01:46:40Z"', got)
-        self.assertIn('<span class="dates">', got)
-        self.assertIn("<b>Mossy Vale</b>", f(7, mk(title="")))
-        self.assertIn("<b>Dawn Cup</b>", f(7, mk(name="")))
-        self.assertTrue(f(7, mk(name="Dawn Cup")).count("Dawn Cup") == 1)
-        self.assertIn(">from <time", f(7, mk(close=0)))
-        self.assertIn(">from <time", f(7, mk(close=5)))
-        self.assertNotIn("dates", f(7, mk(open=0)))
-        self.assertNotIn("dates", f(7, mk(open=10 ** 15)))
-        self.assertIn("&lt;script&gt;", f(7, mk(name=XSS)))
-        self.assertNotIn(XSS, f(7, mk(name=XSS)))
+        for known in ({}, {"8": self.A}, mk(name="", title="", open=0)):
+            self.assertEqual(f(7, known), {"id": 7, "name": None, "opens": None, "closes": None})
+        opens, closes = {"text": "9 Sep 2001", "iso": "2001-09-09T01:46:40Z"}, {"text": "19 Sep 2001", "iso": "2001-09-19T01:46:40Z"}
+        self.assertEqual(f(7, mk()), {"id": 7, "name": "Dawn Cup, Mossy Vale", "opens": opens, "closes": closes})
+        self.assertEqual([f(7, mk(**k))["name"] for k in ({"title": ""}, {"name": ""}, {"name": "Dawn Cup"})], ["Mossy Vale", "Dawn Cup", "Dawn Cup"])
+        for close in (0, 5):
+            self.assertEqual((f(7, mk(close=close))["opens"], f(7, mk(close=close))["closes"]), (opens, None))
+        for open_ in (0, 10 ** 15):
+            self.assertEqual((f(7, mk(open=open_))["opens"], f(7, mk(open=open_))["closes"]), (None, None))
 
     def test_heading_rows(self):
         f = pages.stage_heading
@@ -368,88 +476,73 @@ class StageHead(Served):
 
     def test_two_stages_of_different_seasons_show_their_own_rows(self):
         self.add(6000, 8, 30, 1)
-        self.seasons(**{"7": self.A, "8": dict(self.A, name="Other Isle", title="Frost Cup", main=True)})
+        self.seasons(**{"7": dict(self.A, name=XSS), "8": dict(self.A, name="Other Isle", title="Frost Cup", main=True)})
         self.start()
-        a, b = self.head("/stage/101")[1], self.head("/stage/6000")[1]
-        self.assertIn("Mossy Vale", a)
-        self.assertIn("Season AFK Stage 2", a)
-        self.assertIn("Other Isle", b)
-        self.assertNotIn("Mossy Vale", b)
-        self.assertIn("<h1>AFK Stage 1</h1>", b)
+        a, b = self.props(stage=101), self.props(stage=6000)
+        self.assertEqual((a["season"]["name"], a["heading"]), (f"Dawn Cup, {XSS}", "Season AFK Stage 2"))
+        self.assertEqual((b["season"]["name"], b["heading"]), ("Frost Cup, Other Isle", "AFK Stage 1"))
+        body = self.get("/stage/101")[2]
+        self.assertNotIn(XSS, body)
+        self.assertIn("Dawn Cup, &lt;script&gt;", body)
+        self.assertIn('<time dateTime="2001-09-09T01:46:40Z">9 Sep 2001</time> to ', body)
 
     def test_no_key_gives_season_id_and_the_old_title_for_a_numberless_stage(self):
         self.add(6001, 8, 31, None)
         self.start()
-        body, head = self.head("/stage/101")
-        self.assertIn("Season id 7", head)
-        self.assertIn("<title>AFK Stage 2</title>", body)
-        self.assertEqual(body.count("<h1>"), 1)
-        body, head = self.head("/stage/6001")
-        self.assertIn("<h1>Stage 6001</h1>", head)
-        self.assertIn("<title>Stage 6001</title>", body)
-
-    def nav(self, stage):
-        body, head = self.head(f"/stage/{stage}")
-        return re.search(r'<div class="stagenav".*</div>', head).group(0)
+        self.assertIsNone(self.props(stage=101)["season"]["name"])
+        for stage, title in ((101, "AFK Stage 2"), (6001, "Stage 6001")):
+            body = self.get(f"/stage/{stage}")[2]
+            self.assertIn(f"<title>{title} - Stage browser</title>", body)
+            self.assertEqual(body.count("<h1"), 1)
+            self.assertRegex(body, rf"<h1[^>]*>{title}</h1>")
+            self.assertNotIn("Season 7", body[:body.index('id="about"')])  # an internal number is no name
 
     def test_nav_middle_first_last_single_gap_and_skips(self):
         for st, se, ln, n in ((5000, 9, 20, 1), (5002, 9, 20, 3), (5004, 9, 20, 5), (5003, 9, 21, 1),
                               (5001, 10, 20, 1), (5100, 9, 22, 1), (5200, 9, 23, None), (5201, 9, 23, None)):
             self.add(st, se, ln, n)
         self.start()
-        mid = self.nav(5002)
-        self.assertIn('<a class="prev" rel="prev" href="/stage/5000"', mid)  # 5001 is another season, 5003 another line
-        self.assertIn('<a class="next" rel="next" href="/stage/5004"', mid)
-        self.assertIn('title="AFK Stage 1"', mid)
-        self.assertIn("Stage 3 of 3", mid)
-        first, last = self.nav(5000), self.nav(5004)
-        self.assertIn('<span class="prev off" aria-disabled="true">&lsaquo; Back</span>', first)
-        self.assertIn('rel="next"', first)
-        self.assertIn('<span class="next off" aria-disabled="true">Next &rsaquo;</span>', last)
-        self.assertIn('rel="prev"', last)
-        one = self.nav(5100)
-        self.assertIn('<span class="prev off"', one)
-        self.assertIn('<span class="next off"', one)
-        self.assertNotIn('<a class="prev"', one)
+        mid = self.nav(5002)  # 5001 is another season, 5003 another line
+        self.assertEqual((mid["prev"], mid["next"]["href"]), ({"href": "/stage/5000", "title": "AFK Stage 1"}, "/stage/5004"))
+        self.assertEqual((mid["up"]["number"], mid["up"]["of"]), (3, 3))
+        self.assertEqual([[bool(self.nav(s)[k]) for k in ("prev", "next")] for s in (5000, 5004, 5100)], [[False, True], [True, False], [False, False]])
         none = self.nav(5200)
-        self.assertIn('rel="next" href="/stage/5201"', none)
-        self.assertIn("All stages of this line", none)
+        self.assertEqual((none["next"]["href"], none["up"]["number"], none["up"]["href"]), ("/stage/5201", None, "/line/23"))
+        body = self.get("/stage/5002")[2]  # what static/stage.js looks for
+        self.assertRegex(body, r'<div class="stagenav".*<a class="tap prev" rel="prev" href="/stage/5000"[^>]*>Previous</a>.*<a class="tap next" rel="next" href="/stage/5004"')
+        self.assertIn("Arrow keys: previous and next stage", body)
         self.db.execute("DELETE FROM stages WHERE stage=101")
         self.db.commit()
-        self.assertIn('rel="prev" href="/stage/100"', self.nav(102))  # a gap
+        self.assertEqual(self.nav(102)["prev"]["href"], "/stage/100")  # a gap
 
     def test_the_up_link_page(self):
         self.add(5300, 9, 24, 200)
         self.add(5301, 9, 24, 201)
         self.start()
-        self.assertIn('href="/line/24"', self.nav(5300))
-        self.assertIn('href="/line/24?page=2"', self.nav(5301))
+        self.assertEqual([self.nav(s)["up"]["href"] for s in (5300, 5301)], ["/line/24?page=1", "/line/24?page=2"])  # the line opens elsewhere without one
 
-    def test_the_first_section_end_is_the_card_and_nothing_before_it_is_style_or_script(self):
+    def test_a_font_and_a_picture_of_the_style_have_their_types(self):
         self.start()
-        _, _, body = self.get("/stage/101")
-        before = body[:body.index("</section>")]
-        for bad in ("style=", "<style", "<script"):
-            self.assertNotIn(bad, before)
-        self.assertTrue(before.rstrip().endswith("</svg>") or '<section class="stagecard">' in before)
+        self.app.static_root = Path(self._tmp.name)
+        for name, kind in (("face.woff2", "font/woff2"), ("sky.webp", "image/webp")):
+            (self.app.static_root / name).write_bytes(b"x")
+            status, h, body = self.get(f"/static/{name}")
+            self.assertEqual((status, h["Content-Type"], body), (200, kind, b"x"))
 
     def test_static_files_and_the_other_pages_keep_their_plain_h1(self):
         self.start()
-        st, h, css = self.get("/static/stage.css")
-        self.assertEqual((st, h["Content-Type"].split(";")[0]), (200, "text/css"))
+        for gone in ("stage.css", "board.css"):
+            self.assertEqual(self.get(f"/static/{gone}")[0], 404)
         st, h, js = self.get("/static/stage.js")
         self.assertEqual(st, 200)
         self.assertIn("javascript", h["Content-Type"])
-        self.assertIn("ArrowLeft", js)
+        for want in ("ArrowLeft", "#replay:disabled", 't.closest("table'):  # the keys rest while a team runs, and in a table
+            self.assertIn(want, js)
         body = self.get("/stage/101")[2]
-        self.assertIn('href="/static/stage.css"', body)
         self.assertIn('src="/static/stage.js"', body)
-        for path, h1 in (("/", "Stage lines"), ("/line/3", None), ("/heroes", None)):
-            b = self.get(path)[2]
-            self.assertEqual(b.count("<h1>"), 1, path)
-            self.assertNotIn("stagehead", b)
-            if h1:
-                self.assertIn(f"<h1>{h1}</h1>", b)
+        self.assertNotIn("style=", body)
+        for path in ("/line/3", "/heroes"):
+            self.assertEqual(self.get(path)[2].count("<h1"), 1, path)
 
 
 class StageCard(Matched):
@@ -468,128 +561,96 @@ class StageCard(Matched):
         self.app.art = art.load(ArtRoute._memory(art.art_meta(units, {}, {}, 0)))
 
     def best(self, units, artifact=None, template=None):
-        return {"match": {"units": units, "template": template, "rows": [], "verdict": "no run", "reason": "x", "replay": False},
-                "winner": {"artifact": artifact, "level": 7 if artifact else None, "order": [], "rank": 1},
-                "saved_wins": 2, "seeds": 3, "now": {"wins": 1, "source": "replays"}, "damage": 3.03e13}
+        return {"match": {"units": units, "template": template, "rows": [], "verdict": "no run", "reason": "x", "replay": False}, "file": "x.json",
+                "winner": {"artifact": artifact, "level": 7 if artifact else None, "order": [u[1] for u in units if u[0] == "hero"], "rank": 1, "wins": 2},
+                "entry": {"inputs": {}}, "saved_wins": 2, "seeds": 3, "now": {"wins": 1, "source": "replays"}, "damage": 2e13}
 
     def start(self):
         return self if getattr(self, "app", None) else super().start()  # one server per test: cleanup shuts down self.srv
 
-    def card(self, best, stage=101):
+    def drawn(self, best, stage=101):
+        """The facts of the page of `stage` with `best` as its best team."""
         self.start()
-        data = {"status": "every seed"}
-        nm = pages.names_of(self.app.db, "unit", [55, 56])
-        lineup = json.loads(self.db.execute("SELECT json FROM enemies WHERE stage=?", (stage,)).fetchone()[0])
-        return pages.stage_card(self.app, stage, 2, "regular AFK, left", lineup, data, best, nm)
+        data = {"status": "every seed" if best else "none", "best": best, "candidates": [], "entries": [], "other": None, "searched": {}, "replay_off": None}
+        with mock.patch.object(self.app.site, "stage", return_value=data):
+            return self.props(stage=stage)
+
+    def card(self, best, stage=101):
+        return self.drawn(best, stage)["cards"][0]
 
     def test_the_card_replaces_the_board_and_keeps_the_team_sentences(self):
         self.start()
-        _, _, body = self.get("/stage/1")
-        self.assertEqual(body.count('<section class="stagecard">'), 1)
-        self.assertIn('<link rel="stylesheet" href="/static/board.css">', body)
-        self.assertNotIn('class="board"', body)
+        body = self.get("/stage/1")[2]
+        self.assertEqual(len(re.findall(r'<section class="stagecard', body)), 1)
         self.assertIn("Team (placed order):", body)
-        self.assertNotIn('class="pill"', body)  # the page heading already says the stage
-        self.assertIn('class="pill">Stage 2<', self.card(self.best([["hero", 1, 7]])))
-        self.assertEqual(self.get("/static/board.css")[0], 200)
-        for bad in ("style=", "<style", "<script"):
-            self.assertNotIn(bad, body.split("</section>")[0])
 
     def test_subline_shows_wins_now_and_short_damage_and_the_status_without_a_winner(self):
-        html = self.card(self.best([["hero", 1, 7]]))
-        self.assertIn("won 2 of 3 test battles, latest check 1 of 3, 30,300B damage in total", html)
-        self.start()
-        _, _, body = self.get("/stage/100")  # saved nothing: the status text
-        self.assertIn("not searched", body.split("</section>")[0])
+        card = self.card(self.best([["hero", 1, 7]]))
+        self.assertEqual({k: card[k] for k in ("won", "of", "checked", "damage", "secs")}, {"won": 2, "of": 3, "checked": 1, "damage": "20 trillion", "secs": None})
+        p = self.props(stage=100)  # saved nothing
+        self.assertEqual((p["state"], p["cards"]), ("none", []))
+        self.assertIn("Not searched yet.", self.get("/stage/100")[2])
 
     def test_no_lineup_row_draws_the_squares_empty(self):
         self.db.execute("DELETE FROM enemies WHERE stage=102")
         self.db.commit()
         self.start()
-        status, _, body = self.get("/stage/102")
-        self.assertEqual(status, 200)
-        card = body.split("</section>")[0]
-        self.assertEqual(card.count('class="hex sq"'), 3)
-        self.assertNotIn('class="tok', card)
-        self.assertIn("no enemy lineup in the cache", body)
+        p, (status, _, body) = self.props(stage=102), self.get("/stage/102")
+        self.assertEqual((status, p["foes"], len(p["squares"]), body.count("<polygon")), (200, None, 3, 3))
+        self.assertIn("The enemies of this stage are not known.", body)
 
     def test_no_art_key_gives_tokens_without_images_and_one_sentence_naming_the_build(self):
-        html = self.card(self.best([["hero", 1, 7]]))
-        self.assertNotIn("<image", html)
-        self.assertEqual(html.count("no portrait map"), 1)
-        self.assertIn("tools.web build --part stages", html)
-        self.assertEqual(html.count('class="tok foe"'), 2)
+        p = self.drawn(self.best([["hero", 1, 7]]))
+        self.assertEqual({u[k] for u in p["foes"] + p["cards"][0]["units"] for k in ("face", "faction")}, {None})
+        said = [x for x in p["about"]["lines"] if "no portrait map" in x]
+        self.assertEqual(len(said), 1)
+        self.assertIn("tools.web build --part stages", said[0])
+        self.assertEqual(len(p["foes"]), 2)
 
     def test_portraits_are_images_when_the_map_and_files_exist(self):
         self.start()
         self.art_on()
-        html = pages.stage_card(self.app, 101, 2, "x", json.loads(self.db.execute("SELECT json FROM enemies WHERE stage=101").fetchone()[0]),
-                                {"status": "none"}, None, {})
-        self.assertIn('<image class="face" href="/art/unit/55"', html)
-        self.assertIn('<image class="fac" href="/art/faction/56"', html)
-        self.assertNotIn("no portrait map", html)
+        p = self.drawn(None)
+        self.assertEqual([(f["face"], f["faction"]) for f in p["foes"]], [(f"/art/unit/{f['id']}", f"/art/faction/{f['id']}") for f in p["foes"]])
+        self.assertFalse(any("no portrait map" in x for x in p["about"]["lines"]))
 
     def test_squares_empty_draws_the_foes_only(self):
-        self.squares = False
         self.db.execute("DELETE FROM meta WHERE key='squares'")
         self.db.commit()
-        html = self.card(self.best([["hero", 1, 7]]))
-        self.assertNotIn("hex sq", html)
-        self.assertEqual(html.count('class="tok foe"'), 2)
-        self.assertIn("no squares row", html)  # the key is absent: an older build, named
+        p = self.drawn(self.best([["hero", 1, 7]]))
+        self.assertEqual((p["squares"], len(p["foes"]), p["cards"][0]["units"][0]["cell"]), ([], 2, None))
+        self.assertTrue(any("no squares row" in x for x in p["about"]["lines"]))  # the key is absent: an older build, named
 
     def test_a_team_with_squares_none_gives_the_team_row_and_the_sentence(self):
-        html = self.card(self.best([["hero", 1, None], ["hero", 2, None]]))
-        self.assertIn('<div class="team" data-heroes="2">', html)
-        self.assertIn("Squares not saved for 2 of 2 units", html)
-        self.assertNotIn('class="tok own', html)
+        p = self.drawn(self.best([["hero", 1, None], ["hero", 2, None]]))
+        self.assertEqual([(u["id"], u["square"], u["cell"]) for u in p["cards"][0]["units"]], [(1, None, None), (2, None, None)])
+        self.assertTrue(any("Squares not saved for 2 of 2 units" in x for x in p["about"]["lines"]))
 
     def test_a_cache_without_the_squares_row_names_the_build(self):
         self.start()
+        lines = lambda: " ".join(self.drawn(self.best([["hero", 1, 7]]))["about"]["lines"])  # noqa: E731
         self.app.squares, self.app.squares_key = None, False
-        html = self.card(self.best([["hero", 1, 7]]))
-        self.assertIn("tools.web build --part stages", html.split("no squares row")[1])
-        self.assertNotIn("Squares not saved for", html)
+        self.assertIn("tools.web build --part stages", lines().split("no squares row")[1])
+        self.assertNotIn("Squares not saved for", lines())
         self.app.squares_key = True  # the build's own "none": the older sentence
-        self.assertIn("Squares not saved for 1 of 1", self.card(self.best([["hero", 1, 7]])))
-
-    def test_the_text_size_is_not_pinned_by_css(self):
-        css = (Path(pages.__file__).parent / "static" / "board.css").read_text(encoding="utf-8")
-        rule = re.search(r"svg\.field text \{([^}]*)\}", css).group(1)
-        self.assertIn("font-size: inherit", rule)
-        self.assertNotRegex(rule, r"font-size:\s*[0-9]")
-        svg = self.card(self.best([["hero", 1, 7]]))
-        self.assertNotRegex(svg, r"<text [^>]*font-size=")  # the size is the token's, inherited
-        self.assertRegex(svg, r'<g class="tok foe" data-tid="55" font-size="[0-9.]+">')
+        self.assertIn("Squares not saved for 1 of 1", lines())
 
     def test_a_sub_and_a_pet(self):
         units = [["hero", 1, 7], ["sub", 2, 8], ["pet", 9001, 1]]
-        html = self.card(self.best(units))
-        self.assertIn(f'<p class="muted" data-pet="unknown">{stage_cards.NO_PET}</p>', html)  # no card tables: not known
-        self.assertNotIn('data-tid="9001"', html)
+        card = self.card(self.best(units))
+        self.assertTrue(card["no_pet"])  # no card tables: not known
+        self.assertEqual([u["id"] for u in card["units"]], [1, 2])
         with mock.patch.object(stage_cards, "board_units", lambda app, cand, match: (units, None)):
-            html = self.card(self.best(units))
-        self.assertNotIn("data-pet", html)
-        self.assertIn('class="tok own pet" data-tid="9001" font-size=', html)
-        self.assertIn('class="tok own" data-tid="2" font-size=', html)  # a sub is drawn as a hero token
-        self.assertIn('<div class="team" data-heroes="1">', html)
-        self.assertEqual(html.count('class="hcard pet"'), 2)
-        self.assertNotIn("Squares not saved", html)
+            card = self.card(self.best(units))
+        self.assertFalse(card["no_pet"])
+        self.assertEqual([(u["kind"], u["id"], u["number"], u["cell"] is not None) for u in card["units"]], [("hero", 1, 1, True), ("sub", 2, 2, True), ("pet", 9001, 3, True)])
 
     def test_artifact_none_with_and_without_the_template(self):
         self.db.execute("INSERT INTO names VALUES ('artifact', 33, 'Orb', 'en', 'o33')")
         self.db.commit()
-        none = self.card(self.best([["hero", 1, 7]]))
-        self.assertIn("Artifact not recorded", none)  # no winner artifact and no run's pair: unknown, never "none"
-        self.assertIn("No artifact", self.card(self.best([["hero", 1, 7]], template=(None, None))))
-        own = self.card(self.best([["hero", 1, 7]], template=(33, 5)))
-        self.assertIn("Orb", own)
-        self.assertIn("+5", own)
-        self.assertNotIn("template's own", own)
-        played = self.card(self.best([["hero", 1, 7]], artifact=33))
-        self.assertIn("Orb", played)
-        self.assertIn("+7", played)
-        self.assertNotIn("template's own", played)
+        said = lambda **k: self.card(self.best([["hero", 1, 7]], **k))["artifact"]["text"]  # noqa: E731
+        self.assertEqual(said(), "Artifact not recorded")  # no winner artifact and no run's pair: unknown, never "none"
+        self.assertEqual((said(template=(None, None)), said(template=(33, 5)), said(artifact=33)), ("No artifact", "Orb, level 5", "Orb, level 7"))
 
     def test_artifact_icon_only_when_its_file_exists(self):
         self.start()
@@ -600,9 +661,8 @@ class StageCard(Matched):
         self.app.art = art.load(ArtRoute._memory(art.art_meta({}, {33: "o/orb.png", 34: "o/none.png"}, {}, 0)))
         self.db.executemany("INSERT INTO names VALUES ('artifact', ?, ?, 'en', 'c')", [(33, "Orb"), (34, "Gone")])
         self.db.commit()
-        pick = lambda a: pages.stage_card(self.app, 101, 2, "x", None, {"status": "none"}, self.best([["hero", 1, 7]], artifact=a), {})  # noqa: E731
-        self.assertIn('<img src="/art/fairy/33"', pick(33))
-        self.assertNotIn("<img src=\"/art/fairy/34\"", pick(34))
+        pick = lambda a: self.card(self.best([["hero", 1, 7]], artifact=a))["artifact"]["icon"]  # noqa: E731
+        self.assertEqual((pick(33), pick(34)), ("/art/fairy/33", None))
 
     def test_a_turret_or_an_illusion_without_an_english_name_has_its_own_name(self):
         """WEB-12: units 5021, 5027 and 5013 are not named by the cache; the stage page used to say "an unnamed unit"."""
@@ -612,46 +672,37 @@ class StageCard(Matched):
         self.assertEqual(pages.plain_name({}, 9999), "an unnamed unit")
         self.assertEqual(pages.plain_name({5013: ("Phraesto", "en")}, 5013), "Phraesto's illusion")  # the cache names it as its hero
         self.assertEqual(pages.plain_name({55: ("Ann", "en")}, 55), "Ann")
-        html = self.card(self.best([["hero", 5021, 7]]))
-        self.assertRegex(html, r'data-tid="5021"[^>]*><title>Turret 1</title>')
-        self.assertIn('<div class="hcard" data-tid="5021" title="Turret 1">', html)
+        self.assertEqual(self.card(self.best([["hero", 5021, 7]]))["units"][0]["name"], "Turret 1")
 
     def test_each_twin_has_its_own_name_on_the_board(self):
         """WEB-13 step 6: the cache names units 84 and 5016 alike; a tile and a team-row card say which one it is."""
         self.db.executemany("INSERT INTO names VALUES ('unit', ?, 'Pair', 'en', 'c')", [(84,), (5016,)])
         self.db.commit()
-        html = self.card(self.best([["hero", 84, 7], ["sub", 5016, 8]]))
-        for tid, name in ((84, "Elijah"), (5016, "Lailah")):
-            self.assertRegex(html, rf'<g class="tok own" data-tid="{tid}"[^>]*><title>{name}</title>')
-            self.assertIn(f'<div class="hcard{" pet" if tid == 5016 else ""}" data-tid="{tid}" title="{name}">', html)
-        self.assertNotIn("Pair", html)
-        for tid, name in ((84, "Elijah"), (5016, "Lailah")):
-            lineup = {"units": [{"tid": tid, "cell": [0, 0]}]}
-            foe = pages.stage_card(self.app, 101, 2, "x", lineup, {"status": "none"}, None, {})
-            self.assertRegex(foe, rf'<g class="tok foe" data-tid="{tid}"[^>]*><title>{name}</title>')
+        twins = [("Elijah", "l"), ("Lailah", "r")]  # each its own half of the one portrait
+        self.assertEqual([(u["name"], u["half"]) for u in self.card(self.best([["hero", 84, 7], ["sub", 5016, 8]]))["units"]], twins)
+        foes = pages.foe_facts(self.app, [{"tid": tid, "cell": [0, 0], "level": 1, "hp": 1} for tid in (84, 5016)])
+        self.assertEqual([(f["name"], f["half"]) for f in foes], twins)
         self.assertEqual(pages.plain_name({84: ("Pair", "en")}, 84), "Pair")  # sentences and tables keep the cache's name
 
-    def test_a_team_without_the_twins_is_drawn_as_before(self):
-        team = [["hero", 1, 7], ["sub", 2, 8], ["pet", 9001, 1]]
-        html = self.card(self.best(team))
-        with mock.patch.dict(extra_units.TWINS, clear=True):
-            self.assertEqual(self.card(self.best(team)), html)
-
     def test_a_unit_whose_status_is_not_en_shows_its_codename_never_han(self):
-        html = self.card(self.best([["hero", 1, 7]]))
-        self.assertIn(">an unnamed unit<", html)
-        self.assertIn("<title>an unnamed unit</title>", html)  # the hover title is the name the token shows
-        self.assertNotIn("code56", html)
-        self.assertNotIn("(id 56)", html)
-        self.assertNotRegex(html, "[⺀-鿿]")
-        self.assertIn("&lt;script&gt;", html)
-        self.assertNotIn(XSS, html)
+        p = self.drawn(self.best([["hero", 1, 7]]))
+        self.assertIn("an unnamed unit", [f["name"] for f in p["foes"]])
+        shown = json.dumps({**p, "about": None}, ensure_ascii=False)
+        self.assertNotRegex(shown, "code56|\\(id 56|[⺀-鿿]")
+        self.assertIn("code56 (id 56)", " ".join(p["about"]["lines"]))  # kept in the closed fold
 
     def test_a_pet_stands_on_its_slots_cell(self):
-        html = self.card(self.best([["hero", 1, 7], ["pet", 9001, 7]]))
-        self.assertEqual(html.count('class="hex own"'), 1)  # hero and pet share the slot's one hex
+        units = [["hero", 1, 7], ["pet", 9001, 7]]
+        with mock.patch.object(stage_cards, "board_units", lambda app, cand, match: (units, None)):
+            hero, pet = self.card(self.best(units))["units"]
+        self.assertEqual(hero["cell"], pet["cell"])
 
-
+    def test_the_enemies_have_letters_and_the_stats_say_a_health_once(self):
+        """S19: short numbers as in the line above, the zeros in one sentence, and no second value for health or attack."""
+        attrs = {k: {"tips": {"en": v, "status": "en"}} for k, v in (("HP", "HP"), ("ATK", "ATK"), ("MHP", "Max HP"), ("HAST", "Haste"), ("DEF", "Defense"), ("RED", "Reduces damage dealt."))}
+        got = pages.stat_facts(attrs, {"HP": 1e9, "ATK": 9.0, "MHP": 0, "HAST": 12.5, "DEF": 5e9, "RED": 0.0, "RAW": 3})
+        self.assertEqual(got, {"stats": [{"name": "Defense", "value": "5000M"}, {"name": "Haste", "value": "12.5"}], "zeros": ["Max HP", "Reduces damage dealt"], "hidden": 1})
+        self.assertEqual([pages._letters(n) for n in (0, 25, 26, 52)], ["A", "Z", "AA", "BA"])
 class Teams(Matched):
     """WEB-9 step 6: which team the stage page draws (`?file=&rank=`), the Saved teams table and the replay button."""
 
@@ -666,37 +717,44 @@ class Teams(Matched):
         self.start()
         return self.get(f"/stage/{stage}{query}")
 
+    @staticmethod
+    def button(body):
+        """(stage, team) of the button that runs a team again, None without one: what static/site.js reads."""
+        got = re.search(r'<button[^>]* id="replay" data-stage="(\d+)" data-team="([0-9a-f]+)"', body)
+        return got and got.groups()
+
     def test_no_keys_draws_the_best_team_and_the_two_argument_call_works(self):
         status, _, body = self.page()
         self.assertEqual(status, 200)
-        self.assertIn("Team (placed order): Heroa (id 1), Hero2 (id 2), Hero3 (id 3), Hero4 (id 4), Hero5 (id 5)", body)
-        self.assertIn("<h2>Best team</h2>", body)
-        self.assertIn(f'data-team="{pages.team_token("a.json", 1)}"', body)
+        p = self.props()
+        self.assertIn("Team (placed order): Heroa (id 1), Hero2 (id 2), Hero3 (id 3), Hero4 (id 4), Hero5 (id 5).", p["about"]["lines"])
+        self.assertEqual((p["cards"][0]["tag"] in ("alone", "best", "updated"), p["cards"][0]["token"]), (True, pages.team_token("a.json", 1)))
+        self.assertRegex(body, r"<h2[^>]*>Best team</h2>")
+        self.assertIn("Best wins most test battles, then wins fastest, then does the most damage.", body)
         with self.app.lock:
-            self.assertIsNotNone(pages.stage_page(self.app, 1))  # the check and its mocks call it with two arguments
+            self.assertIsNotNone(pages.stage_doc(self.app, 1))  # the check and its mocks call it with two arguments
 
     def test_both_keys_draw_that_team_and_the_button_carries_its_file_and_rank(self):
         status, _, body = self.page("?file=c.json&rank=1")
-        self.assertEqual(status, 200)
-        self.assertIn("<h2>Saved team</h2>", body)
-        self.assertIn(f'data-team="{pages.team_token("c.json", 1)}"', body)
-        self.assertNotIn(f'data-team="{pages.team_token("a.json", 1)}">Run', body)
+        p = self.props("?file=c.json&rank=1")
+        self.assertEqual((status, p["cards"][0]["tag"], p["best_href"]), (200, "same", "/stage/1"))  # the best team, saved by another file too
+        self.assertRegex(body, r"<h2[^>]*>Best team</h2>")
+        self.assertEqual(self.button(body), ("1", pages.team_token("c.json", 1)))
         self.assertNotIn("data-file", body)
         self.assertIn("file c.json", body)
+        self.assertIn("<title>AFK Stage 1, a saved team - Stage browser</title>", body)
 
     def test_the_header_of_a_file_and_rank_view_is_the_plain_pages_with_no_query(self):
-        plain = self.page()[2]
-        view = self.page("?file=c.json&rank=1")[2]
-        cut = lambda b: b[b.index('<header class="stagehead"'):b.index("</header>")]
-        self.assertEqual(cut(plain), cut(view))
-        self.assertNotIn("?file", cut(view))
+        self.start()
+        plain, view = self.props(), self.props("?file=c.json&rank=1")
+        self.assertEqual([plain[k] for k in ("heading", "season", "nav")], [view[k] for k in ("heading", "season", "nav")])
 
     def test_the_team_token_names_one_saved_team_and_stands_alone(self):
         self.start()
         tok = pages.team_token("c.json", 1)
         status, _, body = self.get(f"/stage/1?team={tok}")
         self.assertEqual(status, 200)
-        self.assertIn("<h2>Saved team</h2>", body)
+        self.assertIn("file c.json", body)
         for bad in ("?team=zzz", f"?team={tok}&file=c.json&rank=1", f"?team={tok}&rank=1"):
             self.assertEqual(self.get(f"/stage/1{bad}")[0], 404, bad)
 
@@ -706,7 +764,7 @@ class Teams(Matched):
         self.start()
         plain = self.get("/stage/1")[2]
         tok_a, tok_c = pages.team_token("a.json", 1), pages.team_token("c.json", 1)
-        self.assertIn(f'data-team="{tok_a}">Run', plain)
+        self.assertEqual(self.button(plain), ("1", tok_a))
         site, real = self.app.site, self.app.site.stage
 
         def flipped(stage):
@@ -720,8 +778,8 @@ class Teams(Matched):
             view_a = self.get(f"/stage/1?team={tok_a}")[2]
         finally:
             del site.stage
-        self.assertIn(f'data-team="{tok_c}">Run', now_plain)  # the plain address draws the new best
-        self.assertIn(f'data-team="{tok_a}">Run', view_a)  # the old team's own address still draws the old team
+        self.assertEqual(self.button(now_plain), ("1", tok_c))  # the plain address draws the new best
+        self.assertEqual(self.button(view_a), ("1", tok_a))  # the old team's own address still draws the old team
         self.assertIn("file a.json", view_a)
         self.assertNotIn("file c.json", view_a)
 
@@ -738,6 +796,8 @@ class Teams(Matched):
         self.assertIn("Another team is now the best one: ", js)
         self.assertNotIn("It took too long", js)  # the server's one sentence is shown alone, not a second one of the script's own
         self.assertNotIn("same error", js)
+        for want in ("b.stored_damage", "b.new_damage", '"Running"', "swap(a, b)", '"#teams [data-drawn]"'):  # S13, S14: short numbers, open folds stay
+            self.assertIn(want, js)
 
     def test_anything_else_is_404(self):
         self.start()
@@ -747,48 +807,60 @@ class Teams(Matched):
             self.assertEqual(self.get(f"/stage/1{q}")[0], 404, q)
         self.assertEqual(self.get("/stage/101?file=a.json&rank=1")[0], 404)  # a stage with no candidates
 
+    def test_a_team_that_cannot_run_again_says_why(self):
+        self.start()
+        data = self.app.site.stage(1)
+        for match, off, want in (({"replay": True}, None, "ready"), ({"replay": False}, "no host", "off"), ({"replay": False, "verdict": "no run"}, None, "unstored"),
+                                 ({"replay": False, "verdict": "missing"}, None, "unstored"), ({"replay": False, "verdict": "unmatched"}, None, "differs")):
+            best = dict(data["best"], match={**data["best"]["match"], **match})
+            with mock.patch.object(self.app.site, "stage", return_value=dict(data, best=best, replay_off=off)):
+                self.assertEqual(self.props()["again"], want, match)
+
+    def test_the_result_of_a_run_has_short_numbers(self):
+        battles = [{"key": "a", "seed": 1, "kind": "same", "stored": {"result": 1, "damage": 2e13, "battle_secs": 3}, "new": None}]
+        got = server.job_doc({"id": "a" * 12, "state": "done", "error": None, "meta": {"stage": 1}, "result": {"engine_digest": "e", "battles": battles}})["battles"][0]
+        self.assertEqual((got["stored_damage"], "new_damage" in got), ("20 trillion", False))
+
     def test_blank_keys_count_as_not_given(self):
         for q in ("?rank=", "?file=&rank="):
             status, _, body = self.page(q)
             self.assertEqual(status, 200, q)
-            self.assertIn("<h2>Best team</h2>", body, q)
+            self.assertRegex(body, r"<h2[^>]*>Best team</h2>", q)
         for q in ("?file=a.json&rank=", "?file=&rank=1"):
             self.assertEqual(self.page(q)[0], 404, q)
 
     def test_a_repeated_key_takes_its_first_value(self):
         _, _, body = self.page("?file=c.json&file=a.json&rank=1&rank=7")
-        self.assertIn(f'data-team="{pages.team_token("c.json", 1)}">Run', body)
+        self.assertEqual(self.button(body), ("1", pages.team_token("c.json", 1)))
 
     def test_keys_naming_the_best_team_draw_it_as_the_best(self):
         _, _, body = self.page("?file=a.json&rank=1")
-        self.assertIn("<h2>Best team</h2>", body)
+        self.assertRegex(body, r"<h2[^>]*>Best team</h2>")
 
     def test_saved_teams_table_lists_every_candidate_and_marks_the_drawn_one(self):
-        _, _, body = self.page("?file=c.json&rank=1")
-        table = body.split('<table class="teams">')[1].split("</table>")[0]
-        self.assertEqual(table.count("<tr"), 3)  # header and two candidates
-        self.assertEqual(table.count('class=drawn'), 1)
-        self.assertRegex(table, r'<a href="/stage/1\?team=[0-9a-f]{12}">show</a>')
+        body = self.page("?file=c.json&rank=1")[2]
+        a, c = (pages.team_token(f, 1) for f in ("a.json", "c.json"))
+        rows = self.props("?file=c.json&rank=1")["teams"]
+        self.assertEqual([(r["token"], r["drawn"], r["href"], r["won"], r["of"], r["checked"], r["secs"]) for r in rows],
+                         [(a, False, f"/stage/1?team={a}", 2, 2, None, None), (c, True, f"/stage/1?team={c}", 2, 2, None, None)])
+        self.assertEqual([h["name"] for h in rows[0]["heroes"]], ["Heroa", "Hero2", "Hero3", "Hero4", "Hero5"])
+        table = body[body.index('id="teams"'):body.index('id="enemies"')]
         self.assertNotIn("a.json", table)
-        self.assertIn("shown above", table)
-        self.assertEqual(table.count("2 of 2"), 2)  # saved wins of both; no "now" figure without a recheck
-        self.assertEqual(table.count('<td class="n" data-label="Latest check">-</td>'), 2)
-        self.assertRegex(table, r'<td class="n" data-label="Damage" title="[0-9,]+">[0-9,]+[KMBT]?</td>')
+        self.assertIn(f'<b data-drawn="{c}">Shown above</b>', table)
+        self.assertIn("Seconds a win", table)
 
     def test_file_names_needing_quoting_and_46_candidates(self):
         self.simple("d e&f.json", team=(1, 2, 3, 4, 7), wins=1)
-        _, _, body = self.page()
-        links = re.findall(r'<a href="(/stage/1\?team=[0-9a-f]{12})">show</a>', body)
+        self.start()
+        links = [t["href"] for t in self.props()["teams"] if not t["drawn"]]
         self.assertEqual(len(links), 2)  # the other two teams; the links hold no file name
         self.assertNotIn("d%20e", "".join(links))
         self.assertEqual(self.get("/stage/1?file=d%20e%26f.json&rank=1")[0], 200)  # the replay API's keys still work
-        self.assertEqual([self.get(l)[0] for l in links], [200, 200])
+        self.assertEqual([self.get(link)[0] for link in links], [200, 200])
         ranking = [self.win(team=(1, 2, 3, 4, 100 + i), wins=1)[0] for i in range(46)]
         placed = [self.win(team=(1, 2, 3, 4, 100 + i), wins=1)[1] for i in range(46)]
         self.result("many.json", ranking, placed)
-        _, _, body = self.page()
-        table = body.split('<table class="teams">')[1].split("</table>")[0]
-        self.assertGreaterEqual(table.count("<tr"), 47)
+        self.assertGreaterEqual(len(self.props()["teams"]), 46)
         self.assertEqual(self.get("/stage/1?file=many.json&rank=46")[0], 200)
 
     def test_a_candidate_with_no_run_has_no_button_and_a_chip_without_art_is_text(self):
@@ -798,19 +870,13 @@ class Teams(Matched):
         _, _, body = self.get("/stage/1?file=norun.json&rank=1")
         self.assertIn("Not replayable", body)
         self.assertNotIn('id="replay"', body)
-        self.assertIn('<span class="chip"', body)
+        self.assertIn("This team cannot be run again: its test battles were not kept.", body)  # S15: the reason stands where the button would
+        self.assertIn('<span class="face"></span>', body)
 
     def test_rank_over_5000_digits_is_404_not_500(self):
         self.start()
         for q in ("?file=a.json&rank=" + "1" * 5000, "?file=a.json&rank=" + "9" * 10):
             self.assertEqual(self.get(f"/stage/1{q}")[0], 404, q[-12:])
-
-    def test_enemy_hp_and_attack_are_short_with_the_full_value_in_title(self):
-        _, _, body = self.page("", 101)
-        self.assertIn('<td class="n" data-label="Health" title="12,345.5">12,345</td>', body)
-        self.assertIn('<td class="n" data-label="Attack" title="99.5">99</td>', body)
-        self.assertIn("All stats", body)
-
 
 class TeamLevels(Matched):
     """WEB-10 step 5: the level and quality frame of each own hero on the card, from the records the team was played with.
@@ -866,61 +932,56 @@ class TeamLevels(Matched):
         self.app.art = art.load(ArtRoute._memory(art.art_meta(units, {}, frames, self.BASE if base is None else base)))
 
     def best(self, units=None, inputs=None, blobs=None):
-        return {"match": {"units": units or self.TEAM, "template": None, "rows": [], "verdict": "no run", "reason": "x",
-                          "replay": False, "hero_blobs": blobs},
-                "winner": {"artifact": None, "level": None, "order": [], "rank": 1},
+        units = units or self.TEAM
+        return {"match": {"units": units, "template": None, "rows": [], "verdict": "no run", "reason": "x",
+                          "replay": False, "hero_blobs": blobs}, "file": "x.json",
+                "winner": {"artifact": None, "level": None, "order": [u[1] for u in units if u[0] == "hero"], "rank": 1, "wins": 2},
                 "entry": {"inputs": inputs if inputs is not None else {}},
                 "saved_wins": 2, "seeds": 3, "now": None, "damage": 1.0}
 
-    def card(self, best, rule=None, stage=101):
+    def card(self, best):
+        """The facts of the page with `best` as its best team."""
         self.start()
         if getattr(self.app, "art", None) is None and not self.no_art:
             self.art_on()
-        lineup = json.loads(self.db.execute("SELECT json FROM enemies WHERE stage=?", (stage,)).fetchone()[0])
-        return pages.stage_card(self.app, stage, 2, "x", lineup, {"status": "every seed"}, best,
-                                pages.names_of(self.app.db, "unit", [55, 56]), self.RULE if rule is None else rule)
+        return StageCard.drawn(self, best)
 
     @staticmethod
-    def of(html, tid, kind):
-        """The token's block (kind `tok`) or the card's (kind `hcard`) of the unit `tid`."""
-        pat = (rf'<g class="tok own( pet)?" data-tid="{tid}"[^>]*>.*?</g>' if kind == "tok"
-               else rf'<div class="hcard( pet)?" data-tid="{tid}"[^>]*>.*?</div>')
-        found = re.search(pat, html, re.S)
-        return found.group(0) if found else ""
+    def unit(p, tid):
+        return next(u for u in p["cards"][0]["units"] if u["id"] == tid)
 
-    def lvl(self, html, tid):
-        """(token's level text, card's level text) of a unit, None where there is none."""
-        out = []
-        for kind in ("tok", "hcard"):
-            m = re.search(r"Lvl\. ([0-9]+)<", self.of(html, tid, kind))
-            out.append(m.group(1) if m else None)
-        return tuple(out)
+    def lvl(self, p, tid):
+        return self.unit(p, tid)["level"]
 
-    def paragraphs(self, html):
-        return [(a, unescape(b)) for a, b in re.findall(r'<p class="muted" data-levels="([^"]*)">(.*?)</p>', html)]
+    @staticmethod
+    def levels_of(p):
+        return [u["level"] for u in p["cards"][0]["units"] if u["level"] is not None]
+
+    def paragraphs(self, p):
+        got = p["about"]["levels"]
+        return [(got["source"], got["text"])] if got else []
 
     def test_each_source_draws_its_levels_and_its_one_paragraph(self):
         self.key()
         blobs = [self.blob(t, *self.NEW[t][:1], 0, 3) for t in (1, 2, 3, 4, 5)]
         D = "1970-01-01 00:00 UTC"
         P = "Levels and quality frames: "
-        cases = {"battle": (self.best(inputs={"account": {"login_ms": 100}}, blobs=blobs), "50",
+        cases = {"battle": (self.best(inputs={"account": {"login_ms": 100}}, blobs=blobs), 50,
                             P + f"the hero records this team was played with, from its stored battles (roster of the login of {D})."),
-                 "login": (self.best(inputs={"account": {"login_ms": 100}}), "10",
+                 "login": (self.best(inputs={"account": {"login_ms": 100}}), 10,
                            P + f"the roster of the login this team's result file names ({D})."),
-                 "captures": (self.best(inputs={"captures": ["/x/fold1/"]}), "10",
+                 "captures": (self.best(inputs={"captures": ["/x/fold1/"]}), 10,
                               P + f"the roster of the 1 login in the captures this team's result file lists ({D})."),
-                 "newest": (self.best(inputs={"what_if": {"a": 1}}), "50",
+                 "newest": (self.best(inputs={"what_if": {"a": 1}}), 50,
                             P + f"the newest login's ({D}), not the levels this team was played at: the team was played with a "
                                 "what-if and no stored battle holds its records.")}
         for source, (best, lv1, text) in cases.items():
             html = self.card(best)
-            self.assertEqual(self.lvl(html, 1), (lv1, lv1), source)
+            self.assertEqual(self.lvl(html, 1), lv1, source)
             got = self.paragraphs(html)
             self.assertEqual([g[0] for g in got], [source], source)
             self.assertEqual(got[0][1], text, source)
-            self.assertEqual(html.count("data-levels="), 1, source)
-            self.assertEqual(html.count("Lvl."), 8, source)  # three tokens (squares saved) and five cards
+            self.assertEqual(len(self.levels_of(html)), 5, source)
 
     def test_the_battle_sentence_of_a_what_if_team_says_so(self):
         self.key()
@@ -942,101 +1003,83 @@ class TeamLevels(Matched):
                                             "result file lists, which agree for these heroes (newest 1970-01-01 00:00 UTC).")])
 
     def test_a_rule_without_season_growth_shows_the_capped_level(self):
-        for flag, want in ((True, "245"), (False, "10")):
+        for flag, want in ((True, 245), (False, 10)):
             self.key(use_ep={self.RULE: flag})
-            self.assertEqual(self.lvl(self.card(self.best(inputs={"account": {"login_ms": 100}})), 2), (want, want), flag)
+            self.assertEqual(self.lvl(self.card(self.best(inputs={"account": {"login_ms": 100}})), 2), want, flag)
 
     def test_a_level_above_the_base_with_season_level_0_shows_the_base(self):
         self.key()
-        self.assertEqual(self.lvl(self.card(self.best(inputs={"account": {"login_ms": 100}})), 4), (None, "240"))  # no square: card only
+        self.assertEqual(self.lvl(self.card(self.best(inputs={"account": {"login_ms": 100}})), 4), 240)
 
     def test_a_quality_with_no_frame_file_shows_the_level_and_no_frame(self):
         self.key()
         self.start()
         self.art_on(quality_files=(3,))  # hero 3's quality 9 has no file
         html = self.card(self.best(inputs={"account": {"login_ms": 100}}))
-        self.assertEqual(self.lvl(html, 3), ("249", "249"))  # level 10 with season level 9 under a rule with season growth
-        self.assertNotIn("frm", self.of(html, 3, "tok"))
-        self.assertNotIn("frame", self.of(html, 3, "hcard"))
-        self.assertIn('<image class="frm" href="/art/frame/3"', self.of(html, 1, "tok"))
-        self.assertIn('<img class="frame" src="/art/frame/3"', self.of(html, 1, "hcard"))
-        self.assertLess(self.of(html, 1, "tok").index('class="frm"'), self.of(html, 1, "tok").index('class="face"'))
+        self.assertEqual(self.lvl(html, 3), 249)  # level 10 with season level 9 under a rule with season growth
+        self.assertEqual((self.unit(html, 3)["frame"], self.unit(html, 1)["frame"]), (None, "/art/frame/3"))
 
     def test_a_hero_with_no_record_shows_no_level_and_the_others_are_drawn(self):
         old = dict(self.OLD)
         del old[5]
         self.key([(100, "fold1", self.login_roster(old))])
         html = self.card(self.best(inputs={"account": {"login_ms": 100}}))
-        self.assertEqual(self.lvl(html, 5), (None, None))
-        self.assertNotIn("frm", self.of(html, 5, "tok"))
-        self.assertEqual(self.lvl(html, 1), ("10", "10"))
-        self.assertEqual(html.count("Lvl."), 7)  # hero 5 has no square: three tokens and four cards
-        self.assertEqual(len(re.findall(r'class="hcard', html)), 5)
+        self.assertIsNone(self.lvl(html, 5))
+        self.assertIsNone(self.unit(html, 5)["frame"])
+        self.assertEqual(self.lvl(html, 1), 10)
+        self.assertEqual((len(self.levels_of(html)), len(html["cards"][0]["units"])), (4, 5))
 
     def test_a_pet_or_a_subordinate_never_gets_a_level_or_a_frame(self):
         self.key([(100, "fold1", self.login_roster(self.OLD, extra=(9001,)))])
         units = [["hero", 1, 7], ["sub", 2, 8], ["pet", 9001, 1]]
-        html = self.card(self.best(units, inputs={"account": {"login_ms": 100}}))
-        self.assertEqual(self.lvl(html, 1), ("10", "10"))
-        for tid in (2, 9001):
-            self.assertEqual(self.lvl(html, tid), (None, None), tid)
-            for kind in ("tok", "hcard"):
-                self.assertNotRegex(self.of(html, tid, kind), r"frm|frame", (tid, kind))
-        self.assertEqual(html.count("Lvl."), 2)
+        with mock.patch.object(stage_cards, "board_units", lambda app, cand, match: (units, None)):
+            p = self.card(self.best(units, inputs={"account": {"login_ms": 100}}))
+        self.assertEqual([(u["level"], u["frame"]) for u in p["cards"][0]["units"]], [(10, "/art/frame/3"), (None, None), (None, None)])
 
     def test_no_key_no_art_map_level_base_0_no_blobs_no_store(self):
         best = self.best(inputs={"account": {"login_ms": 100}})
         html = self.card(best)  # no key
-        self.assertNotIn("Lvl.", html)
-        self.assertNotIn("/art/frame/", html)
+        self.assertEqual(self.levels_of(html), [])
+        self.assertEqual({u["frame"] for u in html["cards"][0]["units"]}, {None})
         self.assertEqual(self.paragraphs(html), [("none", "No levels: the cache has no login list: run `.venv/bin/python -m tools.web account CAPTURES...`.")])
         self.key()
         self.app.art, self.no_art = None, True  # no art map: nothing to draw, no paragraph
         html = self.card(best)
-        self.assertNotIn("Lvl.", html)
+        self.assertEqual(self.levels_of(html), [])
         self.assertEqual(self.paragraphs(html), [])
         self.no_art = False
         self.art_on(base=0)  # level base 0: frames, no level
         html = self.card(best)
-        self.assertNotIn("Lvl.", html)
-        self.assertIn('class="frm"', html)
+        self.assertEqual(self.levels_of(html), [])
+        self.assertEqual(self.unit(html, 1)["frame"], "/art/frame/3")
         self.assertEqual([g[0] for g in self.paragraphs(html)], ["login"])
         self.art_on()
         html = self.card(self.best(inputs={"account": {"login_ms": 100}}, blobs=None))  # no stored blobs: the named login
-        self.assertEqual(self.lvl(html, 1), ("10", "10"))
+        self.assertEqual(self.lvl(html, 1), 10)
 
     def test_a_rule_with_no_season_growth_flag_draws_none_and_says_so(self):
         self.key(use_ep={9: True})
         html = self.card(self.best(inputs={"account": {"login_ms": 100}}))
-        self.assertNotIn("Lvl.", html)
-        self.assertNotIn("/art/frame/", html)
+        self.assertEqual(self.levels_of(html), [])
+        self.assertEqual({u["frame"] for u in html["cards"][0]["units"]}, {None})
         self.assertEqual(self.paragraphs(html), [("none", "No levels: the login list has no season-growth flag for attribute rule 4: run `.venv/bin/python -m tools.web account CAPTURES...` again.")])
 
     def test_the_date_is_unknown_without_a_time(self):
         self.key([(-1, "fold1", self.login_roster(self.OLD))])  # a login list holds integer times; a negative one has no date
         html = self.card(self.best(inputs={"what_if": {"a": 1}}))
         self.assertEqual([g[0] for g in self.paragraphs(html)], ["newest"])
-        self.assertIn("newest login's (unknown)", unescape(html))
+        self.assertIn("newest login's (unknown)", self.paragraphs(html)[0][1])
 
     def test_the_battle_paragraph_drops_the_date_when_the_file_names_none(self):
         self.key()
         blobs = [self.blob(t, 5, 0, 3) for t in (1, 2, 3, 4, 5)]
         html = self.card(self.best(inputs={}, blobs=blobs))
-        self.assertIn("from its stored battles.</p>", html)
-        self.assertEqual(self.lvl(html, 1), ("5", "5"))
-
-    def test_text_is_escaped(self):
-        self.key()
-        html = self.card(self.best(inputs={"what_if": {"a": 1}, "account": "<script>x</script>"}))
-        self.assertNotIn("<script>x", html)
+        self.assertTrue(self.paragraphs(html)[0][1].endswith("from its stored battles."))
+        self.assertEqual(self.lvl(html, 1), 5)
 
     def test_a_stage_with_no_winner_has_no_paragraph(self):
         self.key()
-        self.start()
-        self.art_on()
-        html = self.card(None)
-        self.assertEqual(self.paragraphs(html), [])
-        self.assertNotIn("data-levels", self.get("/stage/100")[2])
+        self.assertEqual(self.paragraphs(self.card(None)), [])
 
     def two_logins(self):
         """Two saved results of stage 1 with a run each. The history fixture stores a hero record per battle, so both views
@@ -1053,22 +1096,18 @@ class TeamLevels(Matched):
 
     def test_a_team_drawn_with_file_and_rank_is_resolved_from_its_own_entry(self):
         self.two_logins()
-        best = self.get("/stage/1")[2]
-        other = self.get("/stage/1?file=c.json&rank=1")[2]
-        self.assertIn(f'data-team="{pages.team_token("a.json", 1)}">Run', best)
-        self.assertIn(f'data-team="{pages.team_token("c.json", 1)}">Run', other)
-        for body in (best, other):
-            self.assertEqual([g[0] for g in self.paragraphs(body)], ["battle"])
-            self.assertEqual(self.lvl(body, 1), ("11", "11"))  # the stored battle's record, not either login's
-            self.assertEqual(body.count("Lvl."), 6)  # one square saved on this page: one token and five cards
-        self.assertIn("login of 1970-01-01 00:00 UTC", best)
-        self.assertIn("login of 1970-01-01 00:00 UTC", other)
+        for query, name in (("", "a.json"), ("?file=c.json&rank=1", "c.json")):
+            p = self.props(query)
+            self.assertEqual((p["cards"][0]["token"], p["again"]), (pages.team_token(name, 1), "ready"))
+            self.assertEqual([g[0] for g in self.paragraphs(p)], ["battle"])
+            self.assertEqual((self.lvl(p, 1), len(self.levels_of(p))), (11, 5))  # the stored battle's record, not either login's
+            self.assertIn("login of 1970-01-01 00:00 UTC", self.paragraphs(p)[0][1])
 
     def test_two_teams_of_one_stage_from_different_logins_show_different_levels(self):
         self.key()
         one = self.card(self.best(inputs={"account": {"login_ms": 100}}))
         two = self.card(self.best(inputs={"account": {"login_ms": 200}}))
-        self.assertEqual((self.lvl(one, 1), self.lvl(two, 1)), (("10", "10"), ("50", "50")))
+        self.assertEqual((self.lvl(one, 1), self.lvl(two, 1)), (10, 50))
         self.assertEqual([self.paragraphs(one)[0][0], self.paragraphs(two)[0][0]], ["login", "login"])
 
 
@@ -1132,15 +1171,24 @@ class PictureView(Matched):
 
     @staticmethod
     def src(body):
-        got = re.findall(r'<img class="formation" src="(/stage-card/[0-9a-f]{16}\.webp)"', body)
+        got = re.findall(r'<img class="card" src="(/stage-card/[0-9a-f]{16}\.webp)"', body)
         return got[0] if len(got) == 1 else None
 
     @staticmethod
     def open_part(body):
-        return body[:body.index('<details class="panel" id="about"')]
+        return body[:body.index('id="about"')]
 
     def about(self, body):
-        return unescape(body[body.index('<details class="panel" id="about"'):])
+        return unescape(body[body.index('id="about"'):])
+
+    @staticmethod
+    def boards(body):
+        return body.count('<svg class="board"')
+
+    @staticmethod
+    def links(body):
+        """The addresses of the links between the picture and the board, by their words."""
+        return {text: unescape(href) for href, text in re.findall(r'<a class="tap" href="([^"]*)">(Show the (?:board|picture))</a>', body)}
 
     def drawings(self):
         from tools import share_card
@@ -1155,11 +1203,11 @@ class PictureView(Matched):
         body = self.page()
         url = self.src(body)
         self.assertIsNotNone(url)
-        self.assertNotIn('<svg class="field"', body)
-        self.assertIn(f'<a class="formation" href="{url}">', body)
-        self.assertIn(f'<section class="stagecard pic" data-team="{pages.team_token("a.json", 1)}"><p class="sub">Won 2 of 2', body)
-        self.assertIn('alt="Formation: Heroa, Hero2, Hero3, Hero4, Hero5"', body)
-        self.assertIn('<a class="alt" href="/stage/1?view=board">Board view</a>', body)
+        self.assertEqual(self.boards(body), 1)  # the board is the page's own, in letters that a phone can show; the picture is in a fold
+        self.assertRegex(body, rf'<section class="stagecard formation" data-tag="[a-z]+" data-team="{pages.team_token("a.json", 1)}">')
+        self.assertIn('<p class="sub">Won 2 of 2 test battles', body)
+        self.assertIn('alt="The formation: Heroa, Hero2, Hero3, Hero4, Hero5"', body)
+        self.assertEqual(self.links(body), {"Show the board": "/stage/1?view=board"})
         self.assertNotIn("/share/", body)
         self.assertNotIn("saved no squares", body)
         self.assertIn("Picture: squares from the stored battles; camp pet from the stored battles; hero records from ", self.about(body))
@@ -1170,9 +1218,10 @@ class PictureView(Matched):
 
     def test_the_board_view_is_todays_card_with_the_link_back(self):
         body = self.page("?view=board")
-        self.assertEqual((body.count('<svg class="field"'), self.src(body)), (1, None))
-        self.assertIn('<p class="who"><a class="alt" href="/stage/1">Picture view</a></p>', body)
-        self.assertIn('<svg class="field"', self.page("?view=board&view=x"))  # repeated: the first
+        self.assertEqual((self.boards(body), self.src(body)), (1, None))
+        self.assertEqual(self.links(body), {"Show the picture": "/stage/1"})
+        self.assertIn(", board - Stage browser</title>", body)
+        self.assertEqual(self.boards(self.page("?view=board&view=x")), 1)  # repeated: the first
 
     def test_another_view_is_404(self):
         self.begin()
@@ -1184,24 +1233,17 @@ class PictureView(Matched):
         token = pages.team_token("c.json", 1)
         for named in (f"team={token}", "file=c.json&rank=1"):
             body = self.page(f"?{named}")
-            self.assertIn(f'data-team="{token}"><p class="sub">', body)
-            self.assertIn(f'href="/stage/1?view=board&amp;team={token}">Board view</a>', body)
-            body = self.page(f"?{named}&view=board")
-            self.assertIn(f'href="/stage/1?team={token}">Picture view</a>', body)
+            self.assertIn(f'data-team="{token}"', body)
+            self.assertEqual(self.links(body), {"Show the board": f"/stage/1?view=board&team={token}"})
+            self.assertEqual(self.links(self.page(f"?{named}&view=board")), {"Show the picture": f"/stage/1?team={token}"})
 
     def test_without_card_tables_the_page_is_todays_board_and_says_why(self):
         self.start()
         body = self.page()
-        self.assertEqual(body.count('<svg class="field"'), 1)
-        for absent in ("/stage-card/", "Picture view", "Board view", "data-drawing"):
+        self.assertEqual((self.boards(body), self.links(body)), (1, {}))
+        for absent in ("/stage-card/", "data-drawing"):
             self.assertNotIn(absent, body)
         self.assertIn("No picture: ", self.about(body))
-        with self.app.lock:
-            lineup = json.loads(self.db.execute("SELECT json FROM enemies WHERE stage=1").fetchone()[0])
-            data = self.app.site.stage(1)
-            card = pages.stage_card(self.app, 1, 1, "", lineup, data, data["best"],
-                                    pages.names_of(self.db, "unit", [55, 56]), 4, None, [], pill=False)
-        self.assertIn(f'<div class="cards">{card}</div>', body)
 
     def test_the_picture_has_the_boards_levels_and_none_where_the_board_has_none(self):
         from tools import share_card
@@ -1211,12 +1253,11 @@ class PictureView(Matched):
         self.addCleanup(p.stop)
         self.page()
         self.level_base()
-        shown = re.findall(r"Lvl\. ([0-9]+)<", self.page("?view=board"))
+        shown = [u["level"] for u in self.props("?view=board")["cards"][0]["units"] if u["kind"] == "hero"]
         self.page()
-        levels_of = [[str(u["look"]["level"]) if u["look"]["level"] is not None else None
-                      for u in c["units"] if u["kind"] == "hero"] for c in cards]
+        levels_of = [[u["look"]["level"] for u in c["units"] if u["kind"] == "hero"] for c in cards]
         self.assertEqual(levels_of[0], [None] * 5)  # no art map: the board draws no level
-        self.assertEqual(levels_of[-1], [shown[-5:][i] for i in range(5)])
+        self.assertEqual((levels_of[-1], len(shown), None in shown), (shown, 5, False))
 
     def level_base(self):
         """An art map with a level base: without it the board, and so the picture, shows no level."""
@@ -1232,7 +1273,8 @@ class PictureView(Matched):
         self.app.squares = dict(self.app.squares, **{"7": [0, 0]})
         third = self.src(self.page())
         self.assertEqual(len({first, second, third, None}), 4, (first, second, third))
-        sub = re.search(r'<p class="sub">(.*?)</p>', self.page()).group(1)
+        result = lambda: {k: self.props()["cards"][0][k] for k in ("won", "of", "checked")}  # noqa: E731
+        before = result()
         with self.app.lock:
             best = self.app.site.stage(1)["best"]
         self.report("r.json", 1, "a.json", {k: best["winner"][k] for k in ("order", "slots", "artifact", "level")}, "kept", 2,
@@ -1240,7 +1282,7 @@ class PictureView(Matched):
         self.app.site.invalidate()
         body = self.page()
         self.assertEqual(self.src(body), third)
-        self.assertNotEqual(re.search(r'<p class="sub">(.*?)</p>', body).group(1), sub)
+        self.assertEqual(result(), {**before, "checked": 2})
 
     def test_another_artifact_level_gives_another_url(self):
         self.template_file()
@@ -1261,17 +1303,17 @@ class PictureView(Matched):
         self.template_file()
         body = self.page("?file=t.json&rank=1")
         self.assertIsNotNone(self.src(body))
-        self.assertIn("This result saved no squares: the team is shown on the formation the search started from.", body)
-        said = "(from the formation the search started from; the result does not record it)"
-        self.assertIn(f"Artifact: an artifact (name not known yet) +4 {said}", body)
+        self.assertIn("This result saved no squares: in the picture the team stands on the formation the search started from.", body)
+        said = "level 4, from the formation the search started from. The result does not say its own."
+        self.assertIn(f"An artifact without a name yet, {said}", body)
         self.db.execute("INSERT INTO names VALUES ('artifact', 33, 'Orb', 'en', 'o33')")
         self.db.commit()
-        self.assertIn(f"Artifact: Orb +4 {said}", self.page("?file=t.json&rank=1"))
+        self.assertIn(f"Orb, {said}", self.page("?file=t.json&rank=1"))
         (self.base / "web" / "card_templates.json").unlink()
         body = self.page("?file=t.json&rank=1")
-        self.assertEqual((body.count('<svg class="field"'), self.src(body)), (1, None))
+        self.assertEqual((self.boards(body), self.src(body)), (1, None))
         self.assertIn("No picture: run .venv/bin/python -m tools.web build --part stages.", self.about(body))
-        self.assertIn("Artifact: not recorded", body)
+        self.assertIn("Artifact not recorded", body)
 
     def test_a_drawing_that_takes_too_long_shows_the_board_and_then_the_picture(self):
         from tools import share_card
@@ -1282,10 +1324,9 @@ class PictureView(Matched):
         self.addCleanup(release.set)
         with mock.patch.object(pages, "PICTURE_WAIT", 0.01):
             body = self.page()
-            self.assertEqual((body.count('<svg class="field"'), self.src(body)), (1, None))
+            self.assertEqual((self.boards(body), self.src(body), self.links(body)), (1, None, {}))
             self.assertIn('data-drawing="1"', body)
             self.assertEqual(self.live(body)[0], 2)
-            self.assertNotIn("Picture view", body)
             self.assertNotIn('data-drawing="1"', self.page("?view=board"))
         release.set()
         with mock.patch.object(pages, "PICTURE_WAIT", 60):
@@ -1297,21 +1338,17 @@ class PictureView(Matched):
         self.db.commit()
         body = self.page()
         self.assertNotIn(XSS, body)
-        esc = html_escape(XSS)
-        self.assertIn(f'alt="Formation: {esc}, an unnamed unit, Hero3, Hero4, Hero5"', body)
-        who = re.search(r'<p class="who">(.*?)</p>', body).group(1)
-        self.assertIn(esc, who)
-        card = re.search(r'<section class="stagecard pic".*?</section>', body).group(0)
-        text = unescape(re.sub(r"<[^>]*>", " ", card))
-        self.assertNotRegex(text, r"\(id [0-9]|\.json")
-        self.assertNotRegex(" ".join(re.findall(r">([^<>]*)<", who)), r"^[0-9]+$")
+        self.assertIn("<script>alert(1)</script>, an unnamed unit, Hero3, Hero4, Hero5", unescape(re.search(r'alt="The formation: ([^"]*)"', body).group(1)))
+        card = re.search(r'<section class="stagecard.*?</section>', body).group(0)
+        self.assertNotRegex(unescape(re.sub(r"<[^>]*>", " ", card)), r"\(id [0-9]|\.json")
         self.assertNotIn("a.json", card)
 
     def test_a_hero_without_a_page_is_a_span_and_the_order_is_the_placed_one(self):
         self.db.execute("DELETE FROM heroes WHERE id=2")
         self.db.commit()
-        who = re.search(r'<p class="who">(.*?)</p>', self.page()).group(1)
-        self.assertTrue(who.startswith('<a href="/hero/1">Heroa</a><span>Hero2</span><a href="/hero/3">Hero3</a>'), who)
+        self.page()
+        self.assertEqual([(u["name"], u["href"]) for u in self.props()["cards"][0]["units"][:3]],
+                         [("Heroa", "/hero/1"), ("Hero2", None), ("Hero3", "/hero/3")])
 
     def test_two_teams_of_the_same_heroes_have_their_own_pictures(self):
         self.template_file("c.json", (1, 2, 3, 4, 5), slots=[10, 9, 1, 8, 7])  # the best team's heroes on other squares
@@ -1321,8 +1358,7 @@ class PictureView(Matched):
     @staticmethod
     def live(body):
         """(data-refresh, the text inside `#live`, the text outside it)."""
-        start = body.index('<div id="live" data-refresh="')
-        end = body.index('<script src="/static/stage.js"')
+        start, end = body.index('<main id="live" data-refresh="'), body.index("</main>")
         inside = body[start:end]
         return int(inside.split('"')[3]), inside, body[:start] + body[end:]
 
@@ -1336,13 +1372,12 @@ class PictureView(Matched):
             body = self.page(path[1], path[0])
             refresh, inside, outside = self.live(body)
             self.assertEqual((refresh, body.count('id="live"')), (30, 1), path)
-            self.assertIn('<div class="cards">', inside)
+            self.assertIn('class="stagecard', inside)
             self.assertIn('id="about"', inside)
             self.assertNotIn("<script", inside)
-            self.assertNotIn("<header", inside)
-            self.assertIn('</div></div><script src="/static/stage.js" defer></script><script src="/static/live.js" defer>'
-                          '</script><script src="/static/site.js" defer></script>', body)
-            self.assertEqual(body.count("<script"), 3, path)
+            self.assertNotIn("<nav", inside)
+            self.assertIn('</main><script src="/static/live.js" defer=""></script><script src="/static/stage.js" defer=""></script>'
+                          '<script src="/static/site.js" defer=""></script>', body)
 
     def test_a_new_result_file_changes_only_the_live_area(self):
         before = self.live(self.page())
@@ -1363,7 +1398,7 @@ class PictureView(Matched):
         keys = [m.group(1) for f in folds for m in [re.search(r' data-key="([^"]+)"', f)] if m]
         self.assertEqual(len(keys), len(folds), folds)
         self.assertEqual(len(set(keys)), len(keys), keys)
-        self.assertLessEqual({"team", "teams", "enemies", "results", "about", "battles", "foe-0", "foe-1"}, set(keys))
+        self.assertLessEqual({"teams", "enemies", "results", "about", "battles", "foe-A", "foe-B"}, set(keys))
 
     def card(self):
         self.begin()
@@ -1414,7 +1449,7 @@ class PictureView(Matched):
         with mock.patch.object(stage_cards, "shown", lambda *a: (waits.append(a[-1]), shown(*a))[1]):
             body = self.page("?view=board")
         self.assertEqual(waits, [0])
-        self.assertIn('<a class="alt" href="/stage/1">Picture view</a>', body)
+        self.assertEqual(self.links(body), {"Show the picture": "/stage/1"})
         self.assertNotIn("data-drawing", body)
 
 
@@ -1447,79 +1482,75 @@ class SecondCard(PictureView):
         return re.findall(r'<section class="stagecard[^"]*".*?</section>', body, re.S)
 
     def tags(self, body):
-        got = re.findall(r'<section class="stagecard[^>]*><p class="cardtag">(.*?)</p>', body)
-        self.assertEqual(len(got), body.count('class="cardtag"'))  # every tag is its card's first child
-        return [unescape(re.sub(r"<[^>]*>", "", x)) for x in got]
+        """(what a card is, the day it was searched) of each card. The page's words for it are in Stage.jsx."""
+        return [(c["tag"], c["searched"]) for c in self.props(self.query)["cards"]]
+
+    def page(self, query="", stage=1):
+        self.query = query
+        return super().page(query, stage)
 
     def one_search(self, body):
-        self.assertEqual((len(self.cards(body)), self.tags(body)), (1, []))
-        self.assertNotIn("stagecard pic other", body)
+        self.assertEqual((len(self.cards(body)), self.tags(body)), (1, [("alone", None)]))
 
     def second(self, body):
         first, second = self.cards(body)
-        self.assertIn("stagecard pic other", second)
+        self.assertRegex(second, 'data-tag="(earlier|later)"')
         return second
 
     @staticmethod
     def img(part):
-        return re.search(r'<img class="formation"(?: loading="lazy")? src="([^"]*)"', part).group(1)
+        return re.search(r'<img class="card" src="([^"]*)"', part).group(1)
 
     def test_one_search_has_no_tag_and_one_card(self):
-        body = self.page()
-        self.one_search(body)
-        self.assertIn('<th>Searched</th>', body)
-        self.assertRegex(body, r'<td><time datetime="[^"]*" title="[^"]*">[0-9]+ [A-Z][a-z]{2} [0-9]{4}</time></td>')
+        self.one_search(self.page())
+        self.assertRegex(self.props()["results"][0]["searched"], r"^[0-9]+ [A-Z][a-z]{2} [0-9]{4}$")
 
     def test_an_earlier_dated_search(self):
         self.date("a.json", self.NEXT)
         self.saved(at=self.DAY)
         body = self.page()
         token = pages.team_token("c.json", 1)
-        self.assertEqual(self.tags(body), ["Updated: searched 16 Nov 2023",
-                                           "Earlier formation: searched 14 Nov 2023. details"])
-        second = self.second(body)
-        self.assertTrue(second.startswith(f'<section class="stagecard pic other" data-rel="earlier" data-team="{token}">'
-                                          '<p class="cardtag">'), second[:200])
-        self.assertIn(f'<a href="/stage/1?team={token}">details</a>', second)
-        self.assertIn('<img class="formation" loading="lazy" src="/stage-card/', second)
-        self.assertIn(f'href="/stage/1?view=board&amp;team={token}">Board view</a>', second)
+        self.assertEqual(self.tags(body), [("updated", "16 Nov 2023"), ("earlier", "14 Nov 2023")])
+        first, second = self.cards(body)
+        self.assertIn(">Best team</h2>", first)
+        self.assertIn("Searched on 16 Nov 2023.", first)
+        self.assertIn(">Earlier formation</h2>", second)
+        self.assertIn(f'data-team="{token}"', second)
+        self.assertIn(f'Searched on 14 Nov 2023. <a class="go" href="/stage/1?team={token}">Show this team alone</a>', second.replace("<!-- -->", ""))
+        self.assertEqual(self.links(second), {"Show the board": f"/stage/1?view=board&team={token}"})
 
     def test_an_earlier_undated_search(self):
         self.saved()
         body = self.page()
-        self.assertEqual(self.tags(body)[1], "Earlier formation: saved before searches were dated. details")
-        self.assertIn('data-rel="earlier"', self.second(body))
-        self.assertIn('<td title="saved before searches were dated">-</td>', body)
+        self.assertEqual(self.tags(body)[1], ("earlier", None))
+        self.assertIn("Saved before searches had a date.", self.second(body))
+        self.assertIn("Before searches had a date", body[body.index('id="results"'):])
 
     def test_a_later_search_under_a_dated_and_an_undated_best(self):
         self.date("a.json", self.DAY)
         self.saved(at=self.NEXT)
         body = self.page()
-        self.assertEqual(self.tags(body), ["Best: searched 14 Nov 2023",
-                                           "Later search (16 Nov 2023): not better than the team above. details"])
-        self.assertIn('data-rel="later"', self.second(body))
+        self.assertEqual(self.tags(body), [("best", "14 Nov 2023"), ("later", "16 Nov 2023")])
+        self.assertIn("Not better than the team above.", self.second(body))
         self.date("a.json", 0)
         self.app.site.invalidate()
         self.app.site._runs.clear()
-        self.assertEqual(self.tags(self.page())[0], "Best: saved before searches were dated")
+        self.assertEqual(self.tags(self.page())[0], ("best", None))
 
     def test_two_searches_of_one_day_give_the_time_in_utc_too(self):
         # DAY is 14 Nov 2023, 22:13 UTC
         self.date("a.json", self.DAY + 3600)
         self.saved(at=self.DAY)
-        self.assertEqual(self.tags(self.page()), ["Updated: searched 14 Nov 2023, 23:13 UTC",
-                                                  "Earlier formation: searched 14 Nov 2023, 22:13 UTC. details"])
+        self.assertEqual(self.tags(self.page()), [("updated", "14 Nov 2023, 23:13 UTC"), ("earlier", "14 Nov 2023, 22:13 UTC")])
         self.date("a.json", self.DAY - 3600)
         self.app.site.invalidate()
         self.app.site._runs.clear()
-        self.assertEqual(self.tags(self.page()), ["Best: searched 14 Nov 2023, 21:13 UTC",
-                                                  "Later search (14 Nov 2023, 22:13 UTC): not better than the team above. details"])
+        self.assertEqual(self.tags(self.page()), [("best", "14 Nov 2023, 21:13 UTC"), ("later", "14 Nov 2023, 22:13 UTC")])
 
     def test_the_day_is_the_utc_one(self):
         self.date("a.json", self.DAY + 7200)  # 15 Nov 2023 00:13 UTC: another day than DAY, two hours later
         self.saved(at=self.DAY)
-        self.assertEqual(self.tags(self.page()), ["Updated: searched 15 Nov 2023",
-                                                  "Earlier formation: searched 14 Nov 2023. details"])
+        self.assertEqual(self.tags(self.page()), [("updated", "15 Nov 2023"), ("earlier", "14 Nov 2023")])
 
     def test_the_same_team_in_both_files_is_one_card(self):
         self.template_file("c.json", (1, 2, 3, 4, 5))
@@ -1528,14 +1559,14 @@ class SecondCard(PictureView):
 
     def test_a_named_view_has_one_card_and_says_when_it_is_not_the_best(self):
         self.saved()
-        saved = ["A saved team, not the best one. show the best team"]
+        saved = [("saved", None)]
         for query in (f"?team={pages.team_token('c.json', 1)}", "?file=c.json&rank=1",
                       f"?team={pages.team_token('c.json', 1)}&view=board"):
             body = self.page(query)
             self.assertEqual((len(self.cards(body)), self.tags(body)), (1, saved), query)
-            self.assertIn('<a href="/stage/1">show the best team</a>', body)
+            self.assertIn('Not the best one. <a class="go" href="/stage/1">Show the best team</a>', body)
         body = self.page(f"?team={pages.team_token('a.json', 1)}")  # the best team by name: its own tag, no second card
-        self.assertEqual((len(self.cards(body)), self.tags(body)), (1, ["Updated: searched " + self.today()]))
+        self.assertEqual((len(self.cards(body)), self.tags(body)), (1, [("updated", self.today())]))
 
     def today(self):
         with contextlib.closing(sqlite3.connect(self.hist / "battles.db")) as db:
@@ -1546,13 +1577,12 @@ class SecondCard(PictureView):
     def test_a_named_view_of_the_best_team_saved_by_another_file_has_no_tag(self):
         self.template_file("c.json", (1, 2, 3, 4, 5))
         body = self.page(f"?team={pages.team_token('c.json', 1)}")
-        self.assertEqual((len(self.cards(body)), self.tags(body)), (1, []))
+        self.assertEqual((len(self.cards(body)), self.tags(body)), (1, [("same", None)]))
 
     def test_the_board_view_has_one_board_and_no_second_card(self):
         self.saved()
         body = self.page("?view=board")
-        self.assertEqual((len(self.cards(body)), body.count('<svg class="field"')), (1, 1))
-        self.assertNotIn("stagecard pic other", body)
+        self.assertEqual((len(self.cards(body)), self.boards(body)), (1, 1))
 
     def test_the_second_picture_is_the_one_of_that_teams_own_view_with_its_own_levels(self):
         self.level_base()
@@ -1569,8 +1599,8 @@ class SecondCard(PictureView):
         own = self.page(f"?team={pages.team_token('c.json', 1)}")
         self.assertEqual(url, self.src(own))
         self.assertNotEqual(url, self.img(self.cards(body)[0]))
-        self.assertNotEqual(re.findall(r"Lvl\. ([0-9]+)<", self.page("?view=board")),
-                            re.findall(r"Lvl\. ([0-9]+)<", self.page(f"?view=board&team={pages.team_token('c.json', 1)}")))
+        drawn = lambda *q: [u["level"] for u in self.props("&".join(("?view=board", *q)))["cards"][0]["units"]]  # noqa: E731
+        self.assertNotEqual(drawn(), drawn(f"team={pages.team_token('c.json', 1)}"))
 
     def test_a_second_picture_not_ready_is_its_board_and_the_page_looks_again(self):
         from tools import share_card
@@ -1585,13 +1615,13 @@ class SecondCard(PictureView):
             body = self.page()
         first, second = self.cards(body)
         self.assertIsNotNone(self.src(first))
-        self.assertTrue(second.startswith('<section class="stagecard pic other" data-rel="earlier" '), second[:100])
-        self.assertIn('<svg class="field"', second)
+        self.assertIn('data-tag="earlier"', second)
+        self.assertEqual(self.boards(second), 1)
         self.assertIn('data-drawing="1"', body)
         self.assertEqual(self.live(body)[0], 2)
         release.set()
         with mock.patch.object(pages, "PICTURE_WAIT", 60):
-            self.assertNotIn('<svg class="field"', self.second(self.page()))
+            self.assertIsNotNone(self.src(self.second(self.page())))
 
     def test_the_two_pictures_share_one_wait(self):
         from tools import share_card
@@ -1623,7 +1653,7 @@ class SecondCard(PictureView):
         self.saved()
         (self.base / "web" / "card_templates.json").unlink()  # c.json is not matched: its card needs the templates
         body = self.page()
-        self.assertIn('<svg class="field"', self.cards(body)[1])
+        self.assertEqual(self.boards(self.cards(body)[1]), 1)
         self.assertIn("No picture of the other formation: ", self.about(body))
         self.assertNotIn('data-drawing="1"', body)
 
@@ -1793,6 +1823,18 @@ class ArtRoute(_hp.Base):
             self.assertEqual((status, h["Content-Type"], body), (200, "image/png", self.data), path)
             self.assertEqual(h["X-Content-Type-Options"], "nosniff")
 
+    def test_the_scenery_is_served_from_its_own_folder_only(self):
+        self.put("scene/plain.webp", b"RIFFxxxxWEBP")
+        self.put("u/other.webp", b"x")
+        os.symlink(self.art / "u" / "other.webp", self.art / "scene" / "out.webp")
+        status, h, body = self.raw("/art/scene/plain.webp")
+        self.assertEqual((status, h["Content-Type"], h["Cache-Control"], body), (200, "image/webp", "private, max-age=86400", b"RIFFxxxxWEBP"))
+        for path in ("/art/scene/none.webp", "/art/scene/out.webp", "/art/scene/plain", "/art/scene/plain.png", "/art/scene/Plain.webp",
+                     "/art/scene/../u/other.webp", "/art/scene/..%2fu%2fother.webp", "/art/scene/"):
+            self.assertEqual(self.raw(path)[0], 404, path)
+        self.app.art_root = None
+        self.assertEqual(self.raw("/art/scene/plain.webp")[0], 404)
+
     def test_bad_paths_unknown_ids_and_unknown_kinds_are_404(self):
         for path in ("/art/unit/abc", "/art/unit/", "/art/unit", "/art/unit/1/2", "/art/x/1", "/art/unit/-1", "/art/unit/%31",
                      "/art/unit/5%2f", "/art/unit/5.png", "/art/unit/1234567890", "/art/unit/9", "/art/fairy/5", "/art/job/5"):
@@ -1880,14 +1922,15 @@ r = urllib.request.urlopen(f"http://127.0.0.1:{srv.server_port}/art/unit/5")  # 
 art_ok = (r.status, r.headers["Content-Type"], r.read()[:8]) == (200, "image/png", b"\\x89PNG\\r\\n\\x1a\\n")
 print(json.dumps({"pic": pic[0] == 200 and pic[1] == "image/png" and pic[2] == b"\\x89PNG\\r\\n\\x1a\\n",
                   "art": art_ok, "pil": [m for m in ("PIL", "tools.hero_art", "tools.share_image") if m in sys.modules], "lupa": "lupa" in sys.modules, "host": "gamelab.sim.host" in sys.modules,
-                  "lineup": "tools.lineup" in sys.modules, "best": "Match to stored battles: matched" in out["/stage/1"][1], "hero": "Stats at quality 3" in out["/hero/1"][1], "skills": "Slot 4 (mastery)" in out["/hero/1"][1] and "Alpha tip" in out["/glossary"][1],
-                  "synergy": "points of win share beyond what the two heroes" in out["/synergy"][1] and "Works with" in out["/hero/1"][1] and 'id="s6"' in out["/guide"][1],
+                  "lineup": "tools.lineup" in sys.modules, "best": "Match to stored battles: matched" in out["/stage/1"][1], "hero": "Stats at Q3" in out["/hero/1"][1], "skills": "Slot 4 (mastery)" in out["/hero/1"][1] and "Alpha tip" in out["/glossary"][1],
+                  "synergy": "Points say how much more often teams win" in out["/synergy"][1] and "Works with" in out["/hero/1"][1] and 'id="s6"' in out["/guide"][1],
                   "lore": "Investigation log" in out["/lore"][1] and "Zone" in out["/lore/archive"][1] and "Second" in out["/lore/archive/H"][1] and "case text" in out["/lore/cases"][1] and "second she" in out["/hero/1?g=f"][1] and "opens at trust 30" in out["/hero/1?g=f"][1],
                   "status": [v[0] for v in out.values()]}))
 """
 
 
 class Matched2(Matched):
+    @pytest.mark.usefixtures("can_draw")
     def test_the_server_process_does_not_load_lupa_or_the_host(self):
         env = dict(os.environ, GAMELAB_WORK_DIR=self._tmp.name, GAMELAB_HISTORY_DIR=str(self.hist))
         art = Path(self._tmp.name) / "art"
@@ -1916,7 +1959,7 @@ class Matched2(Matched):
 
 class Panels(Teams):
     """WEB-13 step 3: the card column and the panels of the stage page."""
-    SENTENCES = ("Team (placed order):", "Artifact:", "Saved:", "Seed list:", "Now (current engine", "Match to stored battles:")
+    SENTENCES = ("Team (placed order):", "Saved:", "Seed list:", "Now (current engine", "Match to stored battles:")
 
     def stage_with(self, **change):
         """The page of stage 1 with `app.site.stage` answering a copy of its data with `change` applied."""
@@ -1933,48 +1976,37 @@ class Panels(Teams):
         self.assertEqual(body.split('id="about"')[1].count("; stage 1 of"), 1)  # the nav's "Line 3, stage 1 of N" is not this
         self.assertIn(f'data-team="{pages.team_token("a.json", 1)}"', body)
         self.assertLess(body.index('id="replay-out"'), body.index('src="/static/site.js"'))
-        for panel in ("team", "teams", "enemies", "results", "about"):
-            self.assertEqual(body.count(f'<details class="panel" id="{panel}"'), 1, panel)
-        self.assertNotIn('id="about" open', body)
-        self.assertEqual(body.count("<h1>"), 1)
-        self.assertEqual(body.count('class="field"'), 1)
-        self.assertEqual(body.count('<div class="team"'), 1)
-        self.assertEqual(body.count("data-levels="), 1)
+        for fold in ("teams", "enemies", "results", "about"):
+            self.assertEqual(len(re.findall(rf'<details class="sheet[^"]*" id="{fold}"', body)), 1, fold)
+        self.assertNotRegex(body, r"<details[^>]* open")
+        self.assertEqual((body.count("<h1"), body.count('<svg class="board"'), body.count("data-levels=")), (1, 1, 1))
         self.assertLess(body.index("</section>"), body.index('id="team"'))
-        self.assertIn('<div class="cards"><section class="stagecard">', body)
 
     def test_not_searched_has_no_team_panels_and_the_results_say_so(self):
         self.start()
         body = self.get("/stage/100")[2]
         self.assertNotIn('id="team"', body)
         self.assertNotIn('id="teams"', body)
-        self.assertIn("not searched", body.split("</section>")[0])
-        self.assertIn("not searched: no saved result", body.split('id="results"')[1])
+        self.assertIn("Not searched yet.", body.split("</section>")[0])
+        self.assertIn("No search of this stage is saved.", body.split('id="results"')[1])
 
     def test_searched_with_no_winner_lists_the_files_and_has_no_team_panel(self):
         body = self.stage_with(best=None, candidates=[], status="no winner")
         self.assertNotIn('id="team"', body)
         self.assertNotIn('id="teams"', body)
-        self.assertIn("searched, no winner", body.split("</section>")[0])
-        self.assertIn("a.json", body.split('id="results"')[1])
+        self.assertIn("Searched, and no team wins a test battle yet.", body.split("</section>")[0])
+        self.assertIn("a.json", body.split('id="about"')[1])
 
     def test_a_file_and_rank_view_titles_its_panel_saved_team(self):
-        body = self.page("?file=c.json&rank=1")[2]
-        self.assertIn('id="team" open data-key="team"><summary><h2>Saved team</h2>', body)
-        self.assertIn("file c.json", body)
+        self.assertIn("file c.json", self.page("?file=c.json&rank=1")[2].split('id="about"')[1])
 
     def test_open_only_up_to_six_rows_and_seeds_fold_above_six(self):
         many = self.stage_with(candidates=lambda d: d["candidates"][:1] * 46)
-        self.assertNotRegex(many, r'id="teams"[^>]* open')
-        few = self.stage_with(candidates=lambda d: d["candidates"][:1] * 3)
-        self.assertRegex(few, r'id="teams" open')
-        self.start()
-        real = self.app.site.stage(1)
+        self.assertIn("<summary>Saved teams (46)</summary>", many)
         row = {"seed": 1, "result": 1, "damage": 1, "battle_secs": 1}
-        best = dict(real["best"], match=dict(real["best"]["match"], rows=[dict(row, seed=i) for i in range(7)]))
-        with mock.patch.object(self.app.site, "stage", return_value=dict(real, best=best)):
-            body = self.get("/stage/1")[2]
-        self.assertIn('<details data-key="battles"><summary>7 test battles</summary>', body)
+        rows = lambda n: lambda d: dict(d["best"], match=dict(d["best"]["match"], rows=[dict(row, seed=i) for i in range(n)]))  # noqa: E731
+        self.assertIn('<details data-key="battles"><summary>7 test battles</summary>', self.stage_with(best=rows(7)))
+        self.assertNotIn('data-key="battles"', self.stage_with(best=rows(6)))
 
     def test_no_lineup_row_gives_the_sentence_in_enemies(self):
         self.db.execute("DELETE FROM enemies WHERE stage=1")
@@ -1982,14 +2014,14 @@ class Panels(Teams):
         self.start()
         status, _, body = self.get("/stage/1")
         self.assertEqual(status, 200)
-        self.assertIn("no enemy lineup in the cache", body.split('id="enemies"')[1].split("</details>")[0])
-        self.assertIn('class="hex sq"', body.split("</section>")[0])
+        self.assertIn("The enemies of this stage are not known.", body.split('id="enemies"')[1].split("</details>")[0])
+        self.assertIn("<polygon", body.split("</section>")[0])
 
     def test_no_zone_groups_or_seasons_key_keeps_the_text_and_says_so_in_about(self):
         self.start()
         self.db.execute("DELETE FROM meta WHERE key IN ('zone_groups', 'seasons')")
         self.db.commit()
-        about = self.get("/stage/1")[2].split('id="about"')[1]
+        about = unescape(self.get("/stage/1")[2].split('id="about"')[1])
         self.assertIn("chapter 55", about)
         self.assertIn("This cache has no season names", about)
         self.assertIn("The heading's line title is our label.", about)
@@ -2008,24 +2040,17 @@ class Panels(Teams):
         body = self.page()[2]
         body = re.sub(r"<svg.*?</svg>", "", body, flags=re.S)
         body = re.sub(r"<(script|style)\b.*?</\1>", "", body, flags=re.S)
-        open_part = body.split('<details class="panel" id="about"')[0]
-        shown = re.sub(r"<[^>]+>", " ", re.sub(r'<table class="teams">.*?</table>', "", open_part, flags=re.S))
+        shown = re.sub(r"<[^>]+>", " ", body.split('id="about"')[0])
         for word in ("(id ", "stage ID", "battle group", "attribute rule", "ASSUMED", "our label", "Seed list", "seeds won",
                      "current engine", "Match to stored", ".json", "placed order", "chapter", "zone group"):
             self.assertNotIn(word, unescape(shown), word)
         self.assertIn("test battles", shown)
-        about = body.split('<details class="panel" id="about"')[1]
+        about = body.split('id="about"')[1]
         for want in ("Seed list:", "Match to stored battles:", "Enemy ids and cells:", "a.json", "stage ID 1"):
             self.assertIn(want, about)
 
     def test_the_stats_table_is_folded_under_all_stats(self):
-        body = self.page("", 101)[2]
-        self.assertIn("<summary>All stats</summary>", body)
-        self.assertNotIn("attributes</summary>", body)
-
-    def test_the_stage_css_caps_the_card_at_45rem(self):
-        self.start()
-        self.assertRegex(self.get("/static/stage.css")[2], r"\.cards \{[^}]*max-width: 45rem")
+        self.assertIn('<details data-key="foe-A"><summary>All stats of ', self.page("", 101)[2])
 
     def test_artifact_states_not_recorded_none_and_known(self):
         self.start()
@@ -2034,28 +2059,16 @@ class Panels(Teams):
             m = dict(data["best"]["match"], template=template)
             best = dict(data["best"], match=m, winner=dict(data["best"]["winner"], artifact=artifact, level=7 if artifact else None))
             with mock.patch.object(self.app.site, "stage", return_value=dict(data, best=best)):
-                return self.get("/stage/1")[2]
-        unknown = site_with(None)
-        self.assertIn("Artifact: not recorded", unknown)
-        self.assertIn("Artifact not recorded", unknown.split("</section>")[0])
-        self.assertNotIn("Artifact: none", unknown)
-        none = site_with((None, None))
-        self.assertIn("Artifact: none", none)
-        self.assertIn("No artifact", none.split("</section>")[0])
-        known = site_with((33, 5))
-        self.assertIn("Artifact: artifact 33 +5", known)
+                return self.props()["cards"][0]["artifact"]["text"]
+        self.assertEqual([site_with(t) for t in (None, (None, None), (33, 5))], ["Artifact not recorded", "No artifact", "Artifact 33, level 5"])
 
     def test_stats_have_distinct_player_names_and_no_key_is_printed(self):
-        from gamelab.web import hero_pages
         attrs = {"ATKHAST": {"tips": {"en": "Speed", "status": "en"}}, "PVPATKHAST": {"tips": {"en": "Speed", "status": "en"}},
                  "ATKHASTIgnUnctrl": {"tips": {"en": "Speed", "status": "en"}}, "HP": {"tips": {"en": "Health points", "status": "en"}},
                  "ZZRAW": {"tips": {"en": "", "status": "miss"}}}
-        rows, hidden = pages.stat_rows(attrs, {"ATKHAST": 40, "PVPATKHAST": 0, "ATKHASTIgnUnctrl": 0, "HP": 5, "ZZRAW": 1, "NOROW": 2})
-        text = "".join(rows)
-        self.assertEqual(sorted(re.findall(r"<td>([^<]*)</td>", text)), ["Health points", "Speed"])
-        self.assertEqual(hidden, 4)
-        self.assertNotRegex(text, "ATKHAST|PVP|ZZRAW|NOROW")
-        self.assertIn("<td class=\"n\">40</td>", text)  # the shortest key of the shared name: ATKHAST
+        got = pages.stat_facts(attrs, {"ATKHAST": 40, "PVPATKHAST": 0, "ATKHASTIgnUnctrl": 0, "HP": 5, "ZZRAW": 1, "NOROW": 2})
+        # the shortest key of the shared name, ATKHAST; health is in the enemy's line
+        self.assertEqual(got, {"stats": [{"name": "Speed", "value": "40"}], "zeros": [], "hidden": 4})
 
     def test_no_enemy_name_shows_a_codename_or_an_id_outside_about(self):
         self.start()
@@ -2064,25 +2077,13 @@ class Panels(Teams):
         self.assertNotIn("code56", open_part)
         self.assertIn("an unnamed unit", open_part)
         self.assertIn("code56 (id 56)", body.split('id="about"')[1])  # kept in the closed panel
-        self.assertIn("<title>an unnamed unit</title>", self.get("/stage/101")[2])
 
     def test_the_zone_note_is_printed_once_and_the_about_panel_has_a_marker_and_a_hint(self):
         store.set_meta(self.db, zone_groups=json.dumps({"55": {"name": "Vale", "status": "en", "season": 7}}))
         self.db.commit()
         self.start()
         body = self.get("/stage/1")[2]
-        self.assertEqual(body.count(html_escape(pages.ZONE_NOTE)), 1)
-        self.assertIn('<span class="hint">', body.split('id="about"')[1])
-        css = self.get("/static/stage.css")[2]
-        self.assertIn("details.panel > summary::before", css)
-
-    def test_the_phone_rules_stack_saved_teams_and_enemies(self):
-        self.start()
-        css = self.get("/static/stage.css")[2]
-        phone = css[css.index("@media (max-width: 40rem) {\n  .pbody table.teams .chip"):]
-        for want in ("table.teams tr:first-child", "table.foes td:first-child", "attr(data-label)", ".chip { width: 30px"):
-            self.assertIn(want, phone)
-        self.assertIn('class="foes"', self.get("/stage/101")[2])
+        self.assertEqual(unescape(body).count(pages.ZONE_NOTE), 1)
 
 
 class AllowHost(Served):
@@ -2190,19 +2191,18 @@ class AllowHost(Served):
         for path in ("/", "/stage/101", "/heroes", "/stats", "/glossary", "/synergy", "/guide", "/account", "/modes"):
             status, _, body = self.get(path)
             self.assertEqual(status, 200, path)
-            nav = body.split("</nav>")[0]
-            self.assertIn('<a href="/modes">Modes</a>', nav, path)
+            self.assertEqual(nav_links(body)["Modes"], "/modes", path)
 
     def test_viewport_meta(self):
         self.start()
-        self.assertIn('<meta name="viewport" content="width=device-width, initial-scale=1">', self.get("/")[2])
+        self.assertIn('<meta name="viewport" content="width=device-width, initial-scale=1"/>', self.get("/")[2])
 
 
 class Rules(Served):
     def test_404s(self):
         self.start()
         for path in ("/nope", "/stage/abc", "/stage/999", "/stage/", "/line/x", "/static/missing.css",
-                     "/static/..%2fsite.css", "/static/site.txt"):
+                     "/static/..%2fui.css", "/static/site.txt"):
             self.assertEqual(self.get(path)[0], 404, path)
 
     def test_methods(self):
@@ -2252,8 +2252,8 @@ class Banner(Served):
 
     def test_banner_on_every_page(self):
         self.start()
-        for path in ("/", "/line/3", "/stage/101"):
-            self.assertIn("another pack hash", self.get(path)[2], path)
+        for path in ("/", "/lines", "/line/3", "/stage/101"):
+            self.assertIn("before the last change of the game", self.get(path)[2], path)
 
 
 class NoSquares(Served):
@@ -2348,6 +2348,7 @@ class Cli(unittest.TestCase):
     def test_dir_inside_the_repo_exits_2(self):
         self.assertEqual(self.run_serve("--dir", str(REPO_ROOT / "tests" / "nowhere"), "--port", "0")[0], 2)
 
+    @pytest.mark.usefixtures("can_draw")
     def test_port_in_use_exits_2_and_port_0_prints_the_url_then_stops_on_sigterm(self):
         import tempfile
         with tempfile.TemporaryDirectory() as d:

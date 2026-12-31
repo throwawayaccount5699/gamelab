@@ -1,4 +1,5 @@
-"""The name of the private notes folder stands in the two resolvers only, and its old name nowhere (ENV-7)."""
+"""The name of the private notes folder stands in the two resolvers only, and its old name nowhere (ENV-7).
+Nor does any file send a reader to a place or a command that is gone: tasks are in the queue, and agents do not push."""
 import re
 import shutil
 import subprocess
@@ -28,6 +29,12 @@ class Names(unittest.TestCase):
         """A file name that only starts like the folder (the state file of scripts/notes.py) is another name."""
         name = rf"(?<![\w-]){re.escape(paths.NOTES_DIR_NAME)}(?![\w-]|\.json)"
         self.assertEqual(self.holding(name), ["gamelab/paths.py", "scripts/check_personal.py"])
+
+    def test_no_tracked_file_names_the_old_issue_or_the_old_commands(self):
+        """The guard still refuses the old commands: older branches hold the scripts."""
+        allowed = {".claude/hooks/guard.py", "tests/test_guard.py", "tests/test_notes_names.py"}
+        found = self.holding(r"(?i)issue_row|open-items|coordination[\s#>]+issue|notes\.py[`'\"\s]+push")
+        self.assertEqual(sorted(set(found) - allowed), [])
 
 
 if __name__ == "__main__":

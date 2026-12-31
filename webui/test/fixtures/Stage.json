@@ -1,0 +1,42 @@
+{
+  "page": "Stage",
+  "title": "Try Stage 5",
+  "shell": {"audience": "site", "hosted": false, "current": "/stage/5", "section": "/lines", "banners": []},
+  "props": {
+    "account": "Main account",
+    "hosted": false, "refresh": 2, "stage": 5, "heading": "Try Stage 5",
+    "season": {"id": 7, "name": "Try <Cup>, Season 7", "opens": {"text": "1 Jan 2030", "iso": "2030-01-01T00:00:00Z"}, "closes": null},
+    "nav": {"prev": {"href": "/stage/4", "title": "Try Stage 4"}, "next": null, "up": {"name": "Try stages", "number": 5, "of": 5, "href": "/line/2?page=1"}},
+    "fresh": {"line": [{"text": "From your login 2 days ago."}], "amber": null, "later": null, "also": [], "rows": [{"name": "Your newest login", "when": [{"text": "2 days ago"}], "renew": "A new one counts here as soon as it is read."}]},
+    "state": "every", "squares": [[-1, -2], [0, -2], [0, -1]],
+    "foes": [
+      {"mark": "A", "id": 55, "name": "Foe <one>", "face": "/art/unit/55", "half": null, "faction": "/art/faction/55", "href": null, "cell": [1, 2], "level": "9", "health": "100B", "attack": "20B",
+        "stats": [{"name": "Haste", "value": "12.5"}], "zeros": ["Reduces damage", "Max HP"], "hidden": 4},
+      {"mark": "B", "id": 3, "name": "Cat", "face": null, "half": null, "faction": null, "href": "/hero/3", "cell": [2, 2], "level": "9", "health": "9", "attack": "-", "stats": [], "zeros": [], "hidden": 0}],
+    "cards": [
+      {"tag": "updated", "searched": "14 Nov 2029", "token": "0123456789ab", "won": 3, "of": 3, "checked": 2, "secs": "10.5", "damage": "45K", "played": "12 Nov 2029",
+        "picture": {"state": "ready", "url": "/stage-card/0123456789abcdef.webp"}, "artifact": {"text": "Try Spell, level 5", "icon": "/art/fairy/7"}, "no_pet": false, "template": true,
+        "board_href": "/stage/5?view=board", "picture_href": null, "href": "/stage/5?team=0123456789ab",
+        "units": [{"id": 1, "kind": "hero", "name": "Ann", "face": "/art/unit/1", "half": "l", "faction": "/art/faction/1", "frame": "/art/frame/3", "level": 245, "href": "/hero/1", "number": 1, "square": 4, "cell": [-1, -2]}]},
+      {"tag": "earlier", "searched": null, "token": "ba9876543210", "won": 1, "of": 3, "checked": null, "secs": null, "damage": "9", "played": null,
+        "picture": {"state": "drawing", "url": null}, "artifact": {"text": "Artifact not recorded", "icon": null}, "no_pet": true, "template": false, "board_href": null, "picture_href": null,
+        "href": "/stage/5?team=ba9876543210", "units": [
+          {"id": 1, "kind": "hero", "name": "Ann", "face": null, "half": null, "faction": null, "frame": null, "level": null, "href": "/hero/1", "number": 1, "square": 4, "cell": [-1, -2]},
+          {"id": 9, "kind": "sub", "name": "Ann's <second> unit", "face": null, "half": null, "faction": null, "frame": null, "level": null, "href": null, "number": 2, "square": null, "cell": null}]}],
+    "battles": [{"won": true, "damage": "15K", "secs": "10.5"}, {"won": false, "damage": "1", "secs": "90"}], "again": "ready", "best_href": null,
+    "teams": [
+      {"token": "0123456789ab", "drawn": true, "href": "/stage/5?team=0123456789ab", "heroes": [{"id": 1, "name": "Ann", "face": "/art/unit/1", "href": "/hero/1"}], "won": 3, "of": 3, "checked": 2, "secs": "10.5", "damage": "45K"},
+      {"token": "ba9876543210", "drawn": false, "href": "/stage/5?team=ba9876543210", "heroes": [], "won": 1, "of": 3, "checked": null, "secs": null, "damage": "9"}],
+    "plan": {"stale": "login", "login": [{"text": "1 January (9 days ago)"}], "newest": [{"text": "8 January (2 days ago)"}], "battles": 3, "state": "covered", "href": "/line/2#push", "team": {
+      "run": {"first": {"number": 4, "href": "/stage/4"}, "last": {"number": 5, "href": "/stage/5"}}, "others": [{"first": {"number": 9, "href": "/stage/9"}, "last": null}],
+      "won": 3, "of": 3, "secs": "11.0", "carried": true, "errors": {"n": 1, "of": 4}, "held": {"won": 47, "of": 48, "least": "88.9%"}, "lost": [{"number": 9, "href": "/stage/9"}],
+      "units": [{"id": 2, "kind": "pet", "name": "Pet", "face": null, "half": null, "faction": null, "frame": null, "level": null, "href": null, "number": 1, "square": 5, "cell": [0, -2]}],
+      "artifact": {"text": "No artifact", "icon": null}}},
+    "copied": {"stale": "behind", "login": null, "newest": null, "battles": 3, "state": "errors", "stored": 2, "why": [{"text": "more than one team", "count": 1}], "errors": {"n": 2, "of": 6},
+      "pick": {"won": 3, "of": 3, "secs": null, "units": [], "artifact": {"text": "No artifact", "icon": null}},
+      "rows": [{"heroes": [], "won": 1, "of": 3, "secs": "9.0", "others_won": 5, "others_of": null, "exact": false, "hire": "ended", "errors": 2}]},
+    "results": [{"battles": 3, "teams": 2, "searched": "14 Nov 2029"}, {"battles": 1, "teams": 1, "searched": null}],
+    "about": {"zone": {"id": 55, "state": "same"}, "lines": ["Try line; file <a>.json.", "Second line."], "levels": {"source": "battle", "text": "Levels: from <battles>."}, "picture": "Picture: squares from the stored battles.", "other_picture": null,
+      "files": [{"file": "<a>.json", "seeds": 3, "winners": 2, "phase1": "-"}]}
+  }
+}

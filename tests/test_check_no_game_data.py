@@ -42,7 +42,8 @@ class CheckNoGameData(unittest.TestCase):
         self.assertTrue(any("Ogg" in r for r in reasons), reasons)
 
     def test_stores_and_model_files(self):
-        for ext in (".db", ".sqlite", ".sqlite3", ".pkl", ".joblib"):
+        for ext in (".db", ".sqlite", ".sqlite3", ".pkl", ".joblib", ".pt", ".pth", ".ckpt", ".safetensors", ".onnx",
+                    ".lgb", ".npy", ".npz"):
             self.assertTrue(c.check_file("history" + ext, b"x"), ext)
         self.assertIn("SQLite database", c.check_file("notes.txt", b"SQLite format 3\x00" + b"\0" * 64))
         buf = io.BytesIO()

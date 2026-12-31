@@ -1,0 +1,7 @@
+/* The game's painted scenery, for pages behind the login alone: ui.css paints with these over colours of its own, so a page without this
+   sheet or without a picture is a plain dusk. No other file names these addresses (DESIGN.md, section 9). */
+:root {
+  --scene-plain: url("/art/scene/plain.webp"); --scene-grass-near: url("/art/scene/grass-near.webp"); --scene-grass-dark: url("/art/scene/grass-dark.webp");
+  --scene-shore: url("/art/scene/shore.webp"); --scene-cloud: url("/art/scene/cloud.webp"); --scene-meadow: url("/art/scene/meadow.webp");
+  --scene-camp: url("/art/scene/camp.webp");
+}

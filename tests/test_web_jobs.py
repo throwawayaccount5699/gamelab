@@ -11,7 +11,7 @@ import time
 import unittest
 from pathlib import Path
 
-from gamelab.web import jobs, pages, replay_child, server, store
+from gamelab.web import pages, replay_child, server, store
 from gamelab.web.jobs import JobRunner, QueueFull
 from tests import test_web_server as _ws
 from tools import web
@@ -365,7 +365,7 @@ class Api(_ws.Matched):
         body = self.get("/stage/1")[2]
         self.assertIn('id="replay"', body)
         self.assertIn('data-team="' + pages.team_token("a.json", 1) + '"', body)
-        self.assertIn('<script src="/static/site.js" defer></script>', body)
+        self.assertIn('<script src="/static/site.js" defer=""></script>', body)
         self.assertEqual(self.get("/static/site.js")[0], 200)
         self.assertNotIn('id="replay"', self.get("/stage/101")[2])
 

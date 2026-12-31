@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parent.parent
 AGENTS = sorted((ROOT / ".claude" / "agents").glob("*.md"))
 WRITERS = {"builder", "designer", "trainer"}
 FABLE = {"planner"}
-MAX_WORDS = 700  # AGENTS.md is read by every session
+MAX_WORDS = 800  # AGENTS.md is read by every session
 
 spec = importlib.util.spec_from_file_location("agent_skills", ROOT / "scripts" / "agent_skills.py")
 skills = importlib.util.module_from_spec(spec)

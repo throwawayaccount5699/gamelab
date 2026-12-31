@@ -37,6 +37,8 @@ class Fake:
         self.checkout_code = 0
         self.lock_changed = False   # uv.lock or pyproject.toml differ between the two commits
         self.sync_code = 0
+        self.build_codes = [0]      # what each run of scripts/webui_build.py exits with; the last one stays
+        self.install_code = 0
         self.tailscale = (127, "tailscale is not installed")
         self.stubborn = False       # the old process ignores SIGTERM
         self.child_lives = True
@@ -72,6 +74,11 @@ class Fake:
             return 0, ""
         if argv[:2] == ["uv", "sync"]:
             return self.sync_code, "" if not self.sync_code else "error: the lockfile needs to be updated"
+        if argv[1:2] == ["scripts/webui_build.py"]:
+            if argv[2:] == ["--install"]:
+                return self.install_code, "" if not self.install_code else "npm error"
+            code = self.build_codes.pop(0) if len(self.build_codes) > 1 else self.build_codes[0]
+            return code, "" if not code else "webui: the build says why"
         if argv[0] == "lsof":
             return (0, "".join(f"p{p}\nf5\n" for p in self.listening)) if self.listening else (1, "")
         if argv[0] == "ps":
@@ -160,7 +167,7 @@ class SiteRestartTest(unittest.TestCase):
                                          "--port", "8765"])
         self.assertEqual(spawn["cwd"], self.tree)
         self.assertEqual(spawn["log"], self.web / "serve-site.log")
-        self.assertEqual(fake.gets, ["http://127.0.0.1:8765/static/site.css"])
+        self.assertEqual(fake.gets, ["http://127.0.0.1:8765/lore"])
         state = json.loads(self.state.read_text(encoding="utf-8"))
         self.assertEqual({k: state[k] for k in ("pid", "sha", "port")}, {"pid": NEW_PID, "sha": NEW, "port": 8765})
         self.assertEqual(sorted(state), ["pid", "port", "sha", "started"])
@@ -175,6 +182,30 @@ class SiteRestartTest(unittest.TestCase):
         self.assertEqual(fake.ran("git", "checkout"), [])
         self.assertEqual(fake.spawns[0]["argv"][-2:], ["--port", "9001"])
         self.assertIn("-iTCP:9001", fake.ran("lsof")[0])
+
+    # --- the React bundle ---------------------------------------------------------------------------------------
+    def builds(self, fake):
+        return [c[2:] for c in fake.calls if c[1:2] == ["scripts/webui_build.py"]]
+
+    def test_the_bundle_is_built_in_the_worktree_before_the_start(self):
+        fake = Fake(head=OLD)
+        self.assertEqual(self.go(fake)[0], 0)
+        self.assertEqual(self.builds(fake), [[]])
+        self.assertIn([str(self.tree / ".venv" / "bin" / "python"), "scripts/webui_build.py"], fake.calls)
+
+    def test_missing_packages_are_installed_once(self):
+        fake = Fake(head=OLD)
+        fake.build_codes = [3, 0]
+        self.assertEqual(self.go(fake)[0], 0)
+        self.assertEqual(self.builds(fake), [[], ["--install"], []])
+
+    def test_no_bundle_no_start(self):
+        for codes, install, runs in (([1], 0, [[]]), ([3], 0, [[], ["--install"], []]), ([3], 1, [[], ["--install"]])):
+            fake = Fake(head=OLD)
+            fake.build_codes, fake.install_code = codes, install
+            code, text = self.go(fake)
+            self.assertEqual((code, fake.spawns, self.builds(fake)), (1, [], runs))
+            self.assertIn("the site is stopped", text.splitlines()[-1])
 
     # --- refusals before anything is changed --------------------------------------------------------------------
     def test_port_held_by_another_program_refuses(self):

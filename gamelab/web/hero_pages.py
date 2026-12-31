@@ -1,31 +1,30 @@
-"""HTML of the hero pages (WEB-2 step 4): `/heroes`, `/hero/<id>` and `/stats`, read from the cache only.
+"""The hero pages (WEB-2 step 4), read from the cache only: `/heroes`, `/hero/<id>` and `/stats` as plain data, `/glossary` as HTML.
 
 Why: the cache (gamelab/web/build.py, the heroes part) holds the client's own numbers and text; these pages show them
-and compute nothing about battles. The server process never loads lupa or the host.
+and compute nothing about battles. The server process never loads lupa or the host. `heroes_doc`, `hero_doc` and `stats_doc` escape nothing;
+webui/src/pages/ draws them (Heroes.jsx, Hero.jsx, Stats.jsx).
 
 Rules (ours, each from the plan): a stored grid point is shown as stored, never interpolated. Text has a status
 (`en`, `split`, `plain`, `empty`, `miss`, `placeholder`): `miss` and `placeholder` show "not translated in the language
 table" and never the stored Chinese; a hero name that is not `en` shows the codename and id. Numbers follow the
 client's `GetAttrChangeDisplay` (READ IN CODE `WORK/decompiled/hu_game_common1.lua` 391367-391470): floor to the row's
 `Decimal` places (none when the key has no row: `%.6g`), then the row's `DisplayRule` template `${Value}%` if it has
-one. The client also abbreviates large numbers (K, M, B) and raises for a key with no row; this site writes the number
-in full with thousands separators. Every cached string goes through `html.escape`; an attribute key that is not
-`[A-Za-z0-9_]+` gets no anchor.
+one, and from 100,000 on the client's short form (`board.short`), with the full number beside it. An attribute without a name in the game
+stands in the details of a page; one whose key is not `[A-Za-z0-9_]+` gets no anchor.
 """
-import datetime
 import json
 import math
 import re
 import struct
+from urllib.parse import urlencode
 
-from gamelab.web import richtext, synergy_pages
-from gamelab.web.pages import e, hosted, layout
+from gamelab.web import art, board, pages, richtext, synergy_pages
+from gamelab.web.pages import hosted, public
 
-NOT_TRANSLATED = "not translated in the language table"
+NOT_TRANSLATED = "not translated in the game"
 SHOWN = ("en", "split", "plain")
 KEY = re.compile(r"^[A-Za-z0-9_]+$")
-BUILD_HINT = "run `.venv/bin/python -m tools.web build --part heroes`"
-FILTER_KINDS = (("faction", "faction"), ("job", "job"), ("rarity", "rarity"))
+BUILD = ".venv/bin/python -m tools.web build --part heroes"
 DEFAULT_LEVEL, LEVEL_CAP = 240, 300
 BIG = 10 ** 9
 
@@ -51,7 +50,7 @@ def fmt_attr(value, decimal, rule):
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return str(value)
     if decimal is None:
-        return "%.6g" % value
+        return f"{value:,.6g}"
     if not math.isfinite(value):
         return "-"
     if decimal > 0:
@@ -65,16 +64,14 @@ def fmt_attr(value, decimal, rule):
 
 
 def fmt_power(value):
-    return "-" if value is None else f"{round(value):,}"
+    return "-" if value is None or not math.isfinite(value) else f"{round(value):,}"
 
 
-def text_html(t, empty="-"):
-    """HTML text of a stored {"en", "status"}: the English, or "not translated in the language table"."""
+def plain(t):
+    """The text of a stored {"en", "status"}: the English, NOT_TRANSLATED, or None for an empty one."""
     if not t or t.get("status") == "empty" or not t.get("en"):
-        return e(empty)
-    if t["status"] in SHOWN:
-        return e(t["en"])
-    return f'<span class="muted">{NOT_TRANSLATED}</span>'
+        return None
+    return t["en"] if t["status"] in SHOWN else NOT_TRANSLATED
 
 
 def hero_label(doc):
@@ -86,12 +83,11 @@ def hero_label(doc):
 
 
 def release(ts):
+    """The day of a stored time, None when it is none."""
     if not isinstance(ts, (int, float)) or isinstance(ts, bool):
-        return "-"
-    try:
-        return datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).strftime("%Y-%m-%d UTC")
-    except (OverflowError, OSError, ValueError):
-        return "-"
+        return None
+    d = pages._when(ts)
+    return d and f"{d.day} {pages.MONTHS[d.month - 1]} {d.year}"
 
 
 def load_heroes(db):
@@ -112,6 +108,15 @@ def label_names(db, kind):
     return out
 
 
+def quality_names(db):
+    """{quality: the name a player sees}: qualities of one name are told apart by their number in it ("Paragon 2")."""
+    names = label_names(db, "quality")
+    alike = {}
+    for i in sorted(names):
+        alike.setdefault(names[i], []).append(i)
+    return {i: f"{name} {ids.index(i) + 1}" if len(ids) > 1 else name for name, ids in alike.items() for i in ids}
+
+
 def attr_label(attrs, key):
     """(header text, title) of a key: the client's English name when it has one, else the engine key."""
     r = attrs.get(key)
@@ -120,11 +125,14 @@ def attr_label(attrs, key):
     return key, "no English client name" if r is None or not r.get("has_row") else NOT_TRANSLATED
 
 
-def attr_link(attrs, key):
-    text, title = attr_label(attrs, key)
-    if KEY.match(key):
-        return f'<a href="/stats#attr-{e(key)}" title="{e(title)}">{e(text)}</a>'
-    return f'<span title="{e(title)}">{e(text)}</span>'
+def has_name(attrs, key):
+    """Whether the game has an English name for the attribute; one without stands in the details of a page."""
+    return attr_label(attrs, key)[1] == key
+
+
+def anchor(key):
+    """The id of the attribute's row on /stats, None for a key that is no identifier."""
+    return f"attr-{key}" if KEY.match(key) else None
 
 
 def attr_format(attrs, key, value):
@@ -134,142 +142,180 @@ def attr_format(attrs, key, value):
     return fmt_attr(value, r.get("decimal") if r.get("decimal") is not None else 0, r.get("display_rule"))
 
 
+def attr_number(attrs, key, value):
+    """The facts of webui/src/parts/Num.jsx: the value as the game writes it, in its short form from 100,000 on, and then the full one too."""
+    full = fmt_power(value) if key == "power" else attr_format(attrs, key, value)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or abs(value) < 1e5:
+        return {"text": full, "full": None}
+    if key != "power" and not (attrs.get(key) or {}).get("has_row"):
+        return {"text": full, "full": None}  # a key the game has no rule for
+    short = board.short(round(value) if key == "power" else value)
+    rule = attrs[key].get("display_rule") if key != "power" else None
+    return {"text": rule.replace("${Value}", short) if isinstance(rule, str) and "${Value}" in rule else short, "full": full}
+
+
 def order_key(attrs, key):
     r = attrs.get(key)
     o = r.get("display_order") if r else None
     return (o if isinstance(o, (int, float)) and not isinstance(o, bool) else BIG, key)
 
 
-def no_build(app, what):
-    return layout(what, f'<p class="muted">The cache has no hero data: {e(BUILD_HINT)}.</p>', app.banners)
+def no_build(what):
+    """The document of a page whose hero rows are not in the cache."""
+    return {"page": "NotBuilt", "title": what, "props": {
+        "name": what, "says": "The heroes have not been read from the game yet. They appear here when that is done.", "command": BUILD}}
+
+
+def address(path, params, part=""):
+    """`path` with the choices of `params` that are not None; `part` is the section to land in."""
+    asked = urlencode([(k, v) for k, v in params.items() if v is not None])
+    return path + ("?" + asked if asked else "") + ("#" + part if part else "")
+
+
+def pager(page, last, link):
+    """The facts of webui/src/parts/Pager.jsx, None for a single page. `link(n)` is the address of page n."""
+    if last < 2:
+        return None
+    return {"page": page, "last": last, "previous": link(page - 1) if page > 1 else None, "next": link(page + 1) if page < last else None,
+            "jumps": [{"page": n, "href": link(n)} for n in pages.page_links(last)]}
 
 
 # ---- /heroes
-def heroes_page(app, query):
-    db = app.db
-    heroes = load_heroes(db)
+PER_PAGE = 50
+FILTERS = (("faction", "Faction", "tag"), ("job", "Class", "job"), ("rarity", "Rarity", "rarity"))
+OWNED = {"owned": "Owned", "not": "Not owned"}
+
+
+def heroes_doc(app, query):
+    """`/heroes`: the filters with the count each value would give beside the others, then the heroes by name, PER_PAGE a page."""
+    from gamelab.web import account_pages
+    heroes = load_heroes(app.db)
     if not heroes:
-        return no_build(app, "Heroes")
-    labels = {kind: label_names(db, kind) for _, kind in FILTER_KINDS}
-    field = {"faction": "tag", "job": "job", "rarity": "rarity"}
+        return no_build("Heroes")
+    known = account_pages.known(app, heroes)
+    labels = {name: label_names(app.db, name) for name, _title, _key in FILTERS}
+
+    def value(h, name):
+        if name == "account":
+            return "owned" if known["own"].get(h["id"], {}).get("state") == "owned" else "not"
+        return h[next(key for n, _title, key in FILTERS if n == name)]
+    names = [name for name, _title, _key in FILTERS] + (["account"] if known else [])
     chosen = {}
-    for name, kind in FILTER_KINDS:
-        v = to_int(first(query, name))
-        if v is not None and any(h[field[kind]] == v for h in heroes.values()):
+    for name in names:
+        v = first(query, name) if name == "account" else to_int(first(query, name))
+        if v is not None and any(value(h, name) == v for h in heroes.values()):
             chosen[name] = v  # an id no hero has is ignored
 
-    def link(name, value, text):
-        params = {k: v for k, v in chosen.items() if k != name}
-        if value is not None:
-            params[name] = value
-        qs = "&amp;".join(f"{k}={int(v)}" for k, v in sorted(params.items()))
-        on = ' class="on"' if chosen.get(name) == value else ""
-        return f'<a{on} href="/heroes{"?" + qs if qs else ""}">{e(text)}</a>'
+    def found(choice):
+        return [h for h in heroes.values() if all(value(h, name) == v for name, v in choice.items())]
 
-    filters = []
-    for name, kind in FILTER_KINDS:
-        ids = sorted({h[field[kind]] for h in heroes.values() if h[field[kind]] is not None})
-        opts = [link(name, None, "all")] + [link(name, i, labels[kind].get(i, f"{kind} {i}")) for i in ids]
-        filters.append(f'<p class="filters">{e(name.capitalize())}: {" ".join(opts)}</p>')
-    shown = [h for h in heroes.values()
-             if all(h[field[kind]] == chosen[name] for name, kind in FILTER_KINDS if name in chosen)]
-    rows = "".join(
-        f'<tr><td><a href="/hero/{int(h["id"])}">{e(hero_label(h))}</a></td><td class="n">{int(h["id"])}</td>'
-        f'<td>{e(labels["faction"].get(h["tag"], "-"))}</td><td>{e(labels["job"].get(h["job"], "-"))}</td>'
-        f'<td>{e(labels["rarity"].get(h["rarity"], "-"))}</td><td>{e(str(h["damage_type"] or "-"))}</td>'
-        f'<td class="n">{int(h["max_quality"])}</td></tr>' for h in sorted(shown, key=lambda h: (hero_label(h).lower(), h["id"])))
-    body = ("".join(filters) + f'<p class="muted">{len(shown)} of {len(heroes)} heroes.</p>'
-            '<table><tr><th>Name</th><th class="n">ID</th><th>Faction</th><th>Class</th><th>Rarity</th>'
-            f'<th>Damage</th><th class="n">Max quality</th></tr>{rows}</table>')
-    return layout("Heroes", body, app.banners)
+    def link(choice, page=None):
+        return address("/heroes", {**{name: choice.get(name) for name in names}, "page": page if page != 1 else None})
+
+    def options(name, values):
+        out = []
+        for v, label in [(None, "All"), *values]:
+            choice = {k: x for k, x in chosen.items() if k != name} | ({} if v is None else {name: v})
+            n = len(found(choice))
+            out.append({"label": label, "on": chosen.get(name) == v, "count": str(n), "href": link(choice) if n else None})
+        return out
+    filters = [{"name": title, "options": options(name, [(i, labels[name].get(i, f"{title} {i}")) for i in sorted(
+        {h[key] for h in heroes.values() if h[key] is not None})])} for name, title, key in FILTERS]
+    of_faction = {h["tag"]: h["id"] for h in heroes.values()}  # the picture of a faction is stored by hero
+    for o, v in zip(filters[0]["options"][1:], sorted(t for t in of_faction if t is not None), strict=True):
+        o["icon"] = art.of(app, "faction", of_faction[v])
+    if known:
+        filters.append({"name": "On your account", "options": options("account", OWNED.items())})
+    shown = sorted(found(chosen), key=lambda h: (hero_label(h).lower(), h["id"]))
+    last = max(1, -(-len(shown) // PER_PAGE))
+    page = min(max(to_int(first(query, "page")) or 1, 1), last)
+    part = shown[(page - 1) * PER_PAGE:page * PER_PAGE]
+    return {"page": "Heroes", "title": "Heroes" + (f", page {page}" if page > 1 else ""), "banners": [] if known else app.banners, "props": {
+        "account": known and {"label": known["label"], "fresh": known["fresh"]}, "filters": filters, "count": len(shown), "of": len(heroes),
+        "clear": "/heroes" if chosen else None, "pager": pager(page, last, lambda n: link(chosen, n)), "heroes": [{
+            "id": h["id"], "name": hero_label(h), "face": art.of(app, "unit", h["id"]), "icon": art.of(app, "faction", h["id"]),
+            "faction": labels["faction"].get(h["tag"], "-"),
+            "job": labels["job"].get(h["job"], "-"),
+            "own": known and {k: known["own"].get(h["id"], account_pages.NOT_OWNED)[k] for k in ("state", "text")}} for h in part]}}
 
 
 # ---- /hero/<id>
+DAMAGE = {"AD": "Physical", "AP": "Magic"}
+
+
 def grid_point(level, ep):
     return f"Level {int(level)}" if not ep else f"Season level {int(ep)} (hero level {int(level)})"
 
 
-def hero_page(app, hero_id, query):
+def near(rows, level, ep):
+    """The rows of a stored grid around (level, season level): up to two not above it and up to two above it."""
+    at = sum((r[1], r[0]) <= (ep, min(level, LEVEL_CAP) if not ep else LEVEL_CAP) for r in rows)
+    return rows[max(at - 2, 0):at + 2]
+
+
+def _stats_facts(app, attrs, hero_id, q, own):
+    """The stored numbers of one hero at quality `q`; None when the cache has none. An attribute without a name in the game is in the
+    `unnamed` parts, which stand in the details of the page."""
+    got = app.db.execute("SELECT json FROM hero_stats WHERE hero=? AND quality=?", (hero_id, q)).fetchone()
+    if got is None:
+        return None
+    g = json.loads(got[0])
+    at = {k: 4 + i for i, k in enumerate(g["keys"])}
+    named = [k for k in sorted(at, key=lambda k: order_key(attrs, k)) if has_name(attrs, k)]
+    base = sorted(g["base"].items(), key=lambda kv: order_key(attrs, kv[0]))
+
+    def table(keys, rows, power=True):
+        return {"head": ["Power"] * power + [attr_label(attrs, k)[0] for k in keys], "rows": [{"point": grid_point(r[0], r[1]), "cells": (
+            [attr_number(attrs, "power", r[2])] if power else []) + [attr_number(attrs, k, r[at[k]]) for k in keys]} for r in rows]}
+
+    def values(want):
+        return [{"name": attr_label(attrs, k)[0], "id": anchor(k), "value": attr_number(attrs, k, v)} for k, v in base if want(k, v)]
+    return {"near": table(named, near(g["rows"], own.get("level", DEFAULT_LEVEL), own.get("season_level", 0))), "all": table(named, g["rows"]),
+            "fixed": values(lambda k, v: k not in at and v not in (None, 0) and has_name(attrs, k)), "first": values(lambda k, _v: has_name(attrs, k)),
+            "unnamed": {"grid": table([k for k in sorted(at) if k not in named], g["rows"], power=False), "first": values(lambda k, _v: not has_name(attrs, k))}}
+
+
+def hero_doc(app, hero_id, query):
+    """`/hero/<id>`: my copy, then the skills, the numbers, the stories and the pairs. None when there is no such hero. What is chosen (`q`,
+    `text`, `g`) is in the address, each link carries the others along and lands in its own section."""
+    from gamelab.web import account_pages, lore_pages
     db = app.db
     row = db.execute("SELECT json FROM heroes WHERE id=?", (hero_id,)).fetchone()
     if row is None:
         return None
-    h = json.loads(row[0])
-    mq = int(h["max_quality"])
-    q = to_int(first(query, "q"))
-    if q is None or not 1 <= q <= mq:
-        q = mq
-    attrs = load_attrs(db)
-    labels = {kind: label_names(db, kind) for _, kind in FILTER_KINDS}
-    labels["quality"] = label_names(db, "quality")
-    subs = ", ".join(str(int(s)) for s in h.get("subs") or []) or "-"
-    profile = (
-        f'<p>{text_html(h.get("title"))}</p><p>{text_html(h.get("desc"))}</p>'
-        f'<table><tr><th>ID</th><td>{int(h["id"])}</td><th>Codename</th><td>{e(h.get("codename") or "-")}</td></tr>'
-        f'<tr><th>Faction</th><td>{e(labels["faction"].get(h["tag"], "-"))}</td><th>Class</th>'
-        f'<td>{e(labels["job"].get(h["job"], "-"))}</td></tr>'
-        f'<tr><th>Rarity</th><td>{e(labels["rarity"].get(h["rarity"], "-"))}</td><th>Damage</th>'
-        f'<td>{e(str(h.get("damage_type") or "-"))}</td></tr>'
-        f'<tr><th>Range</th><td>{"melee" if h.get("melee") else "ranged"}</td><th>Gallery</th>'
-        f'<td>{"yes" if h.get("gallery") else "no"}</td></tr>'
-        f'<tr><th>Release</th><td>{e(release(h.get("enable_time")))}</td><th>Max quality</th><td>{mq}'
-        f' ({e(labels["quality"].get(mq, "-"))})</td></tr>'
-        f'<tr><th>Subordinates</th><td colspan="3">{e(subs)}</td></tr></table>')
-    form = (f'<form method="get" action="/hero/{int(hero_id)}"><label>Quality (1 to {mq}) '
-            f'<input type="number" name="q" min="1" max="{mq}" value="{q}"></label> <button type="submit">Show</button>'
-            f'</form><p class="muted">Showing quality {q}: {e(labels["quality"].get(q, "-"))}.</p>')
-    got = db.execute("SELECT json FROM hero_stats WHERE hero=? AND quality=?", (hero_id, q)).fetchone()
-    if got is None:
-        stats = '<p class="muted">no stats in the cache: run the build.</p>'
-    else:
-        g = json.loads(got[0])
-        keys = sorted(g["keys"], key=lambda k: order_key(attrs, k))
-        idx = {k: 4 + g["keys"].index(k) for k in keys}
-        head = ('<tr><th>Point</th><th class="n">Power</th>' + "".join(
-            f'<th class="n">{attr_link(attrs, k)}</th>' for k in keys) + "</tr>")
-        lines = []
-        for r in g["rows"]:
-            lines.append(f'<tr><td>{e(grid_point(r[0], r[1]))}</td><td class="n">{e(fmt_power(r[2]))}</td>' + "".join(
-                f'<td class="n">{e(attr_format(attrs, k, r[idx[k]]))}</td>' for k in keys) + "</tr>")
-        const = [(k, v) for k, v in sorted(g["base"].items(), key=lambda kv: order_key(attrs, kv[0]))
-                 if k not in g["keys"] and v not in (None, 0)]
-        const_html = ('<h3>Fixed values (the same at every point)</h3><table>' + "".join(
-            f'<tr><td>{attr_link(attrs, k)}</td><td class="n">{e(attr_format(attrs, k, v))}</td></tr>'
-            for k, v in const) + "</table>") if const else ""
-        every = "".join(f'<tr><td>{attr_link(attrs, k)}</td><td class="n">{e(attr_format(attrs, k, v))}</td></tr>'
-                        for k, v in sorted(g["base"].items(), key=lambda kv: order_key(attrs, kv[0])))
-        stats = (f'<h2>Stats at quality {q}</h2><p class="muted">Computed by the client\'s own hero-panel calculator at '
-                 f'these stored points (hero level 1 to 300, then season level at level 300; not interpolated). '
-                 f'Numbers are written in full: the client abbreviates large ones.</p><table>{head}{"".join(lines)}</table>'
-                 f'{const_html}<details><summary>All {len(g["base"])} attributes at level 1</summary>'
-                 f'<table>{every}</table></details>')
-    from gamelab.web import account_pages, lore_pages
-    return layout(hero_label(h), profile + form + stats + account_pages.account_section(app, h) + skills_section(app, h, query)
-                  + lore_pages.stories_section(app, int(h["id"]), query)
-                  + synergy_pages.works_with(app, int(h["id"])), app.banners)
+    h, attrs = json.loads(row[0]), load_attrs(db)
+    top, known = int(h["max_quality"]), account_pages.known(app, load_heroes(db))
+    own = account_pages.hero_facts(app, attrs, hero_id, known)
+    mine = (known or {"own": {}})["own"].get(hero_id, {})
+    default = mine["quality"] if 1 <= mine.get("quality", 0) <= top else top
+    raw, q, asked = first(query, "q"), to_int(first(query, "q")), None
+    if q is None or not 1 <= q <= top:
+        asked = f"Quality {raw[:20]} is not stored. This is {quality_names(db).get(default, f'quality {default}')}." if raw else None
+        q = default
+    variant = "mn" if first(query, "text") == "mn" else "ep"
+    chosen = {"q": None if q == default else q, "text": None if variant == "ep" else variant, "g": "f" if lore_pages.gender(query) == "f" else None}
+
+    def link(part, **change):
+        return address(f"/hero/{int(hero_id)}", {**chosen, **change}, part)
+    labels = {kind: label_names(db, kind) for kind in ("faction", "job", "rarity")} | {"quality": quality_names(db)}
+    name = hero_label(h)
+    return {"page": "Hero", "title": name, "banners": [] if known else app.banners, "props": {
+        "id": int(hero_id), "name": name, "face": art.of(app, "unit", hero_id), "title": plain(h.get("title")), "text": plain(h.get("desc")),
+        "account": known and {"label": known["label"], "fresh": known["fresh"]}, "own": own,
+        "facts": [[k, v] for k, v in (
+            ("Faction", labels["faction"].get(h["tag"])), ("Class", labels["job"].get(h["job"])), ("Rarity", labels["rarity"].get(h["rarity"])),
+            ("Damage", DAMAGE.get(h.get("damage_type"), h.get("damage_type"))), ("Range", "Melee" if h.get("melee") else "Ranged"),
+            ("Released", release(h.get("enable_time"))), ("Highest quality", labels["quality"].get(top, str(top)))) if v],
+        "asked": asked, "quality": {"shown": q, "name": labels["quality"].get(q), "options": [
+            {"label": labels["quality"].get(i, str(i)), "on": i == q, "href": link("stats", q=None if i == default else i)} for i in range(1, top + 1)]},
+        "stats": _stats_facts(app, attrs, hero_id, q, mine), "stats_command": BUILD,
+        "skills": skills_facts(app, h, variant, lambda text: link("skills", text=text)), "skills_command": BUILD_SKILLS,
+        "stories": lore_pages.stories_facts(app, hero_id, "f" if chosen["g"] else "m", lambda g: link("stories", g=g)),
+        "pairs": synergy_pages.works_with(app, hero_id),
+        "made": {"codename": h.get("codename") or "-", "units": ", ".join(str(int(x)) for x in h.get("subs") or []) or "-", "gallery": bool(h.get("gallery"))}}}
 
 
 # ---- /stats
-def glossary(attrs):
-    rows = []
-    for k in sorted(attrs, key=lambda k: order_key(attrs, k)):
-        r = attrs[k]
-        anchor = f'<a id="attr-{e(k)}"></a>' if KEY.match(k) else ""
-        if not r.get("has_row"):
-            name = '<span class="muted">no client name</span>'
-        else:
-            name = text_html(r.get("tips"), empty="no client name")
-        group = text_html(r.get("label")) if r.get("has_row") else "-"
-        desc = text_html(r.get("description")) if r.get("has_row") else "-"
-        rule = r.get("display_rule")
-        rows.append(f'<tr><td>{anchor}{name}</td><td>{group}</td><td>{desc}</td><td>{e(k)}</td>'
-                    f'<td>{"yes" if r.get("is_display") else "no" if r.get("has_row") else "-"}</td>'
-                    f'<td class="n">{e("-" if r.get("decimal") is None else str(r["decimal"]))}</td>'
-                    f'<td>{e(str(rule)) if rule else "-"}</td></tr>')
-    return ('<table><tr><th>Name</th><th>Group</th><th>Description</th><th>Engine key</th><th>Shown</th>'
-            f'<th class="n">Decimals</th><th>Rule</th></tr>{"".join(rows)}</table>')
-
-
 def point_value(g, key, level, ep):
     """The stored value of `key` at (level, ep) of one grid, or None."""
     for r in g["rows"]:
@@ -282,73 +328,72 @@ def point_value(g, key, level, ep):
     return None
 
 
-def stats_page(app, query):
+def _asked_level(query):
+    """((level, season level) asked for or None, its words). `lv` is a hero level or `s` and a season level; an address of before has `ep` too."""
+    lv, ep = first(query, "lv"), first(query, "ep")
+    if lv.startswith("s"):
+        lv, ep = str(LEVEL_CAP), lv[1:]
+    if not lv and not ep:
+        return None, ""
+    words = f"Season level {ep}" + (f" at hero level {lv}" if lv != str(LEVEL_CAP) else "") if ep not in ("", "0") else f"Level {lv}"
+    return (to_int(lv), to_int(ep or "0")), words[:60]
+
+
+def stats_doc(app, query):
+    """`/stats`: every hero at one stored level and quality, in the order of one column; then what each attribute is."""
     db = app.db
-    heroes = load_heroes(db)
-    attrs = load_attrs(db)
+    heroes, attrs = load_heroes(db), load_attrs(db)
     if not heroes or not attrs:
-        return no_build(app, "Stats")
-    top = max(h["max_quality"] for h in heroes.values())
-    q = to_int(first(query, "q"))
-    pts = db.execute("SELECT json FROM hero_stats WHERE quality=? LIMIT 1", (1,)).fetchone()
-    points = [(r[0], r[1]) for r in json.loads(pts[0])["rows"]] if pts else []
-    lv, ep = to_int(first(query, "lv")), to_int(first(query, "ep"))
+        return no_build("Compare heroes")
+    top, tiers = max(h["max_quality"] for h in heroes.values()), quality_names(db)
+    got = db.execute("SELECT json FROM hero_stats WHERE quality=? LIMIT 1", (1,)).fetchone()
+    points = [(r[0], r[1]) for r in json.loads(got[0])["rows"]] if got else []
+    asked, q = [], to_int(first(query, "q"))
     if q is None or not 1 <= q <= top:
+        if first(query, "q"):
+            asked.append(f"Quality {first(query, 'q')[:20]} is not stored. This is {tiers.get(top, f'quality {top}')}.")
         q = top
-    if (lv, ep if ep is not None else 0) not in points:
-        lv, ep = DEFAULT_LEVEL, 0
-    ep = ep or 0
-    grids = {}
-    for hid, j in db.execute("SELECT hero, json FROM hero_stats WHERE quality=?", (q,)):
-        grids[hid] = json.loads(j)
+    want, words = _asked_level(query)
+    lv, ep = want if want in points else (DEFAULT_LEVEL, 0)
+    if want is not None and want not in points:
+        asked.append(f"{words} is not stored. This is level {DEFAULT_LEVEL}.")
+    grids = {hid: json.loads(j) for hid, j in db.execute("SELECT hero, json FROM hero_stats WHERE quality=?", (q,))}
     cols = sorted({k for g in grids.values() for k in g["keys"]}, key=lambda k: order_key(attrs, k))
     sort = first(query, "sort")
-    if sort != "power" and sort not in cols:
-        sort = "power"
+    sort = sort if sort in cols else "power"
     desc = first(query, "desc") != "0"
+    values = {(i, k): point_value(grids[i], k, lv, ep) for i in grids for k in ("power", *cols)}
+    have = [i for i in sorted(heroes) if values.get((i, sort)) is not None]
+    ids = sorted(have, key=lambda i: (-values[i, sort] if desc else values[i, sort], i)) + [i for i in sorted(heroes) if i not in have]
+    level = f"s{ep}" if ep else str(lv)
 
-    def value(hid, key):
-        g = grids.get(hid)
-        return None if g is None else point_value(g, key, lv, ep)
-    ids = sorted(heroes)
-    have = [i for i in ids if value(i, sort) is not None]
-    missing = [i for i in ids if value(i, sort) is None]
-    have.sort(key=lambda i: (-value(i, sort) if desc else value(i, sort), i))
-    levels = sorted({p[0] for p in points if p[1] == 0})
-    eps = sorted({p[1] for p in points if p[0] == LEVEL_CAP and p[1]})
+    def head(key, label):
+        turned = "0" if sort == key and desc else None
+        return {"label": label, "order": ("descending" if desc else "ascending") if sort == key else None, "href": address("/stats", {
+            "q": None if q == top else q, "lv": None if level == str(DEFAULT_LEVEL) else level, "sort": None if key == "power" else key, "desc": turned})}
 
-    def sort_link(key, text):
-        nxt = "0" if (sort == key and desc) else "1"
-        return (f'<a href="/stats?q={q}&amp;lv={lv}&amp;ep={ep}&amp;sort={e(key)}&amp;desc={nxt}">{text}</a>')
-    head = ('<tr><th>Hero</th><th class="n">' + sort_link("power", "Power") + "</th>" + "".join(
-        f'<th class="n">{sort_link(k, e(attr_label(attrs, k)[0]))}</th>' for k in cols) + "</tr>")
-    lines = []
-    for i in have + missing:
-        h = heroes[i]
-        absent = i not in grids
-        cells = "".join(f'<td class="n">{e("-" if absent else attr_format(attrs, k, value(i, k)))}</td>' for k in cols)
-        lines.append(f'<tr><td><a href="/hero/{int(i)}">{e(hero_label(h))}</a></td><td class="n">'
-                     f'{e("-" if absent else fmt_power(value(i, "power")))}</td>{cells}</tr>')
-    form = ('<form method="get" action="/stats">'
-            f'<label>Quality <input type="number" name="q" min="1" max="{top}" value="{q}"></label> '
-            f'<label>Level <input type="number" name="lv" value="{lv}"></label> '
-            f'<label>Season level <input type="number" name="ep" value="{ep}"></label> '
-            f'<button type="submit">Compare</button></form>'
-            f'<p class="muted">Stored points: level {", ".join(map(str, levels))} (season level 0); season level '
-            f'{", ".join(map(str, eps))} (hero level {LEVEL_CAP}). A point that is not stored shows level {DEFAULT_LEVEL}.</p>')
-    if hosted(app):  # WEB-15: a copy holds the default level only
-        form = '<p class="muted">Other levels and qualities can be compared on the Mac\'s site.</p>'
-    body = (f'<h2>Compare heroes</h2>{form}<p>Quality {q}, {e(grid_point(lv, ep))}. A hero below this quality shows "-".</p>'
-            f'<table>{head}{"".join(lines)}</table><h2>Attributes</h2>'
-            '<p class="muted">The client abbreviates large numbers (K, M, B); this site writes them in full.</p>'
-            + glossary(attrs))
-    return layout("Stats", body, app.banners)
+    def table(keys):
+        return {"head": [head(k, "Power" if k == "power" else attr_label(attrs, k)[0]) for k in keys], "rows": [{
+            "id": i, "name": hero_label(heroes[i]), "face": art.of(app, "unit", i), "cells": [attr_number(attrs, k, values.get((i, k))) for k in keys]} for i in ids] if keys else []}
+    named = [k for k in cols if has_name(attrs, k)]
+    known = sorted(attrs, key=lambda k: order_key(attrs, k))
+    point = grid_point(lv, ep)
+    return {"page": "Stats", "title": "Compare heroes", "props": {
+        "point": f"{tiers.get(q, f'Quality {q}')}, {point[0].lower()}{point[1:]}", "asked": asked, "quality": str(q), "level": level, "sort": sort, "desc": desc,
+        "choose": None if hosted(app) else {  # WEB-15: a copy holds the default level only
+            "qualities": [{"value": str(i), "label": tiers.get(i, str(i))} for i in range(top, 0, -1)],
+            "levels": [{"value": str(a), "label": str(a)} for a, b in points if not b], "seasons": [{"value": f"s{b}", "label": str(b)} for _a, b in points if b]},
+        "heroes": table(["power", *named]), "unnamed": table([k for k in cols if k not in named]),
+        "attributes": [{"id": anchor(k), "name": attrs[k]["tips"]["en"], "group": plain(attrs[k].get("label")), "text": plain(attrs[k].get("description"))}
+                       for k in known if has_name(attrs, k)],
+        "keys": [{"id": None if has_name(attrs, k) else anchor(k), "key": k, "name": "no client name" if not attrs[k].get("has_row") else
+                  plain(attrs[k].get("tips")) or "no client name", "shown": "yes" if attrs[k].get("is_display") else "no" if attrs[k].get("has_row") else "-",
+                  "decimals": "-" if attrs[k].get("decimal") is None else str(attrs[k]["decimal"]), "rule": str(attrs[k].get("display_rule") or "-")} for k in known]}}
 
 
 # ---- skills and the glossary (step 8) ------------------------------------------------------------------------
 SLOT_NAMES = {4: "mastery", 5: "exclusive weapon", 6: "awakening", 7: "season"}  # ed.HeroConfig, hu_game_common1.lua 392209
-NO_TEXT = "the client shows a picture here and no text"
-BUILD_SKILLS = "run `.venv/bin/python -m tools.web build --part skills`"
+BUILD_SKILLS = ".venv/bin/python -m tools.web build --part skills"
 
 
 def load_glossary(app):
@@ -364,13 +409,13 @@ def load_glossary(app):
     return got
 
 
-def rich(app, t):
-    """HTML of a stored skill text {"en", "status"}: the client's rich text made safe, or the not-translated note."""
+def nodes(app, t):
+    """The nodes (`richtext.to_nodes`) of a stored skill text {"en", "status"}, or the not-translated note; None for an empty one."""
     if not t or t.get("status") == "empty" or not t.get("en"):
-        return "-"
+        return None
     if t["status"] not in SHOWN:
-        return f'<span class="muted">{NOT_TRANSLATED}</span>'
-    return richtext.to_html(t["en"], load_glossary(app)[1])[0]
+        return [{"kind": "muted", "nodes": [NOT_TRANSLATED]}]
+    return richtext.to_nodes(t["en"], load_glossary(app)[1])[0]
 
 
 def unlock_text(r):
@@ -386,85 +431,91 @@ def unlock_text(r):
             out.append(f"{label} {int(v)}")
     if r.get("UnlockByImba"):
         out.append("imba")
-    return ", ".join(out) or "-"
+    return ", ".join(out) or None
 
 
-def skill_table(app, rows, field):
-    """Groups of rows by display slot, rows by skill level then id; `field` names the text column (`ep`, `mn`, `text`)."""
+def _slot(slot):
+    if not isinstance(slot, (int, float)):
+        return "no slot"
+    return f"Slot {int(slot)}" + (f" ({SLOT_NAMES[int(slot)]})" if int(slot) in SLOT_NAMES else "")
+
+
+def skill_groups(app, rows, field):
+    """The rows by display slot, in a slot by skill level then id; `field` names the text (`ep`, `mn`, `text`). A name that all rows of a slot
+    share is the group's `name`, else each row has its own."""
     groups = {}
     for r in rows:
         groups.setdefault(r.get("DisplaySlot"), []).append(r)
     out = []
     for slot in sorted(groups, key=lambda x: (x is None, x if isinstance(x, (int, float)) else 0)):
-        label = "no slot" if not isinstance(slot, (int, float)) else (
-            f"Slot {int(slot)}" + (f" ({SLOT_NAMES[int(slot)]})" if int(slot) in SLOT_NAMES else ""))
-        body = "".join(
-            f'<tr><td class="n">{e(str(r.get("SkillLevel", "-")))}</td><td>{e(unlock_text(r))}</td>'
-            f'<td>{text_html(r.get("name"))}</td><td>{rich(app, r.get(field))}</td></tr>'
-            for r in sorted(groups[slot], key=lambda r: (r.get("SkillLevel") or 0, r.get("SkillID") or 0)))
-        out.append(f'<h3>{e(label)}</h3><table><tr><th class="n">Level</th><th>Unlock</th><th>Name</th><th>Text</th></tr>'
-                   f'{body}</table>')
-    return "".join(out)
+        found = sorted(groups[slot], key=lambda r: (r.get("SkillLevel") or 0, r.get("SkillID") or 0))
+        names = [plain(r.get("name")) for r in found]
+        one = len(set(names)) == 1
+        out.append({"name": names[0] if one else None, "slot": _slot(slot), "rows": [{
+            "level": str(r.get("SkillLevel", "-")), "unlock": unlock_text(r), "name": None if one else n, "text": nodes(app, r.get(field))}
+            for r, n in zip(found, names)]})
+    return out
 
 
-def skills_section(app, h, query):
-    """The Skills section of `/hero/<id>`: `?text=mn|ep` picks the variant (default `ep`), then one group per display slot
-    and a group per season."""
+def skills_facts(app, h, variant, link):
+    """The skills of one hero: a group for each display slot in the texts of `variant` (`ep`: as in the season, `mn`: outside it), then those
+    of each season. `link(text)` is the address of this page with the other texts. None when the cache has no skills of it."""
     row = app.db.execute("SELECT json FROM hero_skills WHERE hero=?", (h["id"],)).fetchone()
     if row is None:
-        return f'<h2>Skills</h2><p class="muted">no skills in the cache: {e(BUILD_SKILLS)}.</p>'
-    doc = json.loads(row[0])
-    variant = first(query, "text")
-    if variant not in ("mn", "ep"):
-        variant = "ep"
-    other = "mn" if variant == "ep" else "ep"
-    note = ("Text as the client writes it with the season (EP) state on" if variant == "ep"
-            else "Text as the client writes it outside the season (EP) state")
-    body = (f'<h2>Skills</h2><p class="muted">{note}. <a href="/hero/{int(h["id"])}?text={other}">Show the '
-            f'{"season-off" if other == "mn" else "season-on"} text</a>.</p>' + skill_table(app, doc["skills"], variant))
-    for key in sorted(doc["season"], key=lambda k: (len(k), k)):
-        body += f'<h2>Season {e(key)} skills</h2>' + skill_table(app, doc["season"][key], "text")
-    return body
+        return None
+    doc, seasons = json.loads(row[0]), pages.seasons(app) or {}
+
+    def title(key):
+        s = seasons.get(key) or {}
+        return s.get("title") or s.get("name") or f"season {key}"
+    return {"shown": variant, "options": [{"label": label, "on": v == variant, "href": link(None if v == "ep" else v)} for v, label in (
+                ("ep", "In the season"), ("mn", "Outside the season"))],
+            "groups": skill_groups(app, doc["skills"], variant),
+            "seasons": [{"name": title(k), "groups": skill_groups(app, doc["season"][k], "text")} for k in sorted(doc["season"], key=lambda k: (len(k), k))]}
 
 
-NO_PIC = "the picture is not in the local art folder"
-REFUSED_PIC = "the picture file in the local art folder was refused (not a PNG, too large or outside the folder)"
+def explains(entry):
+    """Whether a glossary entry says more than a title: it has a picture, or a text of more than three words. A link on the lore
+    pages to one that does not is plain text."""
+    return bool(entry.get("pic")) or entry["status"] in SHOWN and len(richtext.to_text(richtext.to_nodes(entry["en"], {})[0]).split()) > 3
 
 
-def picture_html(app, key, entry):
-    """The `<img>` of glossary keyword `key` (width and height from the PNG header), or "" when the entry has no picture path
+def picture(app, key, entry):
+    """{"width", "height"} of the picture of glossary entry `key` (from the PNG header), or None when the entry has no picture path
     or the file is not served (WEB-6, `server.pic_file`)."""
     from gamelab.web import server
     f = server.pic_file(app, key) if entry.get("pic") else None
     if f is None:
-        return ""
+        return None
     with open(f, "rb") as fh:
         w, h = struct.unpack(">II", fh.read(24)[16:24])
-    return f'<img class="kwpic" src="/pic/{e(key)}" alt="picture of keyword {e(key)}" width="{w}" height="{h}">'
+    return {"width": w, "height": h}
 
 
-def glossary_page(app):
-    from gamelab.web import server
-    entries = load_glossary(app)[0]
+def glossary_doc(app):
+    """The document of webui/src/pages/Glossary.jsx. Visitors read this page: an entry's key is in it only as the address of the
+    entry, never as its name, and its kind and source are not in it. `word` is the word that skill texts link to the entry with;
+    the skills build stores it in the entry's own row, because an open page may read no hero table."""
+    entries, labels = load_glossary(app)
     if not entries:
-        return layout("Glossary", f'<p class="muted">The cache has no glossary: {e(BUILD_SKILLS)}.</p>', app.banners)
-    rows = []
+        return {"page": "Glossary", "title": "Glossary", "props": {
+            "note": "Nothing is stored here yet.", "command": None if public(app) else BUILD_SKILLS, "words": [], "nameless": []}}
+    words, nameless = [], []
     for k in sorted(entries):
-        v = entries[k]
-        anchor = f'<a id="k-{e(k)}"></a>' if KEY.match(k) else ""
-        img = picture_html(app, k, v) if KEY.match(k) else ""
-        why = "" if img or not v.get("pic") else (REFUSED_PIC if server.pic_state(app, k)[0] == "refused" else NO_PIC)
-        note = f'<span class="muted">{why}</span>' if why else ""
-        if v["kind"] == "picture":
-            text = (img + '<span class="muted">the client shows this picture and no text</span>' if img
-                    else f'<span class="muted">{NO_TEXT}; {why}</span>')
-        elif v["kind"] == "none":
-            text = '<span class="muted">no text in the client</span>'
+        v, out = entries[k], {}
+        if KEY.match(k):
+            out["key"] = k
+        if v["status"] in SHOWN and v["en"]:
+            out["text"] = richtext.to_nodes(v["en"], labels)[0]
+        if v.get("pic") and "key" in out:
+            pic = picture(app, k, v)
+            out.update({"picture": pic} if pic else {"missing": True})
+        if not out.keys() - {"key"}:  # neither text nor picture
+            continue
+        word = v.get("word")
+        if word:
+            words.append({**out, "word": word[0].upper() + word[1:]})
         else:
-            text = rich(app, v) + img + (f" {note}" if note else "")
-        rows.append(f'<tr><td>{anchor}{e(k)}</td><td>{e(v["kind"])}</td><td>{e(v.get("table") or "-")}</td>'
-                    f'<td>{text}</td></tr>')
-    body = ('<p class="muted">The keywords and attributes the client explains in a popup when a skill text links to them. '
-            'A picture-only keyword has a picture in the client and no text.</p><table><tr><th>Key</th><th>Kind</th>'
-            f'<th>Source</th><th>Text</th></tr>{"".join(rows)}</table>')
-    return layout("Glossary", body, app.banners)
+            nameless.append(out)
+    words.sort(key=lambda w: (w["word"].casefold(), w.get("key", "")))
+    return {"page": "Glossary", "title": "Glossary", "banners": [], "props": {"words": words, "nameless": nameless}}

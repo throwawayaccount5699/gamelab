@@ -305,11 +305,53 @@ def pid_start(pid):
     return None if state.startswith("Z") else start.strip() or None
 
 
+def last_attempt_number(folder):
+    return max((int(m[1]) for p in folder.iterdir() if (m := re.fullmatch(r"attempt-(\d+)\.json", p.name))), default=0)
+
+
+def process_number(pid):
+    """`pid`, for a signal. killpg(1, s) is kill(-1) on Linux and ends every process of the user, so a damaged record must
+    never reach it: ValueError for 1 or lower, or no number."""
+    if type(pid) is not int or pid <= 1:  # True is an int, and it is 1
+        raise ValueError(f"a damaged record names process {pid!r}: no signal is sent to it")
+    return pid
+
+
+def read_record(file):
+    """What the record of an attempt holds; ValueError when it is no JSON, or is nested too deeply to be read."""
+    try:
+        return json.loads(file.read_text(encoding="utf-8"))
+    except RecursionError as e:
+        raise ValueError("nested too deeply") from e  # short: a printed line is cut, and the advice stands behind this
+
+
 def last_attempt(folder):
     """(number, record) of the run's last attempt that has a record; (0, {}) before the first."""
-    found = [int(m[1]) for p in folder.iterdir() if (m := re.fullmatch(r"attempt-(\d+)\.json", p.name))]
-    n = max(found, default=0)
-    return n, json.loads((folder / f"attempt-{n}.json").read_text(encoding="utf-8")) if n else {}
+    n = last_attempt_number(folder)
+    return n, read_record(folder / f"attempt-{n}.json") if n else {}
+
+
+def sound_record(folder, n):
+    """The record of attempt `n`; ValueError when it does not say which process the attempt is, how it ended or when."""
+    record = read_record(folder / f"attempt-{n}.json")
+    if not isinstance(record, dict) or record.get("state") not in (None, "queued", "stopped", "died") \
+            or type(record.get("exit", 0)) is not int:
+        raise ValueError("not a record")
+    if "pid" in record:
+        process_number(record["pid"])
+        if not isinstance(record.get("start"), str):
+            raise ValueError("a process without its start")
+    elif "state" not in record:
+        raise ValueError("neither a process nor a state")
+    if not all(type(record.get(k, 0)) in (int, float) and 0 <= record.get(k, 0) < 1e11 for k in ("began", "ended")):  # nor NaN
+        raise ValueError("a time that is none")
+    return record
+
+
+def sound_attempt(folder):
+    """last_attempt(), or ValueError when its record is not sound."""
+    n = last_attempt_number(folder)
+    return n, sound_record(folder, n) if n else {}
 
 
 def last_run(folder):
@@ -317,7 +359,7 @@ def last_run(folder):
     never ran, so it owns no file."""
     for n in range(last_attempt(folder)[0], 0, -1):
         file = folder / f"attempt-{n}.json"
-        record = json.loads(file.read_text(encoding="utf-8")) if file.is_file() else {}
+        record = read_record(file) if file.is_file() else {}
         if "began" in record:
             return record
     return None
@@ -967,8 +1009,12 @@ def clock(root, files):
     not found to be its own."""
     stamps = [ns / 1e9 for _, ns in files.values()] + [p.stat().st_mtime for p in befores(root)]
     for path in (root / "runs").glob("*/attempt-*.json"):
-        record = json.loads(path.read_text(encoding="utf-8"))
-        stamps += [record[k] for k in ("began", "ended") if k in record]
+        try:
+            record = read_record(path)
+        except (OSError, ValueError):  # another run's damaged record is mend()'s, and no reason to lose the end of this one
+            continue
+        if isinstance(record, dict):
+            stamps += [record[k] for k in ("began", "ended") if type(record.get(k)) in (int, float)]
     now = time.time()
     return max([now, *(s + 0.001 for s in stamps if s < now + SET_BACK)])
 
@@ -1082,13 +1128,58 @@ def set_aside_broken(root, folder):
                 pass  # set aside by another call
 
 
+def processes_of(root, folder):
+    """The live processes whose command line names the run's folder or its tree, for a run whose record names none."""
+    code, out, err = command(["ps", "-A", "-ww", "-o", "pid=,args="])
+    if code:
+        raise RuntimeError(f"ps failed, so it is not known whether {folder.name} is live: {err}")
+    places = (f"{folder}/", f"{tree_path(root, folder.name)}/")
+    return [int(pid) for pid, *args in map(str.split, out.splitlines()) if any(
+        a.startswith(places) or f"/runs/{folder.name}/" in a and os.path.realpath(a).startswith(places) for a in args)]
+
+
+def mend(root, folder):
+    """Write each record of the run that cannot be read again, as that of an attempt that died: that of the last one only
+    when no process of the run is live. `resume` saw to it that the attempts before it are over."""
+    last = last_attempt_number(folder)
+    for n in range(1, last + 1):
+        file, before = folder / f"attempt-{n}.json", folder / "before.json.gz"
+        if not os.path.lexists(file):
+            continue
+        try:
+            sound_record(folder, n)
+            continue
+        except (OSError, ValueError):
+            pass
+        if n == last and (live := processes_of(root, folder)):
+            pids = " ".join(map(str, live))
+            raise Refused(f"the record of {folder.name} cannot be read, and processes of it are live: {pids}; look at them with "
+                          f"`ps -o pid,pgid,lstart,args -p {pids.replace(' ', ',')}`, and end them first (a queued run only "
+                          "ends with `kill -KILL`)", code=5)
+        take(folder, n)  # an attempt that was only reserved never begins
+        try:
+            sound_record(folder, n)  # its runner may have written the end and gone between the two looks
+            continue
+        except (OSError, ValueError):
+            record = {"state": "died"}
+        if (folder / f"attempt-{n}.log").exists() and before.exists():  # it ran
+            record["began"] = max(p.stat().st_mtime for p in (before, folder / f"attempt-{n}.lock"))
+            if n < last:  # settle() writes the end of the last one
+                record["ended"] = clock(root, snapshot(root))
+        if file.is_dir() and not file.is_symlink():  # os.replace() puts no file in the place of a folder
+            file.chmod(0o700)  # a folder that is closed cannot be moved
+            to_trash(root, {file.relative_to(root): file})
+        write_json(file, record)
+
+
 def settle(root, folder):
     """run_state(); the first time it finds that a run died, the record says so from then on."""
+    mend(root, folder)
     state = run_state(folder)
     if state == "died":  # as in live(): the runner may have ended well between the two looks of run_state()
         state = run_state(folder)
     n, record = last_attempt(folder)
-    if state == "died" and record.get("state") != "died":
+    if state == "died" and (record.get("state") != "died" or "ended" not in record):  # without `ended`: from mend()
         set_aside_broken(root, folder)
         ended = clock(root, snapshot(root))
         write_json(folder / f"attempt-{n}.json", {**record, "state": "died", "ended": ended,
@@ -1100,6 +1191,16 @@ def group_size(pgid):
     """How many processes the group has, those that ended and wait to be read by their parent left out."""
     out = command(["ps", "-A", "-o", "pgid=,stat="])[1]
     return sum(1 for line in out.splitlines() if line.split()[0] == str(pgid) and not line.split()[1].startswith("Z"))
+
+
+def left_of(record):
+    """The live processes of the group of an attempt whose leader is gone; none while the leader lives, or when its number
+    is another process's now: that group is somebody else's."""
+    pid = record.get("pid")
+    if pid is None or pid_start(pid) is not None:
+        return []
+    rows = [line.split() for line in command(["ps", "-A", "-o", "pid=,pgid=,stat="])[1].splitlines()]
+    return sorted(int(row[0]) for row in rows if row[1] == str(pid) and not row[2].startswith("Z"))
 
 
 def fetched(folder):
@@ -1706,13 +1807,21 @@ def suspect(root, args, upload):
 
 
 def stop(root, args, upload):
-    """End attempt `attempt` (default: the last) with everything it started. One that has not begun never will."""
+    """End attempt `attempt` (default: the last) with everything it started. One that has not begun never will. Of one that
+    is over, `left` has the processes that outlived its leader: they are named and not ended, because the leader's number
+    may have been another process's meanwhile."""
     folder = run_folder(root, args["name"])
-    n = args.get("attempt") or last_attempt(folder)[0] or 1
+    try:
+        last, _ = sound_attempt(folder)
+    except (OSError, ValueError) as e:  # pc.py on the PC itself has looked before, and says how to find the process
+        raise ValueError(f"the record of {folder.name} cannot be read ({e}), so nothing was stopped; leave it as it is: "
+                         f"`drop {folder.name} --keep` ends the run, and names what is live of it and must be ended first; do "
+                         "not resume it") from e
+    n = args.get("attempt") or last or 1
     record_file = folder / f"attempt-{n}.json"
 
     def no_runner():
-        return not record_file.exists() or reserved(json.loads(record_file.read_text(encoding="utf-8")))
+        return not record_file.exists() or reserved(read_record(record_file))
     if no_runner():
         if take(folder, n):
             write_json(record_file, {"state": "stopped"})
@@ -1724,13 +1833,15 @@ def stop(root, args, upload):
         else:  # taken, and gone before it could write
             write_json(record_file, {"state": "stopped"})
             return {"stopped": True}, b""
+    if "pid" in (record := last_attempt(folder)[1]):
+        process_number(record["pid"])  # before anything says that the run is over
     if settle(root, folder) not in ("queued", "running"):
-        return {"stopped": False}, b""
+        return {"stopped": False, "left": left_of(last_attempt(folder)[1])}, b""
     (folder / f"stop-{n}").touch()
     pid = last_attempt(folder)[1]["pid"]
     for s in (signal.SIGINT, signal.SIGTERM, signal.SIGKILL):
         try:
-            os.killpg(pid, s)
+            os.killpg(process_number(pid), s)
         except (ProcessLookupError, PermissionError):  # it is gone (macOS: PermissionError for a zombie)
             pass
         end = time.monotonic() + GRACE
@@ -1993,12 +2104,13 @@ def remove_unused(root):
 
 def end_group(pid, reap=lambda: None):
     """End what is left of the process group `pid`. `reap` reads the exit code of a leader that is our child."""
+    process_number(pid)  # also when no such group is found
     for s in (signal.SIGINT, signal.SIGTERM, signal.SIGKILL):
         reap()
         if not group_size(pid):
             return
         with contextlib.suppress(ProcessLookupError, PermissionError):  # it is gone (macOS: PermissionError for a zombie)
-            os.killpg(pid, s)
+            os.killpg(process_number(pid), s)
         end = time.monotonic() + GRACE
         while group_size(pid) and time.monotonic() < end:
             reap()
@@ -2034,7 +2146,7 @@ def end_strays(folder):
     while (left := with_tmpdir(folder)) and time.monotonic() < end:  # again: one may have started another
         for pid in left:
             with contextlib.suppress(ProcessLookupError, PermissionError):
-                os.kill(pid, signal.SIGKILL)
+                os.kill(process_number(pid), signal.SIGKILL)
         time.sleep(0.1)
 
 

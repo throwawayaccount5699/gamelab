@@ -7,7 +7,7 @@ accounts are in the folders read and none was chosen. Same split as `gamelab/nam
 
     .venv/bin/python -m tools.accounts list
     .venv/bin/python -m tools.accounts add NAME --from DIR       # writes WORK/keys/NAME.uid (mode 0600)
-    .venv/bin/python -m tools.accounts set NAME [--serial HOST:PORT] [--unlabelled]
+    .venv/bin/python -m tools.accounts set NAME [--serial HOST:PORT|emulator-N] [--unlabelled]
     .venv/bin/python -m tools.accounts check                     # every capture and session folder holds one account
     .venv/bin/python -m tools.accounts audit                     # tool calls that read an account through the resolver
     .venv/bin/python -m tools.accounts adopt NAME [--dry-run]    # move the one-slot result folders under NAME
@@ -71,6 +71,10 @@ PUSH = 0x06
 FROZEN = ()  # files whose calls wait for a re-key; none since ENV-2 step 10
 EXIT_GUARD = 14   # a live session refused by `live_guard`: the lock is held, the client runs, or adb answered oddly
 ADB_TIMEOUT = 10  # seconds per adb call
+UNASKED = ("the emulator of {} could not be asked whether the game is open: set GAMELAB_ADB to an adb that reaches it "
+           "(docs/emulator.md, Start) and run this again. Other causes: the device is offline or unauthorized, it is closed "
+           "and its port is above 5584, or it is registered as host:port and not as emulator-N"
+           )  # `client_state`'s `unasked`, also in tools.macro
 SHORT_UID = 8  # the commit check guards a value of this many characters or more (scripts/check_no_game_data.py)
 
 
@@ -476,52 +480,107 @@ def emu_package():
 
 
 def _adb_binary():
-    """The adb to use: GAMELAB_ADB, MuMuPlayer's bundled one, or `adb` on PATH; None when there is none."""
+    """The adb of tools.emu, by its rules (`emu.adb_path`); None when there is none. GuardError when there is one, or
+    a setting for one, that cannot be used: the game may be open, and nothing here could see it."""
     from tools import emu
-    for c in (os.environ.get("GAMELAB_ADB"), emu.MUMU_ADB):
-        if c and Path(c).is_file():
-            return c
-    return shutil.which("adb")
+    try:
+        return emu.adb_path()
+    except emu.AdbRefused as e:
+        raise GuardError(f"cannot check the game client: {e}") from None
+    except SystemExit:
+        return None
 
 
 def _run(argv):
+    """(exit code, what it printed); a failed call that printed nothing gives its error text."""
     r = subprocess.run(argv, capture_output=True, text=True, timeout=ADB_TIMEOUT)
-    return r.returncode, r.stdout.strip()
+    return r.returncode, r.stdout.strip() or (r.stderr.strip() if r.returncode else "")
+
+
+def _linux_program(name):
+    """Whether the program `name` is one of Linux itself (ELF), or cannot be read to find out."""
+    try:
+        with open(shutil.which(name), "rb") as f:
+            return f.read(4) == b"\x7fELF"
+    except OSError:
+        return True
 
 
 def client_state(serial, run=_run, adb=None, package=None):
-    """"unreachable" | "running" | "stopped" | "unexpected": the game client on the emulator at `serial`.
+    """"unreachable" | "unasked" | "running" | "stopped" | "unexpected": the game client on the emulator at `serial`.
 
-    Only `adb connect`, `get-state` and `shell pidof` are issued: nothing starts or stops an emulator or the client.
-    Unreachable: no adb, or the connect or `get-state` fails, times out or does not say `device`. Once the device
-    answers, anything but a pid list or an empty `pidof` result is unexpected."""
+    Only `adb connect` (for a `host:port`) or `start-server` and `wait-for-device` (for an `emulator-N`), `get-state` and
+    `shell pidof` are issued: nothing starts or stops an emulator or the client. An `emulator-N` gets no `connect`:
+    LDPlayer's helper makes adb root there, which restarts the device's adbd, and adb calls an open emulator missing then.
+    A `host:port` is unreachable when there is no adb that can be used, or `get-state` fails, times out or does not say
+    `device`; on Linux, where that helper is used, all this is `unasked`. An `emulator-N` is unreachable (closed) only
+    when adb says that this device is not there, before and after a wait for it that lasted the whole time limit; any
+    other failure to ask is `unasked`, because the game may be open.
+    That includes N above 5584, which adb does not look for by itself, an adb server that only just started, and on
+    Linux a GAMELAB_ADB that is unset or names a program of Linux: Linux's own adb calls an open LDPlayer missing.
+    shortcut: a script around such an adb is believed (docs/emulator.md); ask adb for its version if one appears.
+    Once the device answers, anything but a pid list or an empty `pidof` result is unexpected. An empty one counts as
+    stopped only when `pidof` does find `system_server`, which always runs: without root it may be that it cannot see
+    other programs (ASSUMED: where it can, it finds `system_server` without root too)."""
     from tools import emu
-    adb = adb or _adb_binary()
+    named = serial.startswith("emulator-")
+    silent = "unasked" if named or sys.platform.startswith("linux") else "unreachable"
     if adb is None:
-        return "unreachable"
+        setting = os.environ.get("GAMELAB_ADB")
+        if named and sys.platform.startswith("linux") and not setting:
+            return silent
+        try:
+            adb = _adb_binary()
+        except GuardError:
+            pass
+        if adb is None or named and sys.platform.startswith("linux") and _linux_program(adb):
+            return silent
+
+    def ask():
+        return run([adb, "-s", serial, "get-state"])
+
+    def missing(answer):
+        return answer[0] != 0 and f"device '{serial}' not found" in answer[1] and "daemon" not in answer[1]
+    waited = False
     try:
-        run([adb, "connect", serial])
-        code, text = run([adb, "-s", serial, "get-state"])
+        if not named:
+            run([adb, "connect", serial])
+        elif run([adb, "start-server"])[0] != 0:  # its start must not use up the wait
+            return silent
+        answer = ask()
+        if named and missing(answer):
+            try:
+                if run([adb, "-s", serial, "wait-for-device"])[0] != 0:
+                    return silent
+            except subprocess.TimeoutExpired as e:
+                waited = "daemon" not in f"{e.stdout}{e.stderr}"
+            answer = ask()
     except (OSError, subprocess.TimeoutExpired):
-        return "unreachable"
-    if code != 0 or text != "device":
-        return "unreachable"
+        return silent
+    if answer != (0, "device"):
+        closed = waited and int(serial.removeprefix("emulator-")) <= 5584 and missing(answer)
+        return "unreachable" if closed else silent
+
+    def pidof(program):
+        code, text = run([adb, "-s", serial, "shell", "pidof", program])
+        if code == 0 and text and all(w.isdigit() for w in text.split()):
+            return "running"
+        return "stopped" if code == 1 and not text else "unexpected"
     try:
-        code, text = run([adb, "-s", serial, "shell", "pidof", package or emu.PACKAGE])
+        state = pidof(package or emu.PACKAGE)
+        return "unexpected" if state == "stopped" and pidof("system_server") != "running" else state
     except (OSError, subprocess.TimeoutExpired):
         return "unexpected"
-    if code == 0 and text and all(w.isdigit() for w in text.split()):
-        return "running"
-    return "stopped" if code == 1 and not text else "unexpected"
 
 
 @contextlib.contextmanager
 def live_guard(name, run=_run, out=print, adb=None):
     """One live session per account (ENV-2): an exclusive lock `locks/live-<name>.lock` beside `keys/`, then, when the account
     has a `serial` in `accounts.json`, an adb check that its game client is not running (a running client and a fetch
-    on one login would kick each other out). Raises GuardError when the lock is held, the client runs or adb answers
-    anything unexpected. Prints `client not checked` and proceeds when no serial is set or the device is unreachable,
-    and a note when `fcntl` is missing (no lock). The lock is released on exit, an exception included."""
+    on one login would kick each other out). Raises GuardError when the lock is held, the client runs, adb answers
+    anything unexpected, an emulator cannot be asked (`unasked`), GAMELAB_ADB names no program or the only adb is a refused one
+    of Windows. Prints `client not checked` and proceeds when no serial is set or the device is unreachable, and a note
+    when `fcntl` is missing (no lock). The lock is released on exit, an exception included."""
     try:
         import fcntl
     except ImportError:
@@ -540,7 +599,11 @@ def live_guard(name, run=_run, out=print, adb=None):
             except OSError:
                 raise GuardError(f"another live session of {name} holds its lock") from None
         serial = registry.settings().get(name, {}).get("serial")
+        if serial and adb is None:
+            _adb_binary()  # an adb that is set and cannot be used is refused with its own reason
         state = client_state(serial, run=run, adb=adb) if serial else "unreachable"
+        if state == "unasked":
+            raise GuardError(UNASKED.format(name))
         if state == "running":
             raise GuardError(f"the game client of {name} is running on its emulator: close it first")
         if state == "unexpected":
@@ -635,7 +698,7 @@ def cmd_set(args):
               file=sys.stderr)
         return 2
     if args.serial is None and not args.unlabelled:
-        print("nothing to set: give --serial HOST:PORT and/or --unlabelled", file=sys.stderr)
+        print("nothing to set: give --serial HOST:PORT|emulator-N and/or --unlabelled", file=sys.stderr)
         return 2
     conf = registry.settings()
     entry = dict(conf.get(args.name, {}))
@@ -1210,7 +1273,7 @@ def build_parser():
     p.add_argument("--from", dest="source", required=True, metavar="DIR", help="a capture or session folder")
     p = sub.add_parser("set", help="set an account's emulator serial or mark it the owner of unlabelled results")
     p.add_argument("name", type=_name_arg)
-    p.add_argument("--serial", metavar="HOST:PORT")
+    p.add_argument("--serial", metavar="HOST:PORT|emulator-N")
     p.add_argument("--unlabelled", action="store_true")
     sub.add_parser("check", help="every capture and session folder holds exactly one registered account")
     sub.add_parser("audit", help="count the tool calls that read an account through this resolver")

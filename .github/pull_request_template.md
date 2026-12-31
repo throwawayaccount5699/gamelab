@@ -1,4 +1,4 @@
-Work ID: <!-- PROTO-n / SRV-n / SIM-n / LD-n, or one line on what this does; without a coordination issue this pull request is the claim -->
+Work ID: <!-- PROTO-n / SRV-n / SIM-n / LD-n, or one line on what this does; without a row in the task queue this pull request is the claim -->
 
 Depends on: <!-- #N for every PR this builds on or conflicts with; delete if none -->
 

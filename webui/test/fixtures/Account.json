@@ -1,0 +1,38 @@
+{
+  "page": "Account",
+  "title": "My roster",
+  "shell": {"audience": "site", "hosted": false, "current": "/account", "section": "/account", "banners": []},
+  "props": {
+    "state": "ok", "command": ".venv/bin/python -m tools.web account CAPTURES...", "version": null,
+    "roster": {
+      "account": "acctx", "label": "Main account", "rule": "4", "login": "2026-01-02 10:00 UTC", "template": "2026-01-01 09:00 UTC",
+      "parts_from": "template", "stale": true, "sort": "level", "desc": true,
+      "fresh": {
+        "line": [{"text": "From your login today, the hero list from the one 2 days ago."}], "warning": "You have logged in since, so your heroes may have changed.",
+        "reasons": [{"about": "login", "text": "You have logged in since, so your heroes may have changed."}],
+        "sources": [{"name": "Hero list", "login": "2 Jan", "renew": "Read anew after a login."}, {"name": "List of hired heroes", "login": null, "renew": "Read anew."}]
+      },
+      "columns": [
+        {"key": "name", "label": "Hero", "order": null, "href": "/account?sort=name&desc=0#heroes"},
+        {"key": "quality", "label": "Quality", "order": null, "href": "/account?sort=quality&desc=1#heroes"},
+        {"key": "level", "label": "Level", "order": "descending", "href": "/account?sort=level&desc=0#heroes"},
+        {"key": "season", "label": "Season level", "order": null, "href": "/account?sort=season&desc=1#heroes"},
+        {"key": "power", "label": "Power", "order": null, "href": "/account?sort=power&desc=1#heroes"}
+      ],
+      "season": {"equal": 1, "compared": 2, "not_compared": 0, "off_by_one": 1},
+      "played": {"differ": 1, "level": 1, "season_level": 0, "quality": 0},
+      "changes": {
+        "before": "1 Jan", "at": "2 Jan", "heroes": 1, "new": [{"id": 2, "name": "Beryl", "page": false}],
+        "steps": [{"what": "Quality", "from": "Rare", "to": "Rare+", "heroes": [{"id": 1, "name": "Amber", "page": true}]}]
+      },
+      "strongest": [{"id": 1, "name": "Amber", "face": "/art/unit/1", "href": "/hero/1"}],
+      "hired": [{"id": 3, "name": "Coral", "face": "/art/unit/3", "page": true, "until": "9 Jan", "over": false}, {"id": 4, "name": "Dune", "face": null, "page": false, "until": null, "over": true}],
+      "heroes": [
+        {"id": 1, "name": "Amber", "face": "/art/unit/1", "page": true, "hired": true, "quality": 3, "quality_name": "Rare+", "level": 102, "season_level": 21, "power": 1234567, "power_text": "1,234K",
+          "recorded": 1234567, "match": "equal"},
+        {"id": 2, "name": "Beryl", "face": null, "page": false, "hired": false, "quality": 2, "quality_name": null, "level": 101, "season_level": 20, "power": null, "power_text": null,
+          "recorded": 1002, "match": "off by one"}
+      ]
+    }
+  }
+}

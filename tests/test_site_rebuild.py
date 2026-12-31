@@ -19,6 +19,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 import site_rebuild  # noqa: E402
+import tests  # noqa: E402,F401  (its guard, also when this file is run by itself)
 
 TABLES = ("stages", "enemies", "heroes", "account")
 READY = "rebuild-ready"  # the name is fixed: the swap by hand looks for it

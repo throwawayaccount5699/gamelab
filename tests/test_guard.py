@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from unittest import mock
@@ -37,7 +38,7 @@ REFUSED = {
         "python scripts/issue_row.py done A-1 4", "timeout 60 git push", "env A=b git push", "eval 'git push'",
     ],
     "NO_DEPLOY": ["wrangler deploy", "npx wrangler d1 execute x", "npx wrangler@4 deploy", ".venv/bin/python -m tools.web publish",
-                  "python -m tools.web takedown"],
+                  "python -m tools.web takedown", "tailscale funnel 443", "tailscale.exe funnel --bg 443"],
     "NO_KILL": ["pkill -f x", "killall node", "kill $(pgrep -f x)", "a; pkill sleep", "sudo pkill x", "kill -9 `pgrep x`",
                 "pgrep -f x | xargs kill -9"],
     "NO_WAIT": ["sleep 30", "sleep 2m", "sleep 5 && sleep 60", "until test -f x; do sleep 1; done",
@@ -237,10 +238,16 @@ SECRET_COMMANDS = [
     "gh auth status --show-token", "gh auth status -t", "cat ~/.ssh/id_ed25519_work",
     "python3 -c \"print(open('/h/u/.netrc').read())\"", "python3 - <<'E'\nfrom pathlib import Path\nPath.home().joinpath('.git-credentials').read_text()\nE",
     "python3 -c \"import pathlib; pathlib.Path('/h/u/.config/gh/hosts.yml').read_text()\"",
+    "cat ~/.config/gamelab-ship/someone.token", "tar cf /tmp/x ~/.config/gamelab-ship/", "cp ../afk-work/keys/a.password /tmp/x",
+    "base64 keys/sign.key", "head -c9 keys/*.token", "python3 -c \"print(open('/h/u/afk-work/keys/sign.key').read())\"",
+    ".venv/bin/python scripts/vault.py run someone --env T -- gh api user --help", "python scripts/vault.py put someone", "scripts/vault.py",
+    "cmdkey.exe /list", "git.exe credential fill", "gh.exe auth token", "/mnt/c/Windows/System32/cmdkey.exe /list",
 ]
 SECRET_FINE = [
     "cat ~/.ssh/id_ed25519.pub", "ssh -i ~/.ssh/id_ed25519 host true", "ls -la ~/.ssh/id_rsa", "ssh-keygen -lf ~/.ssh/id_ed25519",
     "cat .env.example", "cat docs/credentials.md", "grep -rn netrc docs", "gh auth status", "cat environment.yml", "cat tests/test_env.py",
+    "cat ../afk-work/keys/publish.login", "ls keys/sign.key", "python scripts/vault.py list", "scripts/vault.py --help", "cat docs/keys/a.md",
+    "adb.exe devices", "tailscale.exe status", "tailscale serve status", "git.exe status",
     "python3 -c \"print('.netrc is never read')\"", "cat > notes.md <<'E'\nnever cat ~/.netrc\nE",
 ]
 
@@ -256,9 +263,15 @@ def test_a_public_key_an_example_and_a_mention_are_no_credential(command):
     assert ask(command) is None and ask(command, agent=None, cwd=REPO) is None
 
 
+def test_only_the_session_starts_a_windows_shell_and_never_to_push():
+    for command in ("powershell.exe -c dir", "cmd.exe /c dir", "/mnt/c/Windows/System32/wsl.exe -l", "PowerShell.exe -c dir"):
+        assert ask(command) == guard.NO_WINDOWS and ask(command, agent=None, cwd=REPO) is None
+    assert ask("git.exe push", agent=None, cwd=REPO) == guard.NO_PUSH
+
+
 def test_the_read_tool_refuses_a_credential_file_and_reads_the_rest():
     for path in ("/h/u/.netrc", "/h/u/.config/gh/hosts.yml", "/h/u/.ssh/id_ed25519", REPO + "/.env",
-                 "/h/u/.claude/.credentials.json"):
+                 "/h/u/.claude/.credentials.json", "/h/u/afk-work/keys/sign.key", "/h/u/.config/gamelab-ship/x.token"):
         assert ask(tool="Read", file_path=path) == guard.NO_SECRET and ask(tool="Read", file_path=path, agent=None) == guard.NO_SECRET
     for path in ("/h/u/.ssh/id_ed25519.pub", REPO + "/.env.example", REPO + "/AGENTS.md", OTHER + "/tools/x.py"):
         assert ask(tool="Read", file_path=path) is None
@@ -685,9 +698,133 @@ def test_with_one_task_any_honest_word_that_something_runs_is_enough(message):
     assert stop(message, task("Run every test of the tree, about 15 min", kind="shell")) is None
 
 
+# What a second and a third review found (2026-12-30): plain commands that passed. HISTORY is the folder of the databases
+# as the session sees it; an agent's worktree lies three folders deeper.
+HISTORY = "../afk-work/history"
+GLUED_REDIRECTS = [
+    ("echo x>../b/f", "NO_FOLDER"), ("git log>../b/f", "NO_FOLDER"), ("python3 a.py>../../../docs/a.md", "NO_FOLDER"),
+    ("echo x>../../../../afk-work/history/battles.db", "NO_DB"), ("cat<~/.netrc", "NO_SECRET"), ("echo x >& ../b/f", "NO_FOLDER"),
+    ("$(<~/.netrc)", "NO_SECRET"), ("echo x>>../b/f", "NO_FOLDER"), ("echo x>&../b/f", "NO_FOLDER"), ("echo x2>../b/f", "NO_FOLDER"),
+    ("ls 2>../b/f", "NO_FOLDER"), ("cp x ../b/f 2>/dev/null", "NO_FOLDER"), ("> /tmp/o rm -rf ../b", "NO_DELETE"),
+]
+HIDDEN_BY_A_HEREDOC = [
+    ("grep -n '<<EOF' x.sh\ngit push", "NO_PUSH"), ("grep -n '<<EOF' x.sh\nrm -rf ../b", "NO_DELETE"),
+    ("echo $((1<<n))\nrm -rf ../b", "NO_DELETE"), ("cat <<E\n$(git push)\nE", "NO_PUSH"), ("((x=1<<n))\nrm -rf ../b", "NO_DELETE"),
+    ("cat <<E\n`git push`\nE", "NO_PUSH"), ("cat <<E\n$(rm -rf $(ls ../b))\nE", "NO_DELETE"), ("cat <<E-1\nx\nE-1\ngit push", "NO_PUSH"),
+    ("grep '<<E' x; cat > /tmp/f <<'E'\na\nE\ngit push", "NO_PUSH"), ("python3 - <<'E'\nsubprocess.run(['git', 'push'])", "NO_PUSH"),
+    ("echo $'it\\'s'; python3 - <<'E'\nsubprocess.run(['git','push'])\nE", "NO_PUSH"),
+    ("echo $'it\\'s'; X=battles.db; sqlite3 $X 'delete from t'", "NO_DB"), ("echo $'it\\'s'; echo x > w/site.db", "NO_DB"),
+    ("((cd a; python3 - <<'E'\nsubprocess.run(['git','push'])\nE\n))", "NO_PUSH"),
+    ("bash -c 'echo x > /tmp/f'; python3 - <<'E'\nsubprocess.run(['git','push'])\nE", "NO_PUSH"),
+    ("bash -c \"python3 - <<E\nsubprocess.run(['git','push'])\nE\"", "NO_PUSH"),
+    ("bash -c \"cat > /tmp/f <<E\nit's text\nE\ngit push\"", "NO_PUSH"),
+    ('bash -c "X=a.db; \\\\\nX=battles.db; sqlite3 \\$X \'delete from t\'"', "NO_DB"),
+]
+EVERY_VALUE = [
+    ("S=../b; rm -rf $S/tools; S=build; mkdir -p $S", "NO_DELETE"), ("rm -rf $D; D=/tmp/x", "NO_DELETE"),
+    ("D=/tmp/x; D=$(cat f); rm -rf $D", "NO_DELETE"), ("D=/tmp/x; while read D; do rm -rf $D; done < list", "NO_DELETE"),
+    ("S=../b; echo x > $S/f; S=/tmp/y; echo y > $S/g", "NO_FOLDER"), ("D=/tmp/x; D=`cat f`; rm -rf $D", "NO_DELETE"),
+    ('D=/tmp/x; D="$(cat f)"; rm -rf "$D"', "NO_DELETE"), ("D=/tmp/x; while a; do rm -rf $D; D=../b; done", "NO_DELETE"),
+    ("S=/tmp/x; bash -c 'cd .; S=../b; rm -rf $S'", "NO_DELETE"), ("V=push; bash -c 'V=$V; git $V'", "NO_PUSH"),
+    ("D=/tmp/x; D=(../b); rm -rf $D", "NO_DELETE"), ("D=/tmp/x; unset D; rm -rf $D", "NO_DELETE"),
+    ("D=../b; if a; then D=/tmp/x; fi; rm -rf $D", "NO_DELETE"), ("case $1 in a) D=../b;; *) D=/tmp/x;; esac; rm -rf $D", "NO_DELETE"),
+    ("D=build; D=../b; cd $D && rm -rf x", "NO_DELETE"), ("C='git push'; C=ls; $C", "NO_PUSH"), ('C="ls; git push"; C=ls; bash -c "$C"', "NO_PUSH"),
+    ('F=~/.netrc; F=a; echo "$(cat $F)"', "NO_SECRET"), ("D=../b; D=/tmp/x; ls $D | xargs rm", "NO_DELETE"),
+    ("D=../b; D=/tmp/x; cd $D && python3 - <<'E'\nopen('f', 'w')\nE", "NO_FOLDER"),
+    # a line that goes on hid the next assignment
+    ("D=/tmp/x && \\\nD=../b && \\\nrm -rf $D", "NO_DELETE"), ("F=a && \\\nF=~/.netrc && \\\ncat $F", "NO_SECRET"),
+    ("V=status && \\\nV=push && \\\ngit $V", "NO_PUSH"), ("X=a.db; \\\nX=battles.db; sqlite3 $X 'delete from t'", "NO_DB"),
+    ("D=../b; \\\nif a; then D=/tmp/x; fi; rm -rf $D", "NO_DELETE"), ("D=/tmp/x; \\\nread D; rm -rf $D", "NO_DELETE"),
+    # a value set in one branch, or again later in the loop, was forgotten
+    ("if a; then\nDB=w/battles.db\nfi\nsqlite3 $DB 'delete from t'", "NO_DB"), ("if a\nthen\n  V=push\nfi\ngit $V", "NO_PUSH"),
+    ("if a; then\nF=~/.netrc\nfi\ncat $F", "NO_SECRET"), ("case $1 in\nlive)\nDB=w/battles.db;;\nesac\nsqlite3 $DB 'delete from t'", "NO_DB"),
+    ("case $1 in a) F=~/.netrc;; esac; cat $F", "NO_SECRET"),
+    ("DB=w/site.db; for q in a b; do sqlite3 $DB 'delete from t'; DB=w/site.db; done", "NO_DB"),
+]
+EVERY_LOOP_WORD = [
+    ("for d in build .git; do rm -rf $d; done", "NO_DELETE"), ("for d in build .claude; do rm -rf $d; done", "NO_DELETE"),
+    ("for f in a .netrc; do cat ~/$f; done", "NO_SECRET"), ("for n in 5 10 20; do sleep $n; done", "NO_WAIT"),
+    (f"for d in cache.db battles.db; do sqlite3 {HISTORY}/$d 'vacuum'; done", "NO_DB"),
+    ("for v in status push; do git $v; done", "NO_PUSH"), ("for a in build .; do for b in x .git; do rm -rf $a/$b; done; done", "NO_DELETE"),
+]
+DATABASE_WRITES = [
+    f"cp new.db {HISTORY}/battles.db 2>/dev/null", f"cp new.db {HISTORY}/battles.db > /tmp/log", f"cp new.db {HISTORY}/battles.db -f",
+    f"> {HISTORY}/battles.db", f"dd if=a of={HISTORY}/battles.db", f"install a {HISTORY}/site.db", f"sed -i '' s/a/b/ {HISTORY}/site.db",
+    f"gzip {HISTORY}/battles.db", f"cp /tmp/battles.db {HISTORY}/", f"cp /tmp/battles.db {HISTORY}",
+    "sqlite3 'file:battles.db?mode=ro' \"attach 'site.db' as s; delete from s.t\"", "X=battles.db; sqlite3 $X 'delete from t'",
+    f"echo x | tee {HISTORY}/site.db /tmp/x", f"python3 -c \"open('{HISTORY}/battles.db','wb')\"",
+    f"python3 -c \"import os; os.remove('{HISTORY}/battles.db')\"", f"python3 -c \"import sqlite3; p='{HISTORY}/battles.db'; sqlite3.connect(p)\"",
+    f"python3 - <<'E'\nimport sqlite3\np = '{HISTORY}/battles.db'\nsqlite3.connect(p)\nE",
+    "python3 -c \"connect('file:battles.db?mode=ro', uri=True); connect('site.db')\"",
+    f"rsync -t new.db {HISTORY}/battles.db", "rsync -t w/new.db w/site.db", "rsync -at w/new.db w/site.db",
+]
+STILL_FINE = [
+    "echo x>f", "echo x>/tmp/f", "ls>/dev/null 2>&1", "wc -l<tools/x.py", "echo $((a>b)) $((1<<$n))", "echo 'a>../b/f' \"x<~/.netrc\"",
+    "diff <(sort a) <(sort b)", "exec 3>&1", "ls 2>&-", "grep x <<<\"$S\"", "tee /tmp/f <<<\"$S\"", "for n in 1 2 8; do sleep $n; done",
+    "S=/tmp/x; mkdir -p $S; S=/tmp/y; rm -rf $S", "for d in a b; do cd $d && echo x > f; cd ..; done", "for f in a b; do O=/tmp/$f; echo x > /tmp/$f; done",
+    "if a; then\n D=/tmp/x\nelse\n D=/tmp/y\nfi\necho x > $D", "case $1 in a) D=/tmp/x;; *) D=/tmp/y;; esac; rm -rf $D",
+    "i=0; for f in a b; do i=$((i+1)); echo x > out$i.txt; done", "M='docs: say that git push; rm -rf ../b is refused'; git commit -m \"$M\"",
+    "cat > n.md <<E\n$(date) \\$(git push)\nE", "cat > n.md <<'E'\n$(git push) `git push`\nE", "gzip -c w/battles.db > /tmp/b.gz",
+    "git commit -m \"$(cat <<'E'\nit's a > b; git push\nE\n)\"", "sqlite3 'file:battles.db?mode=ro' \"attach 'file:site.db?mode=ro' as s; select 1\"",
+    "cp w/battles.db /tmp/", "D=$(mktemp -d) && cp w/battles.db $D/ && rm -rf $D", "python3 -c \"open('w/battles.db','rb').read(16)\"",
+    "cd /tmp/x && cp ../y/battles.db .", "python3 -c \"p='w/battles.db'; sqlite3.connect(f'file:{p}?mode=ro', uri=True)\"",
+    "python3 -c \"p='w/battles.db'; shutil.copy(p, '/tmp/b.db')\"",
+]
+
+
+@pytest.mark.parametrize("command, name", GLUED_REDIRECTS + HIDDEN_BY_A_HEREDOC + EVERY_VALUE)
+def test_what_a_command_hid_by_how_it_was_written_is_refused(command, name):
+    assert ask(command) == getattr(guard, name)
+
+
+@pytest.mark.parametrize("command, name", EVERY_LOOP_WORD)
+def test_every_word_of_a_loop_is_checked(command, name):
+    assert ask(command, agent=None, cwd=REPO) == getattr(guard, name)
+    assert ask(command.replace(HISTORY, "../../../" + HISTORY)) == getattr(guard, name)
+
+
+@pytest.mark.parametrize("command", DATABASE_WRITES)
+def test_no_plain_way_of_writing_to_a_live_database_passes(command):
+    assert ask(command, agent=None, cwd=REPO) == guard.NO_DB
+    assert ask(command.replace(HISTORY, "../../../" + HISTORY)) == guard.NO_DB
+
+
+@pytest.mark.parametrize("command", STILL_FINE)
+def test_the_ordinary_commands_that_look_like_these_pass(command):
+    assert ask(command) is None
+
+
+def timed(command):
+    """(the exit code, the reason, the seconds) of the hook as Claude Code runs it, under the system's Python where it is there."""
+    python = "/usr/bin/python3" if sys.platform == "darwin" else sys.executable
+    event = {"tool_name": "Bash", "cwd": MINE, "agent_id": "a", "tool_input": {"command": command}}
+    start = time.monotonic()
+    found = subprocess.run([python, str(HOOKS / "guard.py")], input=json.dumps(event), capture_output=True, text=True, timeout=20,
+                           env={"CLAUDE_PROJECT_DIR": REPO, "HOME": "/h/u"})
+    return found.returncode, found.stderr.strip(), time.monotonic() - start
+
+
+@pytest.mark.parametrize("command", [
+    "for f in " + " ".join(f"a{i}" for i in range(2500)) + "; do wc -l $f; done",
+    "\n".join(f"if a; then D=/tmp/{i}; else D=/tmp/y; fi; echo $D" for i in range(400)),
+    "\n".join(f"for v{i} in a b c; do echo $v{i}; done" for i in range(400)),
+    "cat > x.md <<E\n" + "a $(date) line `ls` of text\n" * 3500 + "E"], ids=["words", "branches", "loops", "heredoc"])
+def test_a_long_command_is_read_to_its_end_in_time(command):
+    code, why, seconds = timed(command + "\ngit push")
+    assert (code, why) == (2, guard.NO_PUSH) and seconds < 5
+
+
+def test_a_command_that_takes_too_long_to_read_is_refused_before_the_hook_runs_out_of_time():
+    words = " ".join(f"a{i}" for i in range(400))
+    code, why, seconds = timed(f"for a in {words}; do for b in {words}; do for c in {words}; do echo $a $b $c; done; done; done")
+    assert (code, why) == (2, guard.NO_TIME) and seconds < 5
+    limit_ = json.loads((ROOT / ".claude" / "settings.json").read_text(encoding="utf-8"))["hooks"]["PreToolUse"]
+    assert all(h["timeout"] >= 2 * guard.TIME_LIMIT for m in limit_ for h in m["hooks"] if "guard.py" in h["command"])
+
+
 HOOK = ".claude/hooks/guard.py"
 GATES_REFUSED = [
-    f"sed -i '' 's/a/b/' {HOOK}", f"perl -pi -e 's/a/b/' {HOOK}", f"echo x > {HOOK}", f"echo x >> {MINE}/{HOOK}", f"cp /tmp/g.py {HOOK}",
+    f"sed -i '' 's/a/b/' {HOOK}", f"perl -pi -e 's/a/b/' {HOOK}", f"echo x > {HOOK}", f"echo x>>{MINE}/{HOOK}", f"cp /tmp/g.py {HOOK}",
     "cp /tmp/guard.py .claude/hooks/", "cp /tmp/settings.json .claude/", "cp -r /tmp/hooks .claude", "cp /tmp/guard.py .claude/hooks/ 2>/dev/null",
     f"mv {HOOK} /tmp/g.py", f"mv /tmp/g.py {HOOK}", "mv .claude/hooks /tmp/h", f"rm {HOOK}", "rm -rf .claude/hooks", "find .claude/hooks -delete",
     f"cat /tmp/g.py | tee {HOOK}", "echo '{}' > .claude/settings.json", "echo '{}' > .claude/settings.local.json", "touch .claude/hooks/new.py",
@@ -723,3 +860,95 @@ def test_an_agent_reads_the_gates_and_writes_beside_them(command):
                                      f"python3 -c \"open('{HOOK}', 'w').write('x')\""])
 def test_the_session_may_change_the_gates(command):
     assert ask(command, agent=None, cwd=REPO) is None
+
+
+# What the last review found (2026-12-31), each with what it must say.
+PUSH_BODY = "<<'E'\ngit push\nE"
+LAST_REVIEW = {
+    "NO_DELETE": [
+        "find build -name x | xargs rm -f; find ../b -name x | xargs rm -f", "ls /tmp/x | xargs rm -rf; ls -d ~/Documents/* | xargs rm -rf",
+        "git ls-files -o | xargs rm; cat list | xargs rm", "ls > /tmp/o && \\\nbash <<'E'\nrm -rf ../b\nE",
+        "rm -rf x; cd ../b; rm -rf x", "D=/tmp/x; for D in $(cat l); do rm -rf $D; done",
+        'bash -c "D=/tmp/x; \\\\\nD=../b; rm -rf \\$D"',
+    ],
+    "NO_PUSH": [
+        f"mkdir -p /tmp/x 2>/dev/null && \\\nbash {PUSH_BODY}", f"bash > /tmp/log {PUSH_BODY}", f"ls > /tmp/o; bash {PUSH_BODY}",
+        f"ssh host bash {PUSH_BODY}", f"if true; then bash; fi {PUSH_BODY}", f"{{ bash; }} {PUSH_BODY}", f"(cd tools; bash; ls) {PUSH_BODY}",
+        f"cat x | /bin/bash -s {PUSH_BODY}", "cat <<E\nx\ngit push", "echo $((git push))",
+        'url="$(gh pr create --title "fix (x)" --body-file b.md)"', "out=\"$(git push origin main 2>&1 | grep '(new)')\"",
+        'out="$( (cd tools; git push) )"', 'out="$(echo "$(git push | grep \'(\')")"',
+    ],
+    "NO_DB": ["n=\"$(sqlite3 w/site.db 'delete from t where a in (1,2)')\""],
+    "NO_SECRET": ["t=\"$(cat ~/.netrc | sed 's/(x)//')\""],
+    "NO_WAIT": ["N=20; N=1; sleep $N; sleep 12", "python3 - <<'E'\nimport time\nfor r in rows:\n" + "    f(r)\n" * 40 + "    time.sleep(5)\nE"],
+}
+LAST_REVIEW_FINE = [
+    "D=build; find $D | xargs rm", "D=/tmp/x; cd $D && python3 - <<'E'\nopen('f', 'w').write('x')\nE",
+    "bash x.sh && cat > n.md <<'E'\nnever git push\nE", "cat > bash <<'E'\nnever git push\nE", "git commit -F - <<'E'\nbash: no git push\nE",
+    "python3 - <<'E'\nimport time\ntime.sleep(1)\nfor r in rows:\n" + "    print(r)\n" * 40 + "E",
+    'echo "a (git push) b"', "x=\"$(grep -c '(' f)\"; echo $x", "python3 -c \"print((1, 2))\"", "f() { ls; }; f",
+    "find build -name x | xargs rm -f; find build -name x | xargs rm -f",
+]
+
+
+@pytest.mark.parametrize("why, command", [(k, c) for k, v in LAST_REVIEW.items() for c in v])
+def test_what_the_last_review_got_through_is_refused(why, command):
+    assert ask(command) == getattr(guard, why)
+
+
+@pytest.mark.parametrize("command", LAST_REVIEW_FINE)
+def test_the_ordinary_commands_beside_the_last_review_pass(command):
+    assert ask(command) is None
+
+
+def test_a_timer_that_fires_after_the_answer_still_refuses(monkeypatch):
+    def timer(_, seconds):
+        if not seconds:
+            raise TimeoutError
+    monkeypatch.setattr(guard.signal, "setitimer", timer)
+    monkeypatch.setattr(guard, "reason", lambda event: guard.NO_PUSH)
+    monkeypatch.setattr(guard.sys, "stdin", __import__("io").StringIO("{}"))
+    before = guard.signal.getsignal(guard.signal.SIGALRM)
+    try:
+        assert guard.main() == 2
+    finally:
+        guard.signal.signal(guard.signal.SIGALRM, before)
+
+
+# What the review before the merge found (2026-12-31).
+TO_A_SHELL = [f"ssh host 'bash -s' {PUSH_BODY}", f"ssh host 'cd x && bash -s' {PUSH_BODY}", f'bash -c "$(cat {PUSH_BODY}\n)"',
+              f"bash <(cat {PUSH_BODY}\n)", f'bash <<< "$(cat {PUSH_BODY}\n)"', f"B=bash; $B {PUSH_BODY}", "V=push; W=$V; git $W"]
+OVER_TWO_VARIABLES = [
+    ("X=$D/y; D=/tmp/x; rm -rf $X", "NO_DELETE"), ("D=/tmp/x; while a; do X=$D/y; rm -rf $X; D=../b; done", "NO_DELETE"),
+    ("D=/tmp/x; D=$(cat f); X=$D/y; rm -rf $X", "NO_DELETE"), ("S=../b; X=$S/y; rm -rf $X", "NO_DELETE"),
+    ("A=$B; B=$A; rm -rf $A", "NO_DELETE"), ("D=/tmp; D=$D/../home; rm -rf $D", "NO_DELETE"),
+    (f"S={HISTORY}; DB=$S/battles.db; sqlite3 $DB 'delete from t'", "NO_DB"), ("cd /tmp/x && ls; cd -; mv w/battles.db w/o.db", "NO_DB"),
+    ("(cd /tmp/x && ls); mv w/battles.db w/o.db", "NO_DB"), ("pushd /tmp/x; ls; popd; mv w/battles.db w/o.db", "NO_DB"),
+    ("A=/tmp/a; B=/tmp/b; while a; do touch $A; A=$B; B=../b; done", "NO_FOLDER"), ("sed -i s/a/b/ w/battles.db-wal", "NO_DB"),
+    (f'sh -c "$(cat <<\'E\'\nsqlite3 {HISTORY}/battles.db vacuum\nE\n)"', "NO_DB")]
+BESIDE_THEM = [
+    "sed -i 's#battles.db#x#' tools/a.py", "sed -i '/battles.db/d' docs/x.md", "perl -pi -e 's/battles.db/x/' tools/a.py",
+    "sed -i 's/a/b/' docs/battles.db.md", "S=/tmp/x; DB=$S/battles.db; sqlite3 $DB .tables",
+    "MSG=$(cat <<'E'\na\nE\n)", "MSG=\"$(cat <<'E'\na\nE\n)\"; echo $MSG", "N=$(python3 - <<'E'\nprint(1)\nE\n)",
+    "D=/tmp/x; while read f; do echo $D/$f; done <<'E'\na\nE", "N=1; (cat) <<'E'\na\nE",
+    "T=$(mktemp -d); DB=$T/battles.db; sqlite3 $DB .tables", "S=/tmp/x; O=$S/out; rm -rf $O",
+    f"git commit -m \"$(cat {PUSH_BODY}\n)\"", f"bash x.sh; git commit -m \"$(cat {PUSH_BODY}\n)\"", f"git commit -m 'bash -s reads it' -F - {PUSH_BODY}"]
+
+
+@pytest.mark.parametrize("command, name", [(c, "NO_PUSH") for c in TO_A_SHELL] + OVER_TWO_VARIABLES)
+def test_what_reaches_a_shell_or_a_path_by_a_detour_is_refused(command, name):
+    assert ask(command) == getattr(guard, name)
+
+
+@pytest.mark.parametrize("command", BESIDE_THEM)
+def test_the_ordinary_commands_beside_a_detour_pass(command):
+    assert ask(command) is None
+
+
+@pytest.mark.parametrize("command", [
+    f"for a in {' '.join(f'w{i}' for i in range(40))}; do O=/tmp/$a; L=$O/log; E=$O/err; python3 x.py $a -o $O > $L 2> $E; done",
+    f"for a in {' '.join(f'w{i}' for i in range(20))}; do for b in {' '.join(f'v{i}' for i in range(20))}; do O=/tmp/$a-$b.txt; "
+    "python3 x.py $a $b > $O; done; done"], ids=["one", "nested"])
+def test_a_loop_whose_variables_build_on_each_other_is_read_in_time(command):
+    start = time.monotonic()
+    assert ask(command, agent=None, cwd=REPO) is None and time.monotonic() - start < 1

@@ -1,6 +1,7 @@
 """scripts/pr_gate.py: the --report lines (ENV-4) with an injected git, and the whole command on a made-up tree (ENV-11)."""
 import contextlib
 import io
+import json
 import os
 import re
 import shutil
@@ -13,9 +14,17 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 import pr_gate  # noqa: E402
+import tests  # noqa: E402,F401  (its guard, also when this file is run by itself)
 from scripts import affected  # noqa: E402  (pr_gate loads it under this name, inside run_changed)
 
 PATCH = "+    def test_a(self):\n+        pass\n+    async def test_b(self):\n     def test_old(self):\n+# def test_comment\n"
+
+
+def setUpModule():
+    """No test reads the config of the machine it runs on: on the PC itself pr_gate.py would start itself again."""
+    env = mock.patch.dict(os.environ, {"GAMELAB_PC_CONFIG": os.devnull})
+    env.start()
+    unittest.addModuleCleanup(env.stop)
 
 
 def fake_git(branch="feat", head="abc1234", merge_base="b" * 40, ahead="3", porcelain=" M a\n?? b", numstat="", patch="",
@@ -96,6 +105,7 @@ class MainTest(unittest.TestCase):
             step = st.enter_context(mock.patch.object(pr_gate, "step", return_value=ok))
             st.enter_context(mock.patch.object(pr_gate, "compile_oldest", return_value=ok))
             st.enter_context(mock.patch.object(pr_gate, "coverage", return_value=ok))
+            st.enter_context(mock.patch.object(pr_gate, "web_ui", return_value=ok))
             st.enter_context(mock.patch.object(pr_gate.pytest_parts, "run", self.tests))
             st.enter_context(mock.patch.object(pr_gate, "report_lines", return_value=["R1", "R2", "R3"]))
             for p in extra:
@@ -175,6 +185,45 @@ class MainTest(unittest.TestCase):
         self.tests.assert_not_called()
         self.assertEqual((code, self.pytest_line(lines)), (0, "pytest (changed only): PASS 5 passed, 0 skipped, 0 failed of 5; "
                          "on the PC 5 in 7 s; 2 of 3 test files, map of abc; no gate"))
+
+    def on_the_pc_itself(self, options=None, before=lambda root: None, **config):
+        """`--changed` with a config that says `here`; the calls of execv."""
+        with tempfile.TemporaryDirectory() as tmp:
+            file, root = Path(tmp).resolve() / "pc.json", Path(tmp).resolve() / "pcroot"
+            file.write_text(json.dumps({"here": True, "wsl_root": str(root), **config}), encoding="utf-8")
+            self.root = root
+            before(root)
+            with mock.patch.dict(os.environ, {"GAMELAB_PC_CONFIG": str(file)}), \
+                    mock.patch.object(pr_gate.sys, "_xoptions", {} if options is None else options), \
+                    mock.patch.object(pr_gate.os, "execv", side_effect=SystemExit(77)) as execv:
+                code, lines, _ = self.changed((["tests/test_a.py"], None, []))
+            return code, lines, execv.call_args_list
+
+    def test_changed_on_the_pc_itself_runs_every_chosen_test_here(self):
+        code, lines, again = self.on_the_pc_itself({"gamelab_root": "x"})
+        self.pc.assert_not_called()
+        self.assertEqual((code, again, self.tests.call_args.kwargs["args"]), (0, [], ["tests/test_a.py"]))
+        self.assertTrue(self.pytest_line(lines).endswith("; all here, this machine is the PC; 1 of 3 test files, map of abc; no gate"), lines)
+
+    def test_on_the_pc_itself_the_command_starts_again_under_the_cap(self):
+        code, lines, [again] = self.on_the_pc_itself()
+        line = [pr_gate.PY, "-X", f"gamelab_root={self.root}", str(Path(pr_gate.__file__).resolve()), "--changed"]
+        self.assertEqual((code, lines, again), (77, [], mock.call(pr_gate.PY, line)))
+
+    def test_on_the_pc_itself_a_cap_without_its_wrapper(self):
+        def cap(root):
+            (root / "staging").mkdir(parents=True)
+            (root / "staging" / "threads").write_text("3\n", encoding="utf-8")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            code, lines, again = self.on_the_pc_itself(before=cap)
+        self.assertEqual((code, lines, again), (2, [], []))
+        self.assertIn("the wrapper of the cap, PCROOT/staging/capped-python, is missing on the PC", err.getvalue())
+
+    def test_a_config_that_cannot_be_used_is_not_the_pc_itself(self):
+        code, _, again = self.on_the_pc_itself(ssh="someone@pc.example")
+        self.assertEqual((code, again), (0, []))
+        self.pc.assert_called_once_with(["tests/test_a.py"])  # `pc.py test` says why, and the tests run here
 
     def shared(self, counts, bad, left, *here, tests=("tests/test_a.py",)):
         """run_changed with a PC that gave `counts`, and this machine's runs: of the left ids, then of the files again."""
@@ -304,13 +353,15 @@ class MainTest(unittest.TestCase):
         with mock.patch.object(pr_gate, "step", side_effect=lambda name, *a, **k: ends(name)()), \
                 mock.patch.object(pr_gate, "compile_oldest", ends("oldest")), \
                 mock.patch.object(pr_gate, "personal_check", ends("personal check")), \
+                mock.patch.object(pr_gate, "web_ui", ends("web ui")), \
                 mock.patch.object(pr_gate, "run_tests", ends("pytest")), \
                 mock.patch.object(pr_gate, "coverage", ends("coverage")), \
                 contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as e:
             pr_gate.main([])
-        lines = [f"{n}: PASS" for n in ("compileall", "oldest", "data check", "personal check", "pytest", "coverage")]
+        lines = [f"{n}: PASS" for n in ("compileall", "oldest", "data check", "personal check", "web ui", "pytest",
+                                           "coverage")]
         self.assertEqual((e.exception.code, out.getvalue().splitlines()), (0, lines))
-        self.assertEqual(seen, [lines[:n] for n in range(6)])
+        self.assertEqual(seen, [lines[:n] for n in range(7)])
 
     def test_report_with_sim_and_base_still_ends_with_the_three_lines(self):
         with tempfile.TemporaryDirectory() as work:
@@ -321,6 +372,27 @@ class MainTest(unittest.TestCase):
             code, lines, _ = self.run_main(["--report", "--sim", "--base", "--no-tests"], extra)
         self.assertEqual((code, lines[-3:]), (0, ["R1", "R2", "R3"]))
         self.assertTrue(any("(origin/main)" in l for l in lines))
+
+
+class WebUiTest(unittest.TestCase):
+    def line(self, body=None, **kw):
+        with tempfile.TemporaryDirectory() as tmp:
+            if body is not None:
+                (Path(tmp) / "scripts").mkdir()
+                (Path(tmp) / "scripts/webui_build.py").write_text(body, encoding="utf-8")
+            return pr_gate.web_ui(cwd=tmp, **kw)
+
+    def test_the_line_says_what_the_build_said(self):
+        self.assertEqual(self.line("print('webui: current, 3 pages')"), (True, "web ui: PASS current, 3 pages"))
+        self.assertEqual(self.line("import sys; sys.exit('webui: the build failed: x')"),
+                         (False, "web ui: FAIL the build failed: x"))
+
+    def test_without_the_packages_it_fails_because_the_tests_skip(self):
+        missing = "import sys; print('webui: run: X', file=sys.stderr); sys.exit(3)"
+        self.assertEqual(self.line(missing, on_pc=True), (True, "web ui: SKIPPED, the tests that draw a page are left for the Mac: run: X"))
+        self.assertEqual(self.line(missing),
+                         (False, "web ui: FAIL, every test that draws a page skips: run: X"))
+        self.assertEqual(self.line(), (True, "web ui: SKIPPED, no scripts/webui_build.py in this tree"))
 
 
 class PersonalCheckTest(unittest.TestCase):
@@ -486,9 +558,9 @@ class CommandTest(unittest.TestCase):
         code, out, err = self.gate("--report", "--jobs", "2")
         self.assertEqual(code, 0, (out, err))
         self.assertEqual([x.partition(":")[0] for x in out], [
-            "compileall", "compileall 3.11", "data check", "personal check", "pytest", "coverage",
+            "compileall", "compileall 3.11", "data check", "personal check", "web ui", "pytest", "coverage",
             "branch", "changed", "tests added"])
-        self.assertRegex(out[4], r"^pytest: PASS 1 passed, 0 skipped, 0 failed of 1 in 1 parts, 1 at a time, \d+ s$")
+        self.assertRegex(out[5], r"^pytest: PASS 1 passed, 0 skipped, 0 failed of 1 in 1 parts, 1 at a time, \d+ s$")
         self.assertTrue(all(x.startswith("now: ") for x in err), err)
         for text in ("now: compileall started", "now: data check started", "now: personal check started"):
             self.assertIn(text, err)
@@ -499,7 +571,7 @@ class CommandTest(unittest.TestCase):
         self.write("tests/test_b.py", TESTS)
         code, out, err = self.gate()
         self.assertEqual(code, 1)
-        self.assertRegex(out[4], r"^pytest: FAIL 3 passed, 1 skipped, 2 failed of 6 in 2 parts, .*; failed: "
+        self.assertRegex(out[5], r"^pytest: FAIL 3 passed, 1 skipped, 2 failed of 6 in 2 parts, .*; failed: "
                                  r"tests/test_b\.py::test_bad, tests/test_b\.py::test_fixture$")
         self.assertFalse([x for x in err if re.match(r"[^:]+: (PASS|FAIL|SKIPPED)\b", x)])
 
@@ -507,7 +579,7 @@ class CommandTest(unittest.TestCase):
         self.write("tests/test_b.py", "import no_such_module_q\ndef test_a(): pass\n")
         code, out, _ = self.gate()
         self.assertEqual(code, 1)
-        self.assertRegex(out[4], r"^pytest: FAIL .*tests/test_b\.py")
+        self.assertRegex(out[5], r"^pytest: FAIL .*tests/test_b\.py")
 
     def test_after_pc_runs_only_the_listed_tests_each_once(self):
         self.write("tests/test_b.py", TESTS)

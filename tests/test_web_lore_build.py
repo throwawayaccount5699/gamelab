@@ -40,10 +40,10 @@ def data(tag="a"):
     return {
         "chapters": [{"id": 1, "name": t("C" + tag), "order": t("o"), "text": t("x"), "tip": t("")}],
         "lines": [
-            {"id": 10001, "chapter": 1, "type": 2, "name": t("L1"),
+            {"id": 1001, "chapter": 1, "type": 2, "name": t("L1"),
              "steps": [{"task": 1, "step": 1, "story": t("s1"), "detail": t("d1"),
                         "plots": [{"id": 500, "kind": "k", "des": t("pd"), "outline": {"en": "ol", "status": "en"}}]}]},
-            {"id": 10002, "chapter": 1, "type": 2, "name": t("L2"),
+            {"id": 1002, "chapter": 1, "type": 2, "name": t("L2"),
              "steps": [{"task": 1, "step": 1, "story": t(""), "detail": t(""),
                         "plots": [{"id": 500, "kind": "k", "des": t("pd"), "outline": {"en": "", "status": "empty"}},
                                   {"id": 600, "kind": "j", "des": t("p6"), "outline": {"en": "", "status": "empty"}}]}]},

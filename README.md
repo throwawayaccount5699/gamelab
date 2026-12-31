@@ -14,7 +14,7 @@ yours will differ.
 
 | Part | Total | Command | Needs |
 |---|---|---|---|
-| [Protocol catalog](docs/protocol/README.md) | 3,034 rows: 1,446 client to server, 1,441 server to client, 147 pushes | `python -m tools.catalog_doc` | nothing |
+| [Protocol catalog](docs/protocol/README.md) | 3,036 rows: 1,447 client to server, 1,442 server to client, 147 pushes | `python -m tools.catalog_doc` | nothing |
 | Message schemas, written out as `.proto` files | 214 in the iOS 1.8.21 build | `python -m tools.find_descriptors ../afk-work/igame/Pb/igame.pbe` | the decoded script pack |
 | [Battle simulator](docs/sim/rules.md) | 152 of 152 recorded battles reproduce exactly | `python -m tools.replay_all` | the decoded script packs, your own captures |
 | Tests | those that need game files skip without them | `python -m pytest -q` | nothing |

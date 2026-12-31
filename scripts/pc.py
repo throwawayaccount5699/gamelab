@@ -1,4 +1,4 @@
-"""Drive the run-only PC from the Mac: simulation runs and gates inside its WSL distro, over SSH (ENV-8).
+"""Drive the PC: simulation runs and gates inside its WSL distro, from the Mac over SSH or on the PC itself (ENV-8).
 
 Why: the PC computes several times faster than the Mac, but the work done there by hand needed a new shell script
 for every question. Each verb here is one such question. The PC's half is scripts/pc_remote.py, sent over and run
@@ -81,12 +81,18 @@ store never travels. `inputs --push` brings the file in line with the store befo
 of a row in FORMATION_ROWS, or of the floor ladder with --records, is refused while the file is not what the store gives (R16). A machine without the store does
 neither.
 
-Config, WORK/pc-sync/pc.json (GAMELAB_PC_CONFIG names another file): `ssh` (the destination), `distro`, `user`,
+On the PC itself. A config with `"here": true` needs no `ssh`, `distro` or `user`: `Here` starts the same helper on this
+machine. "The PC" is then the run root and "this machine" the project beside it, and results still come home through
+`fetch` and `spool` alone, so a run root that is, holds or lies in a folder of the project is refused. A run is started as
+a unit of the user's systemd, which a restart of the program that asked for it does not end; without one it gets a session
+of its own.
+
+Config, WORK/pc-sync/pc.json (GAMELAB_PC_CONFIG names another file): `here`, or `ssh` (the destination), `distro`, `user`;
 `wsl_root` (the run root inside WSL, absolute), and optionally `wsl_python`, `uv` and `tests_root` (the root of `test`,
 default `<wsl_root>-tests`). Other keys are ignored. With a cap on the processors (`threads`), `wsl_python` is
 `<wsl_root>/staging/capped-python`, which every python of ours on the PC is then started through.
 
-The transport. Every call is `ssh <ssh> wsl.exe -d <distro> -u <user> --cd / -- <command>` with its data on standard
+The transport over SSH. Every call is `ssh <ssh> wsl.exe -d <distro> -u <user> --cd / -- <command>` with its data on standard
 input, because a command line has a length limit and two shells' quoting: only the config's values, checked against
 VALUE, go on it. A missing helper is installed once through `bash -s` and the call repeated.
 
@@ -138,10 +144,24 @@ from tools import clean_streams  # noqa: E402
 
 CONFIG_ENV = "GAMELAB_PC_CONFIG"
 REQUIRED = ("ssh", "distro", "user", "wsl_root")
+REQUIRED_HERE = ("wsl_root",)
 DEFAULTS = {"wsl_python": "python3", "uv": "~/.local/bin/uv"}
 OPTIONAL = ("tests_root",)
 VALUE = re.compile(r"(?!-)[A-Za-z0-9_.@/~-]+")  # no leading dash: ssh and wsl.exe would read an option
+NO_RESUME = "do not resume it: a half-written result may lie where a run takes it for a saved one"
+# What to do with a run that was ended while something was wrong below the run root.
+AFTERWARDS = "take what is wrong away, then fetch {0} --partial, or drop {0}; " + NO_RESUME
+# The same for a run whose record cannot be read: pc_remote.mend() writes it again. `--keep`: a drop asks without it when
+# `live` has placed files. {1}: what comes first.
+UNREADABLE = ("leave the record as it is; {1}then `drop {0} --keep` ends the run and moves its files to the trash of the run "
+              "root; to have what it finished, `fetch {0} --partial` before that (exit 1, as for every part; not for a canary); "
+              + NO_RESUME)
+# {0}: the group's number. The leader of a run that waits behind another one ignores INT.
+END_GROUP = "`kill -INT -- -{0}`, and when it is still live after 10 s, as a queued run is, `kill -KILL -- -{0}`"
+ROOT_OPTION = "gamelab_root"  # a `-X` option that python itself ignores: see capped()
 HELPER = ROOT / "scripts" / "pc_remote.py"
+RECORD = re.compile(r"runs/[^/]+/attempt-\d+\.json")
+UNSEEN = (".venv", ".git")  # folders that leads_out() and project_folders() do not look into
 MARK = b"@@pc "
 SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=15",
        "-o", "ServerAliveCountMax=3"]
@@ -329,7 +349,9 @@ class Damaged(PcError):
     """What arrived is not what was sent."""
 
 
-def load_config():
+def load_config(stop=False):
+    """With `stop` a run root in a folder of the project is no refusal but the config's `fault`: a link that somebody made
+    in the project may be the cause, and the run has to end all the same."""
     path = Path(os.environ.get(CONFIG_ENV) or paths.work_dir("pc-sync") / "pc.json")
     hint = f"({CONFIG_ENV} names another file)"
     try:
@@ -340,19 +362,229 @@ def load_config():
         raise PcError(f"the PC config cannot be read as JSON {hint}", 2) from None
     if not isinstance(raw, dict):
         raise PcError(f"the PC config is not a JSON object {hint}", 2)
-    config = {**DEFAULTS, **{k: raw[k] for k in (*REQUIRED, *DEFAULTS, *OPTIONAL) if k in raw}}
-    for key in REQUIRED:
+    here = raw.get("here", False)
+    if not isinstance(here, bool):
+        raise PcError("the PC config's `here` is not true or false", 2)
+    if here and "ssh" in raw:
+        raise PcError("the PC config has both `here` and `ssh`: `here` is for the PC itself, `ssh` for another machine", 2)
+    required = REQUIRED_HERE if here else REQUIRED
+    config = {**DEFAULTS, **{k: raw[k] for k in (*required, *DEFAULTS, *OPTIONAL) if k in raw}}
+    for key in required:
         if key not in config:
             raise PcError(f"the PC config has no `{key}`", 2)
-    for key, value in config.items():
-        if not isinstance(value, str) or not VALUE.fullmatch(value):
-            raise PcError(f"the PC config's `{key}` holds a character that is not allowed", 2)
+    texts(config)
     if not config["wsl_root"].startswith("/"):
         raise PcError("the PC config's `wsl_root` is not an absolute path", 2)
+    if here:
+        resolve_here(config)
+        texts(config)
     run, tests = (Path(posixpath.normpath(p)) for p in (config["wsl_root"], tests_root(config)))
     if not tests.is_absolute() or run == tests or run in tests.parents or tests in run.parents:
         raise PcError("the PC config's `tests_root` is not absolute, or is `wsl_root`, inside it or around it", 2)
+    if here:
+        config["here"] = True
+        try:
+            away_from_the_project(run, tests)
+        except PcError as e:
+            if not stop:
+                raise
+            config["fault"] = str(e)
     return config
+
+
+def texts(config):
+    """Refuse a value that may not go on a command line."""
+    for key, value in config.items():
+        if not isinstance(value, str) or not VALUE.fullmatch(value):
+            raise PcError(f"the PC config's `{key}` holds a character that is not allowed", 2)
+
+
+def real(path):
+    """`path` with every link followed; None when a link leads to itself or a folder on the way cannot be read."""
+    try:
+        return Path(path).resolve()
+    except (OSError, RuntimeError):  # RuntimeError: a link to itself, before Python 3.13
+        return None
+
+
+def project_folders():
+    """The real places of the project: its folders, those in use and the default ones, whatever GAMELAB_WORK_DIR says,
+    and what the links in them and in the folders directly below them lead to."""
+    beside = paths.main_checkout().parent
+    names = (*pc_remote.WORK_FOLDERS, paths.NOTES_DIR_NAME)
+    notes = os.environ.get(paths.NOTES_DIR_ENV)
+    todo = [(folder, 0) for folder in (
+        paths.main_checkout(), paths.work_dir(), paths.game_dir(), *([Path(notes).expanduser()] if notes else []),
+        *(folder / name for folder in (beside, paths.work_dir().parent) for name in names))]
+    found = {real(folder) for folder, _ in todo}
+    while todo:
+        folder, depth = todo.pop()
+        with contextlib.suppress(OSError), os.scandir(folder) as entries:
+            for entry in entries:
+                if entry.is_symlink():
+                    found.add(real(entry.path))
+                elif not depth and entry.name not in UNSEEN and entry.is_dir():
+                    todo.append((entry.path, 1))
+    return found - {None}
+
+
+def resolve_here(config):
+    """Put what the paths of a `here` config really are into it. A linked root would pass the check by its name, and the
+    helper's ours() compares the real paths of processes."""
+    given, wanted = config["wsl_root"].rstrip("/"), os.path.expanduser(tests_root(config))
+    if not wanted.startswith("/"):
+        raise PcError("the PC config's `tests_root` is not absolute", 2)
+    for key, path in (("wsl_root", config["wsl_root"]), ("tests_root", wanted)):
+        place = real(path)
+        if place is None:
+            raise PcError(f"the PC config's `{key}` has a link that leads to itself, or a folder that cannot be read", 2)
+        if key == "wsl_root" or str(place) != tests_root(config):
+            config[key] = str(place)
+    python = os.path.expanduser(config["wsl_python"])  # a shell does it over ssh
+    config["wsl_python"] = config["wsl_root"] + python[len(given):] if python.startswith(f"{given}/") else python
+
+
+def away_from_the_project(*roots):
+    """Refuse a root that is, holds or lies in a folder of the project: a run would write there past every guard of
+    `fetch`."""
+    project = project_folders()
+    for root in roots:
+        if any(root == p or root in p.parents or p in root.parents for p in project):
+            raise PcError("the PC config's `wsl_root` or `tests_root` is, holds or lies in a folder of the project: a run "
+                          "root is a folder of its own", 2)
+
+
+def leads_out(root):
+    """The first of faults(), for a printed line, or None."""
+    return next((why for _, why in faults(root)), None)
+
+
+def faults(root):
+    """(relative path, why) of each thing below the run root `root` through which a run could write to another place:
+
+    - a link to a folder outside of the root, or to anything in the project. One to another file, as a .venv has one to its
+      python, is fine;
+    - a file of the work folders with a second hard link, whose other name may be a saved result;
+    - a clone that is a worktree of another repository;
+    - what cannot be told: a link to itself, a folder that cannot be read.
+
+    No file is opened. Not looked into: what git and uv make, the trash, the temporary folder of a run, which no other
+    run gets, and the record of an attempt: the helper reads it and puts a new file in its place, never through it, and
+    pc_remote.mend() needs the command that this would refuse."""
+    root, project, todo = Path(root), project_folders(), [Path(root)]
+
+    def fault(entry, rel, parts):
+        if RECORD.fullmatch(rel):
+            return None
+        if entry.is_symlink():
+            target = real(entry.path)
+            if target is None:
+                return f"a link that leads to itself: {rel}"
+            if root not in (target, *target.parents) and (
+                    os.path.isdir(target) or not project.isdisjoint((target, *target.parents))):
+                return f"a link that leads out of it: {rel}"
+        elif entry.is_dir():
+            if entry.name not in UNSEEN and rel != "trash" and not (parts[0] == "runs" and parts[2:] == ["tmp"]):
+                todo.append(Path(entry.path))
+        elif rel == f"{pc_remote.CLONE}/.git":
+            return f"a .git that is a file and names another repository: {rel}"
+        elif parts[0] in pc_remote.WORK_FOLDERS and entry.stat(follow_symlinks=False).st_nlink > 1:
+            return f"a file with a second hard link: {rel}"
+    while todo:
+        folder = todo.pop()
+        try:
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    rel = os.path.relpath(entry.path, root)
+                    with contextlib.suppress(FileNotFoundError):  # a live run took it away meanwhile
+                        if why := fault(entry, rel, rel.split("/")):
+                            yield rel, why
+        except (FileNotFoundError, NotADirectoryError):
+            pass
+        except OSError:
+            rel = folder.relative_to(root).as_posix()
+            yield rel, f"a folder that cannot be read: {rel}"
+
+
+def unit_of(pid, proc="/proc"):
+    """The unit that `systemd-run` made for the process, or None. Any other unit holds more than the run: that of a login
+    session, or one whose main process is the program that started the run."""
+    try:
+        text = Path(proc, str(pid), "cgroup").read_text(encoding="utf-8")
+        found = re.search(r"/(run-[\w-]+\.service)$", text, re.M)
+        main = found and subprocess.run(["systemctl", "--user", "show", "--property=MainPID", "--value", found[1]],
+                                        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return found[1] if main == str(pid) else None
+
+
+def record_of(root, name, wrong=True):
+    """The record of the run's last attempt, {} when there is none. One that cannot be read says nothing about the
+    process, so that is said, never that there is none. `wrong`: whether something is wrong below the run root too."""
+    folder = Path(root, "runs", name)
+    if not re.fullmatch(pc_remote.NAME, name) or not folder.is_dir():
+        return {}
+    try:
+        return pc_remote.sound_attempt(folder)[1]
+    except (OSError, ValueError) as e:
+        first = "take away what is wrong below the run root (`runs` names it), " if wrong else ""
+        raise PcError(f"the record of {name} cannot be read, so its process is not known; look for it with "
+                      f"`ps -A -o pid,pgid,lstart,args | grep runs/{name}/`, and end its group with "
+                      f"{END_GROUP.format('PGID')}; " + UNREADABLE.format(name, first), 2, f"{type(e).__name__}: {e}") from None
+
+
+def left_line(name, left):
+    """For a printed line: the processes of the run that outlived its leader."""
+    pids = " ".join(map(str, left))
+    return (f"processes of the group of {name} that are still live: {pids}; its leader is gone, so nothing ends them: look at "
+            f"them with `ps -o pid,lstart,args -p {','.join(map(str, left))}`, then `kill {pids}`")
+
+
+def by_hand(root, name):
+    """How to end the run without the helper, for a printed line."""
+    try:
+        record = record_of(root, name)
+    except PcError as e:
+        return str(e)
+    left = pc_remote.left_of(record)
+    if left:
+        return f"{left_line(name, left)}; {AFTERWARDS.format(name)}"
+    pid = record.get("pid")
+    if pid is None or pc_remote.pid_start(pid) != record["start"]:
+        return f"no live process of {q.clean(name)} was found"
+    unit = unit_of(pid)
+    return f"to end it by hand: process {pid}, {END_GROUP.format(pid)}" \
+        + (f", or `systemctl --user stop {unit}`" if unit else "") + f"; {AFTERWARDS.format(name)}"
+
+
+def here_config():
+    """The config when this machine is the PC (`here`), else None; also None for one that cannot be used, which main()
+    refuses with its reason."""
+    try:
+        config = load_config()
+    except PcError:
+        return None
+    return config if "here" in config else None
+
+
+def capped(config, argv):
+    """`argv`, a python of this machine with its arguments, under the cap of `threads`. The option names the run root, so
+    that the helper's ours() finds the process: `threads` moves it while it runs, and `check` counts it."""
+    line = [argv[0], "-X", f"{ROOT_OPTION}={config['wsl_root']}", *argv[1:]]
+    if pc_remote.cap_of(config["wsl_root"]) is None:
+        return line
+    wrapper = f"{config['wsl_root']}/{pc_remote.WRAPPER}"
+    if not os.path.exists(wrapper):
+        raise PcError(no_wrapper(wrapper, there=False), 2)
+    return [wrapper, "-I", "-c", "import os, sys; os.execv(sys.argv[1], sys.argv[1:])", *line]
+
+
+def no_wrapper(python, there):
+    """Nothing can be started through the wrapper of the cap, so `threads` cannot write it again either: say how."""
+    return (f"the wrapper of the cap, {python}, " + ("does not start its python" if there else "is missing on the PC")
+            + '; set "wsl_python" in the PC config (pc.json) to a python of the PC (python3), run `pc.py threads N`, '
+            "then set it back")
 
 
 def tests_root(config):
@@ -368,12 +600,15 @@ class Ssh:
         self.source = HELPER.read_bytes()
         self.sha = hashlib.sha256(self.source).hexdigest()
         self.helper = f"{self.root}/staging/helper-{self.sha[:12]}.py"
-        home = f"/home/{config['user']}"
-        names = {home: "HOME", config["ssh"]: "<pc>", tests_root(config): "PCTESTS", self.root: "PCROOT",
-                 **{p: "<pc>" for p in config["ssh"].split("@") if p}}
+        names = {**self.private(), tests_root(config): "PCTESTS", self.root: "PCROOT"}
         self._names = {k.lower(): v for k, v in names.items()}
         self._rx = re.compile("|".join(re.escape(n) + (r"(?![\w.-])" if names[n] == "HOME" else "")
                                        for n in sorted(names, key=len, reverse=True)), re.I)
+
+    def private(self):
+        """{what no printed line may hold: what stands there instead}, beside the two roots."""
+        ssh = self.config["ssh"]
+        return {f"/home/{self.config['user']}": "HOME", ssh: "<pc>", **{p: "<pc>" for p in ssh.split("@") if p}}
 
     def scrub(self, text):
         """`text` with <pc> for the ssh destination and each part of it, PCROOT for the run root and HOME for
@@ -384,10 +619,22 @@ class Ssh:
         c = self.config
         return [*SSH, c["ssh"], f"wsl.exe -d {c['distro']} -u {c['user']} --cd / -- {' '.join(command)}"]
 
+    def guard(self):
+        """Refuse a run root through which a run would write elsewhere: only Here can look."""
+
+    def stopping(self, name):
+        """What is wrong below the run root while the run `name` is stopped all the same, or None: only Here can look."""
+
+    def refuse_unsorted(self):
+        """Refuse a new attempt while a half-written result may lie where it reads: only Here stops a run so."""
+
+    def environment(self):
+        """What a process started here gets; None: what this one has."""
+
     def run(self, argv, stdin, timeout):
         """One process: (exit code, stdout, stderr), as bytes. wsl.exe writes its own messages as UTF-16."""
         try:
-            p = subprocess.run(argv, input=stdin, capture_output=True, timeout=timeout)
+            p = subprocess.run(argv, input=stdin, capture_output=True, timeout=timeout, env=self.environment())
         except subprocess.TimeoutExpired:
             raise PcError(f"the PC did not answer within {timeout:g} s") from None
         except OSError as e:
@@ -464,12 +711,8 @@ class Ssh:
         return reply["data"], download
 
     def no_wrapper(self, result):
-        """Nothing was started through the wrapper of the cap, so `threads` cannot write it again either: say how."""
         there = self.run(self.argv(["test", "-e", self.python]), b"", CALL_TIMEOUT)[0] != 1
-        raise PcError(f"the wrapper of the cap, {self.python}, "
-                      + ("does not start its python" if there else "is missing on the PC")
-                      + '; set "wsl_python" in the PC config (pc.json) to a python of the PC (python3), run '
-                      "`pc.py threads N`, then set it back", detail=b"\n".join(result[1:]).decode("utf-8", "replace"))
+        raise PcError(no_wrapper(self.python, there), detail=b"\n".join(result[1:]).decode("utf-8", "replace"))
 
     def runner(self, name, attempt):
         if not re.fullmatch(pc_remote.NAME, name):  # it goes on a command line
@@ -500,7 +743,101 @@ class Local(Ssh):
 
     def anchor(self, name, attempt):
         subprocess.Popen(self.runner(name, attempt), cwd=self.root, start_new_session=True, stdin=subprocess.DEVNULL,
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=self.environment())
+
+
+class Here(Local):
+    """The PC itself (`"here": true`): the helper is a child of this process, and a run a unit of the user's systemd."""
+
+    def private(self):
+        return {str(Path.home()): "HOME"}
+
+    def argv(self, command):
+        return ["env", *command]  # a program that is not there is exit 127, as over ssh: see call()
+
+    def environment(self):
+        """Without git's variables: a hook that calls pc.py has them, and they would name the project's repository."""
+        return {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+
+    looked = False
+    wrong = None  # what stopping() found
+    UNSORTED = "unsorted"  # in the folder of a run that was stopped so: its broken results are still in their places
+
+    def stopping(self, name):
+        """Let the calls of a `stop` through although something is wrong, because the run may be doing harm. Not when the
+        stop itself would go through it: then the line says how to end the run by hand."""
+        found = list(faults(self.root))
+        for rel, why in found:
+            if rel in (".", "runs") or rel.split("/")[0] == "staging" or f"{rel}/".startswith(f"runs/{name}/"):
+                raise PcError(f"the run root holds {q.clean(why)}, so nothing can be stopped through it; "
+                              + by_hand(self.root, name), 2)
+        self.looked = True
+        below = f"the run root holds {q.clean(found[0][1])}" + (f", and {len(found) - 1} more" if found[1:] else "") \
+            if found else None
+        self.wrong = "; ".join(filter(None, (self.config.get("fault"), below))) or None
+        record_of(self.root, name, bool(self.wrong))
+        return self.wrong
+
+    def mark_unsorted(self, name):
+        """Before the stop, so that one that is cut leaves the mark. Returns the mark's path, or None for a run whose broken
+        results were moved away when it ended: it is over, and its record says so."""
+        folder = Path(self.root, "runs", name)
+        if not re.fullmatch(pc_remote.NAME, name) or not (folder / "ticket.json").is_file():
+            return None
+        state = pc_remote.run_state(folder)
+        if state not in ("queued", "running") and (state != "died" or record_of(self.root, name).get("state") == "died"):
+            return None
+        mark = folder / self.UNSORTED
+        mark.touch()
+        return mark
+
+    def refuse_unsorted(self):
+        for mark in sorted(Path(self.root, "runs").glob(f"*/{self.UNSORTED}")):
+            if not (mark.parent / "fetched").exists():
+                name = mark.parent.name
+                raise PcError(f"{name} was stopped while something was wrong below the run root, so a half-written result may "
+                              f"lie where a run takes it for a saved one: fetch {name} --partial, or drop {name}", 4)
+
+    def run(self, argv, stdin, timeout):
+        """While something is wrong the helper comes over standard input, as in mark(), without what moves results away:
+        that would go through a link too."""
+        if self.wrong and argv[-1:] == [self.helper]:
+            script = (f"import io\nfar = {{'__name__': 'pc_remote'}}\nexec({self.source.decode('ascii')!r}, far)\n"
+                      "far['set_aside_broken'] = lambda root, folder: None\n"
+                      f"far['respond'](lambda: far['answer'](far['Path']({self.root!r}), io.BytesIO({stdin!r})))\n")
+            argv, stdin = [*argv[:-1], "-"], script.encode("ascii")
+        return super().run(argv, stdin, timeout)
+
+    def guard(self):
+        """Once a command: a push calls the helper for every part."""
+        if not self.looked:
+            why = leads_out(self.root)
+            if why:
+                raise PcError(f"the run root holds {q.clean(why)}; a run could write there past every guard of `fetch`: "
+                              "take it away", 2)
+            self.looked = True
+
+    def call(self, verb, *a, **k):
+        """`t_*` are the verbs of the tests root, which the helper looks at itself (apart())."""
+        if not verb.startswith("t_"):
+            self.guard()
+        if verb in ("prepare", "resume"):
+            self.refuse_unsorted()
+        return super().call(verb, *a, **k)
+
+    def anchor(self, name, attempt):
+        """Have the user's systemd hold the run: a new session alone still belongs to the caller's unit, and a restart of
+        that unit ends everything in it (systemd's default KillMode, control-group)."""
+        if shutil.which("systemd-run"):
+            unit = ["systemd-run", "--user", "--quiet", "--collect", f"--working-directory={self.root}", "--"]
+            code, out, err = self.run([*unit, *self.runner(name, attempt)], b"", CALL_TIMEOUT)
+            if code == 0:
+                return
+            write_log(self.scrub, f"systemd-run did not start {name} (exit {code}); it gets a session of its own\n"
+                                  + (out + err).decode("utf-8", "replace"))
+        super().anchor(name, attempt)  # of two runners only one can take the attempt: pc_remote.take()
+        return (f"{name} is no unit of systemd: it may end with the program that started it, when that is restarted "
+                "(`systemd-run --user` is missing here or refused)")
 
 
 def do_init(pc, args, say):
@@ -573,7 +910,7 @@ def link(pc, say):
     empty = timed("echo")
     seconds = {"up": timed("echo", os.urandom(LINK_BYTES), back=False), "down": timed("blob", n=LINK_BYTES)}
     rate = {k: LINK_BYTES / 1e6 / max(s - empty, 0.001) for k, s in seconds.items()}
-    word = path_word(pc.config["ssh"].rpartition("@")[2])
+    word = "here" if "here" in pc.config else path_word(pc.config["ssh"].rpartition("@")[2])
     folder = paths.work_dir("pc-runs")
     folder.mkdir(parents=True, exist_ok=True)
     with open(folder / "link.json", "w", encoding="utf-8", newline="\n") as f:
@@ -1738,7 +2075,10 @@ def do_start(pc, args, say):
 
 
 def room(pc, name, after, gate=False, beside=False):
-    """R4 and R5: the name is free, and so is the PC, or the run may wait or begin beside. Returns the active runs."""
+    """R4 and R5: the name is free, and so is the PC, or the run may wait or begin beside. Returns the active runs. Nor
+    may the run root lead elsewhere (Here.guard())."""
+    pc.guard()
+    pc.refuse_unsorted()
     mine = paths.work_dir("pc-runs") / name
     far = pc.call("runs")[0]
     entry = next((r for r in far["runs"] if r["name"] == name), None)
@@ -1798,7 +2138,7 @@ def prepare(pc, ticket, inputs):
 def begin(pc, name, attempt, say):
     """Anchor an attempt and wait until its runner shows up; if it does not, see to it that it never begins."""
     try:
-        pc.anchor(name, attempt)
+        weak = pc.anchor(name, attempt)
         end, pauses = time.monotonic() + START_WAIT, iter(START_FIRST)
         while (seen := pc.call("look", name=name)[0])["attempt"] < attempt or not seen["runner"]:
             if time.monotonic() > end:
@@ -1808,6 +2148,8 @@ def begin(pc, name, attempt, say):
         pc.call("stop", name=name, attempt=attempt)
         raise
     say(state_line(name, seen))
+    if weak:
+        say(weak)
 
 
 def duration(seconds):
@@ -1855,9 +2197,20 @@ def do_wait(pc, args, say):
 
 
 def do_stop(pc, args, say):
-    done = pc.call("stop", name=args.name)[0]["stopped"]
+    wrong = pc.stopping(args.name)
+    mark = pc.mark_unsorted(args.name) if wrong else None
+    answer = pc.call("stop", name=args.name)[0]
+    done, left = answer["stopped"], answer.get("left") if "here" in pc.config else None
     seen = pc.call("look", name=args.name)[0]
     say(state_line(args.name, seen) + ("" if done else "; nothing to stop"))
+    if mark and (seen["state"] == "ended" or not pc_remote.last_run(mark.parent)):  # it ended by itself, or never ran
+        mark.unlink()
+    if left:
+        say(left_line(args.name, left))
+    if wrong:
+        say(f"{wrong}; the run could write there past every guard of `fetch`: look what it changed, then "
+            "take it away; every other command is refused until then")
+    return 1 if left else 0
 
 
 def do_resume(pc, args, say):
@@ -3168,7 +3521,8 @@ def number_or_0(text):
     return 0 if text == "0" else whole_number(text)
 
 
-def main(argv, transport=Ssh, out=None):
+def main(argv, transport=None, out=None):
+    """`transport`: by default what the config says, Here or Ssh."""
     out = out or sys.stdout
     argv, command = argv[1:], None
     if argv[:1] == ["start"] and "--" in argv:  # what follows is the run's, whatever it looks like
@@ -3289,7 +3643,8 @@ def main(argv, transport=Ssh, out=None):
 
     scrub = str
     try:
-        pc = transport(load_config())
+        config = load_config(stop=True) if args.verb == "stop" else load_config()
+        pc = (transport or (Here if "here" in config else Ssh))(config)
         scrub = pc.scrub
         return args.do(pc, args, lambda line: print(scrub(line), file=out, flush=True)) or 0
     except paths.InsideRepoError as e:

@@ -14,7 +14,7 @@ Try to break the claim: run its cases and one that the builder did not think of.
 the input that shows it, and how bad it is. Say plainly when there is none.
 
 Finish in one of two ways, never with "waiting":
-- **Done:** what changed, each check with its result, and the commit.
+- **Done:** each defect as above, or that there is none, and the cases you ran with their results.
 - **Questions:** what is blocked, and what you need decided. Give your recommendation.
 
 If you are told that your budget is used up, stop and hand back what you have.

@@ -1,0 +1,10 @@
+{
+  "page": "Guide",
+  "title": "Formation guide",
+  "shell": {"audience": "site", "hosted": false, "current": "/guide", "section": "/guide", "banners": []},
+  "props": {
+    "says": "Measured over 30 stages with 3 of your heroes.", "newer": null, "details": [{"title": "Limits", "text": "One try for each team."}],
+    "sections": [{"id": "s1", "title": "1. What decides a win", "finding": "Heroes matter more.", "says": ["By a lot."], "lists": [{"title": "Odd <x>", "rows": [{"heroes": [{"name": "Anna", "href": "/hero/7"}, {"name": "hero 9", "href": null}], "join": " and ", "text": "+2.00 points"}]}, {"title": "Alone", "rows": [{"heroes": [{"name": "Anna", "href": "/hero/7", "face": "/art/unit/7"}], "join": "", "text": "+5.00 points"}, {"heroes": [{"name": "hero 9", "href": null}], "join": "", "text": "+1.00 points"}]}, {"title": "Teams", "rows": [{"heroes": [{"name": "Anna", "href": "/hero/7"}, {"name": "Bert", "href": "/hero/8"}, {"name": "Cleo", "href": "/hero/9"}], "join": ", ", "text": "won 7 of 9 stages"}]}]},
+      {"id": "s2", "title": "2. Limits", "finding": "The searches do not show this.", "says": [], "lists": []}]
+  }
+}

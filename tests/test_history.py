@@ -4,6 +4,7 @@ import errno
 import io
 import json
 import os
+import re
 import select
 import signal
 import socket
@@ -11,10 +12,12 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
 
+import tests  # noqa: F401  (its guard)
 from gamelab.paths import REPO_ROOT, WORK_DIR_NAME, InsideRepoError, main_checkout
 from tools import history as h
 
@@ -667,11 +670,12 @@ class LivenessTests(unittest.TestCase):
         self.spool.mkdir(parents=True)
         self.rid = "ab12"
 
-    def make(self, host, pid, machine="0", header=True):
-        """The run's files: header (when `header`), one worker file with a battle."""
+    def make(self, host, pid, machine="0", header=True, **started):
+        """The run's files: header (when `header`; written now unless `started_at` is given), one worker file with a
+        battle."""
         if header:
             rec = {"k": "run", "tool": "t", "argv": [], "stages": {}, "pid": pid, "host": host, "machine": machine,
-                   "started_at": 1}
+                   "started_at": int(time.time()), **started}
             (self.spool / f"{self.rid}-0.jsonl").write_text(h.canon(rec) + "\n", encoding="utf-8", newline="\n")
         w = self.spool / f"{self.rid}-5.jsonl"
         with open(w, "w", encoding="utf-8", newline="\n") as f:
@@ -752,6 +756,23 @@ class LivenessTests(unittest.TestCase):
         self.make(socket.gethostname(), _dead_pid())
         self.assertEqual(h.sweep(self.dir)["runs_merged"], 1)
 
+    def test_6_no_lock_a_damaged_number_stops_only_its_run(self):
+        """A header that names process 1 or lower: no signal, the run is named and kept, the others are merged."""
+        for number in (1, 0, -1, True, 1.5, "7", 2 ** 70):
+            for self.rid in ("aa01", "ff99", "ab12"):
+                self.make(socket.gethostname(), number if self.rid == "ab12" else 4242)
+
+            def kill(pid, s):  # 4242 is dead; the system's call takes no number as long as 2 ** 70
+                raise ProcessLookupError if pid == 4242 else OverflowError
+            for merged in (2, 0):  # the second sweep finds the damaged run again
+                with self.subTest(number=number, merged=merged), mock.patch.object(os, "kill", side_effect=kill) as sent, \
+                        contextlib.redirect_stderr(io.StringIO()) as err:
+                    c = h.sweep(self.dir)
+                    self.assertEqual((c["runs_merged"], c["runs_live"], c["damaged"]), (merged, 0, 1))
+                    self.assertRegex(err.getvalue(), f"^warning: .*run ab12 .*process {re.escape(repr(number))}.*\n$")
+                    self.assertEqual(self.files(), ["ab12-0.jsonl", "ab12-5.jsonl"])
+                    self.assertLessEqual({c.args[0] for c in sent.mock_calls}, {4242, 2 ** 70})
+
     def test_7_no_lock_other_host_alive(self):
         self.make("another-host", os.getpid())
         self.assertEqual(h.sweep(self.dir)["runs_merged"], 1)
@@ -769,6 +790,230 @@ class LivenessTests(unittest.TestCase):
                 f.unlink()
             with h.Store(self.dir) as st:
                 st.db.execute("DELETE FROM runs")
+
+    def reused(self, **started):
+        """Sweep a lockless run of this host whose number a living child has; the counts (live, merged)."""
+        p = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE,
+                             stdout=subprocess.PIPE)
+        self.addCleanup(self.kill, p)
+        self.make(socket.gethostname(), p.pid, **started)
+        c = h.sweep(self.dir)
+        return c["runs_live"], c["runs_merged"]
+
+    @unittest.skipUnless(sys.platform == "linux", "only Linux tells when a process began")
+    def test_12_number_belongs_to_a_later_process(self):
+        self.assertEqual(self.reused(started_at=int(time.time()) - 4 * 86400), (0, 1))
+        self.assertEqual((self.files(), self.nrows()), ([], 1))
+
+    @unittest.skipUnless(sys.platform == "linux", "only Linux tells when a process began")
+    def test_13_later_process_header_only_in_the_store(self):
+        self.make(socket.gethostname(), os.getpid(), started_at=1)
+        with h.Store(self.dir) as st:
+            st.merge_file(self.spool / f"{self.rid}-0.jsonl")
+        (self.spool / f"{self.rid}-0.jsonl").unlink(missing_ok=True)
+        self.assertEqual(h.sweep(self.dir)["runs_merged"], 1)
+
+    def test_14_start_unreadable_is_live(self):
+        with mock.patch.object(h, "_process_start", return_value=None):
+            self.assertEqual(self.reused(started_at=1), (1, 0))
+
+    def test_15_no_usable_started_at_is_live(self):
+        for bad in (None, "", "1", True, 0, -5, [1], {}):
+            with self.subTest(started_at=bad):
+                self.assertEqual(self.reused(started_at=bad), (1, 0))
+        rec = {"k": "run", "tool": "t", "argv": [], "stages": {}, "pid": os.getpid(), "host": socket.gethostname()}
+        (self.spool / f"{self.rid}-0.jsonl").write_text(h.canon(rec) + "\n", encoding="utf-8", newline="\n")
+        self.assertEqual(h.sweep(self.dir)["runs_live"], 1)
+
+    def test_16_clock_set_back_is_live(self):
+        # the machine's clock went back an hour after the header: the start, told by today's clock, is an hour early
+        now = int(time.time())
+        with mock.patch.object(h, "_process_start", return_value=now - 3600):
+            self.assertEqual(self.reused(started_at=now), (1, 0))
+
+    def test_17_rounding_and_small_corrections_are_live(self):
+        now = int(time.time())
+        with mock.patch.object(h, "_process_start", return_value=now + 30):
+            self.assertEqual(self.reused(started_at=now), (1, 0))
+
+    BOOT = "0f0e0d0c-0b0a-4908-8706-050403020100"
+
+    def proc(self, pid, began=5000, btime=1_000_000, boot=BOOT, me=None, pid_ns=4026531836,
+             time_ns=4026531834):
+        """A /proc of our own for the module: process `pid` began `began` seconds after the start of the machine; its
+        reader is in the namespaces `pid_ns` and `time_ns` (None: no such file)."""
+        proc = Path(self._t.name) / "proc"
+        for d in (proc / str(pid), proc / str(me or os.getpid()), proc / "sys/kernel/random"):
+            d.mkdir(parents=True, exist_ok=True)
+        # proc(5): starttime is field 22; the name in brackets may hold blanks and brackets
+        (proc / str(pid) / "stat").write_text(
+            f"{pid} (a) b (c)) S {' '.join(['1'] * 18)} {began * os.sysconf('SC_CLK_TCK')} 9 9\n", encoding="utf-8")
+        (proc / "stat").write_text(f"cpu 1 2\nbtime {btime}\nprocesses 5\n", encoding="utf-8")
+        (proc / "sys/kernel/random/boot_id").write_text(boot + "\n", encoding="utf-8")
+        (proc / "self").unlink(missing_ok=True)
+        (proc / "self").symlink_to(str(me or os.getpid()))
+        (proc / "self/ns").mkdir(parents=True, exist_ok=True)
+        for kind, number in (("pid", pid_ns), ("time", time_ns)):  # namespaces(7): the link's text names the namespace
+            (proc / "self/ns" / kind).unlink(missing_ok=True)
+            if number is not None:
+                (proc / "self/ns" / kind).symlink_to(f"{kind}:[{number}]")
+        patch = mock.patch.object(h, "PROC", proc)
+        patch.start()
+        self.addCleanup(patch.stop)
+        return proc
+
+    def counts(self):
+        c = h.sweep(self.dir)
+        return c["runs_live"], c["runs_merged"]
+
+    def test_18_process_start(self):
+        proc = self.proc(7, began=50, btime=1000)
+        self.assertEqual(h._process_start(7), 1050)
+        self.assertIsNone(h._process_start(8))  # no files, as on another system
+        (proc / "stat").write_text("cpu 1 2\n", encoding="utf-8")
+        self.assertIsNone(h._process_start(7))  # no time of the machine's start
+        (proc / "7/stat").write_text("7 (a\n", encoding="utf-8")
+        self.assertIsNone(h._process_start(7))
+
+    def lockless(self):
+        """A run of this process without a lock, through `start_run`."""
+        with mock.patch.object(h, "fcntl", None):
+            run = h.start_run("tool", [], {}, {}, path=self.dir)
+        self.assertFalse(h._lock_path(self.dir, run.run_id).exists())
+        return run
+
+    def test_19_a_live_run_outlives_any_clock_step(self):
+        self.proc(os.getpid())
+        run = self.lockless()
+        spool = h.Spool(**run.log)
+        self.addCleanup(spool.close)
+        now = int(time.time())
+        for step in (3600, -3600, 400 * 86400, -400 * 86400):
+            with self.subTest(step=step):
+                self.proc(os.getpid(), btime=now - 5000 + step)
+                self.assertEqual(self.counts(), (1, 0))
+        spool.battle(_battle(1))
+        spool.close()
+        self.assertEqual(run.finish()["spooled"], 1)
+
+    def test_20_the_number_of_a_new_run_is_reused(self):
+        now = int(time.time())
+        for name, later in (("began a second later", {"began": 5001}),
+                            ("another start of the machine", {"boot": self.BOOT[::-1]})):
+            with self.subTest(name):
+                self.proc(os.getpid(), btime=now - 5000)
+                self.lockless()
+                self.assertEqual(self.counts(), (1, 0))
+                self.proc(os.getpid(), **{"btime": now - 5000, **later})
+                self.assertEqual(self.counts(), (0, 1))
+
+    def test_21_a_new_run_whose_process_cannot_be_told_is_live(self):
+        proc = self.proc(os.getpid())
+        self.lockless()
+        (proc / "sys/kernel/random/boot_id").unlink()
+        self.assertEqual(self.counts(), (1, 0))
+
+    def test_22_an_unreadable_identity_shows_nothing(self):
+        self.proc(os.getpid())
+        for bad in ("", "x", 7, True, [], {}, self.BOOT, f"{self.BOOT}:", f"{self.BOOT}:x"):
+            with self.subTest(process=bad):
+                self.make(socket.gethostname(), os.getpid(), started_at=1, process=bad)
+                self.assertEqual(self.counts(), (1, 0))
+
+    def test_23_an_old_header_survives_clock_steps(self):
+        now = int(time.time())
+        self.make(socket.gethostname(), os.getpid(), started_at=now)
+        # 14 hours: the most that a wrong time zone makes; back: any amount, also beyond START_MARGIN
+        for step in (3600, -3600, 14 * 3600, -14 * 3600, -400 * 86400):
+            with self.subTest(step=step):
+                self.proc(os.getpid(), btime=now - 5000 + step)
+                self.assertEqual(self.counts(), (1, 0))
+
+    def test_24_an_old_header_from_days_before_the_machine_started(self):
+        now = int(time.time())
+        self.make(socket.gethostname(), os.getpid(), started_at=now - 3 * 86400)
+        self.proc(os.getpid(), began=5, btime=now - 5000)
+        self.assertEqual(self.counts(), (0, 1))
+
+    def test_24_an_old_header_from_the_last_day_is_held_back(self):
+        """The price of START_MARGIN: a reuse within a day looks the same as a clock set forward, so nothing is merged."""
+        start = int(time.time()) - 5000
+        self.proc(os.getpid(), began=0, btime=start)
+        for age, counts in ((3600, (1, 0)), (86000, (1, 0)), (86430, (0, 1))):
+            with self.subTest(age=age):
+                self.make(socket.gethostname(), os.getpid(), started_at=start - age)
+                self.assertEqual(self.counts(), counts)
+
+    def test_25_the_proc_of_another_pid_namespace_shows_nothing(self):
+        """/proc of the outer namespace: the number names another process there."""
+        self.make(socket.gethostname(), os.getpid(), started_at=1)
+        self.proc(os.getpid(), me=os.getpid() + 1)
+        self.assertEqual(self.counts(), (1, 0))
+        self.make(socket.gethostname(), os.getpid(), started_at=1, process=f"{self.BOOT}:1")
+        self.assertEqual(self.counts(), (1, 0))
+
+    def live_elsewhere(self, **sweeper):
+        """A live run without a lock, swept by a reader whose /proc differs by `sweeper`: it stays, and loses nothing."""
+        self.proc(os.getpid())
+        run = self.lockless()
+        spool = h.Spool(**run.log)
+        self.addCleanup(spool.close)
+        self.proc(os.getpid(), **sweeper)
+        self.assertEqual(self.counts(), (1, 0))
+        spool.battle(_battle(1))
+        spool.close()
+        self.assertEqual(run.finish()["spooled"], 1)
+
+    def test_26_a_live_run_of_another_pid_namespace(self):
+        """The number names another process here, which began at another time."""
+        self.live_elsewhere(pid_ns=4026532219, began=7000)
+
+    def test_27_a_live_run_of_another_time_namespace(self):
+        """The same process: its start reads a day later here."""
+        self.live_elsewhere(time_ns=4026532300, began=5000 + 86400)
+
+    def test_28_a_namespace_that_cannot_be_read_shows_nothing(self):
+        for unread in ({"pid_ns": None}, {"time_ns": None}):
+            with self.subTest("by the sweep", **unread):
+                self.live_elsewhere(began=7000, **unread)
+            with self.subTest("by the writer", **unread):
+                self.proc(os.getpid(), **unread)
+                run = self.lockless()
+                for sweeper in ({}, unread):
+                    self.proc(os.getpid(), began=7000, **sweeper)
+                    self.assertEqual(self.counts(), (1, 0))
+                run.finish()
+
+    def test_29_a_number_free_in_another_pid_namespace(self):
+        """No process has the number here: that says nothing about the writer's namespace, until the machine restarts."""
+        self.make(socket.gethostname(), _dead_pid(), process=f"{self.BOOT}:1:pid:[4026531836]:time:[4026531834]")
+        for sweeper, counts in (({"pid_ns": 4026532219}, (1, 0)), ({"pid_ns": None}, (1, 0)),
+                                ({"pid_ns": 4026532219, "boot": self.BOOT[::-1]}, (0, 1))):
+            with self.subTest(**sweeper):
+                self.proc(os.getpid(), **sweeper)
+                self.assertEqual(self.counts(), counts)
+
+    def test_30_a_number_free_in_the_same_pid_namespace(self):
+        for name, ident in (("another time namespace", f"{self.BOOT}:1:pid:[4026531836]:time:[4026532300]"),
+                            ("no namespaces in the header", f"{self.BOOT}:1")):
+            with self.subTest(name):
+                self.make(socket.gethostname(), _dead_pid(), process=ident)
+                self.proc(os.getpid())
+                self.assertEqual(self.counts(), (0, 1))
+
+    def test_31_a_header_without_namespaces(self):
+        """Written before the header named them: other ticks may be another namespace; another boot id shows a reuse."""
+        for sweeper, counts in (({}, (1, 0)), ({"boot": self.BOOT[::-1]}, (0, 1))):
+            with self.subTest(**sweeper):
+                self.make(socket.gethostname(), os.getpid(), process=f"{self.BOOT}:1")
+                self.proc(os.getpid(), **sweeper)
+                self.assertEqual(self.counts(), counts)
+
+    def test_32_a_writer_that_could_not_tell_its_process(self):
+        """`process` is there and null: the header is not an old one, so its clock is not asked."""
+        self.make(socket.gethostname(), os.getpid(), started_at=1, process=None)
+        self.proc(os.getpid(), btime=int(time.time()) - 5000)
+        self.assertEqual(self.counts(), (1, 0))
 
     def test_9_orphan_keeps_lock(self):
         self.make("x", 1, header=False)

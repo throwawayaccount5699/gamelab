@@ -150,7 +150,7 @@ MAIL_OK = re.compile(r"noreply@(?:anthropic|github)\.com|.*@users\.noreply\.gith
                      re.IGNORECASE)
 IP_OK = {"1.1.1.1", "8.8.8.8", "8.8.4.4", "1.2.3.4", "5.6.7.8", "100.64.0.1"}
 CGNAT = ipaddress.ip_network((0x64400000, 10))  # as a number: written out, it would be a hit of g4
-OWNERS_OK = {"adbautoplayer", "gogo", "torvalds", "astral-sh", "actions"}
+OWNERS_OK = {"adbautoplayer", "gogo", "torvalds", "astral-sh", "actions", "nationalsecurityagency", "adoptium", "cli"}
 
 
 def _named(m, extra=()):
@@ -243,6 +243,7 @@ NOT_PERSONAL = {
     "localhost", "local", "github", "claude", "anthropic", "noreply", "users", "user", "staff", "admin", "root",
     "macbook", "macbook air", "macbook pro", "macbookair", "macbookpro", "mac mini", "macmini", "mac studio", "imac",
     "iphone", "ipad", "android", "windows", "gmail", "googlemail", "outlook", "hotmail", "icloud", "yahoo", "proton",
+    "code",  # half of the author name an agent app gives its checkpoint commits
     "protonmail", "example", CO_AUTHOR, GITHUB_ITSELF, "users.noreply.github.com",
 }
 TAILSCALE_APP = "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
@@ -1201,7 +1202,11 @@ def mail_parts(mail):
 
 def seed_sources(run):
     """(source, values) with None for a source this machine does not have. `run` is tool(), or a test's own."""
-    log = run("git", "log", "--all", "--format=%an%n%cn%x00%ae%n%ce%x00")
+    # T3 Code signs its checkpoints, below refs/t3 or a copy such as refs/mac/t3, with its own name: no person's. Git's
+    # `*` crosses `/`, so the second pattern also drops a branch called t3/x: what follows --all brings those back.
+    log = run("git", "log", "--exclude=refs/t3/*", "--exclude=refs/*/t3/*", "--all", "--branches", "--tags", "--remotes",
+              *(f"--glob=refs/*/{kind}/*" for kind in ("heads", "tags", "remotes")),
+              "--format=%an%n%cn%x00%ae%n%ce%x00")
     if log is None:
         yield "git history", None
     else:

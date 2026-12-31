@@ -17,18 +17,20 @@ import datetime
 import http.server
 import ipaddress
 import json
-import os
 import re
+import sys
 import threading
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from gamelab.web import account_pages, art, hero_pages, lore_pages, modes_pages, pages, search_pages, synergy_pages, today, upgrades
+from gamelab.web import account_pages, art, hero_pages, home, lore_pages, modes, modes_pages, pages, search_pages, synergy_pages, today, ui, upgrades
 
 PNG = re.compile(r"^[0-9A-Za-z._-]+\.png$")
 CARD_ROUTES = ("/modes-card/", "/stage-card/")  # a picture's name is its content: cached for good, and no lock
 STATIC = re.compile(r"^[0-9A-Za-z._-]+$")
-TYPES = {".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8"}
+HTML = "text/html; charset=utf-8"
+TYPES = {".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".woff2": "font/woff2", ".webp": "image/webp",
+         ".svg": "image/svg+xml"}
 CSP = "default-src 'self'; img-src 'self'; style-src 'self'; script-src 'self'; frame-ancestors 'none'"
 
 
@@ -50,13 +52,14 @@ class App:
         self.squares = json.loads(raw) if raw else None
         self.squares_key = "squares" in meta  # False: a build before the board saved its squares; "" is the build saying none
         self.stage_fields = json.loads(meta.get("stage_fields") or "null")  # None: a build before WEB-14 (`build.read_stage_fields`)
-        self.banners = []
-        for key, now in (("pack_hash", site.pack), ("engine_digest", site.engine)):
-            if meta.get(key) != str(now):
-                self.banners.append(f"This cache was built with another {key.replace('_', ' ')} "
-                                    f"({meta.get(key)}, now {now}): run the build again.")
+        old = [f"another {key.replace('_', ' ')} ({meta.get(key)}, now {now})" for key, now in (("pack_hash", site.pack), ("engine_digest", site.engine))
+               if meta.get(key) != str(now)]
+        self.banners = [OLD_BUILD] if old else []
+        if old:
+            print(f"web: this cache was built with {' and '.join(old)}: run the build again", file=sys.stderr)
 
 
+OLD_BUILD = "The site was built before the last change of the game or the simulator. It is right again when the site has been built anew."
 REPLAYED = ("same", "differ", "result")
 MAX_BODY = 4096
 
@@ -91,8 +94,8 @@ def job_doc(job):
            "battles": None}
     if job["result"]:
         doc["engine_digest"] = job["result"]["engine_digest"]
-        doc["battles"] = [{k: b.get(k) for k in ("key", "seed", "kind", "stored", "new", "detail")}
-                          for b in job["result"]["battles"]]
+        doc["battles"] = [{**{k: b.get(k) for k in ("key", "seed", "kind", "stored", "new", "detail")},
+                           **{f"{k}_damage": modes.damage_text(b[k]["damage"]) for k in ("stored", "new") if b.get(k)}} for b in job["result"]["battles"]]
     return doc
 
 
@@ -143,6 +146,7 @@ def _under(root, path):
 MAX_PIC = art.MAX_BYTES  # one limit for /pic/ and /art/
 PIC_KEY = re.compile(r"^[A-Za-z0-9_]{1,64}$")
 ART_ROUTE = re.compile(r"/art/(" + "|".join(art.KINDS) + r")/([0-9]{1,9})")
+SCENE_ROUTE = re.compile(r"/art/scene/([a-z][a-z-]{0,31})\.webp")
 
 
 def pic_state(app, key):
@@ -171,6 +175,15 @@ def art_file(app, kind, ident):
     return art.png_file(app.art_root, art.rel(app.art, kind, ident))
 
 
+def scene_file(app, name):
+    """The painted scenery `<art root>/scene/<name>.webp` of the pages behind the login (static/scene.css), or None. A page stands without
+    it: the style sheet has a colour under each. READ IN CODE `SCENE_ROUTE`: a name has no dot and no slash, so it stays in the folder."""
+    if app.art_root is None:
+        return None
+    f = app.art_root / "scene" / f"{name}.webp"
+    return f if f.is_file() and _under(app.art_root / "scene", f) and f.stat().st_size <= MAX_PIC else None
+
+
 def pic_file(app, key):
     """The decoded picture file of glossary keyword `key`, or None (`pic_state`). The key is looked up in the glossary and
     never becomes part of a path."""
@@ -178,81 +191,86 @@ def pic_file(app, key):
 
 
 def route(app, path, query):
-    """(status, content type, body bytes) of a GET."""
-    html_type = "text/html; charset=utf-8"
+    """(status, content type, body bytes) of a GET. The request is told to the renderer here, for this thread alone."""
+    with ui.request(app, path):
+        status, ctype, body = _route(app, path, query)
+        if status == 404 and isinstance(body, dict) and path.split("/")[1:2] != ["404"] and not path.startswith(FILES):
+            status, ctype, body = _lost(app, path, query)
+        return status, ctype, ui.render(body).encode("utf-8") if isinstance(body, dict) else body
+
+
+def _route(app, path, query):
+    """The same, where the body may also be a document of `ui.render`."""
     if path == "/":
-        return 200, html_type, pages.index_page(app).encode("utf-8")
-    m = re.fullmatch(r"/line/(\d+)", path)
+        return 200, HTML, home.home_doc(app)
+    if path == "/lines":
+        return 200, HTML, home.lines_doc(app)
+    m = re.fullmatch(r"/line/(\d{1,18})", path)
     if m:
-        page = pages.line_page(app, int(m.group(1)), query)
-        return (200, html_type, page.encode("utf-8")) if page else (404, html_type, _nf())
-    m = re.fullmatch(r"/stage/(\d+)", path)
+        page = pages.line_doc(app, int(m.group(1)), query)
+        return (200, HTML, page) if page else (404, HTML, _nf())
+    m = re.fullmatch(r"/stage/(\d{1,18})", path)
     if m:
-        page = pages.stage_page(app, int(m.group(1)), query)
-        return (200, html_type, page.encode("utf-8")) if page else (404, html_type, _nf())
+        page = pages.stage_doc(app, int(m.group(1)), query)
+        return (200, HTML, page) if page else (404, HTML, _nf())
     if path == "/modes":
-        return 200, html_type, modes_pages.modes_page(app, query).encode("utf-8")
+        return 200, HTML, modes_pages.modes_doc(app, query)
+    m = re.fullmatch(r"/modes/([^/]+)", path)
+    if m:
+        page = modes_pages.modes_doc(app, query, unquote(m.group(1)))
+        return (200, HTML, page) if page else (404, HTML, _nf())
     m = re.fullmatch(r"/modes/([^/]+)/([^/]+)", path)
     if m:  # both parts are looked up in the folder listing, never joined into a path (gamelab/web/modes_pages.py)
-        page = modes_pages.result_page(app, unquote(m.group(1)), unquote(m.group(2)), query)
-        return (200, html_type, page.encode("utf-8")) if page else (404, html_type, _nf())
+        page = modes_pages.result_doc(app, unquote(m.group(1)), unquote(m.group(2)), query)
+        return (200, HTML, page) if page else (404, HTML, _nf())
     if path == "/heroes":
-        return 200, html_type, hero_pages.heroes_page(app, query).encode("utf-8")
+        return 200, HTML, hero_pages.heroes_doc(app, query)
     if path == "/account":
-        return 200, html_type, account_pages.account_page(app, query).encode("utf-8")
+        return 200, HTML, account_pages.account_doc(app, query)
     if path == "/today":
-        return 200, html_type, today.today_page(app).encode("utf-8")
+        return 200, HTML, today.today_doc(app, query, modes_pages._now(app))
     if path == "/upgrades":
-        return 200, html_type, upgrades.upgrades_page(app).encode("utf-8")
+        return 200, HTML, upgrades.upgrades_doc(app)
     if path == "/stats":
-        return 200, html_type, hero_pages.stats_page(app, query).encode("utf-8")
+        return 200, HTML, hero_pages.stats_doc(app, query)
     if path == "/synergy":
-        return 200, html_type, synergy_pages.synergy_page(app, query).encode("utf-8")
+        return 200, HTML, synergy_pages.synergy_doc(app, query)
     if path == "/guide":
-        return 200, html_type, synergy_pages.guide_page(app, query).encode("utf-8")
+        return 200, HTML, synergy_pages.guide_doc(app, query)
     if path == "/search":
-        page = search_pages.search_page(app, query)
-        return (200, html_type, page.encode("utf-8")) if page else (404, html_type, _nf())
+        page = search_pages.search_doc(app, query)
+        return (200, HTML, page) if page else (404, HTML, _nf())
     if path == "/glossary":
-        return 200, html_type, hero_pages.glossary_page(app).encode("utf-8")
-    for name, make in (("/lore", lore_pages.lore_page), ("/lore/archive", lore_pages.archive_page),
-                       ("/lore/cases", lore_pages.cases_page), ("/lore/story", lore_pages.story_page)):
+        return 200, HTML, hero_pages.glossary_doc(app)
+    for name, make in (("/lore", lore_pages.lore_doc), ("/lore/archive", lore_pages.archive_doc), ("/lore/cases", lore_pages.cases_doc),
+                       ("/lore/story", lore_pages.story_doc), ("/lore/unlisted", lore_pages.unlisted_doc)):
         if path == name:
-            return 200, html_type, make(app, query).encode("utf-8")
-    if path == "/lore/unlisted":
-        page = lore_pages.unlisted_page(app, query)
-        return (200, html_type, page.encode("utf-8")) if page else (404, html_type, _nf())
-    m = re.fullmatch(r"/lore/unlisted/([0-9]{1,18})", path)
-    if m:
-        page = lore_pages.unlisted_plot_page(app, int(m.group(1)), query)
-        return (200, html_type, page.encode("utf-8")) if page else (404, html_type, _nf())
+            page = make(app, query)
+            return (200, HTML, page) if page else (404, HTML, _nf())
     m = re.fullmatch(r"/lore/archive/([^/]+)", path)
     if m:
-        page = lore_pages.group_page(app, unquote(m.group(1)), query)
-        return (200, html_type, page.encode("utf-8")) if page else (404, html_type, _nf())
-    for name, make in (("chapter", lore_pages.chapter_page), ("line", lore_pages.line_page)):
+        page = lore_pages.group_doc(app, unquote(m.group(1)), query)
+        return (200, HTML, page) if page else (404, HTML, _nf())
+    for name, make in (("chapter", lore_pages.chapter_doc), ("line", lore_pages.line_doc), ("plot", lore_pages.plot_doc),
+                       ("unlisted", lore_pages.unlisted_plot_doc)):
         m = re.fullmatch(rf"/lore/{name}/([0-9]{{1,18}})", path)
         if m:
             page = make(app, int(m.group(1)), query)
-            return (200, html_type, page.encode("utf-8")) if page else (404, html_type, _nf())
+            return (200, HTML, page) if page else (404, HTML, _nf())
     m = re.fullmatch(r"/lore/talk/([0-9]{1,18})/([^/]+)", path)
     if m:
-        page = lore_pages.talk_page(app, int(m.group(1)), unquote(m.group(2)), query)
-        return (200, html_type, page.encode("utf-8")) if page else (404, html_type, _nf())
-    m = re.fullmatch(r"/lore/plot/([0-9]{1,18})", path)
-    if m:
-        page = lore_pages.plot_page(app, int(m.group(1)), query)
-        return (200, html_type, page.encode("utf-8")) if page else (404, html_type, _nf())
+        page = lore_pages.talk_doc(app, int(m.group(1)), unquote(m.group(2)), query)
+        return (200, HTML, page) if page else (404, HTML, _nf())
     m = re.fullmatch(r"/hero/([0-9]{1,18})", path)
     if m:
-        page = hero_pages.hero_page(app, int(m.group(1)), query)
-        return (200, html_type, page.encode("utf-8")) if page else (404, html_type, _nf())
+        page = hero_pages.hero_doc(app, int(m.group(1)), query)
+        return (200, HTML, page) if page else (404, HTML, _nf())
     m = re.fullmatch(r"/static/([^/]+)", path)
     if m and STATIC.match(m.group(1)):
         f = app.static_root / m.group(1)
         if f.suffix in TYPES and f.is_file() and _under(app.static_root, f):
             return 200, TYPES[f.suffix], f.read_bytes()
-        return 404, html_type, _nf()
+        return 404, HTML, _nf()
     m = re.fullmatch(r"/api/job/([^/]+)", path)
     if m:
         return api_job(app, m.group(1))
@@ -261,13 +279,17 @@ def route(app, path, query):
         f = pic_file(app, m.group(1))
         if f is not None:
             return 200, "image/png", f.read_bytes()
-        return 404, html_type, _nf()
+        return 404, HTML, _nf()
+    m = SCENE_ROUTE.fullmatch(path)
+    if m:
+        f = scene_file(app, m.group(1))
+        return (200, TYPES[".webp"], f.read_bytes()) if f is not None else (404, HTML, _nf())
     m = ART_ROUTE.fullmatch(path)
     if m:
         f = art_file(app, m.group(1), int(m.group(2)))
         if f is not None:
             return 200, "image/png", f.read_bytes()
-        return 404, html_type, _nf()
+        return 404, HTML, _nf()
     m = re.fullmatch(r"/modes-card/([^/]+)/([0-9a-f]{16})\.webp", path)  # WEB-12: a mode page's team picture (gamelab.web.mode_cards)
     s = re.fullmatch(r"/stage-card/([0-9a-f]{16})\.webp", path)  # WEB-13: a stage page's
     if m or s:
@@ -275,17 +297,43 @@ def route(app, path, query):
         f = mode_cards.served(app, unquote(m.group(1)), m.group(2)) if m else mode_cards.served_stage(app, s.group(1))
         if f is not None and _under(mode_cards.out_root(app), f):
             return 200, "image/webp", f.read_bytes()
-        return 404, html_type, _nf()
+        return 404, HTML, _nf()
     m = re.fullmatch(r"/share/(\d+)/([^/]+)", path)
     if m and PNG.match(m.group(2)):
         f = app.share_root / m.group(1) / m.group(2)
         if f.is_file() and _under(app.share_root, f):
             return 200, "image/png", f.read_bytes()
-    return 404, html_type, _nf()
+    return 404, HTML, _nf()
 
 
-def _nf():
-    return pages.layout("Not found", "<p>No such page.</p>").encode("utf-8")
+def _nf(message="No such page.", heading="Not found", links=(("/", "Home"), ("/search", "Search"))):
+    return {"page": "NotFound", "title": heading, "banners": [], "props": {
+        "heading": heading, "message": message, "links": [{"href": href, "name": name} for href, name in links]}}
+
+
+FILES = ("/static/", "/api/", "/pic/", "/art/", "/share/", *CARD_ROUTES)  # no reader types these
+LISTS = {"hero": ("/heroes", "All heroes"), "line": ("/lines", "All stage lines"), "stage": ("/lines", "All stage lines"), "modes": ("/modes", "Modes"),
+         "lore": ("/lore", "Lore")}
+THINGS = {"hero": "No hero has this address.", "stage": "No stage has this address.", "line": "No stage line has this address.",
+          "modes": "No saved result has this address.", "lore": "No lore page has this address."}
+
+
+def _lost(app, path, query):
+    """The answer for an address that `_route` does not know. A slash too many or a capital letter leads on (308, the body is the
+    right path); the page without its query, and the list that the address belongs under, are links."""
+    bare = path.rstrip("/")
+    first, slash, rest = bare[1:].partition("/")
+    for near in dict.fromkeys((bare, f"/{first.lower()}{slash}{rest}", bare.lower())):
+        if near and near != path and _route(app, near, query)[0] == 200:
+            return 308, "text/plain; charset=utf-8", near.encode("ascii")
+    if pages.public(app):
+        links = [("/lore", "Lore"), ("/glossary", "Glossary")]
+    else:
+        links = [*filter(None, [LISTS.get(first.lower())]), ("/", "Home"), ("/search", "Search")]
+    if query and _route(app, path, {})[0] == 200:
+        return 404, HTML, _nf("This page exists, but not the part of it that the address asks for. A saved link can be out of date.",
+                              links=[(path, "Open the page"), *links])
+    return 404, HTML, _nf(THINGS.get(first.lower(), "No such page.") if rest else "No such page.", links=links)
 
 
 LABEL = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
@@ -312,6 +360,20 @@ def parse_allow_hosts(names):
                              "(no scheme, slash, space, wildcard or port)")
         out.append(n)
     return tuple(out)
+
+
+def _failed(app, address, ex):
+    """(type, body) of the 500 for an exception: a page with a way on, or plain text when the renderer is what failed or no reader sees it."""
+    said = f"error: {type(ex).__name__}\n".encode()
+    if address.startswith(FILES) or isinstance(ex, ui.RenderError):
+        return "text/plain; charset=utf-8", said
+    try:
+        with ui.request(app, urlsplit(address).path):
+            return HTML, ui.render(_nf(f"This page could not be made ({type(ex).__name__}). Try it again. If it stays like this, the "
+                                       "server's data has a fault.", "This did not work",
+                                       (("?" + urlsplit(address).query, "Try again"), ("/", "Home")))).encode("utf-8")
+    except Exception:  # noqa: BLE001 - the first error is the one to report
+        return "text/plain; charset=utf-8", said
 
 
 def make_handler(app, port_of, allow_hosts=()):
@@ -358,7 +420,7 @@ def make_handler(app, port_of, allow_hosts=()):
                 if view:
                     query["view"] = view
             try:
-                if u.path == "/" or u.path.startswith("/line/"):
+                if u.path == "/lines" or u.path.startswith("/line/"):
                     app.site.statuses()  # a long first build runs outside `app.lock`; later calls return the cache
                 if u.path.startswith(("/api/job/", "/static/", "/art/", *CARD_ROUTES)):
                     status, ctype, body = route(app, u.path, query)  # no shared SQLite connection used
@@ -366,9 +428,13 @@ def make_handler(app, port_of, allow_hosts=()):
                     with app.lock:
                         status, ctype, body = route(app, u.path, query)
             except Exception as ex:  # a page that raises is a 500, not a dead server
-                return self._send(500, "text/plain; charset=utf-8", f"error: {type(ex).__name__}\n".encode(), head)
+                return self._send(500, *_failed(app, self.path, ex), head)
+            if status == 308:
+                return self._send(status, ctype, b"moved\n", head, extra=(("Location", body.decode("ascii") + (f"?{u.query}" if u.query else "")),))
             if status == 200 and u.path.startswith(CARD_ROUTES):
                 return self._send(status, ctype, body, head, cache="private, max-age=31536000, immutable")
+            if status == 200 and (ctype == TYPES[".woff2"] or u.path.startswith("/art/scene/")):  # the same on every page
+                return self._send(status, ctype, body, head, cache="private, max-age=86400")
             self._send(status, ctype, body, head)
 
         def do_GET(self):

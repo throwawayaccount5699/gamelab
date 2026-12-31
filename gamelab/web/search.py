@@ -1,8 +1,8 @@
 """The search index of the local site (WEB-5 step 2): the site's English text as documents in the `search` FTS5 table.
 
 Why: the site holds about 14,000 pages of the client's English text and no way to find a word in them. Every text is made
-by the helpers the pages use (`richtext.to_html` through `hero_pages.rich`, `lore_pages.show`, `hero_pages.text_html`,
-the guide and synergy pages themselves) and then stripped to plain text, so what is indexed is what the page shows; a text
+by the helpers the pages use (`richtext.to_nodes` through `hero_pages.nodes` and `lore_pages.rich`,
+the documents of the guide and synergy pages) and then taken as plain text, so what is indexed is what the page shows; a text
 the page hides (a miss, a placeholder, an empty text) is not indexed, and a stored text is never read from the table
 without the page's own rule for it. The `account` table is never read here.
 
@@ -26,18 +26,17 @@ import sqlite3
 from types import SimpleNamespace
 
 from gamelab.names import CJK
-from gamelab.web import hero_pages, lore_pages, pages, store, synergy_pages
+from gamelab.web import hero_pages, lore_pages, pages, richtext, store, synergy_pages
 
 KINDS = ("hero", "skill", "glossary", "stat", "guide", "chapter", "line", "story", "archive", "dialogue", "unlisted", "stage")
-SEARCH_VERSION = 1
+SEARCH_VERSION = 3
 UNLISTED_SUFFIX = " " + lore_pages.UNLISTED_NOTE
 SOURCE_TABLES = ("stages", "enemies", "names", "heroes", "hero_stats", "attrs", "hero_skills", "glossary", "synergy",
                  "lore_docs", "lore_plots")
 SHOWN = hero_pages.SHOWN
-_CONTROL = re.compile("[\x00-\x08\x0e-\x1f\x7f-\x9f]")
+_CONTROL = re.compile("[\x00-\x08\x0e-\x1f\x7f-\x9f\xad]")
 _BREAK = re.compile(r"<br\s*/?>|</(?:p|div|h[1-6]|li|tr|td|th|ul|ol|table|details|summary|pre)>", re.I)
 _TAG = re.compile(r"<[^>]*>")
-_SECTION = re.compile(r'<h2 id="s(\d+)">(.*?)</h2>', re.S)
 
 
 class SearchError(Exception):
@@ -49,7 +48,7 @@ class SearchError(Exception):
 
 
 def clean(text):
-    """Plain `text` without control characters and with its whitespace collapsed to single spaces."""
+    """Plain `text` without control characters and soft hyphens and with its whitespace collapsed to single spaces."""
     return " ".join(_CONTROL.sub("", text or "").split())
 
 
@@ -64,19 +63,19 @@ def shown(t):
 
 
 def _hero_text(t):
-    return from_html(hero_pages.text_html(t)) if shown(t) else None
+    return clean(t["en"]) if shown(t) else None
 
 
 def _rich(app, t):
-    return from_html(hero_pages.rich(app, t)) if shown(t) else None
+    return clean(richtext.to_text(hero_pages.nodes(app, t))) if shown(t) else None
 
 
 def _lore(app, t):
     """(male, female) plain texts of a stored lore text, or None when the pages show none."""
     if not lore_pages.is_shown(t):
         return None
-    m = from_html(lore_pages.show(app, t, "m"))
-    f = from_html(lore_pages.show(app, t, "f")) if lore_pages.picked(t, "f") else m
+    m = clean(richtext.to_text(lore_pages.rich(app, t, "m")))
+    f = clean(richtext.to_text(lore_pages.rich(app, t, "f"))) if lore_pages.picked(t, "f") else m
     return m, f
 
 
@@ -97,7 +96,8 @@ def _emit(kind, url, title, units, variant=None, allow_empty=False):
     if first or allow_empty:
         yield kind, url, title, "\n".join(first)
     if second:
-        yield kind, url + ("&" if "?" in url else "?") + variant, title, "\n".join(second)
+        page, mark, part = url.partition("#")
+        yield kind, page + ("&" if "?" in page else "?") + variant + mark + part, title, "\n".join(second)
 
 
 def _lore_pair(app, t):
@@ -128,7 +128,7 @@ def _skills(app, heroes):
             for r in doc["season"][key]:
                 units.append((_hero_text(r.get("name")), None))
                 units.append((_rich(app, r.get("text")), None))
-        yield from _emit("skill", f"/hero/{int(hid)}", f"{hero_pages.hero_label(h)} (skills)", units, "text=mn")
+        yield from _emit("skill", f"/hero/{int(hid)}#skills", f"{hero_pages.hero_label(h)} (skills)", units, "text=mn")
 
 
 def _glossary(app):
@@ -140,7 +140,7 @@ def _glossary(app):
         text = _rich(app, v)
         if text:
             url = f"/glossary#k-{k}" if hero_pages.KEY.match(k) else "/glossary"
-            yield "glossary", url, clean(k), text
+            yield "glossary", url, clean(v.get("word") or "A word without a name in the game"), text
 
 
 def _stats(app):
@@ -158,20 +158,18 @@ def _guide(app):
     pools, _ = synergy_pages.load(app)
     if not pools:
         return
-    page = synergy_pages.guide_page(app, {})
-    start = page.index("</h1>") + 5 if "</h1>" in page else 0
-    page = page[start:page.rfind("</body>") if "</body>" in page else len(page)]
-    marks = list(_SECTION.finditer(page))
-    for i, m in enumerate(marks):
-        end = marks[i + 1].start() if i + 1 < len(marks) else len(page)
-        body = from_html(page[m.end():end])
-        if body:
-            yield "guide", f"/guide#s{int(m.group(1))}", from_html(m.group(2)), body
-    syn = synergy_pages.synergy_page(app, {})
-    syn = syn[syn.index("</h1>") + 5:syn.rfind("</body>")]
-    body = from_html(syn)
-    if body:
-        yield "guide", "/synergy", "Hero synergy", body
+    guide, syn = (doc(app, {})["props"] for doc in (synergy_pages.guide_doc, synergy_pages.synergy_doc))  # undrawn: no Node here
+
+    def names(heroes, join):
+        return join.join(h["name"] for h in heroes)
+    for s in guide["sections"]:
+        units = [s["finding"], *s["says"]]
+        for x in s["lists"]:
+            units += [x["title"], *(f"{names(r['heroes'], r['join'])}: {r['text']}" for r in x["rows"])]
+        yield from _emit("guide", f"/guide#{s['id']}", s["title"], [(clean(u), None) for u in units])
+    units = [syn["says"], syn["chance"], *(names(r["heroes"], " and ") for r in syn["together"] + syn["apart"]),
+             *(h["hero"]["name"] for h in syn["heroes"]), *(names(r["heroes"], ", ") for r in syn["teams"]["rows"]), *syn["details"]]
+    yield from _emit("guide", "/synergy", "Hero synergy", [(clean(u), None) for u in units])
 
 
 def _lore_built(app):
@@ -199,7 +197,7 @@ def _lines(app):
             for p in s["plots"]:
                 units += [_lore_pair(app, p.get(k)) for k in ("des", "outline")]
         yield from _emit("line", f"/lore/line/{lid}", _label(app, d["name"], "line", lid), units, "g=f",
-                         allow_empty=_lore(app, d["name"]) is not None)
+                         allow_empty=_lore(app, d["name"]) is not None and lore_pages._part_state(app, d) == "text")  # a part with nothing to read has no link on the site
 
 
 def _stories(app, heroes):
@@ -208,7 +206,7 @@ def _stories(app, heroes):
         if h is None or not stories:
             continue
         units = [_lore_pair(app, s.get("story")) for s in stories]
-        yield from _emit("story", f"/hero/{int(hid)}", f"{hero_pages.hero_label(h)} (stories)", units, "g=f")
+        yield from _emit("story", f"/hero/{int(hid)}#stories", f"{hero_pages.hero_label(h)} (stories)", units, "g=f")
 
 
 def _archive(app):
@@ -216,23 +214,23 @@ def _archive(app):
     for gid, _, _, g in lore_pages.docs(app, "group"):
         name = _label(app, g["name"], "archive", gid)
         url = f"/lore/archive/{quote(gid, safe='')}"
-        for tid, _, _, t in lore_pages.docs(app, "text", gid):
+        for n, (_, _, _, t) in enumerate(lore_pages.docs(app, "text", gid), 1):  # `n` as in the page's own ids
             units = []
             for p in t["pages"]:
                 units += [_lore_pair(app, p.get("title")), _lore_pair(app, p.get("content"))]
-            yield from _emit("archive", url, f"{name}: text {tid}", units, "g=f")
-        for iid, _, _, i in lore_pages.docs(app, "item", gid):
+            yield from _emit("archive", f"{url}#text-{n}", f"{name}: {_label(app, t['pages'][0]['title'] if t['pages'] else None, 'text', n)}", units, "g=f")
+        for n, (_, _, _, i) in enumerate(lore_pages.docs(app, "item", gid), 1):
             if i["has_row"]:
-                yield from _emit("archive", url, f"{name}: item {iid}", [_lore_pair(app, i.get("content"))], "g=f")
+                yield from _emit("archive", f"{url}#items", f"{name}: item {n}", [_lore_pair(app, i.get("content"))], "g=f")
     zones, seen = [], set()
     for gid, _, _, g in lore_pages.docs(app, "group"):  # the headings of `/lore/archive`: the first group's zone name of each zone
         if g["zone"] not in seen:
             seen.add(g["zone"])
             zones.append(_lore_pair(app, g.get("zone_name")))
     yield from _emit("archive", "/lore/archive", "Archive zones", zones, "g=f")
-    for cid, _, _, c in lore_pages.docs(app, "case"):
+    for n, (_, _, _, c) in enumerate(lore_pages.docs(app, "case"), 1):
         units = [_lore_pair(app, c.get(k)) for k in ("name", "text")]
-        yield from _emit("archive", "/lore/cases", _label(app, c.get("name"), "case", cid), units, "g=f")
+        yield from _emit("archive", f"/lore/cases#case-{n}", _label(app, c.get("name"), "Case", n), units, "g=f")
 
 
 def plot_units(app, doc):
@@ -262,7 +260,7 @@ def _dialogue(app):
     for pid, j in app.db.execute("SELECT plot, json FROM lore_plots ORDER BY plot"):
         doc = json.loads(j)
         if _has_row(app, doc):
-            yield from _emit("dialogue", f"/lore/plot/{int(pid)}", f"Plot {int(pid)}", plot_units(app, doc), "g=f")
+            yield from _emit("dialogue", f"/lore/plot/{int(pid)}", f"Conversation {int(pid)}", plot_units(app, doc), "g=f")
 
 
 def _unlisted(app):
@@ -272,7 +270,7 @@ def _unlisted(app):
         row = app.db.execute("SELECT json FROM lore_docs WHERE kind='unlisted' AND id=?", (pid,)).fetchone()
         doc = json.loads(row[0])
         if _has_row(app, doc):
-            yield from _emit("unlisted", f"/lore/unlisted/{int(pid)}", f"Plot {int(pid)}{UNLISTED_SUFFIX}",
+            yield from _emit("unlisted", f"/lore/unlisted/{int(pid)}", f"Conversation {int(pid)}{UNLISTED_SUFFIX}",
                              plot_units(app, doc), "g=f")
 
 

@@ -1,10 +1,10 @@
-"""HTML of `/modes` and `/modes/<account>/<result>` (WEB-12): the saved game-mode results and the lineup to copy.
+"""The documents of `/modes`, `/modes/<account>` and `/modes/<account>/<result>` (WEB-12): the saved game-mode results and the lineup to copy.
 
 Why: the page is read beside the game, while a search may still run, and the best lineup is copied into the game by
-hand. `gamelab.web.modes` lists and reads `WORK/modes/<account>/*.json` on every request; this module only draws. The
-boards are `board.field_svg` / `board.team_html` (as the stage page), the names, portraits and artifact icons are the
-stage page's (`pages.names_of`, `pages._tile`, `art.url`). Every game or file string goes through `html.escape`; no
-`style=`.
+hand. `gamelab.web.modes` lists and reads `WORK/modes/<account>/*.json` on every request. `modes_doc` and `result_doc`
+return the facts of a page as a document of `gamelab.web.ui.render`, plain data with state words of the lists below, which
+`webui/src/pages/Modes.jsx` and `ModeResult.jsx` draw. The names, portraits and artifact icons are the stage page's
+(`pages.names_of`, `pages._tile`, `art.url`). No HTML is written here.
 
 Words: every word outside the closed `Details` fold is one a player knows. Names come from the cache
 (the `mode_names` meta key, built from the configs by `tools.web build`: Dream Realm bosses and levels, Dream Hunt bosses, tower
@@ -14,24 +14,28 @@ names and floors; unit names from the names table); an id with no name says "nam
 The URL never reaches the file system: `/modes/<account>/<result>` is looked up in the folder listing
 (`modes.accounts`, `modes.files`), and only a name found there is opened, from the listing's own path.
 
-Refresh (every 30 s): `static/live.js` fetches the same URL, swaps the content of `<div id="live">` when it changed, and puts
-the scroll position and the open `<details>` back. It is a same-origin script and fetch, so the page's CSP
-(`default-src 'self'; script-src 'self'`) allows it; a `<meta refresh>` would reload and lose the scroll position.
+Refresh (every 30 s): `static/live.js` fetches the same URL, swaps the content of `#live` when it changed, and puts
+the scroll position and the open `<details>` back. `/modes` has the rows and pictures of one mode at a time, so that this is small.
+It is a same-origin script and fetch, so the page's CSP (`default-src 'self'; script-src 'self'`) allows it; a `<meta refresh>` would
+reload and lose the scroll position.
 """
 import datetime
-import html
 import json
 import re
 import time
 from collections import Counter
 from urllib.parse import quote
 
-from gamelab.web import art, board, extra_units, mode_cards, modes, pages
+from gamelab.web import art, board, extra_units, mode_cards, modes, pages, upgrades
 
-e = html.escape
 REFRESH_SECONDS = 30
-SCRIPT = '<script src="/static/live.js" defer></script>'
 UNKNOWN = extra_units.UNKNOWN
+CHANGED = "Something this team uses has changed since its test; it may still win."
+MAYBE = "Something this team uses may have changed since its test; it may still win."
+NO_WIN = "No winning team yet."
+STANDING = ("best", "past", "nowin", "other")  # the best of its kind, of a week that is over, of teams that won nothing, or none of these
+FRESH = ("current", "older", "unknown")  # `gamelab.web.today.age`: whether what the team takes into a battle has changed since its test
+WEEK = ("now", "past", "unknown")
 
 
 def _when(ts):
@@ -50,22 +54,15 @@ def _root(app):
 
 
 def _account_label(name):
+    """The words of `home._label`; an account without a label of its own is told by its number."""
     m = re.fullmatch(r"acct(\d+)", name or "")
-    return f"Account {int(m.group(1))}" if m else str(name)
+    return {1: "Main account", 2: "Second account"}.get(int(m.group(1)), f"Account {int(m.group(1))}") if m else str(name)
 
 
-def _live(body, seconds=REFRESH_SECONDS, hosted=None):
-    """The live area; `seconds` is the refresh time (a page with a picture still being drawn asks for a quick look). A
-    `hosted` copy (`pages.hosted`) does not refresh."""
-    if hosted:
-        return f'<link rel="stylesheet" href="/static/board.css"><div id="live">{body}</div>'
-    return (f'<link rel="stylesheet" href="/static/board.css"><div id="live" data-refresh="{seconds}">{body}</div>'
-            + SCRIPT)
-
-
-def _details(key, rows_html, label="Details"):
-    """The one closed fold at the bottom of a page: everything only a maintainer needs."""
-    return f'<details class="tech" data-key="{e(key)}"><summary>{e(label)}</summary>{rows_html}</details>'
+def _day(ms):
+    """`31 Dec` of a time in ms, None for None."""
+    at = None if ms is None else datetime.datetime.fromtimestamp(ms / 1000, datetime.timezone.utc)
+    return at and f"{at.day} {pages.MONTHS[at.month - 1]}"
 
 
 # ---- names from the cache
@@ -226,36 +223,41 @@ def _newest_result_login(app, account, results):
     return newest
 
 
-def _stale_text(res, newest):
-    return (f"Made before your last level-up: played with your heroes as of {_login_text(res['login_ms'])}; "
-            f"your newest login is {_login_text(newest)}.")
-
-
 def _link(res):
     return f'/modes/{quote(res["account"], safe="")}/{quote(res["name"], safe="")}'
+
+
+def _account_link(names, account):
+    """The address of an account's list; the first one's is `/modes`."""
+    return "/modes" if account == names[0] else f"/modes/{quote(account, safe='')}"
 
 
 def _now(app):
     return int(getattr(app, "modes_now", None) or time.time())
 
 
-def refresh_note(app, account):
-    """(html, running?): what the page says about the automatic roster refresh of `account`: a line while it runs, a line in
-    plain words when it failed, nothing otherwise. Asking starts the refresh when a newer login is in the saved sessions."""
+def _updating(app, account):
+    """`_refresh_state` as the pages of Modes show it: `state` and `text`, or None."""
+    got = _refresh_state(app, account)
+    return got and {k: got[k] for k in ("state", "text")}
+
+
+def _refresh_state(app, account):
+    """What the page says about the automatic roster refresh of `account`: {`state`: `running` or `failed`, `text`: the
+    sentence, `error`: why it failed or None}, or None for nothing. Asking starts the refresh when a newer login is in the saved sessions."""
     ref = getattr(app, "refresher", None)
     if ref is None:
-        return "", False
+        return None
     try:
         meta = dict(app.db.execute("SELECT key, value FROM meta WHERE key IN ('account_name', 'account_login_ms')"))
         ms = meta.get("account_login_ms")
         got = ref.status(account, meta.get("account_name"), int(ms) if str(ms).isdigit() else None)
     except Exception:  # noqa: BLE001 - a page never breaks for the refresh
-        return "", False
-    if got["state"] == "running":
-        return '<p class="muted" data-refreshing="1">Updating your heroes from your latest login. This page updates by itself.</p>', True
-    if got["state"] == "failed":
-        return f'<p class="bad" data-refresh-failed="1">Your heroes could not be updated from your latest login: {e(got["error"])}.</p>', False
-    return "", False
+        return None
+    if got["state"] not in ("running", "failed"):
+        return None
+    return {"state": got["state"], "error": str(got["error"]) if got["state"] == "failed" else None, "text": "Updating your heroes from your latest login. This page updates by itself." if got["state"] == "running" else
+            f"Your heroes could not be updated from your latest login: {got['error']}."}
 
 
 def _roster(app, account, newest=None):
@@ -267,7 +269,7 @@ def _roster(app, account, newest=None):
     cmd = f"tools.web roster --acct {account} CAPTURES..."
     if roster:
         at = roster.get("login_ms")
-        text = f"Your heroes and hires are checked against your roster as of {_login_text(at) if at else 'an unknown time'}."
+        text = f"Your heroes and hires are checked against your roster as of {f'your login of {_day(at)}' if at else 'an unknown login'}."
         return roster, text, f"Roster file of the newest login; refresh with `{cmd}`."
     try:
         meta = dict(app.db.execute("SELECT key, value FROM meta WHERE key IN ('account_name', 'account_levels')"))
@@ -276,7 +278,7 @@ def _roster(app, account, newest=None):
             last = doc["logins"][-1]
             heroes = {int(t) for t in doc["rosters"][last["roster"]]}
             return ({"heroes": heroes, "hired": {}, "hire_days": None, "login_ms": last.get("ms"), "source": "the cache"},
-                    f"Your heroes are checked against your roster as of {_login_text(last.get('ms'))}; hired heroes are not checked.",
+                    f"Your heroes are checked against your roster as of your login of {_day(last.get('ms')) or 'an unknown day'}; hired heroes are not checked.",
                     f"The site cache's newest login; run `{cmd}` to check hires.")
     except Exception:  # an unreadable cache entry: no check
         pass
@@ -333,37 +335,86 @@ def _variant_href(res, var):
     return _link(res) + ("?" + "&".join(query) if query else "")
 
 
-def _entry_row(app, doc, entry, other, newest=None):
-    file, which = entry["source"]
-    note = [_why_text(app, entry)] if other else []
-    if modes.stale(entry["res"], newest):
-        note.append("Made before your last level-up.")
-    if len(entry["sources"]) > 1:
-        note.append(f"The same team is in {len(entry['sources']) - 1} other saved result(s).")
-    return (f'<tr data-result="{e(file[:-5])}"><td><a href="{e(_variant_href(entry["res"], entry["variant"]))}">{e(_entry_heading(app, doc, entry))}</a>'
-            f'{_portraits(app, entry["variant"]["teams"])}</td>'
-            f'<td>{e(entry["score_text"] or "no score")}</td><td>{e(" ".join(n for n in note if n))}</td>'
-            f'<td>{e(_when(entry["res"]["mtime"]))}</td></tr>')
+def _read(app, account, results=None):
+    """(results, newest login in ms or None, `fresh`, `week_of`) of an account by its day sheet, as `/today` reads them. `fresh(res, teams)`
+    is (one of `FRESH`, what the note says) by `/today`'s own rule: a login alone makes no team old. `results`: those of `modes.read_all`, when the caller has them."""
+    from gamelab.web import today  # it imports this module
+    sheet = today.load(getattr(app, "today_root", None), account)[0] or {}
+    login = sheet.get("newest_login") if type(sheet.get("newest_login")) is int else 0
+    results, newest = (results, login * 1000) if results is not None else today.read_results(_root(app), account, login, today.since_block(sheet))
+    newest = max(newest, _newest_result_login(app, account, results) or 0)
+    since = today.since_block(sheet, newest)
+
+    def fresh(res, teams):
+        if not newest or res["mode"] == "dream-hunt":  # no login is known; standard levels
+            return "current" if newest or res["mode"] == "dream-hunt" else "unknown", ""
+        state = {today.NEW: "current", today.OLD: "older", today.UNKNOWN: "unknown"}[today.age(res, newest, since, teams)]
+        # without the sheet, the login or the artifact nothing says that a change was one of this team's
+        sure = since is not None and res["login_ms"] is not None and all(t["artifact"] is not None for t in teams)
+        return state, "" if state == "current" else CHANGED if sure else MAYBE
+    return results, newest or None, fresh, lambda res: _week(sheet, res, _now(app))
 
 
-def _row(app, doc, res, newest, other):
-    if res["error"]:
-        return (f'<tr class="bad"><td>A file that could not be read</td><td colspan="2">{e(_why_text(app, res))}</td>'
-                f'<td>{e(_when(res["mtime"]))}</td></tr>')
-    note = []
-    if modes.stale(res, newest):
-        note.append("Made before your last level-up.")
-    if other:
-        note.append(_why_text(app, res))
-    return (f'<tr data-result="{e(res["name"] or "")}"><td><a href="{e(_link(res))}">{e(heading(app, doc, res))}</a>{_portraits(app, res["teams"])}</td>'
-            f'<td>{e(result_words(app, res) or res["score_text"] or "no score")}</td><td>{e(" ".join(n for n in note if n))}</td>'
-            f'<td>{e(_when(res["mtime"]))}</td></tr>')
+def _week(sheet, res, now):
+    """The week of a Dream Hunt result, None for another mode: {`state`: one of `WEEK`, `number`, `of`}. The day sheet names the group of today's
+    week; every group it does not hold is over. shortcut: so is a week made ahead of its time, until the cache numbers the weeks."""
+    if res["mode"] != "dream-hunt":
+        return None
+    rows = sheet.get("rows") if isinstance(sheet.get("rows"), list) else []
+    rows = [r for r in rows if isinstance(r, dict) and r.get("mode") == "dream-hunt" and modes.one_int(r.get("group")) is not None]
+    date = datetime.datetime.fromtimestamp(now, datetime.timezone.utc).date().isoformat()
+    mine = next((r for r in rows if r.get("date") == date), None)
+    out = {"state": "unknown", "number": None, "of": None}
+    if mine is None or res["group"] is None:
+        return out
+    if res["group"] == mine["group"]:
+        return {"state": "now", "number": modes.one_int(mine.get("week")), "of": modes.one_int(mine.get("weeks"))}
+    return out if any(r["group"] == res["group"] for r in rows) else {**out, "state": "past"}
 
 
-def _table(app, doc, rows, newest, other):
-    head = "<tr><th>Lineup</th><th>Result</th><th>Note</th><th>Saved</th></tr>"
-    body = "".join((_entry_row(app, doc, r, other, newest) if "sig" in r else _row(app, doc, r, newest, other)) for r in rows)
-    return f'<table class="modes-list">{head}{body}</table>'
+def _in_week(title, label, week):
+    """`title`, which begins with the mode's `label`, with the week in it."""
+    if week is None or week["state"] == "unknown":
+        return title
+    words = "a past week" if week["state"] == "past" else f"week {week['number']} of {week['of']}" if week["number"] and week["of"] else "this week"
+    return f"{label}, {words}{title.removeprefix(label)}"
+
+
+def _standing(x, week):
+    """One of `STANDING` for a result or an entry of `modes.classify`, whose `best` only says that no other one is better."""
+    if not x["best"]:
+        return "other"
+    if x["mode"] in (*modes.TOWERS, "dream-hunt") and x["score"] and not x["score"][0]:  # battles won, bosses beaten
+        return "nowin"
+    return "past" if week and week["state"] == "past" else "best"
+
+
+def _condition(variant):
+    """What a Primal Lord team was tested under beside the boss, which is what makes two best teams of one boss; None when not known."""
+    share = variant["gkey"][2] if variant and variant["mode"] == "primal-lord" else None
+    return None if share is None else f"with the boss at {share * 100:g}% of its health"
+
+
+def _row_doc(app, doc, x, fresh, other=False, week_of=lambda res: None):
+    """One row of a list of results: `x` is a result file or an entry of `modes.classify` (one team of one or several files). `standing`
+    is one of `STANDING`, `fresh` one of `FRESH`; `floors` is None but in `_group_doc`."""
+    entry = "sig" in x
+    res, teams = (x["res"], x["variant"]["teams"]) if entry else (x, x["teams"])
+    state, sentence = fresh(res, teams)
+    week = week_of(res)
+    standing = _standing(x, week)
+    why = NO_WIN if other and standing == "nowin" else _why_text(app, x) if other else ""
+    if entry:
+        n = len(x["sources"]) - 1
+        notes = [why, sentence, f"The same team is in {n} other saved result{'s' if n > 1 else ''}." if n else ""]
+        name, href, title, text = x["source"][0][:-5], _variant_href(res, x["variant"]), _entry_heading(app, doc, x), x["score_text"]
+    else:
+        notes = [sentence, why]
+        name, href, title, text = res["name"] or "", _link(res), heading(app, doc, res), result_words(app, res) or res["score_text"]
+    return {"result": name, "href": href, "title": _in_week(title, mode_label(doc, res["mode"]), week),
+            "condition": _condition(x["variant"]) if entry else None, "floors": None, "teams": _portraits(app, teams), "text": text or "no score", "score": _score(text),
+            "notes": [n for n in notes if n], "standing": standing, "fresh": state, "week": week,
+            "played": _day(res["login_ms"])}
 
 
 # ---- floors of one tower where one formation won every test battle: one row (WEB-12 A), the passed ones in a fold
@@ -602,17 +653,21 @@ def _group_floors(app, doc, mode, rows, roster):
     return other, out
 
 
-def _mini_team(app, heroes):
-    """The heroes of a row as small portraits (48 px, CSS `mini-team`) side by side, the name under each."""
+SCORE = re.compile(r"(won )?([0-9][0-9.,]*(?: of [0-9]+)?)( [^()]+?)?( \(.+)?")  # `won 3 of 3 test battles`, `12 billion damage (average of 10 fresh test battles)`
+
+
+def _score(text):
+    """A result's words in the pieces that a page draws in their own sizes; joined they are the text. None when it holds no such number."""
+    got = SCORE.fullmatch(text or "")
+    return got and dict(zip(("before", "value", "unit", "note"), got.groups()))
+
+
+def _tiles(app, heroes):
+    """The heroes of a row: [{`id`, `name`, `face` (the portrait's address or None)}]."""
     names = pages.names_of(app.db, "unit", list(heroes))
     root, amap = getattr(app, "art_root", None), getattr(app, "art", None)
-    out = []
-    for t in heroes:
-        nm = pages.tile_name(names, t) or "a hero"
-        src = art.url(amap, root, "unit", t) if amap else None
-        img = f'<img src="{e(src)}" alt="" width="48" height="48" loading="lazy">' if src else '<span class="mini-blank"></span>'
-        out.append(f'<span class="mini" data-tid="{int(t)}" title="{e(nm)}">{img}<span class="mini-nm">{e(nm)}</span></span>')
-    return f'<div class="mini-team">{"".join(out)}</div>'
+    return [{"id": int(t), "name": pages.tile_name(names, t) or "a hero", "face": (art.url(amap, root, "unit", t) or None) if amap else None}
+            for t in heroes]
 
 
 def _hero_lists(teams):
@@ -625,148 +680,159 @@ def _hero_lists(teams):
 
 
 def _portraits(app, teams):
-    """The portraits of a listed row (WEB-14): one line per distinct hero list of its teams."""
-    return "".join(_mini_team(app, heroes) for heroes in _hero_lists(teams))
+    """The heroes of a listed row (WEB-14): one line per distinct hero list of its teams."""
+    return [_tiles(app, heroes) for heroes in _hero_lists(teams)]
 
 
-def _not_simulated(doc, best, rest):
-    """A line per tower of Dura's Trials with no row among the `best` results (the passed floors are among them): one with a
-    result in `rest` was simulated and has none that can be played now."""
-    seen, other = ({at[0] for r in rows for t in r["teams"] if (at := tower_floor(doc, "dura", t.get("stage")))}
-                   for rows in (best, rest))
+def _not_simulated(doc, best, nowin, rest):
+    """[{`name`, `state`}] of each tower of Dura's Trials with no row among the `best` results (the passed floors are among them):
+    one of `nowin` has a team that can be played and won no battle, one with a result in `rest` was simulated and has none that can be
+    played now (`unplayable`), the others are `unsimulated`."""
+    seen, lost, other = ({at[0] for r in rows for t in r["teams"] if (at := tower_floor(doc, "dura", t.get("stage")))}
+                         for rows in (best, nowin, rest))
     names = dict.fromkeys(t["name"] for t in doc.get("towers") or [] if t.get("kind") == "dura" and t.get("name"))
-    return "".join(f'<p class="muted" data-tower="none">{e(n)}: '
-                   f'{"no saved result that can be played now; see Other results" if n in other else "not simulated yet"}</p>'
-                   for n in names if n not in seen)
+    return [{"name": n, "state": "nowin" if n in lost else "unplayable" if n in other else "unsimulated"} for n in names if n not in seen]
 
 
 def count_rows(app):
     """([line], all of them?) for `tools.web cards` (WEB-14): the rows of the `/modes` page whose result has a readable team, and
     those that show the portraits of exactly that team (of a result with several, of one of its variants)."""
-    root, page = _root(app), modes_page(app)
+    root, doc = _root(app), names_doc(app)
     shown = total = 0
     for account in modes.accounts(root) if root else []:
         results = {r["name"]: r for r in modes.read_all(root, account)}
-        section = page.split(f'<section class="modes-account" data-account="{e(account)}">')[1].split("</section>")[0]
-        for name, row in re.findall(r'<tr[^>]* data-result="([^"]*)">(.*?)</tr>', section, re.S):
-            res = results.get(html.unescape(name))
+        for row in (r for m in _account_doc(app, doc, account)["modes"] for part in ROWS for r in m[part]):
+            res = results.get(row["result"])
             want = [sorted(map(sorted, _hero_lists(teams))) for teams in
                     [res["teams"], *(v["teams"] for v in res["variants"])]] if res else []
             if not any(want):
                 continue
             total += 1
-            got = sorted(sorted(map(int, re.findall(r'data-tid="(\d+)"', line))) for line in row.split('<div class="mini-team">')[1:])
-            shown += got in want
+            shown += sorted(sorted(t["id"] for t in team) for team in row["teams"]) in want
     return [f"mode rows: {shown} of {total} result rows with a team show its portraits"], shown == total
 
 
-def _group_row(app, doc, run, newest):
+def _group_doc(app, run, fresh):
+    """`_row_doc` of a run of floors (`_group_floors`), which is one team: the first floor's file, `floors` the first and the last."""
     name, first, last = run[0][0], run[0][1], run[-1][1]
     res0 = run[0][2]
-    team = res0["teams"][0]
     seeds = {x[2]["teams"][0]["seeds"] for x in run}  # every one of them won (`_group_floors`)
     result = (f"one team, {min(seeds):g} of {min(seeds):g} test battles on every floor" if len(seeds) == 1 else
               f"one team, won every test battle on every floor ({min(seeds):g} to {max(seeds):g} a floor)")
     times = [time_text(app, x[2]) for x in run]
-    note = ""
+    notes = []
     if all(times):
         avgs = [float(t.split()[3]) for t in times]
-        note = f"average winning battle {sum(avgs) / len(avgs):.1f} s."
-    stale = [x[1] for x in run if modes.stale(x[2], newest)]
-    if stale:
-        note = (note + " " if note else "") + ("Made before your last level-up." if len(stale) == len(run)
-                                                else "Floors " + ", ".join(map(str, stale)) + " were made before your last level-up.")
-    return (f'<tr data-group="1" data-result="{e(res0["name"] or "")}"><td><a href="{e(_link(res0))}">{e(name)}, floors {first} to {last}</a>'
-            f'{_mini_team(app, team["heroes"])}</td><td>{e(result)}</td><td>{e(note)}</td>'
-            f'<td>{e(_when(max(x[2]["mtime"] or 0 for x in run)))}</td></tr>')
+        notes.append(f"average winning battle {sum(avgs) / len(avgs):.1f} s.")
+    states = [(floor, *fresh(res, res["teams"])) for _name, floor, res, _k in run]
+    old = [(floor, sentence) for floor, state, sentence in states if state != "current"]
+    said = max((sentence for _floor, sentence in old), default="", key=lambda x: x == MAYBE)  # one floor that is not sure: none is said to be
+    if said:
+        notes.append(said if len(old) == len(run) else "Floors " + ", ".join(str(floor) for floor, _s in old) +
+                     ": " + said[0].lower() + said[1:])
+    return {**_row_doc(app, {}, res0, fresh), "title": f"{name}, floors {first} to {last}", "floors": [first, last], "text": result, "score": _score(result), "notes": notes,
+            "fresh": next((s for s in ("older", "unknown") if s in [state for _f, state, _s in states]), "current")}
 
 
-def _tower_table(app, doc, key, account, best, roster, newest):
-    """The table of a tower mode's best rows: runs of floors as one row, the passed ones in a closed fold."""
-    head = "<tr><th>Lineup</th><th>Result</th><th>Note</th><th>Saved</th></tr>"
-
-    def line(item):
-        kind, payload = item
-        return _group_row(app, doc, payload, newest) if kind == "group" else _row(app, doc, payload, newest, False)
+def _tower_rows(app, doc, key, best, roster, fresh):
+    """(rows, passed rows, number of passed floors, the row of the highest floor not passed) of a tower mode's best results: a run of
+    floors is one row."""
     other, runs = _group_floors(app, doc, key, best, roster)
-    live = "".join(line(x) for p, x in runs if not p) + "".join(_row(app, doc, r, newest, False) for r in other)
-    passed = [x for p, x in runs if p]
-    out = f'<table class="modes-list">{head}{live}</table>' if live else '<p class="muted">Every saved floor of this mode is one you have passed.</p>'
-    if passed:
-        n = sum(len(x[1]) if x[0] == "group" else 1 for x in passed)
-        out += (f'<details data-key="{e(account)}-{e(key)}-passed"><summary>Floors you\'ve passed ({n})</summary>'
-                f'<table class="modes-list">{head}{"".join(line(x) for x in passed)}</table></details>')
-    return out
+    rows = [(p, x[-1][1] if kind == "group" else tower_floor(doc, key, x["teams"][0]["stage"])[1],
+             _group_doc(app, x, fresh) if kind == "group" else _row_doc(app, doc, x, fresh)) for p, (kind, x) in runs]
+    passed = [r for p, _floor, r in rows if p]
+    top = max(((floor, r) for p, floor, r in rows if not p), key=lambda x: x[0], default=(0, None))[1]
+    return ([r for p, _floor, r in rows if not p] + [_row_doc(app, doc, r, fresh) for r in other], passed,
+            sum(r["floors"][1] - r["floors"][0] + 1 if r["floors"] else 1 for r in passed), top)
 
 
-def _tech_file_rows(app, account, results, entries):
-    """The Details table of an account: one row per file, with the facts only a maintainer needs."""
-    out = ['<table class="modes-list"><tr><th>File</th><th>Mode</th><th>Group or stage ids</th><th>Standard level</th>'
-           '<th>Role</th><th>Why not best</th></tr>']
-    for r in sorted(results, key=lambda r: r["file"]):
-        link = f'<a href="{e(_link(r))}">{e(r["file"])}</a>' if r["name"] and not r["error"] else e(r["file"])
-        out.append(f'<tr><td>{link}</td><td>{e(str(r["mode"] or ""))}</td><td>{e(str(r["group"] if r["group"] is not None else ""))}</td>'
-                   f'<td>{e(str(r["std_level"] if r["std_level"] is not None else ""))}</td><td>{e(str(r["role"] or ""))}</td>'
-                   f'<td>{e(str(r["reason"] or r["error"] or ""))}</td></tr>')
-    out.append("</table>")
-    return "".join(out)
+def _tech_files(results):
+    """The Details of an account: one row per file, with the facts only a maintainer needs. `href` is None for a file that cannot be used."""
+    def text(v):
+        return "" if v is None else str(v)
+    return [{"file": r["file"], "href": _link(r) if r["name"] and not r["error"] else None, "mode": text(r["mode"]), "group": text(r["group"]),
+             "std_level": text(r["std_level"]), "role": text(r["role"]), "why": str(r["reason"] or r["error"] or ""), "saved": _when(r["mtime"])}
+            for r in sorted(results, key=lambda r: r["file"])]
 
 
-def modes_page(app, query=None):
-    root = _root(app)
-    doc = names_doc(app)
-    out = ['<p class="muted">The best saved result of each mode for each account.</p>' if pages.hosted(app) else
-           '<p class="muted">The best saved result of each mode for each account, read fresh on every load; this page '
-           f'refreshes itself every {REFRESH_SECONDS} seconds.</p>']
-    accts = modes.accounts(root) if root else []
-    if root is None:
-        out.append("<p>No modes folder is set for this server.</p>")
-    elif modes.registered(root) is None:
-        out.append("<p>No account is set up on this computer: the folder with the account files is missing.</p>")
-    elif not accts:
-        out.append("<p>No account folder with saved results yet.</p>")
-    tech = []
-    fast = False
-    for account in accts:
-        results = modes.read_all(root, account)
-        newest = _newest_result_login(app, account, results)
-        roster, roster_text, roster_tech = _roster(app, account, newest)
-        entries = modes.classify(results, roster, _now(app))
-        note, busy = refresh_note(app, account)
-        fast = fast or busy
-        if getattr(app, "facts", None) is not None:
-            app.facts.ensure(results)  # the stored battles' times and squares, filled in the background
-        out.append(f'<section class="modes-account" data-account="{e(account)}"><h2>{e(_account_label(account))}</h2>'
-                   f'<p class="muted">{e(roster_text)}</p>{note}')
-        if not results:
-            out.append('<p class="muted">No saved results yet.</p>')
-        known = {k for k, _ in modes.MODES}
-        for key, _label in modes.MODES:
-            rows = [r for r in results if r["mode"] == key and not r["error"] and not r["variants"]] \
-                + [x for x in entries if x["mode"] == key]
-            when = lambda x: -((x["res"]["mtime"] if "sig" in x else x["mtime"]) or 0)  # noqa: E731
-            best = sorted((r for r in rows if r["best"]), key=when)
-            rest = sorted((r for r in rows if not r["best"]), key=when)
-            if not rows:
-                continue
-            out.append(f'<h3 data-mode="{e(key)}">{e(mode_label(doc, key))}</h3>')
-            if best and key in ("legend-trial", "dura"):
-                out.append(_tower_table(app, doc, key, account, best, roster, newest))
-            else:
-                out.append(_table(app, doc, best, newest, False) if best else '<p class="muted">No result that can be played yet.</p>')
-            if key == "dura":
-                out.append(_not_simulated(doc, best, rest))
-            if rest:
-                out.append(f'<details data-key="{e(account)}-{e(key)}-other"><summary>Other results ({len(rest)})</summary>'
-                           f'{_table(app, doc, rest, newest, True)}</details>')
-        broken = sorted((r for r in results if r["error"] or r["mode"] not in known), key=lambda r: r["file"])
-        if broken:
-            out.append(f'<h3>Files that could not be used ({len(broken)})</h3>{_table(app, doc, broken, newest, True)}')
-        out.append("</section>")
-        tech.append(f"<h4>{e(account)}</h4><p>{e(roster_tech)}</p>{_tech_file_rows(app, account, results, entries)}")
-    if tech:
-        out.append(_details("modes-details", "".join(tech)))
-    return pages.layout("Game modes", _live("".join(out), 4 if fast else REFRESH_SECONDS, pages.hosted(app)), app.banners)
+ROWS = ("best", "passed", "past", "other")  # the lists of rows of a mode
+
+
+def _mode_doc(app, doc, key, rows, roster, fresh, week_of):
+    """One mode of an account: its `ROWS`, `top` (the one of `best` that the list of modes shows: of a tower the highest floor, else the newest),
+    `none` (why `best` is empty: `passed`, `nowin`, `past` or `unplayable`) and the `towers` without a best result. `past` has the best team of each week that is over; a team that won no battle is in `other`, whatever else there is."""
+    when = lambda x: -((x["res"]["mtime"] if "sig" in x else x["mtime"]) or 0)  # noqa: E731
+    of = {s: [] for s in STANDING}
+    for x in sorted(rows, key=when):
+        of[_standing(x, week_of(x["res"] if "sig" in x else x))].append(x)
+    best, rest = of["best"], sorted(of["nowin"] + of["other"], key=when)
+    if key in ("legend-trial", "dura"):
+        live, passed, floors, top = _tower_rows(app, doc, key, best, roster, fresh)
+    else:
+        live, passed, floors, top = [_row_doc(app, doc, x, fresh, week_of=week_of) for x in best], [], 0, None
+    none = "passed" if passed else next((s for s in ("nowin", "past") if of[s]), "unplayable")
+    return {"key": key, "label": mode_label(doc, key), "best": live, "top": top or (live[0] if live else None), "none": None if live else none,
+            "passed": passed, "passed_floors": floors, "past": [_row_doc(app, doc, x, fresh, week_of=week_of) for x in of["past"]],
+            "other": [_row_doc(app, doc, x, fresh, True, week_of) for x in rest],
+            "towers": _not_simulated(doc, best, of["nowin"], of["other"]) if key == "dura" else []}
+
+
+def _account_doc(app, doc, account):
+    results, newest, fresh, week_of = _read(app, account)
+    roster, roster_text, roster_tech = _roster(app, account, newest)
+    entries = modes.classify(results, roster, _now(app))
+    updating = _updating(app, account)
+    if getattr(app, "facts", None) is not None:
+        app.facts.ensure(results)  # the stored battles' times and squares, filled in the background
+    of_mode = {key: [r for r in results if r["mode"] == key and not r["error"] and not r["variants"]] + [x for x in entries if x["mode"] == key]
+               for key, _label in modes.MODES}
+    login = (roster or {}).get("login_ms")
+    aged = upgrades.fresh(app, [("team list", modes.newest_result_login(results), "Tested anew after a login, when the computer has time."),
+                                ("hero list", login, "Read anew after a login, when this page is opened.")], _now(app), None, [("roster", roster_text)])  # no warning: the roster is refreshed by itself
+    return {"id": account, "label": _account_label(account), "fresh": aged, "updating": updating,
+            "modes": [_mode_doc(app, doc, key, rows, roster, fresh, week_of) for key, rows in of_mode.items() if rows],
+            "details": {"roster": roster_tech, "files": _tech_files(results)}}
+
+
+def _once(rows):
+    """(the notes that every one of several `rows` has, the rows without them): a page says them once, over the list."""
+    same = [n for n in rows[0]["notes"] if all(n in r["notes"] for r in rows)] if len(rows) > 1 else []
+    return same, [{**r, "notes": [n for n in r["notes"] if n not in same]} for r in rows]
+
+
+def modes_doc(app, query=None, account=None):
+    """The document of `/modes`, one account (`account`, else the first), or None for one that is not listed. A mode is one line with its `top`;
+    the one that `?mode=` names is `open` with all its rows, and only that has pictures. `details` has the files of the open mode, else those that no mode could use. `refresh`: the seconds between two looks,
+    None on a hosted copy; `empty`: why there is no account."""
+    root, doc = _root(app), names_doc(app)
+    names = modes.accounts(root) if root else []
+    if account is not None and account not in names:
+        return None
+    props = {"refresh": None if pages.hosted(app) else REFRESH_SECONDS, "account": None, "others": [], "modes": [], "open": None,
+             "empty": "no-folder" if root is None else "not-set-up" if modes.registered(root) is None else None if names else "no-accounts"}
+    page = {"page": "Modes", "title": "Modes", "banners": [], "props": props}
+    if not names:
+        return page
+    name = account or names[0]
+    acct = _account_doc(app, doc, name)
+    key = (query or {}).get("mode", [""])[0]
+    shown = next((m for m in acct["modes"] if m["key"] == key), None)
+    if acct["updating"] and acct["updating"]["state"] == "running" and props["refresh"]:
+        props["refresh"] = 4
+    line = lambda m: {"key": m["key"], "label": m["label"], "href": f"{_account_link(names, name)}?mode={m['key']}", "none": m["none"],  # noqa: E731
+                      "results": sum(len(m[part]) for part in ROWS),
+                      "top": m["top"]}
+    props.update(account=acct["label"], others=[{"label": _account_label(n), "href": _account_link(names, n)} for n in names if n != name], fresh=acct["fresh"],
+                 updating=acct["updating"], modes=[line(m) for m in acct["modes"]],
+                 details={"roster": acct["details"]["roster"], "folder": name,
+                          "files": [f for f in acct["details"]["files"] if (f["href"] and f["mode"] == key if shown else not f["href"])]})
+    if shown:
+        lists = {part: dict(zip(("same", "rows"), _once(shown[part]))) for part in ROWS}
+        props["open"] = {**{k: shown[k] for k in ("key", "label", "none", "passed_floors", "towers")}, "close": _account_link(names, name), **lists}
+        page["title"] += f": {shown['label']}"
+    if name != names[0]:
+        page["title"] += f", {acct['label']}"
+    return page
 
 
 # ---- one result
@@ -880,17 +946,22 @@ def _boss_unit(doc, res, team):
     return None
 
 
-def _card_section(app, doc, res, team, units, notes, tech, index):
-    """(section html, drawing?) with the team as a design A picture, or None when no picture can be made for it (the reason
-    goes to `tech`, and the page draws its own board instead)."""
+def _boss_tile(app, doc, res, team):
+    """{`name`, as the titles have it, and `face`} of that boss, or None without a name."""
+    tid = _boss_unit(doc, res, team)
+    name = tid and ((boss_label(app, doc, team.get("stage")) or "").rpartition(", ")[0] if res["mode"] == "dream-realm" else _unit_name(app, tid))
+    return {"name": name, "face": _tiles(app, [tid])[0]["face"]} if name else None
+
+
+def _picture(app, doc, res, team, units, tech, index):
+    """The team as a design A picture: {`state`: `ready` or `drawing`, `url`: its address, None while it is drawn, `looks`: `mode_cards.looks`,
+    `records`: whose records these are, when that is not the login the page names}, or None when no picture can be made for it (the reason goes to `tech`)."""
     if team["slots"] is None or any(k == "extra" for k, _t, _s, _p in units):
         return None
-    title = _team_title(app, doc, res, team)
-    cells = _field_squares(app, team)
     try:
-        card, _src = mode_cards.build_card(app, res["account"], dict(team, login_ms=res["login_ms"]), units, title,
+        card, _src = mode_cards.build_card(app, res["account"], team, units, _team_title(app, doc, res, team),
                                            (team.get("plain") if res["mode"] in modes.TOWERS and team.get("plain") else team["result"]) or "", _boss_unit(doc, res, team), std=int(res["std_level"] or 0),
-                                           cells=cells)
+                                           cells=_field_squares(app, team))
         state, url = mode_cards.picture(app, res["account"], card, f"{res['file']}|{team.get('variant') or ''}|{index}")  # the time is not in the picture
         line = mode_cards.tier_detail(app, int(res["std_level"] or 0), _src == "newest")
         if line:
@@ -901,18 +972,17 @@ def _card_section(app, doc, res, team, units, notes, tech, index):
     except Exception as ex:  # noqa: BLE001 - a picture must never break the page
         tech.append(f"No picture: {type(ex).__name__}: {ex}")
         return None
-    if state == "ready":
-        shown = (f'<a href="{e(url)}"><img class="modecard" src="{e(url)}" alt="{e(title)}" loading="lazy"></a>')
-    elif state == "drawing":
-        shown = '<p class="muted" data-drawing="1">Drawing this picture; it appears here in a few seconds.</p>'
-    else:
+    if state not in ("ready", "drawing"):
         tech.append(f"No picture: {url}")
         return None
-    return (f'<section class="stagecard modes-team" id="team-{index}">'  # the picture carries its own title
-            f'{shown}' + "".join(f'<p class="muted">{e(n)}</p>' for n in dict.fromkeys(notes)) + "</section>"), state == "drawing"
+    return {"state": state, "url": url if state == "ready" else None, "looks": mode_cards.looks(card),
+            "records": card.get("footer") if _src == "newest" or int(res["std_level"] or 0) else None}
 
 
-def _team_section(app, doc, res, team, index, subs_of, hero_ids):
+def _team_doc(app, doc, res, team, index, subs_of, hero_ids):
+    """(one team, its part of Details). The team: `title`, `text` (its result or None), `picture` (`_picture`), `board` ({`squares`: the
+    cells of the field} or None when it cannot be drawn), `units`, `artifact` ({`text`, `icon`} or None) and `notes`. A unit's `cell` is
+    None when it is not on the board, `number` is what the board shows in its place."""
     units, notes, tech = _units(app, team, subs_of, int(res["std_level"] or 0))
     wrong_pet = mode_cards.pets_fit(app, team.get("rule"), units, res["std_level"]) is False if team["slots"] is not None else False
     if wrong_pet:  # what was logged is not what fought: neither a picture nor a board may show it
@@ -924,37 +994,26 @@ def _team_section(app, doc, res, team, index, subs_of, hero_ids):
     hero_name = {t: (pages.tile_name(names, t) or "a hero") for t in team["heroes"]}
     squares = _field_squares(app, team)
     unknown_field = squares is None and bool(app.squares)
-    said_art = _artifact_note(app, team)
-    if said_art:
-        notes.append(said_art)
     if team["slots"] is None or team["artifact"] is None and team["template_artifact"] or unknown_field and "start" in team:
         tech.append(f"Not known: {team.get('why')}. After new results or a new game version run `{STARTS_COMMAND}`.")
     elif unknown_field:  # a climb's file: `tools.starts` does not read it
         tech.append("Not known: the file does not hold the squares of its field, and "
                     + ("the pack does not give this field the squares of a stage." if getattr(app, "stage_fields", None) else
                        f"the site cache does not say which fields have the squares of a stage: run `{FIELDS_COMMAND}`."))
-    tiles, cards, lines, cells = [], [], [], {}
+    out, cells = [], {}
     for kind, tid, slot, parent in units:
-        info = extra_units.describe(tid, hero_name.get(parent), kind == "sub") if tid else {"name": None, "half": None, "ring": None}
-        if tid:
-            label = info["name"] or pages.tile_name(names, tid) or UNKNOWN.capitalize()
-            extra = {"name": label, "title": label}
-            if info["half"]:
-                extra.update(half=info["half"], ring=info["ring"])
-            if not pages.tile_name(names, tid) and not info["name"]:
-                tech.append(f"unit {tid} has no name in the cache")
-        else:
-            extra, label = {"name": "extra unit", "title": "extra unit"}, "extra unit"
-        small = kind != "hero"
-        card = pages._tile(app, names, tid, None, hero_ids, pet=small, **extra)
-        cards.append(card)
-        if slot is not None and squares and str(slot) in squares:
-            tiles.append(pages._tile(app, names, tid, squares[str(slot)], hero_ids, pet=small, **extra))
-            cells[tid] = squares[str(slot)]
+        info = extra_units.describe(tid, hero_name.get(parent), kind == "sub") if tid else {"name": None, "half": None}
+        label = (info["name"] or pages.tile_name(names, tid) or UNKNOWN.capitalize()) if tid else "extra unit"
+        if tid and not pages.tile_name(names, tid) and not info["name"]:
+            tech.append(f"unit {tid} has no name in the cache")
+        cell = squares.get(str(slot)) if slot is not None and squares else None
+        if cell is not None:
+            cells[tid] = cell
         elif slot is not None:
             tech.append(f"Square {int(slot)} is not on the saved board.")
-        where = f"square {int(slot)}" if slot is not None else "no square"
-        lines.append(f'<li data-kind="{kind}" data-tid="{int(tid)}">{e(label)} (unit {int(tid)}, {kind}): {e(where)}</li>')
+        tile = pages._tile(app, names, tid, None, hero_ids)
+        out.append({"id": int(tid), "kind": kind, "name": label, "face": tile["face"] or None, "href": tile.get("href"), "half": info["half"],
+                    "number": 1 + sum(u["cell"] is not None for u in out) if cell is not None else None, "square": None if slot is None else int(slot), "cell": cell and list(cell)})
     if {5021, 5027} <= set(cells) and 5021 in [u[1] for u in units] and 5027 in [u[1] for u in units]:
         first, second = _position_word(cells[5021], cells[5027])
         notes.append(f"Zanie's two turrets: on the picture Turret 1 is {first} and Turret 2 is {second}.")
@@ -965,22 +1024,14 @@ def _team_section(app, doc, res, team, index, subs_of, hero_ids):
             notes.append("The squares of this field are not known yet, so the board is not drawn.")
     elif squares is None:
         tech.append("This cache has no squares row, so the board is not drawn.")
-    drawing = False
-    carded = None if wrong_pet else _card_section(app, doc, res, team, units, notes, tech, index)
-    if carded is not None:
-        section, drawing = carded
-        tech_html = (f'<h4>{e(team["title"])}</h4><ol class="slots">{"".join(lines)}</ol>'
-                     + "".join(f"<p>{e(n)}</p>" for n in dict.fromkeys(tech)))
-        return section, tech_html, drawing
-    board_html = board.field_svg([], squares, tiles) if squares and tiles else ""
-    said = result_words(app, res, team) or team["result"]
-    sub = f'<p class="sub">{e(said)}</p>' if said else ""
-    section = (f'<section class="stagecard modes-team" id="team-{index}"><div class="pill">{e(_team_title(app, doc, res, team))}</div>'
-               f'{sub}{board_html}{board.team_html(cards, _artifact(app, team))}'
-               + "".join(f'<p class="muted">{e(n)}</p>' for n in dict.fromkeys(notes)) + "</section>")
-    tech_html = (f'<h4>{e(team["title"])}</h4><ol class="slots">{"".join(lines)}</ol>'
-                 + "".join(f"<p>{e(n)}</p>" for n in dict.fromkeys(tech)))
-    return section, tech_html, drawing
+    picture = None if wrong_pet else _picture(app, doc, res, team, units, tech, index)
+    looks, records = (picture.pop("looks"), picture.pop("records")) if picture else ({}, None)
+    said_art, art_ = _artifact_note(app, team), _artifact(app, team)
+    return ({"title": _team_title(app, doc, res, team), "text": result_words(app, res, team) or team["result"] or None, "picture": picture,
+             "board": {"squares": [list(c) for c in squares.values()]} if squares and cells else None,
+             "units": [{**u, **(looks.get(u["id"], {}) if u["kind"] == "hero" else {})} for u in out], "records": records, "boss": _boss_tile(app, doc, res, team),
+             "artifact": said_art and {"text": said_art, "icon": art_["icon"] or None}, "notes": list(dict.fromkeys(notes))},
+            {"title": team["title"], "notes": list(dict.fromkeys(tech))})
 
 
 def _subs(app):
@@ -995,8 +1046,8 @@ def _subs(app):
     return out
 
 
-def result_page(app, account, name, query=None, loaded=None):
-    """The page of one result, or None (no such account or no such file in the listing: the caller answers 404). A Dream
+def result_doc(app, account, name, query=None, loaded=None):
+    """The document of one result, or None (no such account or no such file in the listing: the caller answers 404). A Dream
     Hunt file holds up to two teams: `?team=start` draws the one it started from, anything else the improved one. Of a file
     with several groups `?stage=N` draws the team of group N, else the first one, and the page links to the others."""
     root = _root(app)
@@ -1005,26 +1056,22 @@ def result_page(app, account, name, query=None, loaded=None):
     file = next((f for f in modes.files(root, account) if f[:-5] == name), None)
     if file is None:
         return None
-    if loaded is None:  # the check passes the account's files, read once
-        results = modes.read_all(root, account)
-        roster, _, _ = _roster(app, account, _newest_result_login(app, account, results))
-        loaded = (results, modes.classify(results, roster, _now(app)))
-    results, entries = loaded
+    results, newest, fresh, week_of = _read(app, account, loaded and loaded[0])  # the check passes the account's files, read once
+    roster, _text, roster_tech = _roster(app, account, newest)
+    entries = loaded[1] if loaded else modes.classify(results, roster, _now(app))
     res = next((r for r in results if r["file"] == file), None)
     if res is None:
         return None
     doc = names_doc(app)
-    newest = _newest_result_login(app, account, results)
-    back = '<p><a href="/modes">All modes</a></p>'
-    tech = [f"<p>File: {e(res['file'])} (account folder {e(account)}), saved {e(_when(res['mtime']))}.</p>"]
+    hosted = pages.hosted(app)
+    back = _account_link(modes.accounts(root), account)
+    tech = [f"File: {res['file']} (account folder {account}). Save time of the file: {_when(res['mtime'])}."]
     if res["error"]:
-        tech.append(f"<p>Why it cannot be shown: {e(res['error'])}.</p>")
-        body = (f'{back}<p class="bad" data-error="1">This result cannot be shown: the file could not be read.</p>'
-                f'<p class="muted">Saved {e(_when(res["mtime"]))}; {e(_account_label(account))}.</p>' + _details("result-details", "".join(tech)))
-        return pages.layout("Game modes", _live(body, hosted=pages.hosted(app)), app.banners)
+        return {"page": "ModeResult", "title": "Modes: a result that cannot be shown", "banners": [], "props": {
+            "state": "unreadable", "account": _account_label(account), "back": back, "refresh": None if hosted else REFRESH_SECONDS,
+            "details": {"lines": [*tech, f"Why it cannot be shown: {res['error']}."], "teams": [], "damage": None}}}
     teams, score_text, notes = res["teams"], res["score_text"], list(res["notes"])
-    best, why_obj, var = res["best"], res, None
-    facts = [_account_label(account), f"saved {_when(res['mtime'])}"]
+    obj, var = res, None
     if res["variants"]:
         want = "start" if (query or {}).get("team", [""])[0] == "start" else "teams"
         of_kind = _stages(res, want) or _stages(res, res["variants"][0]["which"])
@@ -1033,65 +1080,63 @@ def result_page(app, account, name, query=None, loaded=None):
         teams, notes = var["teams"], list(var["notes"]) + [n for n in res["notes"] if "stopped early" in n]
         ent = next((x for x in entries if x["sig"] == var["sig"]), None)  # the signature holds the group too
         if ent:
-            best, why_obj, score_text = ent["best"], ent, ent["score_text"] or "no score saved"
-            if ent["problems"]:
-                notes.append(_problem_text(app, ent["problem_list"]))
+            obj, score_text = ent, ent["score_text"]
             if ent["score"] is not None and ent["source"] != (file, var["which"]):
-                tech.append(f"<p>The numbers come from {e(ent['source'][0])}, which scored the same team.</p>")
-        tech.append(f"<p>This is the {e(var['label'])} of the file.</p>")
+                tech.append(f"The numbers come from {ent['source'][0]}, which scored the same team.")
+        tech.append(f"This is the {var['label']} of the file.")
         for kind in ("held", "own"):
             n = var[kind]
             if n is not None:
-                tech.append(f"<p>{'Fresh seeds' if kind == 'held' else 'Search seeds'} in this file: {e(n['short'])} ({n['n']} seeds).</p>")
-    elif res["problems"]:
-        notes.append(_problem_text(app, res["problem_list"]))
-    if best:
-        facts.append("the best saved result of its kind")
-    else:
-        why = _why_text(app, why_obj)
-        facts.append("not the best saved result" + (f": {why.rstrip('.')}" if why else ""))
-    if modes.stale(res, newest):
-        notes.append(_stale_text(res, newest))
-    tech.append(f"<p>Kind of file: {e(str(res['mode']))}, role {e(str(res['role']))}; group or stage ids {e(str(res['group']))}; "
-                f"standard level {e(str(res['std_level']))}.</p>")
+                tech.append(f"{'Fresh seeds' if kind == 'held' else 'Search seeds'} in this file: {n['short']} ({n['n']} seeds).")
+    if obj["problems"] and (obj["why"] or [""])[0] != "problems":  # else it is why this is not the best one
+        notes.append(_problem_text(app, obj["problem_list"]))
+    week = week_of(res)
+    standing = _standing(obj, week)
+    age, sentence = fresh(res, teams)
+    if sentence:
+        notes.append(sentence)
+    ids = (("role ", res["role"]), ("group or stage ids ", res["group"]), ("standard level ", res["std_level"]))
+    tech.append(f"Kind of file: {res['mode']}" + "".join(f"{', ' if k == 'role ' else '; '}{k}{v}" for k, v in ids if v is not None) + ".")
     if res["mode"] == "dream-hunt" and res["std_level"]:
         notes.append("In this mode the game scales every hero's level, so no level is shown on the pictures.")
-    tech += [f"<p>{e(t)}</p>" for t in res["tech"]]
-    if why_obj.get("reason"):
-        tech.append(f"<p>Reason: {e(str(why_obj['reason']))}</p>")
-    roster, roster_text, roster_tech = _roster(app, account, newest)
-    tech.append(f"<p>{e(roster_tech)}</p>")
+    tech += res["tech"]
+    if obj.get("reason"):
+        tech.append(f"Reason: {obj['reason']}")
+    if res["login_ms"] is not None:
+        tech.append(f"Login of the heroes: {_login_text(res['login_ms'])}.")
+    tech.append(roster_tech)
     heroes = {r[0] for r in app.db.execute("SELECT id FROM heroes")}
     subs_of = _subs(app)
-    sections, drawing, notes_html_extra = [], False, []
-    kind_of, others = (var["which"] if var else ""), ""
+    kind_of, others = (var["which"] if var else ""), []
     if var and len(of_kind) > 1:
         kind_of += f"-{teams[0].get('stage')}"  # each group has its own picture
-        others = '<p data-others="1">Other teams of this result: ' + ", ".join(
-            f'<a href="{e(_variant_href(res, v))}">{n}. {e(heading(app, doc, dict(res, teams=v["teams"]), v))}</a>'
-            for n, v in enumerate(of_kind, 1) if v is not var) + ".</p>"
+        others = [{"number": n, "title": heading(app, doc, dict(res, teams=v["teams"]), v), "href": _variant_href(res, v)}
+                  for n, v in enumerate(of_kind, 1) if v is not var]
     same = same_team_note(app, doc, res, results, roster)
     if same:
-        notes_html_extra.append(same)
+        notes.append(same)
     if getattr(app, "facts", None) is not None and res["mode"] in modes.TOWERS:
         app.facts.ensure([res])  # this floor's stored battles, filled in the background
+    # the login that the file itself names, never one that `_read` worked out: the check makes the same picture without it
+    login = res["login_ms"] if loaded else modes.read(root, account, file)["login_ms"]
+    shown = []
     for i, t in enumerate(teams, 1):
         t, found = played(app, res, t)
         if found:
-            notes_html_extra.append(found)
-        section, tech_html, busy = _team_section(app, doc, res, dict(t, variant=kind_of), i, subs_of, heroes)
-        sections.append(section)
-        tech.append(tech_html)
-        drawing = drawing or busy
-    title = heading(app, doc, dict(res, teams=teams), var)
-    words = result_words(app, res)
+            notes.append(found)
+        shown.append(_team_doc(app, doc, res, dict(t, variant=kind_of, login_ms=login), i, subs_of, heroes))
+    label, condition = mode_label(doc, res["mode"]), _condition(var)
+    title = _in_week(heading(app, doc, dict(res, teams=teams), var), label, week)
+    words, damage = result_words(app, res), None
     if words:  # damage is not the score here: it moves to Details
-        tech.append(f"<p>Damage: {e(score_text)}; each floor: {e('; '.join(t['result'] for t in teams if t.get('result')))}.</p>")
+        damage = f"Damage: {score_text}; each floor: {'; '.join(t['result'] for t in teams if t.get('result'))}."
         score_text = words
-    head = (f'<h2>{e(title)}</h2><p data-score="1"><b>{e(score_text or "no score saved")}</b></p>'
-            f'<p class="muted">{e("; ".join(facts))}.</p>')
-    notes_html = "".join(f'<p class="muted" data-note="1">{e(n)}</p>' for n in dict.fromkeys(notes + notes_html_extra))
-    refreshing, busy = refresh_note(app, account)
-    drawing = drawing or busy
-    body = back + head + others + refreshing + notes_html + "".join(sections) + _details("result-details", "".join(tech))
-    return pages.layout(mode_label(doc, res["mode"]), _live(body, 4 if drawing else REFRESH_SECONDS, pages.hosted(app)), app.banners)
+    updating = _updating(app, account)
+    busy = updating and updating["state"] == "running" or any(t["picture"] and t["picture"]["state"] == "drawing" for t, _tech in shown)
+    return {"page": "ModeResult", "title": title + (f", {condition}" if condition else ""), "banners": [], "props": {
+        "state": "shown", "account": _account_label(account), "back": f"{back}?mode={res['mode']}#open", "refresh": None if hosted else 4 if busy else REFRESH_SECONDS, "updating": updating,
+        "mode": {"key": res["mode"], "label": label}, "title": title, "condition": condition, "week": week, "text": score_text or "no score saved", "score": _score(score_text),
+        "standing": standing, "why": (_why_text(app, obj) or None) if standing == "other" else None, "fresh": age, "aged": upgrades.fresh(
+            app, [("team", res["login_ms"], "A result stays as it was tested; a newer test is saved as a new one.")], _now(app)),
+        "played": _day(res["login_ms"]), "others": others, "notes": list(dict.fromkeys(notes)),
+        "teams": [t for t, _tech in shown], "details": {"lines": tech, "teams": [x for _t, x in shown], "damage": damage}}}

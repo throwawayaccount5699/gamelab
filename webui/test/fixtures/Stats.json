@@ -1,0 +1,14 @@
+{
+  "page": "Stats",
+  "title": "Compare heroes",
+  "shell": {"audience": "site", "hosted": false, "current": "/stats", "section": "/stats", "banners": []},
+  "props": {
+    "point": "Quality 3, level 240", "asked": ["Level 5<x> is not stored. This is level 240."], "quality": "3", "level": "240", "sort": "HP", "desc": true,
+    "choose": {"qualities": [{"value": "3", "label": "3"}], "levels": [{"value": "240", "label": "240"}], "seasons": [{"value": "s50", "label": "50"}]},
+    "heroes": {"head": [{"label": "Power", "href": "/stats", "order": null}, {"label": "Life", "href": "/stats?sort=HP&desc=0", "order": "descending"}],
+      "rows": [{"id": 7, "name": "Anna", "face": "/art/unit/7", "cells": [{"text": "249K", "full": "249,710"}, {"text": "12.5%", "full": null}]}, {"id": 8, "name": "Bert", "cells": [{"text": "-", "full": null}, {"text": "-", "full": null}]}]},
+    "unnamed": {"head": [{"label": "OddKey", "href": "/stats?sort=OddKey", "order": null}], "rows": [{"id": 7, "name": "Anna", "cells": [{"text": "3", "full": null}]}]},
+    "attributes": [{"id": "attr-HP", "name": "Life", "group": "Basic", "text": "How much it takes."}, {"id": null, "name": "Odd", "group": null, "text": null}],
+    "keys": [{"id": null, "key": "HP", "name": "Life", "shown": "yes", "decimals": "0", "rule": "${Value}%"}, {"id": "attr-OddKey", "key": "OddKey", "name": "no client name", "shown": "-", "decimals": "-", "rule": "-"}]
+  }
+}

@@ -37,8 +37,9 @@ OTHER = [ip_tcp(C, S2, 5001, 443, 9, 0x02), ip_tcp(C, S2, 5001, 443, 10, 0x18, b
 class FakeAdb:
     """Answers the adb calls of tools.emu and records each one's arguments (without the adb path)."""
 
-    def __init__(self, pid_text="", cmdline="", capture=b"", screen=PNG):
+    def __init__(self, pid_text="", cmdline="", capture=b"", screen=PNG, started=""):
         self.pid_text, self.cmdline, self.capture, self.screen = pid_text, cmdline, capture, screen
+        self.started = started  # the pid file's text once `capture start` has run its tcpdump
         self.calls = []
 
     def run(self, argv, **kw):
@@ -51,6 +52,8 @@ class FakeAdb:
             command = args[1]
             if command == "getprop sys.boot_completed":
                 out = "1\n"
+            elif "setsid nohup tcpdump" in command:
+                self.pid_text = self.started
             elif command in (f"cat {emu.DEVICE_PID} 2>/dev/null", f"cat {emu.DEVICE_PID}"):
                 out = self.pid_text
             elif command.startswith("cat /proc/") and command.endswith("/cmdline 2>/dev/null"):
@@ -246,23 +249,25 @@ class Peek(Base):
 
 
 class StartAndStop(Base):
-    """`capture start` and `capture stop` are not part of this step: the shell strings are the ones they sent."""
+    """The exact shell strings that `capture start` and `capture stop` send."""
 
     PCAP, PID = "/data/local/tmp/gamelab-capture.pcap", "/data/local/tmp/gamelab-capture.pid"
+    LOG = "/data/local/tmp/gamelab-capture.log"
 
     def test_start_sends_the_same_shell_strings(self):
-        fake = self.device(pid_text="")
+        fake = self.device(pid_text="", started="4321\n", cmdline=LIVE)
         code, out, _ = self.main("capture", "start", "s1")
-        self.assertEqual((code, out), (0, "capturing on wlan0 (pid )\n"))
+        self.assertEqual((code, out), (0, "capturing on wlan0 (pid 4321)\n"))
         self.assertEqual(fake.calls, [
             ["connect", emu.SERIAL],
             ["-s", emu.SERIAL, "shell", "getprop sys.boot_completed"],
             ["-s", emu.SERIAL, "shell", f"cat {self.PID} 2>/dev/null"],
             ["-s", emu.SERIAL, "shell",
              f"rm -f {self.PCAP}; (setsid nohup tcpdump -i wlan0 -s 0 -U -w {self.PCAP} "
-             "'tcp and not port 5555 and not port 17408 and not port 18432' >/dev/null 2>&1 & "
-             f"echo $! > {self.PID})"],
-            ["-s", emu.SERIAL, "shell", f"cat {self.PID}"],
+             "'tcp and not port 5555 and not port 17408 and not port 18432' >/dev/null "
+             f"2>{self.LOG} & echo $! > {self.PID})"],
+            ["-s", emu.SERIAL, "shell", f"cat {self.PID} 2>/dev/null"],
+            ["-s", emu.SERIAL, "shell", "cat /proc/4321/cmdline 2>/dev/null"],
         ])
 
     def test_start_refuses_while_a_pid_file_is_there(self):
@@ -273,7 +278,7 @@ class StartAndStop(Base):
         self.assertEqual(fake.shells(), ["getprop sys.boot_completed", f"cat {self.PID} 2>/dev/null"])
 
     def test_stop_sends_the_same_shell_strings(self):
-        fake = self.device(pid_text="4321\n", capture=pcap(GAME))
+        fake = self.device(pid_text="4321\n", cmdline=LIVE, capture=pcap(GAME))
         dest = self.work / "captures" / "android-s1.pcap"
         code, out, _ = self.main("capture", "stop", "s1")
         self.assertEqual(code, 0)
@@ -282,11 +287,21 @@ class StartAndStop(Base):
             ["connect", emu.SERIAL],
             ["-s", emu.SERIAL, "shell", "getprop sys.boot_completed"],
             ["-s", emu.SERIAL, "shell", f"cat {self.PID} 2>/dev/null"],
+            ["-s", emu.SERIAL, "shell", "cat /proc/4321/cmdline 2>/dev/null"],
             ["-s", emu.SERIAL, "shell", f"kill -INT 4321; sleep 1; rm -f {self.PID}"],
             ["-s", emu.SERIAL, "pull", self.PCAP, str(dest)],
-            ["-s", emu.SERIAL, "shell", f"rm -f {self.PCAP}"],
+            ["-s", emu.SERIAL, "shell", f"rm -f {self.PCAP} {self.LOG}"],
         ])
         self.assertFalse((self.work / "captures" / "partial").exists())
+
+    def test_stop_kills_nothing_but_a_tcpdump_and_still_collects_the_capture(self):
+        for text, cmdline in (("4321\n", "com.android.phone\0"), ("4321\n", ""), ("1; reboot\n", LIVE)):
+            with self.subTest(text=text, cmdline=cmdline):
+                fake = self.device(pid_text=text, cmdline=cmdline, capture=pcap(GAME))
+                self.assertEqual(self.main("capture", "stop", "s1")[0], 0)
+                self.assertFalse([c for c in fake.shells() if "kill" in c or "reboot" in c])
+                self.assertIn(f"rm -f {self.PID}", fake.shells())
+                self.assertEqual(len(fake.pulls()), 1)
 
     def test_stop_with_no_pid_file(self):
         self.device(pid_text="")
@@ -339,7 +354,67 @@ class Screencap(Base):
         self.assertFalse((self.work / "emu-logs" / "shot1.png").exists())
 
 
+class CaptureStart(Base):
+    """`capture start` against a small device: the pid file and the files that the shell commands write and remove."""
+
+    def start(self, alive, readable=True):
+        files, why = {}, "tcpdump: wlan0: You don't have permission to perform this capture on that device"
+        self.killed = []
+
+        def sh(command, check=False):
+            if command.startswith("getprop"):
+                return "1\n"
+            if "tcpdump -i wlan0" in command:
+                files.update({emu.DEVICE_PID: "4321\n", emu.DEVICE_LOG: "" if alive else why + "\n"})
+            elif "rm -f " in command:
+                kill, _, names = command.partition("rm -f ")
+                if kill:
+                    self.assertEqual(kill, f"kill $(cat {emu.DEVICE_PID}) 2>/dev/null; ")
+                    self.killed.append(files.get(emu.DEVICE_PID))
+                for name in names.split():
+                    files.pop(name, None)
+            elif command.startswith("cat /proc/4321/"):
+                return LIVE if alive and readable else ""
+            elif command.startswith("cat "):
+                return files.get(command.split()[1], "")
+            return ""
+        self.device()
+        with mock.patch.object(emu, "sh", sh):
+            return *self.main("capture", "start", "p1"), files, why
+
+    def test_a_live_tcpdump_is_a_capture(self):
+        code, out, err, files, _ = self.start(alive=True)
+        self.assertEqual((code, out, err), (0, "capturing on wlan0 (pid 4321)\n", ""))
+        self.assertIn(emu.DEVICE_PID, files)
+
+    def test_a_tcpdump_that_ended_exits_1_says_why_and_leaves_no_file(self):
+        code, out, err, files, why = self.start(alive=False)
+        self.assertEqual((code, out, files), (1, "", {}))
+        self.assertIn("no capture: tcpdump was not found running", err)
+        self.assertIn(why, err)
+
+    def test_a_tcpdump_whose_process_cannot_be_read_is_stopped_before_its_pid_file_goes(self):
+        code, out, err, files, _ = self.start(alive=True, readable=False)
+        self.assertEqual((code, out, files, self.killed), (1, "", {}, ["4321\n"]))
+        self.assertIn("tcpdump was not found running", err)
+
+
 class StatusLine(Base):
+    def test_isolation_is_unknown_when_iptables_cannot_be_read(self):
+        readable = "-P OUTPUT ACCEPT\n"
+        for v4, v6, want in ((readable, readable, "off"), ("", "", "unknown"), (readable, "", "unknown"),
+                             ("", readable, "unknown")):
+            def sh(command, check=False):
+                return {"getprop sys.boot_completed": "1\n", "iptables -S OUTPUT": v4,
+                        "ip6tables -S OUTPUT": v6}.get(command, "")
+            self.device()
+            with self.subTest(v4=v4, v6=v6), mock.patch.object(emu, "sh", sh), \
+                    mock.patch.object(emu, "game_uid", return_value=10038), \
+                    mock.patch("gamelab.accounts.settings", return_value={}):
+                code, out, _ = self.main("status")
+                self.assertEqual(code, 0)
+                self.assertIn(f"isolation (offline mode): {want}", out)
+
     def line(self, **kw):
         self.device(**kw)
         with mock.patch.object(emu, "game_uid", return_value=10038), \

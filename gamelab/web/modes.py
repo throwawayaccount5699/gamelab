@@ -8,7 +8,7 @@ saved shows on the next load. The module imports no lupa, PIL or protobuf and to
 The shapes (READ IN CODE tools/modes.py `dream_hunt` doc, tools/lineup.py `stages` documents):
 - A Dream Hunt file (`teams` list): `group` (the week's group), `std_level`, `teams` (per field: `artifact`, `heroes`, `squares`),
   `scores` (per field, per seed), `best_of` ({kills, cost_ms, points, seed}), `battles` (0 for a re-score), `validation`
-  (a held-out run, or null), `start`, `final`. A file with only `teams` is a bare team list.
+  (a held-out run, or null), `start`, `final`. A file with only `teams` is a bare team list, of the mode its name begins with.
 - A lineup file (`inputs` and `stages`): `inputs.battle.kind` names the mode (`dream-realm`, `dura`, `legend-trial`,
   `union-campaign`, `heroic-gauntlet`, `battle-drills`), `inputs.account.login_ms` the login whose roster it was played with, and each stage holds `ranking`,
   `placed` (order, `slots`, `pets`) and `artifacts`. A file saved since WEB-14 has `slots` and `pets` on its `ranking`
@@ -272,22 +272,29 @@ def _shape(res, doc):
         _lineup(res, doc)
     elif isinstance(doc.get("teams"), list) and isinstance(doc.get("boss"), int) and not isinstance(doc.get("boss"), bool):
         _climb(res, doc)
-    elif isinstance(doc.get("teams"), list):
+    elif isinstance(doc.get("teams"), list) and "group" in doc:
         _hunt(res, doc)
+    elif isinstance(doc.get("teams"), list):  # a start file holds teams alone: only its name says the mode
+        mode = next((m for m in ("dream-hunt", "dream-realm", "primal-lord") if res["name"].startswith(m)), None)
+        if mode is None:
+            res["error"] = "a list of teams that does not say which mode it is for"
+        else:
+            _hunt(res, doc, mode)
     else:
         res["error"] = "unknown shape: no `teams` and no `inputs` with `stages`"
 
 
 def damage_text(v):
-    """A damage number in words a player reads: `300 billion`, `1.2 trillion`, `45 thousand`, `812`. Never a long run of digits."""
+    """A damage number in words a player reads: `300 billion`, `1.24 trillion`, `45 thousand`, `812`: three digits, never a long run."""
     v = num(v)
     if v is None:
         return "unknown"
     a = abs(v)
     for limit, word in ((1e12, "trillion"), (1e9, "billion"), (1e6, "million"), (1e3, "thousand")):
-        if a >= limit:
+        if a >= limit * 0.9995:  # what rounds to 1000 of a unit is 1 of the next
             x = v / limit
-            return (f"{x:.0f}" if abs(x) >= 100 else f"{x:.1f}".rstrip("0").rstrip(".")) + " " + word
+            digits = f"{x:.{0 if abs(x) >= 100 else 1 if abs(x) >= 10 else 2}f}"
+            return (digits.rstrip("0").rstrip(".") if "." in digits else digits) + " " + word
     return f"{v:.0f}"
 
 
@@ -374,6 +381,8 @@ def _variant(res, doc, which):
     held = (_numbers(vpart.get("best_of"), played(vseeds, val.get("failed_seeds")), len(fields), tries)
             if isinstance(vpart, dict) else None)
     own = _numbers(best, played(seeds, doc.get("failed_seeds")), len(fields), tries)
+    if res["mode"] != "dream-hunt":  # a bare list: the boss is not known, so it is no team of any battle
+        return _finish(which, fields, notes, own, held, res["mode"], (res["mode"], None, None), "boss not known")
     return _finish(which, fields, notes, own, held, "dream-hunt", (res["group"], res["std_level"]),
                    f"week group {res['group']}, standard level {res['std_level']}")
 
@@ -504,8 +513,9 @@ def dream_text(boss, std):
     return f"boss {boss}, standard level {std}"
 
 
-def _hunt(res, doc):
-    res["mode"] = "dream-hunt"
+def _hunt(res, doc, mode="dream-hunt"):
+    """A Dream Hunt file, or a bare list of teams of `mode`."""
+    res["mode"] = mode
     group, std = one_int(doc.get("group")), num(doc.get("std_level"))
     res["group"] = group
     res["std_level"] = int(std) if std is not None else None
@@ -760,7 +770,8 @@ def _basis_text(e):
     tries = (e["held"] if e["basis"] == "held" else e["own"] or {}).get("tries") if e["mode"] not in VALUED else None
     if tries and tries > 1:  # a Dream Hunt or Primal Lord number is the typical best of `tries` tries, measured over `n` test battles
         unit = ("fresh " if e["basis"] == "held" else "") + ("test battle" if n == 1 else "test battles")
-        return f"typical best of {tries} tries, measured over {n} {unit}" + ("" if e["basis"] == "held" else ", not yet checked on fresh ones")
+        said = "" if e["mode"] == "primal-lord" else f"typical best of {tries} tries, "  # the number itself says so there
+        return f"{said}measured over {n} {unit}" + ("" if e["basis"] == "held" else ", not yet checked on fresh ones")
     if e["mode"] == "primal-lord":  # a file with no typical best of several tries: its number is the mean of its battles
         kind = "average"
     if e["basis"] == "held":

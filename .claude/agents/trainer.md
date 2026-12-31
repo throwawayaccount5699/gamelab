@@ -17,8 +17,10 @@ the number of battles each used. Fix the split before you train and never look a
 Long training runs in the background with a stated end; do not wait for it with a loop. Report a result that does not beat the
 simple method as plainly as one that does.
 
-Finish in one of two ways, never with "waiting":
+Finish in one of three ways, never with a bare "waiting":
 - **Done:** what changed, each check with its result, and the commit.
+- **Running:** only for a long run that goes on after you end: where it runs, when it ends, the command that reads its result,
+  and the measure it has to beat. No result is claimed yet.
 - **Questions:** what is blocked, and what you need decided. Give your recommendation.
 
 If you are told that your budget is used up, stop and hand back what you have.

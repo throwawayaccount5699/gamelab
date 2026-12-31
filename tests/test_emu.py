@@ -30,10 +30,53 @@ OFF = "-P OUTPUT ACCEPT\n-A OUTPUT -j oem_out\n-A OUTPUT -j fw_OUTPUT\n"
 
 class Emu(unittest.TestCase):
     def test_dumpsys(self):
-        text = "    userId=10038\n    versionCode=10899 minSdk=24 targetSdk=36\n    versionName=1.8.22\n"
+        text = (f"Packages:\n  Package [{emu.PACKAGE}] (1a2b3c):\n    userId=10038\n"
+                "    versionCode=10899 minSdk=24 targetSdk=36\n    versionName=1.8.22\n")
         self.assertEqual(emu.parse_uid(text), 10038)
         self.assertEqual(emu.parse_version(text), ("1.8.22", 10899))
         self.assertIsNone(emu.parse_uid("Unable to find package"))
+
+    def test_the_uid_on_android_14_is_the_games_own(self):
+        """The uid, appId and installer lines as LDPlayer prints them; the sections around them after AOSP's dumpsys."""
+        def game(*lines):
+            return "".join(f"{line}\n" for line in (f"  Package [{emu.PACKAGE}] (1a2b3c):", *lines))
+        other = "  Package [com.example.other] (4d5e6f):\n    appId=1001\n"
+        shared = "\nShared users:\n  SharedUser [com.example.shared] (7a8b9c):\n    appId=1000\n"
+        own = game("    appId=10074", "    installerPackageUid=-1", "    versionName=1.8.22")
+        head = "Permissions:\n  Permission [x] (0a0b0c):\n    uid=1002 gids=[] type=0 prot=signature\n\nPackages:\n"
+        self.assertEqual(emu.parse_uid(head + other + own + shared), 10074)
+        self.assertIsNone(emu.parse_uid(head + other + shared))
+        no_id = game("    installerPackageUid=10055", "    sharedUserId=10066")
+        self.assertIsNone(emu.parse_uid(head + no_id + other + shared))
+
+    def test_without_the_owner_match_offline_mode_refuses(self):
+        """LDPlayer's iptables has no `owner` match: the chain and the DNS rejects are made, the UID's jump is not."""
+        sent = []
+
+        def sh(command, check=False):
+            sent.append(command)
+            if command.startswith("dumpsys"):
+                return f"  Package [{emu.PACKAGE}] (1a2b3c):\n    appId=10074\n"
+            if command in ("iptables -S OUTPUT", "ip6tables -S OUTPUT"):
+                return "".join(line + "\n" for line in V4_ON.splitlines() if "--uid-owner" not in line)
+            return {"iptables -S AFK_ISO 2>/dev/null": CHAIN4, "ip6tables -S AFK_ISO 2>/dev/null": CHAIN6}.get(command, "")
+        with mock.patch.object(emu, "connect"), mock.patch.object(emu, "sh", sh), \
+                mock.patch.object(emu, "serial_refusal", return_value=None), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(emu.main(["isolate", "on"]), 1)
+            self.assertIn("isolation for uid 10074: off", out.getvalue())
+            for command in (["launch"], ["redirect", "on"]):
+                with self.assertRaisesRegex(SystemExit, "isolation is off"):
+                    emu.main(command)
+        self.assertFalse([c for c in sent if c.startswith("am ") or "DNAT" in c])
+
+    def test_the_not_booted_message_names_the_serial_and_no_product(self):
+        with mock.patch.object(emu, "adb_path", lambda: "adb"), mock.patch.object(emu, "SERIAL", "emulator-5556"), \
+                mock.patch.object(emu.subprocess, "run", lambda argv, **_: subprocess.CompletedProcess(argv, 0, "", "")), \
+                self.assertRaises(SystemExit) as stop:
+            emu.connect()
+        self.assertIn("emulator-5556 not booted", str(stop.exception))
+        self.assertNotIn("MuMu", str(stop.exception))
 
     def test_is_isolated_needs_both_families_dns_and_a_rejecting_chain(self):
         self.assertTrue(emu.is_isolated(V4_ON, V4_ON, 10038, CHAIN4, CHAIN6))
@@ -372,12 +415,18 @@ class AdbPath(unittest.TestCase):
         self.home, self.system = Path(tmp.name) / "home", Path(tmp.name) / "system"
         self.home.touch(), self.system.touch()
         self.enterContext(mock.patch.object(emu, "MUMU_ADBS", (str(self.home), str(self.system))))
+        self.enterContext(mock.patch.object(emu.sys, "platform", "darwin"))
         self.enterContext(mock.patch.dict(os.environ))
         os.environ.pop("GAMELAB_ADB", None)
 
     def test_order(self):
-        with mock.patch.dict(os.environ, {"GAMELAB_ADB": "/x/adb"}):
-            self.assertEqual(emu.adb_path(), "/x/adb")
+        named = self.home.parent / "named"
+        executable(named)
+        with mock.patch.dict(os.environ, {"GAMELAB_ADB": str(named)}):
+            self.assertEqual(emu.adb_path(), str(named))
+            named.unlink()  # a wrong setting is never passed over
+            with self.assertRaisesRegex(emu.AdbRefused, "^GAMELAB_ADB names no program"):
+                emu.adb_path()
         with mock.patch.object(emu.shutil, "which", return_value="/path/adb"):
             self.assertEqual(emu.adb_path(), str(self.home))
             self.home.unlink()
@@ -388,15 +437,49 @@ class AdbPath(unittest.TestCase):
                 self.assertRaisesRegex(SystemExit, "^no adb: set GAMELAB_ADB$"):
             emu.adb_path()
 
-    def test_candidates_are_the_two_applications_folders(self):
+    def fresh(self, platform, **env):
+        """tools.emu as `platform` imports it, with `env` in the environment."""
         import importlib.util
+        os.environ.update(env)
         spec = importlib.util.spec_from_file_location("emu_fresh", emu.__file__)
         fresh = importlib.util.module_from_spec(spec)
+        self.enterContext(mock.patch.object(emu.sys, "platform", platform))
         spec.loader.exec_module(fresh)
+        return fresh
+
+    def test_candidates_are_the_two_applications_folders(self):
+        fresh = self.fresh("darwin")
         inner = "MuMuPlayer.app/Contents/MacOS/MuMuEmulator.app/Contents/MacOS/tools/adb"
         self.assertEqual(fresh.MUMU_ADBS, (str(Path.home() / "Applications" / inner),
                                            str(Path("/Applications") / inner)))
-        self.assertIn(fresh.MUMU_ADB, fresh.MUMU_ADBS)  # tools.accounts reads one path
+
+    def test_linux_order(self):
+        tools = self.home.parent / "tools"
+        installed = tools / "platform-tools" / "adb"
+        executable(installed)
+        fresh = self.fresh("linux", GAMELAB_TOOLS_DIR=str(tools))
+        windows = tools / "adb.exe"
+        executable(windows)
+        with mock.patch.dict(os.environ, {"GAMELAB_ADB": str(windows)}):
+            self.assertEqual(fresh.adb_path(), str(windows))
+        with mock.patch.object(shutil, "which", return_value="/path/adb"):
+            self.assertEqual(fresh.adb_path(), str(installed))
+            installed.unlink()
+            self.assertEqual(fresh.adb_path(), "/path/adb")
+
+    def test_linux_default_folder_is_where_the_setup_puts_it(self):
+        os.environ.pop("GAMELAB_TOOLS_DIR", None)
+        self.assertEqual(self.fresh("linux").MUMU_ADBS,
+                         (str(Path.home() / ".local/gamelab-tools/platform-tools/adb"),))
+
+    def test_linux_without_adb_says_what_to_do_and_takes_no_windows_adb(self):
+        fresh = self.fresh("linux", GAMELAB_TOOLS_DIR=str(self.home.parent / "none"))
+        link = self.home.parent / "adb"
+        link.symlink_to("/mnt/c/platform-tools/adb.exe")
+        for found in (None, str(link)):
+            with mock.patch.object(shutil, "which", return_value=found), \
+                    self.assertRaisesRegex(SystemExit, "^no adb: run scripts/setup_linux.sh, or set GAMELAB_ADB"):
+                fresh.adb_path()
 
 
 def executable(path, text="#!/bin/sh\n"):

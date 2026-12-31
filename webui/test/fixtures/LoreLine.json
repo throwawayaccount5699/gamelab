@@ -1,0 +1,134 @@
+{
+  "page": "LoreLine",
+  "title": "The lost lamp, The long road",
+  "shell": {
+    "audience": "public",
+    "hosted": true,
+    "current": "/lore/line/70",
+    "section": "/lore",
+    "banners": []
+  },
+  "props": {
+    "heading": [
+      "The lost lamp"
+    ],
+    "back": [
+      {
+        "href": "/lore/chapter/7?g=f#line-70",
+        "name": [
+          "The long road"
+        ]
+      }
+    ],
+    "toggle": {
+      "path": "/lore/line/70",
+      "shown": "f"
+    },
+    "note": "The lines stand in the order of their numbers. The game may play them in another order. After a choice, each answer is followed by what it leads to.",
+    "steps": [
+      {
+        "name": "Step 1.1",
+        "texts": [
+          [
+            "Find the lamp."
+          ]
+        ],
+        "conversations": []
+      },
+      {
+        "name": "Step 1.2",
+        "texts": [],
+        "conversations": [
+          {
+            "id": 901,
+            "name": "Conversation 901",
+            "href": "/lore/plot/901?g=f",
+            "summary": [
+              [
+                "The keeper waits."
+              ]
+            ],
+            "skip": [
+              "They spoke of lamps."
+            ],
+            "rows": [
+              {
+                "row": 9101,
+                "speaker": [
+                  "Keeper"
+                ],
+                "text": [
+                  "Which way?"
+                ],
+                "options": [
+                  {
+                    "text": [
+                      "Left"
+                    ],
+                    "rows": [
+                      {
+                        "row": 9102,
+                        "text": [
+                          "The left door opens."
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "text": [
+                      "Right"
+                    ],
+                    "rows": [],
+                    "note": "This answer goes on in another conversation."
+                  }
+                ]
+              },
+              {
+                "row": 9103,
+                "speaker": [
+                  "Keeper"
+                ],
+                "text": [
+                  "Good night."
+                ]
+              }
+            ]
+          },
+          {
+            "id": 902,
+            "summary": [
+              [
+                "It is dark."
+              ]
+            ],
+            "rows": []
+          }
+        ]
+      },
+      {
+        "name": "Step 1.4",
+        "texts": [
+          [
+            "Go home."
+          ]
+        ],
+        "conversations": []
+      },
+      {
+        "name": "Step 2.1",
+        "texts": [
+          [
+            "Sleep."
+          ]
+        ],
+        "conversations": []
+      }
+    ],
+    "next": {
+      "href": "/lore/line/71?g=f",
+      "name": [
+        "Chapter 7, part 2"
+      ]
+    }
+  }
+}

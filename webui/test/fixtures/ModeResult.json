@@ -1,0 +1,22 @@
+{
+  "page": "ModeResult",
+  "title": "Tower of Try, floor 3",
+  "shell": {"audience": "site", "hosted": false, "current": "/modes/one/r-1", "section": "/modes", "banners": []},
+  "props": {
+    "state": "shown", "account": "Main account", "back": "/modes?mode=try#open", "refresh": 4, "updating": null, "mode": {"key": "try", "label": "Tower of Try"},
+    "title": "Tower of Try, floor 3", "condition": null, "week": null, "text": "won 3 of 3 test battles", "standing": "other",
+    "why": "A better result is listed above.", "fresh": "unknown", "played": "2 Jan", "others": [{"number": 2, "title": "Floor 4", "href": "/modes/one/r-1?stage=4"}],
+    "notes": ["It may still win."],
+    "teams": [
+      {"title": "Floor 3", "text": "won 3 of 3 test battles", "picture": null, "board": {"squares": [[-1, -2], [0, -2], [0, -1]]}, "units": [
+        {"id": 1, "kind": "hero", "name": "Ann", "face": "/art/unit/1", "href": "/hero/1", "half": "l", "number": 1, "square": 4, "cell": [-1, -2], "level": 245, "tier": "Test tier", "charm": "Mixed V"},
+        {"id": 9, "kind": "sub", "name": "Ann's <second> unit", "face": null, "href": null, "half": null, "number": null, "square": null, "cell": null}],
+        "artifact": {"text": "Artifact: Try Spell, level 5.", "icon": "/art/fairy/7"}, "notes": ["No square is saved for: Ann's second unit."], "records": "Levels are from your login of <a day>.", "boss": {"name": "Gloomtoad", "face": "/art/unit/9"}},
+      {"title": "Floor 4", "text": "won 1 of 3 test battles", "picture": {"state": "ready", "url": "/modes-card/one/0123456789abcdef.webp"}, "board": null,
+        "units": [], "artifact": null, "notes": []},
+      {"title": "Floor 5", "text": null, "picture": {"state": "drawing", "url": null}, "board": null, "units": [], "artifact": null, "notes": []}
+    ],
+    "details": {"lines": ["File: r-1.json."], "damage": "Damage: 5.", "teams": [
+      {"title": "Floor 3", "notes": ["No picture: <reason>"]}, {"title": "Floor 4", "notes": []}, {"title": "Floor 5", "notes": []}]}
+  }
+}

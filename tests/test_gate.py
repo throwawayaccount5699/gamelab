@@ -18,6 +18,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import gate  # noqa: E402
 import pc  # noqa: E402
 from tests import test_clean_streams as frames  # noqa: E402
+from tests.test_history import _dead_pid  # noqa: E402
 
 PR_GATE = """import json, os, sys
 OPTION = "--after-pc", "--on-pc"
@@ -74,7 +75,7 @@ class GateTest(unittest.TestCase):
         self.git("init", "-q", "-b", "main")
         self.commit({".gitignore": ".venv/\n", "scripts/pr_gate.py": PR_GATE,
                      **{f"gamelab/{f}.py": (ROOT / "gamelab" / f"{f}.py").read_text(encoding="utf-8")
-                        for f in ("__init__", "no_battle")}})
+                        for f in ("__init__", "no_battle", "luajit/__init__")}})
         self.git("update-ref", "refs/remotes/origin/main", "HEAD")
         self.commit({"a.txt": "the item"})
         self.venv(self.tree)
@@ -391,6 +392,10 @@ class GateTest(unittest.TestCase):
         self.commit({"gamelab/__init__.py": "from gamelab import no_battle\n"})
         self.refused(6, "does not install gamelab/no_battle.py")
 
+    def test_luajit_is_refused_with_its_name(self):
+        with mock.patch.dict(os.environ, {"GAMELAB_SIM_ENGINE": "luajit"}):
+            self.refused(2, "GAMELAB_SIM_ENGINE")
+
     def test_a_battle_refused_here_fails_the_gate(self):
         """Also when this machine's part ends with 0, because the test caught the error."""
         self.record()
@@ -404,6 +409,107 @@ class GateTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {"GATE_BATTLES": "tests/a.py::A::b\n"}):
             self.assertEqual(self.run_gate(here=gate.run_here)[1][-1], NOT_HERE)
         self.assertEqual(gate.run_here(self.tree, SKIPPED), 0)
+
+    WHOLE = "gate: PASS; scripts/pr_gate.py --sim --base passed whole on this machine, which is the PC; "
+    WHOLE_GATE = """import json, os, shlex, sys
+OPTION = "--after-pc"
+with open(os.environ["GATE_SAID"], "w", encoding="utf-8") as f:
+    json.dump([sys.argv, os.getcwd(), os.environ.get("GAMELAB_NO_BATTLE")], f)
+print("said by the gate")
+if "GATE_TOUCHES" in os.environ:
+    open(os.environ["GATE_TOUCHES"], "w").close()
+[junit] = [w[11:] for w in shlex.split(os.environ["PYTEST_ADDOPTS"]) if w.startswith("--junitxml=")]
+cases = ['<testcase classname="tests.test_a" name="test_ok"/>',
+         '<testcase classname="tests.test_a" name="test_x"><skipped type="pytest.xfail" message="known"/></testcase>',
+         *(f'<testcase classname="tests.test_a.A" name="test_{n}"><skipped type="pytest.skip" message="{why}"/></testcase>'
+           for n, why in enumerate(json.loads(os.environ.get("GATE_SKIPS", "[]"))))]
+if "GATE_NO_JUNIT" not in os.environ:
+    with open(junit, "w", encoding="utf-8") as f:
+        f.write(f"<testsuites><testsuite>{''.join(cases)}</testsuite></testsuites>")
+sys.exit(int(os.environ.get("GATE_EXIT", "0")))
+"""
+
+    def this_is_the_pc(self, script=WHOLE_GATE, **more):
+        self.commit({"scripts/pr_gate.py": script})
+        (self.tmp / "pc.json").write_text(json.dumps({"here": True, "wsl_root": str(self.tmp / "pcroot"),
+                                                      "wsl_python": sys.executable, **more}), encoding="utf-8")
+
+    def whole(self, *options, **env):
+        """The whole command as it is typed: its exit code and its lines."""
+        done = subprocess.run([sys.executable, str(ROOT / "scripts" / "gate.py"), "--tree", str(self.tree), *options],
+                              capture_output=True, text=True, cwd=self.tmp, env={**os.environ, **env})
+        self.assertEqual(done.stderr, "")
+        return done.returncode, done.stdout.splitlines()
+
+    def test_on_the_pc_itself_the_whole_gate_runs_here(self):
+        self.this_is_the_pc()
+        no = "gate: FAIL; scripts/pr_gate.py did not pass; "
+        for options, more, code, last in (([], {}, 0, self.WHOLE), (["--again"], {}, 0, self.WHOLE),
+                                          ([], {"GATE_EXIT": "1"}, 1, no),
+                                          ([], {"GATE_TOUCHES": str(self.tree / "new.txt")}, 1,
+                                           "gate: FAIL; the tree changed while the gate ran; ")):
+            self.assertEqual(self.whole(*options, GAMELAB_NO_BATTLE="/no/such", **more),
+                             (code, ["said by the gate", last + "tests 2, 0 skipped"]))
+            self.assertEqual(json.loads((self.tmp / "said.json").read_text(encoding="utf-8")),
+                             [[str(self.tree / "scripts" / "pr_gate.py"), "--sim", "--base"], str(self.tree), None])
+        self.refused(6, "changes that are not committed")
+        self.assertFalse((self.work / "pc-runs").exists())
+
+    def test_on_the_pc_itself_a_skipped_test_needs_a_reason_of_the_platform(self):
+        self.this_is_the_pc()
+        platform = ["Apple libm entry points", "needs macOS caffeinate", "no sandbox-exec", "Linux has processors to choose",
+                    "the temporary file system is case-sensitive"]
+        self.assertEqual(self.whole(GATE_SKIPS=json.dumps(platform)),
+                         (0, ["said by the gate", self.WHOLE + "tests 7, 5 skipped"]))
+        for why in ("no keys or Game.json", "node is not installed", "no sandbox-exec, no capture"):
+            self.assertEqual(self.whole(GATE_SKIPS=json.dumps([platform[0], why])), (1, [
+                "said by the gate", f"gate: skipped: tests/test_a.py::A::test_1: {why}",
+                "gate: FAIL; 1 tests were skipped for a reason that is not the platform's; tests 4, 2 skipped"]))
+
+    def test_on_the_pc_itself_a_test_file_without_a_collected_test(self):
+        """It has no test in the junit file, so nothing else would tell. No reason in its text is taken."""
+        self.this_is_the_pc()
+        self.commit({"tests/test_a.py": "import pytest\nnp = pytest.import" + "orskip('sys')\ndef test_ok(): pass\n",  # it ran
+                     "tests/helper.py": "x = 1\n"})
+        self.assertEqual(self.whole(), (0, ["said by the gate", self.WHOLE + "tests 2, 0 skipped"]))
+        for text in ("import pytest\npytest.skip('needs macOS caffeinate', allow_" + "module_level=True)\ndef test_x(): pass\n",
+                     "from tests import checks\n\n\nclass Real(checks.Base):\n    pass\n", "x = 1\n"):
+            self.commit({"tests/deep/test_b.py": text})
+            self.assertEqual(self.whole(), (1, [
+                "said by the gate", "gate: no test was collected: tests/deep/test_b.py",
+                "gate: FAIL; 1 test files have no collected test; tests 2, 0 skipped"]))
+        self.assertEqual(self.whole(GATE_SKIPS='["no capture"]')[1][-1],
+                         "gate: FAIL; 1 tests were skipped for a reason that is not the platform's, 1 test files have no "
+                         "collected test; tests 3, 1 skipped")
+
+    def test_on_the_pc_itself_tests_that_were_not_counted(self):
+        self.this_is_the_pc()
+        self.assertEqual(self.whole(GATE_NO_JUNIT="1"),
+                         (1, ["said by the gate", "gate: FAIL; the junit file of the tests is missing or cannot be read"]))
+
+    def test_on_the_pc_itself_no_gate_starts_on_top_of_a_run(self):
+        self.this_is_the_pc()
+        run = self.tmp / "pcroot" / "runs" / "dura-1"
+        run.mkdir(parents=True)
+        ticket = {"name": "dura-1", "kind": "search", "after": None, "decided": None, "decided_on": None, "unchecked": False}
+        (run / "ticket.json").write_text(json.dumps(ticket), encoding="utf-8")
+        self.assertEqual(self.whole(), (5, ["gate: dura-1 is live or queued on the PC: no gate starts on top of it (R5); "
+                                            "scripts/pc.py wait dura-1, then this command again"]))
+        self.assertFalse((self.tmp / "said.json").exists())
+        (run / "attempt-1.json").write_text(json.dumps({"pid": _dead_pid(), "start": "x", "exit": 0, "began": 1.0,
+                                                        "ended": 2.0}), encoding="utf-8")
+        self.assertEqual(self.whole()[0], 0)
+
+    def test_on_the_pc_itself_a_signal_reaches_the_gate_once(self):
+        self.this_is_the_pc(SLOW_GATE)
+        self.signalled(signal.SIGTERM, group=False)
+        self.signalled(signal.SIGINT, group=True)
+
+    def test_here_and_ssh_is_no_usable_config(self):
+        self.this_is_the_pc(ssh="someone@pc.example")
+        code, lines = self.run_gate(on_pc=pc.main)
+        self.assertEqual((code, self.here), (2, []), lines)
+        self.assertIn("both `here` and `ssh`", lines[0])
 
     def test_no_pc_config(self):
         code, lines = self.run_gate(on_pc=pc.main)

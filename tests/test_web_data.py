@@ -294,7 +294,7 @@ class Now(WebData):
         self.assertEqual(first["now"], {"wins": 0, "source": "recheck"})
         self.assertEqual([c["ms"] for c in d["candidates"]], [None, None])  # saved without the time
 
-    def test_a_now_figure_still_comes_before_the_time(self):  # OPT-65 step 1.4: the order of the two rules
+    def test_a_check_confirms_a_result_and_lifts_no_slower_team_over_a_faster_one(self):
         for name, ms in (("a.json", None), ("b.json", 90000)):
             rank, placed = self.win(wins=2)
             if ms is not None:
@@ -306,7 +306,7 @@ class Now(WebData):
         self.report("r1.json", 1, "a.json", self.team(s.stage(1)["candidates"][1]["winner"]), "kept", 2)
         d = self.site().stage(1)
         self.assertEqual([(c["file"], c["now"] is not None) for c in d["candidates"]],
-                         [("a.json", True), ("b.json", False)])
+                         [("b.json", False), ("a.json", True)])
 
     def now_wins(self, saved, now):
         """The site after a re-check: `saved` is {file: (saved wins, ms or None)}, `now` is {file: wins now}."""

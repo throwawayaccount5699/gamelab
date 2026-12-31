@@ -48,7 +48,7 @@ class PublisherTest(unittest.TestCase):
 
     def check(self, name, *args):
         """What the check refuses with, or None."""
-        with mock.patch.object(publisher.issue_row, "code_gh", self.code_gh), \
+        with mock.patch.object(publisher.github, "code_gh", self.code_gh), \
                 mock.patch.object(publisher.subprocess, "run", self.run_):
             try:
                 getattr(publisher, name)(*args)

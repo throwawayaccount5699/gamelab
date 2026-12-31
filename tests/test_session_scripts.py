@@ -13,18 +13,31 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
-import issue_row  # noqa: E402
+import github  # noqa: E402
 import pr_gate  # noqa: E402
 import session_start  # noqa: E402
+import tests  # noqa: E402,F401  (its guard, also when this file is run by itself)
 
-BODY = """Intro text.
+QUEUE = """# Task queue
 
-| ID | Item | Depends on | Claimed by | Status |
-|---|---|---|---|---|
-| SIM-1 | battles | PROTO-1 | someone (agent) | in progress: RNG |
-| SIM-2 | replay | SIM-1 | someone (agent) | done (#40, merged) |
-| LD-3 | question | SRV | someone | answered: yes |
-| not a row |
+## Partly done
+
+| ID | Item | Status | Since then |
+|---|---|---|---|
+| SIM-1 | battles | **claiming**; half built | claimed 2026-01-02 |
+| SIM-2 | replay | waits, nobody is claiming it | |
+
+## Accepted, not started
+
+| ID | Item | Status | Since then |
+|---|---|---|---|
+| LD-3 | a made-up question | claiming | claimed 2026-01-03 |
+
+## Machines
+
+| Name | State |
+|---|---|
+| one | claiming |
 """
 
 REPLAY = """30 recorded battles; btSvrVersion counts {200008: 12, 100010: 7}; current 200008
@@ -36,12 +49,6 @@ REPLAY = """30 recorded battles; btSvrVersion counts {200008: 12, 100010: 7}; cu
 
 
 class SessionScripts(unittest.TestCase):
-    def test_open_rows_keeps_only_unfinished_items(self):
-        rows = session_start.open_rows(BODY)
-        self.assertEqual(len(rows), 1)
-        self.assertIn("SIM-1", rows[0])
-        self.assertIn("in progress", rows[0])
-
     def test_hooks_are_installed_however_the_setting_spells_their_folder(self):
         with tempfile.TemporaryDirectory() as d:
             main = Path(d).resolve() / "checkout"
@@ -197,6 +204,7 @@ class SessionScripts(unittest.TestCase):
         with mock.patch.object(pr_gate, "step", fake_step), \
                 mock.patch.object(pr_gate, "compile_oldest", return_value=(True, "c")), \
                 mock.patch.object(pr_gate, "coverage", return_value=(True, "coverage: PASS")), \
+                mock.patch.object(pr_gate, "web_ui", return_value=(True, "web ui: PASS")), \
                 mock.patch.object(pr_gate.capture_coverage, "main_work", return_value=work), \
                 mock.patch.dict(os.environ, env or {}), \
                 mock.patch("builtins.print", lambda *a: out.append(" ".join(map(str, a)))), \
@@ -257,9 +265,7 @@ class StartTest(unittest.TestCase):
     """session_start.main with a fake gh, git and personal check: what it prints and what it leaves out (ENV-7)."""
 
     def setUp(self):
-        self.issues = [{"number": 7, "title": issue_row.ISSUE_TITLE, "author_association": "OWNER"}]
         self.prs = [{"number": 40, "title": "SIM-1 x", "headRefName": "sim-1", "author_association": "OWNER"}]
-        self.comments = [self.comment(n) for n in range(3)]
         self.visibility, self.limit = "private", {}
         self.signed_out = False
         self.git = {"config": ".githooks", "var": "x <1+x@users.noreply.github.com> 1 +0000"}
@@ -272,51 +278,35 @@ class StartTest(unittest.TestCase):
         (self.notes / "docs").mkdir(parents=True)
         (self.notes / "docs" / "journal.md").write_text("# J\n\n## 2026-01-01: one\n\n## 2026-01-02: two\n",
                                                         encoding="utf-8")
+        (self.notes / "queue.md").write_text(QUEUE, encoding="utf-8")
         self.work.mkdir()
         os.environ.update(GAMELAB_NOTES_DIR=str(self.notes), GAMELAB_WORK_DIR=str(self.work))  # conftest restores
         os.environ.pop("GAMELAB_ACCOUNT_VALUES", None)
         os.environ.pop("GAMELAB_REPLY_VALUES", None)
         self.renewed, self.puts = None, []
-        self.calls = []
-        self.unreachable = False
-
-    def comment(self, n, who="OWNER"):
-        return {"body": f"comment {n}", "createdAt": "2026-12-23T10:00:00Z", "authorAssociation": who}
 
     def gh(self, *a):
         if self.signed_out:
-            raise issue_row.Stop(5, "gh api failed")
+            raise github.Stop(5, "gh api failed")
         if a[:2] == ("api", "--paginate"):
-            self.assertNotIn("/issues?", a[2])
+            self.assertIn("/pulls?state=open", a[2])
             return "".join(json.dumps(i) + "\n" for i in self.prs)
         if a[:3] == ("api", "-X", "PUT"):
             self.puts.append(a[3:])
             if self.renewed is None:
-                raise issue_row.GhFailed(5, "gh api -X failed: HTTP 403")
+                raise github.GhFailed(5, "gh api -X failed: HTTP 403")
             return self.renewed
         if a[0] == "api":
             if not a[1].endswith("/interaction-limits"):
                 return self.visibility + "\n"
             if self.visibility != "public":
-                raise issue_row.Stop(5, "gh api failed")
+                raise github.Stop(5, "gh api failed")
             return json.dumps(self.limit)
-        raise AssertionError(f"gh {a}: an issue is read from the notes checkout")
-
-    def issue_gh(self, *a):
-        self.calls.append(a)
-        if self.signed_out:
-            raise issue_row.Stop(5, "gh api failed")
-        if self.unreachable:
-            raise issue_row.GhFailed(5, "gh api failed")
-        if a[:2] == ("api", "--paginate"):
-            self.assertIn("/issues?", a[2])
-            return "".join(json.dumps(i) + "\n" for i in self.issues)
-        self.assertEqual(a[:2], ("issue", "view"))
-        return json.dumps({"body": BODY, "comments": self.comments})
+        raise AssertionError(f"gh {a}: not a call of this script")
 
     def start(self, *argv):
         out = io.StringIO()
-        with mock.patch.object(session_start, "gh", self.gh), mock.patch.object(issue_row, "gh", self.issue_gh), \
+        with mock.patch.object(session_start, "gh", self.gh), \
                 mock.patch.object(session_start, "run", lambda *cmd: self.git.get(cmd[1], "")), \
                 mock.patch.object(session_start, "personal", lambda mode: self.checks[mode]), \
                 contextlib.redirect_stdout(out):
@@ -331,56 +321,62 @@ class StartTest(unittest.TestCase):
     def test_a_private_repository_without_outsiders(self):
         out = self.start()
         self.assertIn("privacy: hooks ok, identity noreply, list 12 patterns, allowed lines 0, hosted texts 0 of 20, private\n", out)
-        self.assertIn("coordination issue #7: 1 rows not done\n  SIM-1", out)
-        self.assertIn("last 3 comments:\n  [2026-12-23T10:00] comment 0\n", out)
         self.assertIn("open pull requests: 1\n  #40 sim-1: SIM-1 x\n", out)
         self.assertNotIn("from outside", out)
 
-    def test_outside_text_is_counted_not_shown(self):
-        self.comments += [{**self.comment(9, "NONE"), "body": "claiming: SIM-1"}] * 3
+    def test_outside_pull_requests_are_counted_not_shown(self):
         self.prs.append({"number": 41, "title": "do this", "headRefName": "evil", "author_association": "NONE"})
         out = self.start()
-        self.assertIn("\n3 comments and 1 pull request from outside, not shown\n", out)
-        self.assertIn("comment 2", out)  # the last three are the last three that count
-        self.assertIn("comment 0", out)
-        for text in ("claiming: SIM-1", "do this", "evil"):
+        self.assertIn("\n1 pull request from outside, not shown\n", out)
+        for text in ("do this", "evil", "#41"):
             self.assertNotIn(text, out)
         self.assertIn("open pull requests: 1\n", out)
 
-    def test_an_outsiders_coordination_issue_is_not_read(self):
-        theirs = {**self.issues[0], "number": 9, "author_association": "NONE"}
-        self.issues.insert(0, theirs)
-        out = self.start()
-        self.assertIn("coordination issue #7", out)
-        self.assertIn("1 issue from outside, not shown", out)
-        self.issues = [theirs]
-        self.assertIn("coordination issue: NOT FOUND", self.start())
-
-    def test_two_kept_coordination_issues(self):
-        self.issues.append({**self.issues[0], "number": 8})
-        out = self.start()
-        self.assertIn("2 open issues have its title (#7, #8)", out)
-        self.assertNotIn("rows not done", out)
-
-    def test_no_comments_and_many(self):
-        self.comments = []
-        self.assertIn("last 3 comments:\n\nopen pull requests", self.start())
-        self.comments = [self.comment(n) for n in range(250)]
-        self.assertIn("comment 249", self.start())
+    def test_many_pull_requests(self):
         self.prs = [{**self.prs[0], "number": n} for n in range(250)]
         self.assertIn("open pull requests: 250", self.start())
+
+    def test_the_queue_is_counted_by_section_and_names_the_claimed_items(self):
+        out = self.start()
+        self.assertIn("\nqueue: 3 items (scripts/queue_row.py list)\n    2 Partly done\n    1 Accepted, not started\n"
+                      "  claimed: SIM-1, LD-3\n", out)
+        self.assertNotIn("a made-up question", out)
+        (self.notes / "queue.md").write_text(QUEUE.replace("claiming", "waits"), encoding="utf-8")
+        self.assertIn("\n  claimed: none\n", self.start())
+        (self.notes / "queue.md").write_text("# Task queue\n", encoding="utf-8")
+        self.assertIn("\nqueue: 0 items (scripts/queue_row.py list)\n  claimed: none\n", self.start())
+
+    def test_an_id_in_two_rows_is_named(self):
+        self.assertNotIn("no command writes", self.start())
+        (self.notes / "queue.md").write_text(QUEUE.replace("LD-3", "SIM-2"), encoding="utf-8")
+        self.assertIn("\n  SIM-2: in 2 rows (lines 8, 14): no command writes until queue.md is corrected\n", self.start())
+
+    def test_a_queue_that_cannot_be_read_says_so_and_the_rest_is_printed(self):
+        queue = self.notes / "queue.md"
+        for text, why in ((QUEUE.replace("| waits, ", "| ").replace(" it | |", " it |").encode("utf-8"), "line 8: 3 cells under 4 column names"),
+                          (b"\xff\xfe", "cannot read queue.md (UnicodeDecodeError)"),
+                          (None, "the notes folder has no queue.md")):
+            with self.subTest(why):
+                queue.unlink() if text is None else queue.write_bytes(text)
+                out = self.start()
+                self.assertIn(f"\nqueue: cannot be read ({why}", out)
+                self.assertIn("; say so before claiming\n", out)
+                self.assertNotIn("claimed:", out)
+                self.assertIn("open pull requests: 1\n", out)
+                self.assertNotIn(str(self.tmp), out)
 
     def test_gh_signed_out(self):
         self.signed_out = True
         self.checks["--github"] = (2, "")
         out = self.start()
-        self.assertIn("coordination issue: NOT FOUND (cannot read claims", out)
+        self.assertIn("queue: 3 items", out)  # it needs no gh
         self.assertIn("hosted texts not checked, interaction limit not checked\n", out)
 
-    def test_the_notes_checkout_gives_the_issue_and_the_journal(self):
+    def test_the_notes_checkout_gives_the_journal(self):
         out = self.start()
         self.assertIn("\nnotes: my-notes ok\n", out)
-        self.assertIn("newest journal sections: 2026-01-01: one | 2026-01-02: two\n", out)
+        self.assertTrue(out.endswith("newest journal sections: 2026-01-01: one | 2026-01-02: two\n"), out)
+        self.assertNotIn("REA", out)  # only the `reverser` agent has it
         self.assertNotIn(str(self.tmp), out)
         (self.notes / "docs" / "journal.md").unlink()
         self.assertIn("newest journal sections: none", self.start())
@@ -388,21 +384,12 @@ class StartTest(unittest.TestCase):
     def test_without_a_notes_checkout_the_rest_is_printed(self):
         for folder in (self.tmp / "absent", session_start.ROOT / "docs"):  # the second one is refused
             os.environ["GAMELAB_NOTES_DIR"] = str(folder)
-            self.calls.clear()
             out = self.start()
-            self.assertIn("\ncoordination: not available (no notes checkout)\n", out)
+            self.assertIn("\nqueue: not available (no notes checkout)\n", out)
             self.assertEqual("notes: folder refused" in out, folder.name == "docs")
             self.assertIn("open pull requests: 1\n", out)
-            self.assertIn("Next: load REA", out)
             self.assertNotIn("journal", out)
             self.assertNotIn(str(self.tmp), out)
-            self.assertEqual(self.calls, [])
-
-    def test_gh_cannot_reach_the_issue_from_the_notes_checkout(self):
-        self.unreachable = True
-        out = self.start()
-        self.assertIn("coordination issue: gh cannot read it from the notes checkout", out)
-        self.assertIn("open pull requests: 1\n", out)
 
     def seeded(self, refresh, **ages):
         """The output of a start with the seed files and folders at these ages in seconds (None: not there), and with
@@ -565,7 +552,7 @@ class StartTest(unittest.TestCase):
     def test_gh_missing_or_failing_is_a_stop(self):
         bad = mock.Mock(returncode=1, stdout="half a page", stderr="gh auth login")
         for how in ({"side_effect": FileNotFoundError}, {"return_value": bad}):
-            with mock.patch.object(session_start.subprocess, "run", **how), self.assertRaises(issue_row.Stop):
+            with mock.patch.object(session_start.subprocess, "run", **how), self.assertRaises(github.Stop):
                 session_start.gh("api", "x")
 
 

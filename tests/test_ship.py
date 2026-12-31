@@ -14,7 +14,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 import publish  # noqa: E402
 import ship  # noqa: E402
-from tests.test_publish import MAIL, MESSAGE, OWNER, TOKEN, Base  # noqa: E402
+from tests.test_publish import MAIL, MESSAGE, OWNER, TOKEN, URL, Base  # noqa: E402
 
 BRANCH = "env-9-thing"
 
@@ -28,7 +28,7 @@ class ShipTest(Base):
         self.body = self.body.rename(self.work / "publish" / f"{BRANCH}.body")
         self.ci, self.states = "SUCCESS", []  # states: what the next views show, before the true state
         self.answer, self.seen = BRANCH, None  # what is typed (an exception: raised), what stood there at the question
-        real = publish.issue_row.run_gh
+        real = publish.github.run_gh
 
         def run_gh(folder, args, input=None, env=None):
             """GitHub's side of a pull request: number 7, of the branch as it is public now."""
@@ -54,7 +54,7 @@ class ShipTest(Base):
             return self.answer
         self.at_question = lambda: None  # what happens meanwhile
         self.terminal = mock.Mock(return_value=True)
-        for patch in (mock.patch.object(publish.issue_row, "run_gh", run_gh), mock.patch("builtins.input", typed),
+        for patch in (mock.patch.object(publish.github, "run_gh", run_gh), mock.patch("builtins.input", typed),
                       mock.patch.object(ship, "terminal", self.terminal),
                       mock.patch.object(publish, "sleep", side_effect=AssertionError("no test waits"))):
             patch.start()
@@ -89,7 +89,8 @@ class ShipTest(Base):
         self.assertEqual((len(self.calls("security")), len(self.calls("gh pr create"))), (1, 1))
         self.assertTrue(out.endswith(f"\nshipped: {BRANCH} is on main at {commit[:8]} (pull request 7)\n"), out)
         fetches = [line for line in self.lines if " fetch " in line]
-        self.assertEqual(fetches[-1], "git fetch --no-tags origin refs/heads/main []")  # the last look needs no token
+        self.assertEqual(fetches[-1], f"git fetch --no-tags --refmap= {URL} "  # the last look needs no token
+                                      "+refs/heads/main:refs/remotes/origin/main []")
         self.assertEqual(len(fetches), 4)  # before the question, before the push, for the merge, and that look
 
     def test_merged_elsewhere_is_not_shipped(self):
@@ -201,7 +202,7 @@ class ShipTest(Base):
             self.assertEqual(("not merged" in last, "publish.py land 7" in last), (code != 5, code == 5), last)
 
     def test_a_failed_look_at_the_pull_request_says_what_is_not_known(self):
-        real = publish.issue_row.run_gh
+        real = publish.github.run_gh
         for good in (0, 1):  # the views that work before one fails: the wait for CI, and the view the merge acts on
             views = []
 
@@ -209,9 +210,9 @@ class ShipTest(Base):
                 if args[:2] == ("pr", "view"):
                     views.append(args)
                     if len(views) > good:
-                        raise publish.issue_row.GhFailed(5, "gh pr view failed: HTTP 502")
+                        raise publish.github.GhFailed(5, "gh pr view failed: HTTP 502")
                 return real(folder, args, input, env)
-            with mock.patch.object(publish.issue_row, "run_gh", run_gh):
+            with mock.patch.object(publish.github, "run_gh", run_gh):
                 code, out = self.ship()
             self.assertEqual((code, self.public("main")), (5, self.root), out)
             self.assertIn("gh pr view failed: HTTP 502\n", out)
@@ -237,7 +238,7 @@ class ShipTest(Base):
     def test_merged_elsewhere_and_no_look_at_main(self):
         self.states = ["MERGED"]
         real, failed = publish.fetch_main, subprocess.CompletedProcess([], 128, "", "fatal: made up\n")
-        with mock.patch.object(publish, "fetch_main", side_effect=[real(), real(), failed]):
+        with mock.patch.object(publish, "fetch_main", side_effect=[real(f"{OWNER}/x"), real(f"{OWNER}/x"), failed]):
             code, out = self.ship()
         self.assertEqual(code, 5, out)
         for text in ("pull request 7 is merged", "NOT KNOWN", "fatal: made up"):
@@ -256,6 +257,28 @@ class ShipTest(Base):
             self.assertIn(says, last)
             self.assertNotIn(never, last)
             self.assertIn(f"{BRANCH} is published" if name == "merge" else f"{BRANCH} may be published", last)
+
+    def test_ctrl_c_at_the_passphrase_on_linux(self):
+        with mock.patch.object(publish, "PLATFORM", "linux"), \
+                mock.patch.object(publish.vault, "token", side_effect=KeyboardInterrupt):
+            self.assertTrue(self.unsent(130, "stopped: nothing sent", question=True).endswith("\nstopped: nothing sent\n"))
+
+    def test_a_false_main_in_the_settings_of_the_user(self):
+        self.insteadof(self.false_main())
+        self.unsent(8, "rebase needed: main has moved")
+
+    def test_a_main_that_turns_false_at_the_question(self):
+        def turn():
+            false = self.tmp / "false.git"
+            self.git("init", "-q", "--bare", "-b", "main", str(false))
+            unread = self.git("commit-tree", "main^{tree}", "-p", "main", "-m", "unread")
+            self.git("push", "-q", str(false), f"{unread}:refs/heads/main")
+            self.git("update-ref", "refs/remotes/origin/main", unread)
+            self.insteadof(false)
+        self.at_question = turn
+        code, out = self.ship()
+        self.assertEqual((code, self.public("main")), (0, self.public()), out)
+        self.assertEqual(self.git("rev-parse", self.public("main") + "^"), self.root)  # on the main that was checked
 
     def test_ctrl_c_before_the_answer(self):
         for where, name in ((publish, "ready"), (ship, "view")):

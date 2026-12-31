@@ -24,18 +24,32 @@ most on the other lines, top 5, 20 and 60), the winners among the stage's own re
 campaign, MEASURED 9,017 of 9,017 rows; the stage's group from its battles), and `nearby.backtest`. No learned ranker
 for stage teams is built: the bar is the won-most count at 20.
 
-The store is opened read-only (`nearby.open_ro`); `--json` refuses a path inside the repository. Exit: 0 done, 1 no
-store, 2 a bad option.
+Order of teams (OPT-80; `gamelab.learn.rank` and `split` hold the definitions):
+
+    .venv/bin/python -m tools.learn export --out FILE [--history-dir DIR] [--site FILE]
+    .venv/bin/python -m tools.learn rank FILE [--scores FILE]... [--json PATH]
+
+`export` writes the complete searches of the pool with the most searches to one JSON file: every team's win, seconds and
+damage on the phase-1 seed (the first of the run's seed list), the stage's enemy units and the pool's hero attributes
+(from the site's store). `rank` counts on how many searches an order finds a team of each level within 20 to 400
+battles, always with the simple order and `won most` on the same searches. `tools.learn_net` writes the files of scores.
+A file
+made on another split is refused; each is listed by its file name.
+
+The stores are opened read-only (`nearby.open_ro`); `--json` and `--out` refuse a path inside the repository. Exit: 0
+done, 1 no store or file, 2 a bad option or another split.
 """
 import argparse
 import collections
 import concurrent.futures
+import contextlib
 import json
 import math
+import os
 import sys
 
 from gamelab import paths
-from gamelab.learn import tables as T
+from gamelab.learn import rank, split, tables as T
 from gamelab.learn.order import MoveOrder
 from tools import team_split
 
@@ -245,19 +259,168 @@ def backtest_wins(db, out):
     return result
 
 
+def read_searches(db):
+    """Every complete search of the store: `[{stage, run, line, started, state, pool, k, win, secs, damage}]`, the results
+    of the phase-1 seed aligned to the teams in key order."""
+    runs = {r: (json.loads(seeds or "[]"), started, state) for r, seeds, started, state in
+            db.execute("SELECT run_id, seed_list, started_at, account_state FROM runs")}
+    groups = {}
+    q = ("SELECT s.stage, s.run_id, s.line, b.seed, b.team_key, b.result, b.battle_secs, b.damage FROM sightings s "
+         "JOIN battles b ON b.battle_key = s.battle_key WHERE s.source = 'optimizer' AND s.site = 'team' "
+         "AND b.error IS NULL AND b.result IS NOT NULL")
+    for stage, run, line, seed, team, result, secs, damage in db.execute(q):
+        seeds, started, state = runs.get(run, ([], None, None))
+        if not seeds or seed != seeds[0] or not str(stage).isdigit():
+            continue
+        g = groups.setdefault((int(stage), run), {"stage": int(stage), "run": run, "line": line, "started": started,
+                                                  "state": state, "teams": {}})
+        g["teams"][team] = (int(result == 1), secs or 0, damage or 0)
+    found = []
+    for _, g in sorted(groups.items()):
+        teams = {tuple(sorted(int(h) for h in t.split("-"))): r for t, r in g.pop("teams").items()}
+        pool = sorted({h for t in teams for h in t})
+        k = len(next(iter(teams)))
+        if len(pool) < k + 2 or not T.is_complete(teams, k):
+            continue
+        rows = [teams[t] for t in sorted(teams)]
+        found.append(dict(g, pool=pool, k=k, win=[r[0] for r in rows], secs=[r[1] for r in rows],
+                          damage=[r[2] for r in rows]))
+    return found
+
+
+def export(db, site):
+    """The file of `export`: the main pool's searches with their stage's place, enemies, and the pool's heroes."""
+    found = read_searches(db)
+    if not found:
+        return None
+    pools = collections.Counter((tuple(s["pool"]), s["k"]) for s in found)
+    pool, k = max(sorted(pools), key=pools.get)
+    number = dict(site.execute("SELECT stage, number FROM stages"))
+    enemies = dict(site.execute("SELECT stage, json FROM enemies"))
+    searches, missing = [], 0
+    for s in found:
+        if tuple(s.pop("pool")) != pool or s.pop("k") != k:
+            continue
+        if s["stage"] not in number or s["stage"] not in enemies:
+            missing += 1
+            continue
+        units = [{"tid": u["tid"], "cell": u["cell"], "level": u["level"],
+                  "stats": {a: v for a, v in u["attribs"].items() if v}} for u in json.loads(enemies[s["stage"]])["units"]]
+        searches.append(dict(s, number=number[s["stage"]], enemies=units))
+    heroes = {h: json.loads(j) for h, j in site.execute("SELECT id, json FROM heroes")}
+    keep = ("damage_type", "job", "melee", "rarity", "tag")
+    return {"complete": len(found), "missing": missing, "pool": list(pool), "k": k, "searches": searches,
+            "heroes": {h: {a: v for a, v in d.items() if a in keep} for h, d in heroes.items()}}
+
+
+def places_of(searches, orders):
+    """`{index: {level: battles}}` for `{index: order}`."""
+    return {i: {q: rank.battles(o, good) for q, good in rank.levels(searches[i]).items()} for i, o in orders.items()}
+
+
+def rank_orders(searches, files, out):
+    """Print and return the counts of the simple orders and of each file of scores, on the same searches."""
+    parts, digest = split.parts(searches), split.digest(searches)
+    for f in files:
+        if f["split"] != digest:
+            raise ValueError(f"{f['name']}: made on split {f['split']}, these searches are split {digest}")
+    hist = rank.history(searches)
+    goal = rank.targets(searches, hist)
+    simple = {i: rank.simple_orders(searches, *hist[i]) for i in goal}
+    base = {"simple order": places_of(searches, {i: o[0] for i, o in simple.items()}),
+            "won most": places_of(searches, {i: o[1] for i, o in simple.items()})}
+    others = [s["win"] for s in searches if s["line"] not in split.HELD_LINES]
+    if others:
+        most = rank.order([sum(c) for c in zip(*others)])
+        base["won most on other lines"] = places_of(
+            searches, {i: most for i in goal if searches[i]["line"] in split.HELD_LINES})
+    index = {split.name(s): i for i, s in enumerate(searches)}
+    tests = {"block": [p for p in parts if p.startswith("block")], "lines": ["lines"], "late": ["late"]}
+    result = {"split": digest, "searches": len(searches), "targets": len(goal)}
+    out(f"split {digest}: {len(searches)} searches, {len(goal)} with a winner and three earlier searches on their line")
+    for test, names in tests.items():
+        held = {i for p in names for i in parts[p]["test"]}
+        twins = {i for p in names for i in parts[p]["twins"]}
+        rows = dict(base)
+        for f in files:
+            if test in f["scores"]:
+                got = {index[n]: s for n, s in f["scores"][test].items()}
+                lack = [i for i in goal if i in held and i not in got]
+                if lack:
+                    raise ValueError(f"{f['name']}: no scores for {len(lack)} test searches of {test}")
+                rows[f["name"]] = places_of(searches, {i: rank.order(got[i]) for i in goal if i in held})
+        for what, use in (("all", held), ("without twins", held - twins)):
+            use = [i for i in goal if i in use]
+            out(f"{test}, {what}: {len(use)} searches; found within {', '.join(map(str, rank.BUDGETS))} battles")
+            for name, places in rows.items():
+                if use and all(i in places for i in use):
+                    c = rank.count([places[i] for i in use])
+                    result.setdefault(test, {}).setdefault(what, {"of": len(use)})[name] = c
+                    out(f"  {name:26} " + "  ".join(f"{q} " + " ".join(f"{n:4}" for n in c[q]) for q in rank.LEVELS))
+    return result
+
+
+def main_order(a, out):
+    from tools import history as hist, nearby
+    try:
+        if a.cmd == "export":
+            store = nearby.open_ro(hist.history_dir(a.history_dir, cli=True) / "battles.db")
+            site = nearby.open_ro(a.site or paths.work_dir("web") / "site.db")
+            with contextlib.closing(store), contextlib.closing(site):
+                data = export(store, site)
+            if data is None:
+                print("no complete search in the store", file=sys.stderr)
+                return 1
+            with open(a.out, "w", encoding="utf-8", newline="\n") as f:
+                json.dump(data, f, separators=(",", ":"))
+            out(f"{data['complete']} complete searches; {len(data['searches'])} of the main pool of {len(data['pool'])} "
+                f"heroes written, {data['missing']} without enemy units; split {split.digest(data['searches'])}")
+            return 0
+        with open(a.data, encoding="utf-8") as f:
+            searches = json.load(f)["searches"]
+        files = []
+        for path in a.scores:
+            with open(path, encoding="utf-8") as f:
+                files.append(dict(json.load(f), name=os.path.splitext(os.path.basename(path))[0]))  # one model, two seeds
+    except FileNotFoundError as e:
+        print(e, file=sys.stderr)
+        return 1
+    try:
+        result = rank_orders(searches, files, out)
+    except ValueError as e:
+        print(e, file=sys.stderr)
+        return 2
+    if a.json:
+        with open(a.json, "w", encoding="utf-8", newline="\n") as f:
+            json.dump(result, f, indent=1, sort_keys=True)
+            f.write("\n")
+    return 0
+
+
 def main(argv=None, out=print):
     ap = argparse.ArgumentParser(prog="tools.learn", description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     b = sub.add_parser("backtest", help="model order against fixed order on the stored damage tables")
     b.add_argument("--history-dir", help="history folder (default <work>/history)")
     b.add_argument("--json", help="write the counts here (outside the repo)")
+    e = sub.add_parser("export", help="the complete searches of the main pool as one file, for a learned order")
+    e.add_argument("--history-dir", help="history folder (default <work>/history)")
+    e.add_argument("--site", help="the site's store (default <work>/web/site.db)")
+    e.add_argument("--out", required=True, help="the file to write (outside the repo)")
+    r = sub.add_parser("rank", help="battles an order needs to find the best team, beside the simple order")
+    r.add_argument("data", help="the file `export` wrote")
+    r.add_argument("--scores", action="append", default=[], help="a file of scores by tools.learn_net (repeatable)")
+    r.add_argument("--json", help="write the counts here (outside the repo)")
     a = ap.parse_args(argv)
-    if a.json:
+    target = a.out if a.cmd == "export" else a.json
+    if target:
         try:
-            paths.ensure_outside_repo(a.json)
-        except paths.InsideRepoError as e:
-            print(e, file=sys.stderr)
+            paths.ensure_outside_repo(target)
+        except paths.InsideRepoError as err:
+            print(err, file=sys.stderr)
             return 2
+    if a.cmd != "backtest":
+        return main_order(a, out)
     from tools import history as hist, nearby
     path = hist.history_dir(a.history_dir, cli=True) / "battles.db"
     try:

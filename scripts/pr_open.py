@@ -26,12 +26,12 @@ import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import issue_row  # noqa: E402
+import github  # noqa: E402
 import publisher  # noqa: E402
-from issue_row import Stop  # noqa: E402
+from github import Stop  # noqa: E402
 
 CHECK = Path(__file__).resolve().parent / "check_personal.py"
-gh = issue_row.code_gh
+gh = github.code_gh
 
 
 def read_body(name, what="the body"):

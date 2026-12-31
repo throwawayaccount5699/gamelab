@@ -84,7 +84,7 @@ def _team_line(app, doc, res, team, subs, heroes, factions, result):
     unnamed = int(_unknown(title))
     cells = []
     for kind, tid, slot, parent in units:
-        if tid:  # the page's rule (`modes_pages._team_section`): the unit's own label, else the cache's name
+        if tid:  # the page's rule (`modes_pages._team_doc`): the unit's own label, else the cache's name
             name = extra_units.describe(tid, who.get(parent), kind == "sub")["name"] or who[tid]
             unnamed += int(kind != "sub" and _unknown(name))
         else:  # a saved square beyond the heroes with no unit the cache knows of

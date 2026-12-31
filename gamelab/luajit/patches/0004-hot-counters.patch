@@ -1,0 +1,17 @@
+4096 counters for hot loops and functions, not 64.
+
+The game has thousands of functions; with 64 shared counters, cold code is taken for hot and compiled.
+
+diff --git a/src/lj_dispatch.h b/src/lj_dispatch.h
+index 8492f79..7006a50 100644
+--- a/src/lj_dispatch.h
++++ b/src/lj_dispatch.h
+@@ -71,7 +71,7 @@ GOTDEF(GOTENUM)
+ typedef uint16_t HotCount;
+ 
+ /* Number of hot counter hash table entries (must be a power of two). */
+-#define HOTCOUNT_SIZE		64
++#define HOTCOUNT_SIZE		4096
+ #define HOTCOUNT_PCMASK		((HOTCOUNT_SIZE-1)*sizeof(HotCount))
+ 
+ /* Hotcount decrements. */

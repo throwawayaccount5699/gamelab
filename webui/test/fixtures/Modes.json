@@ -1,0 +1,26 @@
+{
+  "page": "Modes",
+  "title": "Modes: Tower of Try",
+  "shell": {"audience": "site", "hosted": false, "current": "/modes", "section": "/modes", "banners": []},
+  "props": {
+    "refresh": 30, "empty": null, "account": "Main account", "others": [{"label": "Second account", "href": "/modes/two"}],
+    "fresh": {"line": [{"text": "From your login today."}], "warning": null, "reasons": [{"about": "roster", "text": "Your heroes are checked."}], "sources": []}, "updating": {"state": "failed", "text": "Your heroes could not be updated: no <file>."},
+    "modes": [
+      {"key": "try", "label": "Tower of Try", "href": "/modes?mode=try", "results": 5, "none": null, "top": {
+        "result": "r-1", "href": "/modes/one/r-1", "title": "Tower of Try, floor 3", "condition": null, "floors": null, "teams": [[{"id": 1, "name": "Ann", "face": "/art/unit/1"}, {"id": 2, "name": "Bo <x>", "face": null}]],
+        "text": "won 3 of 3 test battles", "score": {"before": "won ", "value": "3 of 3", "unit": " test battles", "note": null}, "notes": [], "standing": "best", "fresh": "older", "week": null, "played": "2 Jan"}},
+      {"key": "hunt", "label": "Hunt", "href": "/modes?mode=hunt", "results": 1, "none": "nowin", "top": null}
+    ],
+    "open": {"key": "try", "label": "Tower of Try", "close": "/modes", "none": null, "passed_floors": 2,
+      "best": {"same": ["It may still win."], "rows": [
+        {"result": "r-1", "href": "/modes/one/r-1", "title": "Tower of Try, floor 3", "condition": "with the boss at 40% of its health", "floors": null,
+          "teams": [[{"id": 1, "name": "Ann", "face": "/art/unit/1"}, {"id": 2, "name": "Bo <x>", "face": null}]],
+          "text": "won 3 of 3 test battles", "notes": [], "standing": "best", "fresh": "older", "week": {"state": "past", "number": null, "of": null}, "played": "2 Jan"}]},
+      "passed": {"same": [], "rows": [
+        {"result": "r-2", "href": "/modes/one/r-2", "title": "Tower of Try, floors 1 to 2", "condition": null, "floors": [1, 2], "teams": [],
+          "text": "won 3 of 3 test battles", "notes": ["The same team is in 1 other saved result."], "standing": "best", "fresh": "current", "week": null, "played": null}]},
+      "past": {"same": [], "rows": []}, "other": {"same": [], "rows": []}, "towers": [{"name": "Second tower", "state": "unsimulated"}]},
+    "details": {"roster": "Run `a command`.", "folder": "one", "files": [
+      {"file": "r-1.json", "href": "/modes/one/r-1", "mode": "try", "group": "7", "std_level": "", "role": "result", "why": "", "saved": "2027-01-02 10:00 UTC"}]}
+  }
+}

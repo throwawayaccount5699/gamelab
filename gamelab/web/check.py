@@ -19,24 +19,19 @@ import re
 import sqlite3
 import time
 from collections import Counter
-from html import unescape
 from pathlib import Path
 import hashlib
 
-from gamelab.web import account, account_pages, art, hero_pages, levels, pages, search, stage_cards, store, synergy_pages
+from gamelab.web import account, account_pages, art, hero_pages, home, levels, pages, search, stage_cards, store, synergy_pages, ui
 from tools import card_rules, redraw_cards
 from tools.formation_card import display_level
 
 CJK = re.compile("[⺀-鿿豈-﫿぀-ヿ가-퟿ｦ-ﾟ]+")
 REPLAYED = ("same", "differ", "result")  # the kinds of a battle that was played on this pack
-MARKER = "Team (placed order)"
 BOARD_VIEW = {"view": ["board"]}  # WEB-13: the older lines read the board; the picture has its own line
-PICTURE = re.compile(r'<img class="formation"(?: [a-z]+="[^"]*")*? src="/stage-card/([0-9a-f]{16})\.webp"')
-CARD = re.compile(r'<section class="stagecard([^"]*)"([^>]*)>(.*?)</section>', re.S)  # (more classes, attributes, inner)
-NO_PICTURE = re.compile(r'<p class="muted">No picture: (.*?)</p>')
-LIVE = re.compile(r'<div id="live" data-refresh="(?:30|2)">')
-LIVE_JS = '<script src="/static/live.js" defer></script>'
-ZONE = re.compile(r'<span data-zone="([0-9]+)" data-zs="(same|other|unknown)">')
+DIGEST = re.compile(r"/stage-card/([0-9a-f]{16})\.webp")
+LIVE = re.compile(r'<main id="live" data-refresh="(?:30|2)">')
+LIVE_JS = '<script src="/static/live.js" defer'
 
 
 def _field(app, run):
@@ -87,7 +82,7 @@ def render_all(app, pack_stages, out=print, pack_heroes=None):
     expected = sorted(s for s, v in statuses.items() if v in ("every seed", "some seeds"))
     st = {"stages": len(pack_stages), "ok": 0, "pages": 0, "cjk_pages": 0, "expected": len(expected), "shown": 0,
           "fields": Counter(), "heroes": None, "hero_ok": 0, "hero_failures": [], "syn_failures": [], "section": {},
-          "syn_pools": {}, "guide": "", "lore_failures": [], "lore_blocks": {}, "lore_hero_blocks": {}, "story": {},
+          "syn_pools": {}, "guide": [], "lore_failures": [], "lore_blocks": {}, "lore_hero_blocks": {}, "story": {},
           "zone": {"pages": 0, "ids": set(), "same": 0, "bad": [], "wrong": []},
           "unlisted": None, "board": board_state(app, expected), "head": {},
           "cards": {}, "live": 0}  # WEB-13: {stage with a winner: (default view, board view)}; pages with the live area
@@ -105,7 +100,8 @@ def render_all(app, pack_stages, out=print, pack_heroes=None):
     for s in sorted(pack_stages):
         st["pages"] += 1
         try:
-            page = pages.stage_page(app, s, BOARD_VIEW) if s in cached else None
+            page = pages.stage_doc(app, s, BOARD_VIEW) if s in cached else None
+            html = page and ui.render(page)
         except Exception as e:
             failures.append((s, type(e).__name__))
             continue
@@ -115,41 +111,42 @@ def render_all(app, pack_stages, out=print, pack_heroes=None):
         default = None
         if s in st["board"]["winners"]:  # the default view holds the picture; its own lines are formation_lines'
             try:
-                default = pages.stage_page(app, s)
+                default = pages.stage_doc(app, s)
+                html += ui.render(default)
             except Exception:  # noqa: BLE001 - counted by formation_lines
                 pass
             st["cards"][s] = (default, page)
-        st["live"] += all(LIVE.search(p) and LIVE_JS in p for p in (page, default) if p is not None)
-        scan(page + (default or ""))  # one page of the english line, whichever view holds the character
-        hm = HEAD.search(page)
-        st["head"][s] = hm.groups() if hm else None
+        views = 1 + (default is not None)
+        st["live"] += len(LIVE.findall(html)) == html.count(LIVE_JS) == views
+        scan(html)  # one page of the english line, whichever view holds the character
+        st["head"][s] = page["props"]
         if zones is not None:
-            m = ZONE.search(page)
-            if m:
+            zone = page["props"]["about"]["zone"]
+            if zone:
                 st["zone"]["pages"] += 1
-                st["zone"]["ids"].add(int(m.group(1)))
-                st["zone"]["same"] += m.group(2) == "same"
-                if str(int(m.group(1))) != str(chapter_of.get(s)):
+                st["zone"]["ids"].add(zone["id"])
+                st["zone"]["same"] += zone["state"] == "same"
+                if str(zone["id"]) != str(chapter_of.get(s)):
                     st["zone"]["wrong"].append(s)
             elif str(chapter_of.get(s)) in zones:
                 st["zone"]["bad"].append(s)
         if s not in lineups:
             failures.append((s, "no enemy lineup"))
             continue
-        board_page(app, st["board"], s, page)
+        board_page(app, st["board"], s, page["props"])
         st["ok"] += 1
     shown = set()
     for s in expected:
         try:
-            page = pages.stage_page(app, s, BOARD_VIEW)
+            page = pages.stage_doc(app, s, BOARD_VIEW)
         except Exception:
             continue
-        if page and MARKER in page:
+        if page and any(t["drawn"] for t in page["props"]["teams"]) and page["props"]["cards"]:
             shown.add(s)
     st["shown"] = len(shown)
-    other = [("index", lambda: pages.index_page(app))]
+    other = [("lines", lambda: ui.render(home.lines_doc(app)))]
     for (line,) in db.execute("SELECT DISTINCT line FROM stages ORDER BY line").fetchall():
-        other.append((f"line {line}", lambda line=line: pages.line_page(app, line, {})))
+        other.append((f"line {line}", lambda line=line: ui.render(pages.line_doc(app, line, {}))))
     for name, make in other:
         st["pages"] += 1
         try:
@@ -163,9 +160,9 @@ def render_all(app, pack_stages, out=print, pack_heroes=None):
             scan(page)
     if pack_heroes is not None:
         st["heroes"] = len(pack_heroes)
-        for name, make in (("heroes", lambda: hero_pages.heroes_page(app, {})),
-                           ("stats", lambda: hero_pages.stats_page(app, {})),
-                           ("glossary", lambda: hero_pages.glossary_page(app))):
+        for name, make in (("heroes", lambda: ui.render(hero_pages.heroes_doc(app, {}))),
+                           ("stats", lambda: ui.render(hero_pages.stats_doc(app, {}))),
+                           ("glossary", lambda: ui.render(hero_pages.glossary_doc(app)))):
             st["pages"] += 1
             try:
                 scan(make())
@@ -174,7 +171,8 @@ def render_all(app, pack_stages, out=print, pack_heroes=None):
         for h in pack_heroes:
             st["pages"] += 1
             try:
-                page = hero_pages.hero_page(app, h["id"], {})
+                doc = hero_pages.hero_doc(app, h["id"], {})
+                page = doc and ui.render(doc)
             except Exception as e:
                 st["hero_failures"].append((h["id"], type(e).__name__))
                 continue
@@ -182,15 +180,15 @@ def render_all(app, pack_stages, out=print, pack_heroes=None):
                 st["hero_failures"].append((h["id"], "not in the cache"))
                 continue
             scan(page)
-            st["section"][h["id"]] = ("in" if "In the pool of" in page else "not" if "not in any complete search" in page
-                                      else "small" if "too small to measure" in page else "none")
-            if "Stats at quality" not in page:
+            st["section"][h["id"]] = doc["props"]["pairs"]["state"]
+            if not doc["props"]["stats"]:
                 st["hero_failures"].append((h["id"], "no stats table"))
             else:
                 st["hero_ok"] += 1
             st["pages"] += 1  # the season-off variant: its texts differ, so a CJK character may be only there
             try:
-                other = hero_pages.hero_page(app, h["id"], {"text": ["mn"]})
+                other = hero_pages.hero_doc(app, h["id"], {"text": ["mn"]})
+                other = other and ui.render(other)
             except Exception as e:
                 st["hero_failures"].append((h["id"], f"text=mn: {type(e).__name__}"))
                 continue
@@ -217,44 +215,45 @@ def _render_synergy(app, st, scan):
     for name, q in todo + [("guide", {})]:
         st["pages"] += 1
         try:
-            page = (synergy_pages.guide_page if name == "guide" else synergy_pages.synergy_page)(app, q)
+            doc = (synergy_pages.guide_doc if name == "guide" else synergy_pages.synergy_doc)(app, q)
+            page = ui.render(doc)
         except Exception as e:
             st["syn_failures"].append((name, type(e).__name__))
             continue
         scan(page)
         if name == "guide":
-            st["guide"] = page
+            st["guide"] = [s["id"] for s in doc["props"].get("sections", ())]
 
 
 def _render_lore(app, st, scan, pack_heroes):
-    """Render every lore page in both genders (`?g=m`, `?g=f`) and the Stories section of every hero page that has
-    stories; scan them for CJK. `st["lore_blocks"]` counts the archive page and item blocks and case rows of the male
+    """Draw every lore page in both genders (`?g=m`, `?g=f`) and the Stories section of every hero page that has
+    stories; scan them for CJK. `st["lore_blocks"]` counts the archive pages, items and cases in the documents of the male
     pages, `st["lore_hero_blocks"]` the story blocks of each hero page (both genders must agree)."""
     from gamelab.web import lore_pages
     if not lore_pages.built(app):
         return
-    todo = [("lore", lambda q: lore_pages.lore_page(app, q)), ("archive", lambda q: lore_pages.archive_page(app, q)),
-            ("cases", lambda q: lore_pages.cases_page(app, q))]
+    todo = [("lore", lambda q: lore_pages.lore_doc(app, q)), ("archive", lambda q: lore_pages.archive_doc(app, q)),
+            ("cases", lambda q: lore_pages.cases_doc(app, q))]
     for gid, _, _, _ in lore_pages.docs(app, "group"):
-        todo.append((f"archive group {gid}", lambda q, gid=gid: lore_pages.group_page(app, gid, q)))
+        todo.append((f"archive group {gid}", lambda q, gid=gid: lore_pages.group_doc(app, gid, q)))
     blocks = Counter()
     _render_story(app, st, scan)
     for name, make in todo:
         for g in ("m", "f"):
             st["pages"] += 1
             try:
-                page = make({"g": [g]})
+                doc = make({"g": [g]})
+                if doc is not None:
+                    scan(ui.render(doc))
             except Exception as ex:
                 st["lore_failures"].append((name, type(ex).__name__))
                 continue
-            if page is None:
+            if doc is None:
                 st["lore_failures"].append((name, "no page"))
-                continue
-            scan(page)
-            if g == "m":
-                blocks["apage"] += page.count('class="apage"')
-                blocks["aitem"] += page.count('class="aitem"')
-                blocks["case"] += page.count("<tr><td>") if name == "cases" else 0
+            elif g == "m":
+                blocks["case"] += len(doc["props"].get("cases", ()))
+                blocks["apage"] += sum(len(t["pages"]) for t in doc["props"].get("texts", ()) if isinstance(t, dict))
+                blocks["aitem"] += len(doc["props"].get("items", ()))
     st["lore_blocks"] = dict(blocks)
     storied = {int(i) for i, _, _, d in lore_pages.docs(app, "hero") if d}
     for h in pack_heroes:
@@ -264,7 +263,8 @@ def _render_lore(app, st, scan, pack_heroes):
         for g in ("m", "f"):
             st["pages"] += 1
             try:
-                page = hero_pages.hero_page(app, h["id"], {"g": [g]})
+                doc = hero_pages.hero_doc(app, h["id"], {"g": [g]})
+                page = doc and ui.render(doc)
             except Exception as ex:
                 st["lore_failures"].append((f"hero {h['id']}", type(ex).__name__))
                 break
@@ -272,52 +272,73 @@ def _render_lore(app, st, scan, pack_heroes):
                 st["lore_failures"].append((f"hero {h['id']}", "not in the cache"))
                 break
             scan(page)
-            counts.append(page.count('class="story"'))
+            counts.append(len(doc["props"]["stories"]["stories"]))
         else:
             st["lore_hero_blocks"][h["id"]] = counts[0] if counts[0] == counts[1] else -1
 
 
+def _said(rows):
+    """{dialogue row id: the page says that it is not translated} of the rows of a conversation, answers included."""
+    from gamelab.web import lore_pages
+    out = {}
+    for r in rows:
+        out[r["row"]] = r["text"] == [{"kind": "muted", "nodes": [lore_pages.UNTRANSLATED]}]
+        for o in r.get("options", ()):
+            out.update(_said(o["rows"]))
+    return out
+
+
 def _render_story(app, st, scan):
-    """Render the story pages in both genders: `/lore/story`, every chapter, every story line and every talk page (the
-    plots no step lists, 50 a page). `st["story"]` keeps the counts that rendered, `seen`: the plot ids whose
-    `<h4>Plot N` heading shows on a line page or a talk page, and `rows`: {dialogue row id: (stored status, note shown)}
-    read from the `data-row` rows of those male pages. An exception anywhere is a `failed` entry, never a crash."""
-    import re
+    """Draw the story pages in both genders: `/lore/story`, every chapter, every story line and every talk page (the
+    plots no step lists, 50 a page). `st["story"]` keeps the counts that were drawn, `seen`: the plot ids in the documents of
+    the line pages and talk pages, and `rows`: {dialogue row id: (stored status, note shown)} of those male documents. A line
+    page leaves out a plot that holds nothing; it counts when the plot's own page says so. An exception anywhere is a `failed`
+    entry, never a crash."""
     from gamelab.web import lore_pages
     out = st["story"] = {"chapters": 0, "lines": 0, "seen": set(), "rows": {}, "failed": []}
+    stored = {}
+    for pid, doc in app.db.execute("SELECT plot, json FROM lore_plots"):
+        stored.update({pid * 100 + r["n"]: r["text"].get("status", "") for r in json.loads(doc)["lines"]})
+    listed = {}  # {plot: the texts its story steps hold for it}
     try:
-        todo = [("story", None, lambda q: lore_pages.story_page(app, q))]
+        todo = [("story", None, lambda q: lore_pages.story_doc(app, q))]
         for cid, _, _, _ in lore_pages.docs(app, "chapter"):
-            todo.append((f"chapter {cid}", "chapters", lambda q, cid=cid: lore_pages.chapter_page(app, int(cid), q)))
-        for lid, _, _, _ in lore_pages.docs(app, "line"):
-            todo.append((f"line {lid}", "lines", lambda q, lid=lid: lore_pages.line_page(app, int(lid), q)))
+            todo.append((f"chapter {cid}", "chapters", lambda q, cid=cid: lore_pages.chapter_doc(app, int(cid), q)))
+        for lid, _, _, d in lore_pages.docs(app, "line"):
+            todo.append((f"line {lid}", "lines", lambda q, lid=lid: lore_pages.line_doc(app, int(lid), q)))
+            for p in (p for s in d["steps"] for p in s["plots"]):
+                listed.setdefault(p["id"], []).extend((p["des"], p["outline"]))
         for (ch, kind), ids in sorted(lore_pages.talk_groups(app).items()):
             for n in range(1, -(-len(ids) // lore_pages.PER_PAGE) + 1):
                 todo.append((f"talk {ch}/{kind} page {n}", "talk",
-                             lambda q, ch=ch, kind=kind, n=n: lore_pages.talk_page(app, ch, kind, {**q, "page": [str(n)]})))
+                             lambda q, ch=ch, kind=kind, n=n: lore_pages.talk_doc(app, ch, kind, {**q, "page": [str(n)]})))
     except Exception as ex:
         out["failed"].append(("story pages", type(ex).__name__))
         return
-    row = re.compile(r'<p class="dline" data-row="([0-9]+)" data-status="([a-z]*)">(.*?)</p>', re.S)
     for name, counter, make in todo:
         good = 0
         for g in ("m", "f"):
             st["pages"] += 1
             try:
-                page = make({"g": [g]})
-                if page is None:
+                doc = make({"g": [g]})
+                if doc is None:
                     out["failed"].append((name, "no page"))
                     continue
+                scan(ui.render(doc))
                 good += 1
-                scan(page)
                 if g == "m" and counter in ("lines", "talk"):
-                    out["seen"].update(int(x) for x in re.findall(r"<h4>Plot ([0-9]+)", page))
-                    for rid, status, html in row.findall(page):
-                        out["rows"][int(rid)] = (status, lore_pages.NOT_TRANSLATED in html)
+                    talks = doc["props"].get("conversations") or [c for s in doc["props"].get("steps", ()) for c in s["conversations"]]
+                    out["seen"].update(c["id"] for c in talks)
+                    out["rows"].update({rid: (stored.get(rid, ""), note) for c in talks for rid, note in _said(c["rows"]).items()})
             except Exception as ex:
                 out["failed"].append((name, type(ex).__name__))
         if good == 2 and counter in ("chapters", "lines"):
             out[counter] += 1
+    for pid, texts in listed.items():
+        if pid not in out["seen"] and not any(map(lore_pages.present, texts)):
+            doc = lore_pages.plot_doc(app, pid, {})
+            if doc and not doc["props"]["conversations"][0]["rows"] and "skip" not in doc["props"]["conversations"][0]:
+                out["seen"].add(pid)
 
 
 def regions_lines(app, st):
@@ -341,7 +362,6 @@ def regions_lines(app, st):
     return lines, not z["bad"] and not z["wrong"] and bool(zones) and bool(named)
 
 
-HEAD = re.compile(r'<header class="stagehead" data-stage="([0-9]+)">(.*?)</header>', re.S)
 HEAD_BASE = {"regular AFK": ("AFK", True), "regular Phantimal": ("Phantimal", True), "Season Apex": ("Apex", True),
              "Phantimal Apex": ("Phantimal Apex", False)}  # written again on purpose: the page's own table is not trusted
 MONTHS_ISO = "%Y-%m-%dT%H:%M:%SZ"
@@ -365,10 +385,10 @@ def _iso(ts):
 
 
 def head_lines(app, st):
-    """The `stage head` line of the WEB-13 Outcome and whether it passes. Each rendered stage page's header is read
-    back and compared with sources the page did not compute: the heading from the stage row's kind and number and the
-    season's `main` flag, `data-season`, the stored season title and name in the season line, the `<time datetime>` values
-    from the stored open and close times, and the Back and Next links from the stage ids of the stage's season and line.
+    """The `stage head` line of the WEB-13 Outcome and whether it passes. The head of each stage's document is
+    compared with sources the page did not compute: the heading from the stage row's kind and number and the
+    season's `main` flag, the season's id, the stored season title and name, the dates
+    from the stored open and close times, and the Previous and Next links from the stage ids of the stage's season and line.
     A cache without the `seasons` key fails, and so does a key that holds no kept name or title."""
     row = app.db.execute("SELECT value FROM meta WHERE key='seasons'").fetchone()
     if row is None:
@@ -387,44 +407,35 @@ def head_lines(app, st):
         i = ids.index(s)
         prev, nxt = (ids[i - 1] if i else None), (ids[i + 1] if i + 1 < len(ids) else None)
         why = None
-        if got is None or int(got[0]) != s:
+        if got["stage"] != s:
             why = "no header"
         elif row is None:
             why = "the stored seasons hold no row for its season"
         else:
-            h = got[1]
-            title, name = row.get("title") or "", row.get("name") or ""
             base, prefix = HEAD_BASE.get(kind, (kind, False)) if kind else (None, False)
             heading = (f'{"Season " if prefix and row.get("main") is False else ""}{base} Stage {int(number)}'
                        if kind and number is not None else f"Stage {s}")
-            text = unescape(re.sub(r"<[^>]+>", "", (re.search(r'<p class="season"[^>]*>(.*?)</p>', h, re.S) or [0, ""])[1]))
-            times = re.findall(r'<time datetime="([^"]*)"', h)
             o, c = row.get("open") or 0, row.get("close") or 0
-            want = ([_iso(o), _iso(c)] if o > 0 and c > o else [_iso(o)] if o > 0 else [])
-            want = [] if None in want else want
-            words = ([_printed(o), _printed(c)] if len(want) == 2 else [_printed(o)] if want else [])
-            base_text = (f"{title} ({name})" if title and name and title != name else title or name or f"Season id {season}")
-            season_text = base_text + (f"{words[0]} to {words[1]}" if len(words) == 2 else f"from {words[0]}" if words else "")
-            up = re.search(r'<a class="up" href="([^"]*)">(.*?)</a>', h, re.S)
-            page_no = (int(number) - 1) // 200 + 1 if number is not None else 1
-            up_want = (f"Stage {int(number)} of {len(ids)}" if number is not None else "All stages of this line",
-                       f"/line/{line}" + (f"?page={page_no}" if page_no > 1 else ""))
-            prev_a = re.search(r'<a class="prev" rel="prev" href="/stage/([0-9]+)"', h)
-            next_a = re.search(r'<a class="next" rel="next" href="/stage/([0-9]+)"', h)
-            if f'<p class="season" data-season="{season}">' not in h:
+            want = [o, c] if o > 0 and c > o else [o] if o > 0 else []
+            want = [] if None in [_iso(t) for t in want] else want
+            shown, up = [got["season"][k] for k in ("opens", "closes") if got["season"][k]], got["nav"]["up"]
+            times = [x["iso"] for x in shown]
+            title, name = row.get("title") or "", row.get("name") or ""
+            page_no = (int(number) - 1) // 200 + 1 if number is not None else None
+            sides = [f"/stage/{x}" if x is not None else None for x in (prev, nxt)]
+            if got["season"]["id"] != season:
                 why = "the season line is another season's"
-            elif unescape((re.search(r"<h1>(.*?)</h1>", h, re.S) or [0, ""])[1]) != heading:
+            elif got["heading"] != heading:
                 why = "the heading is not the stage's"
-            elif text != season_text:
+            elif (got["season"]["name"] or "") != (f"{title}, {name}" if title and name and title != name else title or name) \
+                    or [x["text"] for x in shown] != [_printed(t) for t in want]:
                 why = "the season line is not the stored title, name and dates as printed"
-            elif times != want:
+            elif times != [_iso(t) for t in want]:
                 why = "the season dates are not the stored ones"
-            elif up is None or (unescape(up.group(2)), unescape(up.group(1))) != up_want:
+            elif (up["number"], up["of"], up["href"]) != (number, len(ids), f"/line/{line}" + (f"?page={page_no}" if page_no else "")):
                 why = "the line link's text or address is not the stage's position in its line"
-            elif (int(prev_a.group(1)) if prev_a else None) != prev or (int(next_a.group(1)) if next_a else None) != nxt:
-                why = "Back or Next is not the neighbour in its line"
-            elif (prev is None and 'class="prev off"' not in h) or (nxt is None and 'class="next off"' not in h):
-                why = "the first or last stage does not disable its button"
+            elif [x and x["href"] for x in (got["nav"]["prev"], got["nav"]["next"])] != sides:
+                why = "Previous or Next is not the neighbour in its line"
         if why:
             bad.append((s, why))
             continue
@@ -441,51 +452,47 @@ def head_lines(app, st):
 
 
 def _render_unlisted(app, st, scan):
-    """Render `/lore/unlisted` (every page number) and every `/lore/unlisted/<plot>` in both genders (WEB-7). Without the
-    summary row `st["unlisted"]` stays None. Otherwise it keeps `rows` ({row id: (status, note shown)}, read from the
-    `data-row` rows of the male list pages), `plots` (plot ids whose heading is on a list page), `pages` rendered, `marked`
-    (pages whose `<h1>` begins with the title and whose every plot heading ends with the note) and `failed`."""
-    import re
+    """Draw `/lore/unlisted` (every page number) and every `/lore/unlisted/<plot>` in both genders (WEB-7). Without the
+    summary row `st["unlisted"]` stays None. Otherwise it keeps `rows` ({row id: (status, note shown)}) and `plots` of the
+    documents of the male list pages, `pages` drawn, `marked` (pages whose heading begins with the title, that hold the expected
+    plots and, on a list, name each with the note) and `failed`."""
     from gamelab.web import lore_pages
     if lore_pages.unlisted_summary(app) is None:
         return
     out = st["unlisted"] = {"rows": {}, "plots": set(), "pages": 0, "marked": 0, "failed": []}
     ids = lore_pages.unlisted_ids(app)
     last = max(1, -(-len(ids) // lore_pages.PER_PAGE))
-    per_plot = {}
-    for pid, doc in app.db.execute("SELECT id, json FROM lore_docs WHERE kind='unlisted'"):
-        per_plot[int(pid)] = {int(pid) * 100 + x["n"] for x in json.loads(doc)["lines"]}
+    stored = {int(pid): {int(pid) * 100 + x["n"]: x["text"].get("status", "") for x in json.loads(doc)["lines"]}
+              for pid, doc in app.db.execute("SELECT id, json FROM lore_docs WHERE kind='unlisted'")}
     per = lore_pages.PER_PAGE
     todo = [(f"unlisted page {n}", True, [int(i) for i in ids[(n - 1) * per: n * per]],
-             lambda q, n=n: lore_pages.unlisted_page(app, {**q, "page": [str(n)]})) for n in range(1, last + 1)]
-    todo += [(f"unlisted plot {pid}", False, [int(pid)], lambda q, pid=pid: lore_pages.unlisted_plot_page(app, int(pid), q))
+             lambda q, n=n: lore_pages.unlisted_doc(app, {**q, "page": [str(n)]})) for n in range(1, last + 1)]
+    todo += [(f"unlisted plot {pid}", False, [int(pid)], lambda q, pid=pid: lore_pages.unlisted_plot_doc(app, int(pid), q))
              for pid in ids]
-    row = re.compile(r'<p class="dline" data-row="([0-9]+)" data-status="([a-z]*)">(.*?)</p>', re.S)
-    note = f'{lore_pages.UNLISTED_NOTE}</span></h4>'
     for name, listing, expected, make in todo:
         for g in ("m", "f"):
             st["pages"] += 1
             try:
-                page = make({"g": [g]})
-                if page is None:
+                doc = make({"g": [g]})
+                if doc is None:
                     out["failed"].append((name, "no page"))
                     continue
+                scan(ui.render(doc))
             except Exception as ex:
                 out["failed"].append((name, type(ex).__name__))
                 continue
-            scan(page)
             out["pages"] += 1
-            heads = [int(x) for x in re.findall(r"<h4>Plot ([0-9]+)", page)]
-            if (page.startswith("<!DOCTYPE") and f"<h1>{lore_pages.UNLISTED_TITLE}" in page and heads == expected
-                    and page.count(note) == len(heads)):
+            talks = doc["props"]["conversations"]
+            if (doc["props"]["heading"].startswith(lore_pages.UNLISTED_TITLE) and [c["id"] for c in talks] == expected
+                    and all(c.get("name", "").endswith(lore_pages.UNLISTED_NOTE) for c in talks if listing)):
                 out["marked"] += 1
-            on_page = {int(r[0]) for r in row.findall(page)}
-            if on_page != set().union(*(per_plot.get(x, set()) for x in expected)):
+            on_page = {rid: note for c in talks for rid, note in _said(c["rows"]).items()}
+            want = {rid: status for x in expected for rid, status in stored.get(x, {}).items()}
+            if on_page.keys() != want.keys():
                 out["failed"].append((f"{name} (g={g})", "its rows are not the stored rows of its plots"))
             if g == "m" and listing:
-                out["plots"].update(heads)
-                for rid, status, html in row.findall(page):
-                    out["rows"][int(rid)] = (status, lore_pages.NOT_TRANSLATED in html)
+                out["plots"].update(c["id"] for c in talks)
+                out["rows"].update({rid: (want.get(rid, ""), note) for rid, note in on_page.items()})
 
 
 def unlisted_lines(app, st):
@@ -606,7 +613,7 @@ def _slowest_ms(app):
         best = None
         for _ in range(3):
             t = time.perf_counter()
-            search_pages.search_page(app, {"q": [q]})
+            ui.render(search_pages.search_doc(app, {"q": [q]}))
             best = min(best, time.perf_counter() - t) if best is not None else time.perf_counter() - t
         worst = max(worst, best * 1000)
     return worst
@@ -777,7 +784,7 @@ def lore_lines(app, st, pack_heroes):
             continue
         for g in ("m", "f"):
             txt = lore_pages.picked(t, g)
-            _, s = richtext.to_html(txt, labels)
+            _, s = richtext.to_nodes(txt, labels)
             unknown += sum(s["unknown"].values())
             unknown_link += s["unknown_link"]
         keys.update(re.findall(r"<link=([A-Za-z0-9_]+)>", t["en"] + t.get("f", "")))
@@ -832,7 +839,7 @@ def synergy_lines(app, st, pack_heroes):
     from gamelab.web.build import SYNERGY_VERSION
     no_squares = synergy_pages._squares(app) is None  # an older build: section 7 only tells the reader to build
     guide = sum(1 for i in range(1, len(synergy_pages.SECTIONS) + 1)
-                if f'id="s{i}"' in st["guide"] and not (no_squares and i == len(synergy_pages.SECTIONS)))
+                if f"s{i}" in st["guide"] and not (no_squares and i == len(synergy_pages.SECTIONS)))
     built = dict(app.db.execute("SELECT key, value FROM meta WHERE key='synergy_version'")).get("synergy_version")
     old = built is not None and built != str(SYNERGY_VERSION)
     line = (f"synergy: {pairs_i} of {npairs} pairs and {heroes_i} of {n} heroes of the main pool shown with an interval; "
@@ -902,7 +909,7 @@ def picture_lines(app):
     if not entries:
         return ["glossary pictures: no glossary"], True
     with_pic = sorted(k for k, v in entries.items() if v.get("pic"))
-    page = hero_pages.glossary_page(app)
+    page = ui.render(hero_pages.glossary_doc(app))
     docs, _ = build.load_skill_docs(app.db)
     linked = set(skills.link_keys(skills.doc_texts(docs)))
     shown, absent = set(), set()
@@ -918,22 +925,6 @@ def picture_lines(app):
             f"{len(absent)}); picture-only {len([k for k in only if k in shown])} of {len(only)}; linked from hero skills "
             f"{len([k for k in link if k in shown])} of {len(link)}")
     return [line], shown | absent == set(with_pic) and not (shown & absent)
-
-
-# The share picture's measured hex geometry, written here again on purpose (tools.formation_card: HEX_R, PITCH_X, TILT) so that
-# a slip in `gamelab/web/board.py` does not hide behind the same slip in the check.
-_R, _PITCH, _TILT = 1.1, 1.905, 0.65
-_HEX_INSET = 0.95  # the board draws its outlines at 0.95 of the cell's hexagon (board.field_svg `poly`), written again on purpose
-FIELD = re.compile(r'<svg class="field" viewBox="0 0 ([0-9.]+) ([0-9.]+)"')
-HEXES = re.compile(r'<polygon class="hex (foe|sq|own)" points="([^"]*)"/>')
-FACE = re.compile(r'<image class="face"[^>]* x="([^"]*)" y="([^"]*)" width="([^"]*)" height="([^"]*)"')
-RECT_TEXT = re.compile(r'<rect class="tb" x="([^"]*)" y="([^"]*)" width="([^"]*)" height="([^"]*)"')
-NAME_AT = re.compile(r'<text class="nm" x="(-?[0-9.]+)" y="(-?[0-9.]+)"')
-TOKEN = re.compile(r'<g class="tok (foe|own)( pet)?" data-tid="([0-9]+)" font-size="[0-9.]+">(.*?)</g>', re.S)
-RECT = re.compile(r'<rect class="tb" x="(-?[0-9.]+)" y="(-?[0-9.]+)" width="([0-9.]+)" height="([0-9.]+)"')
-HCARD = re.compile(r'<div class="hcard( pet)?" data-tid="([0-9]+)"[^>]*>(.*?)</div>', re.S)
-TEAMS_TABLE = re.compile(r'<table class="teams">(.*?)</table>', re.S)
-TEAMS_ROW = re.compile(r'<tr( class=drawn)? data-team="([0-9a-f]*)"><td>(.*?)</td><td class="n"[^>]*>([0-9]+) of ([0-9]+)</td>.*?<td>(.*?)</td></tr>', re.S)
 
 
 def board_state(app, winners):
@@ -958,111 +949,22 @@ def _unit_name(app, tid):
     return "an unnamed unit"  # never a codename or an id on a board token (WEB-13)
 
 
-def _tokens(page):
-    """[(kind, pet, tid, cx, cy, tile_w, block)] of the page's board tokens: the centre and the tile width are read back
-    from the token's own rectangle (its width is 0.8 of the tile, a pet's 0.66; the centre sits 0.12 tile above the
-    rectangle's bottom edge)."""
-    out = []
-    for kind, pet, tid, block in ((m[0], bool(m[1]), int(m[2]), m[3]) for m in TOKEN.findall(page)):
-        r = RECT.search(block)
-        if not r:
-            out.append((kind, pet, tid, None, None, None, block))
-            continue
-        x, y, w, h = (float(v) for v in r.groups())
-        tw = w / (0.66 if pet else 0.8)
-        out.append((kind, pet, tid, x + w / 2, y + h - 0.12 * tw, tw, block))
-    return out
-
-
-def _placed(seen, want):
-    """Whether the tokens `seen` [(kind, tid, cx, cy, tile_w)] stand where the cells `want` [(kind, tid, col, row)] say, up to
-    one shift of the whole board. The expected place is the odd-r formula (x = sqrt(3) R (col + (row mod 2) / 2), y = 1.5 R
-    row, y up the screen, y squashed by TILT) at the scale the page's own tile width gives; a pair of tokens must be
-    where their cells put them, so swapped columns and rows, a dropped odd-row offset, a rotation or a stack all fail."""
-    if len(seen) != len(want):
-        return False
-    if not want:
-        return True
-    if any(t[2] is None for t in seen) or max(t[4] for t in seen) - min(t[4] for t in seen) > 0.6:
-        return False
-    tw = seen[0][4]
-    px, py = tw / _PITCH * 3 ** 0.5 * _R, tw / _PITCH * 1.5 * _R * _TILT
-    obs = [(k, t, cx / px, -cy / py) for k, t, cx, cy, _ in seen]
-    exp = sorted((k, t, int(round(2 * (c + 0.5 * (r % 2)))), r) for k, t, c, r in want)
-    k0, t0, wx0, r0 = exp[0]
-    for k, t, x, y in obs:
-        if (k, t) != (k0, t0):
-            continue
-        dx, dy = x - wx0 / 2, y - r0
-        got = sorted((kk, tt, int(round(2 * (xx - dx))), int(round(yy - dy))) for kk, tt, xx, yy in obs)
-        if got == exp and all(abs(2 * (xx - dx) - round(2 * (xx - dx))) < 0.2 and abs(yy - dy - round(yy - dy)) < 0.1
-                              for _, _, xx, yy in obs):
-            return True
-    return False
-
-
-def _hexes(page):
-    """[(kind, cx, cy, tile_w)] of the page's `hex foe|sq|own` outlines: the centre is the mean of the six corners and the
-    tile width is the outline's width over the inset (a pointy-top hexagon of radius R is sqrt(3) R wide). A polygon without
-    six corners gets None for all three, like a token without a rectangle."""
-    out = []
-    for kind, pts in HEXES.findall(page):
-        try:
-            xy = [tuple(float(v) for v in p.split(",")) for p in pts.split()]
-            ok = len(xy) == 6 and all(len(p) == 2 for p in xy)
-        except ValueError:
-            ok = False
-        if not ok:
-            out.append((f"hex {kind}", None, None, None))
-            continue
-        xs = [p[0] for p in xy]
-        out.append((f"hex {kind}", sum(xs) / 6, sum(p[1] for p in xy) / 6, (max(xs) - min(xs)) * _PITCH / (3 ** 0.5 * _R * _HEX_INSET)))
-    return out
-
-
-def _framed(block, width, height):
-    """Whether a token's rectangle lies inside the viewBox, its face image has the rectangle's own box, and its name anchors
-    lie inside the rectangle."""
-    r = RECT_TEXT.search(block)
-    if not r:
-        return False
-    x, y, w, h = (float(v) for v in r.groups())
-    if x < 0 or y < 0 or w <= 0 or h <= 0 or x + w > width or y + h > height:
-        return False
-    faces = FACE.findall(block)  # an image whose box the pattern cannot read fails, as does a box that is not the rectangle's
-    if len(faces) != block.count('<image class="face"') or any(f != r.groups() for f in faces):
-        return False
-    names = NAME_AT.findall(block)  # a name with no readable x and y (missing, "nan") fails; a token shows at least one name
-    return (len(names) == block.count('<text class="nm"') > 0
-            and all(x <= float(nx) <= x + w and y <= float(ny) <= y + h for nx, ny in names))
-
-
-def board_page(app, b, s, page):
-    """Count what the rendered stage page `s` shows, against the cache and the art map, not against the page's own code.
-    For every foe token: its unit id AND its place (`_placed`) against the stored lineup's cells, its portrait and faction
-    image against the art map for that unit (an `<image>` exactly when the file exists, with that unit's URL), a non-empty
-    name equal to the names table's. For a stage with a saved winner: the team cards' ids against the winner's units in
-    order, `data-heroes` against the hero count, the own tokens' ids and places against the units on a saved square, the
-    face and faction of each token and card; for a stage with candidates: the Saved teams rows against the candidates (hero
-    ids, wins, file, the drawn row the best team's, a link for each other row)."""
+def board_page(app, b, s, props):
+    """Count what the document `props` of stage `s` says, against the cache and the art map, not against the page's own code.
+    For every enemy: its unit id AND its cell against the stored lineup, its mark (each its own), its portrait and faction
+    image against the art map for that unit (a URL exactly when the file exists, with that unit's), a non-empty
+    name equal to the names table's. For a stage with a saved winner: the ids and kinds of the team's units against the winner's units in
+    order, the ids and cells of those on the board against the units on a saved square, the
+    face, faction and name of each; for a stage with candidates: the Saved teams rows against the candidates (hero
+    ids, wins, token, the drawn row the best team's, a link for each). webui/src/parts/Board.jsx draws the cells: its test is webui/test."""
     row = app.db.execute("SELECT json FROM enemies WHERE stage=?", (s,)).fetchone()
     units = json.loads(row[0])["units"] if row else []
     data = app.site.stage(s)
     root, amap = getattr(app, "art_root", None), b["art"]
-    page = re.sub(r"<!--.*?-->", "", page, flags=re.S)
-    field = FIELD.findall(page)
-    width, height = (float(field[0][0]), float(field[0][1])) if len(field) == 1 else (0.0, 0.0)
-    toks = _tokens(page)
-    foes = [t for t in toks if t[0] == "foe"]
-    own = [t for t in toks if t[0] == "own"]
-    marks = _hexes(page)
-    want = [("foe", int(u["tid"]), int(u["cell"][0]), int(u["cell"][1])) for u in units]
-    foe_cells = sorted({(int(u["cell"][0]), int(u["cell"][1])) for u in units})
-    sq_cells = sorted({tuple(c) for c in (b["squares"] or {}).values()})
-    want_enemy = want + [("hex foe", 0, c, r) for c, r in foe_cells] + [("hex sq", 0, c, r) for c, r in sq_cells]
-    seen = [(t[0], t[2], t[3], t[4], t[5]) for t in foes] + [(m[0], 0, m[1], m[2], m[3]) for m in marks if m[0] != "hex own"]
-    if (len(field) == 1 and sorted(t[2] for t in foes) == sorted(w[1] for w in want) and _placed(seen, want_enemy)
-            and all(_framed(t[6], width, height) for t in foes)):
+    foes, cards = props["foes"] or [], props["cards"]
+    want = sorted((int(u["tid"]), int(u["cell"][0]), int(u["cell"][1])) for u in units)
+    if (sorted((f["id"], *f["cell"]) for f in foes) == want and len({f["mark"] for f in foes} - {""}) == len(foes)
+            and props["squares"] == sorted([list(c) for c in {tuple(c) for c in (b["squares"] or {}).values()}])):
         b["pages"] += 1
     else:
         b["bad_pages"].append(s)
@@ -1071,51 +973,35 @@ def board_page(app, b, s, page):
         if amap is None or art.url(amap, root, "unit", tid) is None or art.url(amap, root, "faction", tid) is None:
             b["no_file"].add(tid)
 
-    def name_ok(tid, text):
-        return bool(text) and unescape(text) == (_unit_name(app, tid) or f"unit {tid}")
+    def right(u):
+        """The portrait, the faction and the name are the unit's."""
+        return (all(u[key] == (art.url(amap, root, kind, u["id"]) if amap else None) for key, kind in (("face", "unit"), ("faction", "faction")))
+                and u["name"] == _unit_name(app, u["id"]))
 
-    def face_ok(block, tid, key, cls):
-        url = art.url(amap, root, key, tid) if amap else None
-        m = re.search(rf'<(?:image|img) class="{cls}" (?:href|src)="([^"]*)"', block)
-        return (m is None and url is None) or (m is not None and url is not None and m.group(1) == url)
-
-    for kind, pet, tid, cx, cy, tw, block in foes:
+    for f in foes:
         b["tiles"] += 1
-        need_files(tid)
-        has = '<image class="face"' in block
-        file = amap is not None and art.url(amap, root, "unit", tid) is not None
-        b["drawn"] += has
-        b["absent"] += not file
-        text = " ".join(" ".join(re.findall(r'<text class="nm"[^>]*>(.*?)</text>', block)).split())
-        shown = unescape(text)
-        if not (face_ok(block, tid, "unit", "face") and face_ok(block, tid, "faction", "fac")
-                and shown and shown == (_unit_name(app, tid) or f"unit {tid}")):
-            b["bad_tiles"].append((s, tid))
+        need_files(f["id"])
+        b["drawn"] += bool(f["face"])
+        b["absent"] += amap is None or art.url(amap, root, "unit", f["id"]) is None
+        if not right(f):
+            b["bad_tiles"].append((s, f["id"]))
     if data["candidates"]:
         b["table_stages"] += 1
-        if _teams_table(page, s, data):
+        if _teams_table(props["teams"], s, data):
             b["tables"] += 1
         else:
             b["bad_tables"].append(s)
-    if s not in b["winners"] and (own or HCARD.search(page) or TEAM_ROW.search(page)):
+    if s not in b["winners"] and cards:
         b["extra"].append(s)
     if s in b["winners"]:
         m = data["best"]["match"]
         pets_ = _board_pets(app, data["best"])
         units_ = [u for u in m["units"] if u[0] != "pet"] + (pets_ or [])
-        cards = HCARD.findall(page)
-        ids = [int(c[1]) for c in cards]
-        team = TEAM_ROW.search(page)
-        for c in cards:
-            need_files(int(c[1]))
-        for t in own:
-            need_files(t[2])
-        card_names = [" ".join(re.findall(r'<span class="nm">(.*?)</span>', c[2])) for c in cards]
-        right = (team is not None and ('data-pet="unknown"' in page) == (pets_ is None) and len(TEAM_ROW.findall(page)) == 1 and ids == [u[1] for u in units_] and int(team.group(1)) == sum(1 for u in units_ if u[0] == "hero")
-                 and all(face_ok(c[2], int(c[1]), "unit", "face") and face_ok(c[2], int(c[1]), "faction", "fac") for c in cards)
-                 and all(bool(c[0]) == (u[0] != "hero") for c, u in zip(cards, units_))
-                 and all(name_ok(int(c[1]), n) for c, n in zip(cards, card_names)))
-        if right:
+        mine, no_pet = (cards[0]["units"], cards[0]["no_pet"]) if len(cards) == 1 else ([], None)
+        for u in mine:
+            need_files(u["id"])
+        if (no_pet == (pets_ is None) and [(u["kind"], u["id"], u["number"]) for u in mine] == [(u[0], u[1], n) for n, u in enumerate(units_, 1)]
+                and all(map(right, mine))):
             b["rows"] += 1
         else:
             b["no_row"].append(s)
@@ -1139,37 +1025,26 @@ def board_page(app, b, s, page):
         if not model:
             b["model"].append(s)
         b["tokens"] += len(known)
-        mine = [("own", u[1], int(sq[str(u[2])][0]), int(sq[str(u[2])][1])) for u in known]
-        pets = sorted(u[1] for u in known if u[0] == "pet")
-        own_cells = sorted({(c, r) for _, _, c, r in mine})
-        every = [(t[0], t[2], t[3], t[4], t[5]) for t in toks] + [(m[0], 0, m[1], m[2], m[3]) for m in marks]
-        if (_placed(every, want_enemy + mine + [("hex own", 0, c, r) for c, r in own_cells])
-                and all(_framed(t[6], width, height) for t in own)
-                and all(name_ok(t[2], " ".join(re.findall(r'<text class="nm"[^>]*>(.*?)</text>', t[6]))) for t in own)
-                and sorted(t[2] for t in own if t[1]) == pets
-                and all(face_ok(t[6], t[2], "unit", "face") and face_ok(t[6], t[2], "faction", "fac") for t in own)):
+        placed = [u for u in mine if u["cell"] is not None]
+        if (sorted((u["id"], u["kind"], *u["cell"]) for u in placed) == sorted((u[1], u[0], *(int(x) for x in sq[str(u[2])])) for u in known)
+                and all(map(right, placed))):
             b["placed"] += len(known)
         else:
             b["short"].append(s)
 
 
-def _teams_table(page, s, data):
-    """Whether the Saved teams table of `page` lists the stage's candidates in order: hero ids, saved wins, file, the best
-    team's row marked drawn and every other row linking to its view."""
-    table = TEAMS_TABLE.search(page)
-    rows = TEAMS_ROW.findall(table.group(1)) if table else []
+def _teams_table(rows, s, data):
+    """Whether the Saved teams `rows` are the stage's candidates in order: hero ids, saved wins, token, the best
+    team's row marked drawn and every row linking to its view."""
     cands, best = data["candidates"], data["best"]
     if len(rows) != len(cands):
         return False
-    for (drawn, token, chips, wins, seeds, last), c in zip(rows, cands):
+    for got, c in zip(rows, cands):
         w = c["winner"]
-        mine = c["file"] == best["file"] and w["rank"] == best["winner"]["rank"]
-        want = hashlib.sha1(f"{c['file']}\n{int(w['rank'])}".encode("utf-8")).hexdigest()[:12]  # the opaque name of the team
-        link = f"/stage/{int(s)}?team={want}"
-        if ([int(t) for t in re.findall(r'data-tid="([0-9]+)"', chips)] != [int(t) for t in w["order"]]
-                or (int(wins), int(seeds)) != (int(c["saved_wins"]), int(c["seeds"])) or token != want
-                or bool(drawn) != mine or (mine and "shown above" not in last)
-                or (not mine and unescape(last) != f'<a href="{link}">show</a>')):
+        token = hashlib.sha1(f"{c['file']}\n{int(w['rank'])}".encode("utf-8")).hexdigest()[:12]  # the opaque name of the team
+        if ([h["id"] for h in got["heroes"]] != [int(t) for t in w["order"]] or (got["won"], got["of"]) != (int(c["saved_wins"]), int(c["seeds"]))
+                or got["token"] != token or got["drawn"] != (c["file"] == best["file"] and w["rank"] == best["winner"]["rank"])
+                or got["href"] != f"/stage/{int(s)}?team={token}"):
             return False
     return True
 
@@ -1243,65 +1118,47 @@ def account_lines(app):
 
 
 ROSTER_RUN = "run `.venv/bin/python -m tools.web account CAPTURES...`"
-COMMENT = re.compile(r"<!--.*?-->", re.S)
-ROSTER_ROW = re.compile(r'<tr data-hero="([0-9]+)">(.*?)</tr>', re.S)
-ROSTER_CELL = re.compile(r'<td(?: class="n")?>(.*?)</td>', re.S)
-ROSTER_LINK = re.compile(r'<a href="/hero/([0-9]+)">(.*?)</a>', re.S)
-NUMBER = re.compile(r"[0-9]+")
+ROSTER_COLUMNS = {"quality": "Quality", "level": "Level", "season": "Season level"}
 
 
 def roster_page(app):
-    """`(rows, loose, listed, duplicates, unreadable, misnamed, headed)` of the rendered /account page, after its HTML
-    comments are dropped. `rows` is `[(hero, quality, level, season level)]` of the rows the strict pattern reads; `loose`
-    counts every `<tr` tag with a `data-hero` word in it and `listed` every `<tr` tag that is not a header row, so a row the
-    strict pattern does not match, a cell that is not a number or a row of the table without the attribute is counted, not
-    skipped. `misnamed` counts the rows whose name cell has a `/hero/<id>` link to another hero than the row's `data-hero`,
-    or link text that is not `hero_pages.hero_label` of it; `headed` is whether the first four header texts are, in the
-    order the cells are read in, Hero, Quality, Level and Season level."""
-    page = COMMENT.sub("", account_pages.account_page(app, {}))
+    """`(rows, duplicates, unreadable, misnamed, headed)` of the document of /account, which is also drawn once, so that one React cannot
+    draw raises. `rows` is `[(hero, quality, level, season level)]` of the heroes whose four values are whole numbers; `unreadable` counts the
+    others, so none is skipped. `misnamed` counts the heroes whose name is not `hero_pages.hero_label` of the hero, or that link to a page
+    which does not exist; `headed` is whether the three columns have their headings."""
+    doc = account_pages.account_doc(app, {})
+    ui.render(doc)
+    roster = doc["props"]["roster"] or {"columns": [], "heroes": []}
     heroes = hero_pages.load_heroes(app.db)
-    head = re.search(r"<tr>\s*<th.*?</tr>", page, re.S)
-    texts = [unescape(" ".join(re.sub(r"<[^>]*>", "", t).split())) for t in re.findall(r"<th\b[^>]*>(.*?)</th>", head.group(0), re.S)] if head else []
-    headed = texts[:4] == ["Hero", "Quality", "Level", "Season level"]
-    rows, unreadable, seen, dup, misnamed = [], 0, set(), 0, 0
-    for m in ROSTER_ROW.finditer(page):
-        cells = ROSTER_CELL.findall(m.group(2))
-        nums = [c.strip() for c in cells[1:4]]
-        if len(cells) < 7 or not all(NUMBER.fullmatch(c) for c in nums):
+    headed = ROSTER_COLUMNS.items() <= {c["key"]: c["label"] for c in roster["columns"]}.items()
+    rows, unreadable, misnamed = [], 0, 0
+    for h in roster["heroes"]:
+        row = tuple(h.get(k) for k in ("id", "quality", "level", "season_level"))
+        if not all(type(v) is int for v in row):
             unreadable += 1
             continue
-        hero = int(m.group(1))
-        link = ROSTER_LINK.fullmatch(cells[0].strip())
-        if link and (int(link.group(1)) != hero or hero not in heroes
-                     or unescape(link.group(2)) != hero_pages.hero_label(heroes[hero])):
-            misnamed += 1
-        dup += hero in seen
-        seen.add(hero)
-        rows.append((hero, int(nums[0]), int(nums[1]), int(nums[2])))
-    loose = len(re.findall(r"<tr\b[^>]*data-hero", page))
-    listed = len(re.findall(r"<tr\b", page)) - len(re.findall(r"<tr>\s*<th", page))
-    return rows, loose, listed, dup, unreadable, misnamed, headed
+        misnamed += h["page"] and (row[0] not in heroes or h["name"] != hero_pages.hero_label(heroes[row[0]]))
+        rows.append(row)
+    return rows, len(rows) - len({r[0] for r in rows}), unreadable, misnamed, headed
 
 
 def roster_lines(app):
-    """The `roster:` line (WEB-10) and whether it passes. With account rows of the current version it renders /account once
-    and compares every `data-hero` row's quality, level and season level cells with the newest roster of the cache's login
-    list (`account_levels`), which the rows did not come from. It passes when the page lists every roster hero exactly once
-    with those three values, the name cell's `/hero/<id>` link (when there is one) names the row's hero by `hero_label`, the
-    first four header texts are Hero, Quality, Level and Season level, the newest login of the list is at the cache's
-    `account_login_ms`, and the row count equals the account rows', the roster's and the table's. It fails when a row
-    or a cell cannot be read (a missing or non-numeric cell, a `data-hero` attribute the pattern does not match), on a
-    duplicate row, an extra row, a row of the table without the attribute, a cache with rows and no login list, and on rows
-    of another version. HTML comments are dropped before reading. No rows passes only when the page has no row either."""
+    """The `roster:` line (WEB-10) and whether it passes. With account rows of the current version it reads the document of /account once
+    and compares every hero's quality, level and season level with the newest roster of the cache's login list (`account_levels`), which the
+    rows did not come from. It passes when the document lists every roster hero exactly once with those three values, a hero with a page has
+    its name by `hero_label`, the three columns are headed Quality, Level and Season level, the newest login of the list is at the cache's
+    `account_login_ms`, and the row count equals the account rows' and the roster's. It fails when a value is missing or no whole number, on
+    a hero listed twice, an extra hero, a page that cannot be drawn, a cache with rows and no login list, and on rows of another version.
+    No rows passes only when the page has no hero either."""
     state, rows, meta = account.read_rows(app.db)
     try:
-        listed_rows, loose, listed, dup, unreadable, misnamed, headed = roster_page(app)
+        listed_rows, dup, unreadable, misnamed, headed = roster_page(app)
     except Exception as ex:  # a page that raises is a failed check, not a crash
         return [f"  failed: /account does not render ({type(ex).__name__})",
                 f"roster: not shown: /account raised: {ROSTER_RUN}"], False
     if state == "none":
-        ok = not listed_rows and not loose and not unreadable
-        lines = [] if ok else [f"  failed: {max(loose, len(listed_rows))} rows on /account with no account rows in the cache"]
+        ok = not listed_rows and not unreadable
+        lines = [] if ok else [f"  failed: {len(listed_rows) + unreadable} rows on /account with no account rows in the cache"]
         return lines + [f"roster: no account rows: {ROSTER_RUN}"], ok
     if state == "old":
         have = meta.get("account_version") or "unknown"
@@ -1323,61 +1180,21 @@ def roster_lines(app):
     def played(key):
         return sum(1 for r in rows.values() if r.get(key) is not None and r.get(key) == (r.get("played") or {}).get(key))
     lines = []
-    for label, bad in (("rows the page lists twice", dup), ("rows or cells on /account that cannot be read", unreadable),
-                       ("rows of the page's table with no readable data-hero attribute", max(loose, listed) - len(listed_rows) - unreadable),
-                       ("rows whose hero name or link is not the row's data-hero hero", misnamed),
+    for label, bad in (("rows the page lists twice", dup), ("rows of /account that cannot be read", unreadable),
+                       ("rows whose hero name or link is not the row's hero", misnamed),
                        ("roster heroes the page does not list", missing),
                        ("listed rows that differ from the newest roster or are not in it", len(listed_rows) - equal - dup)):
         if bad > 0:
             lines.append(f"  failed: {bad} {label}")
     if not headed:
-        lines.append("  failed: the table headers of /account are not Hero, Quality, Level, Season level in the order read")
+        lines.append("  failed: the table headers of /account are not Quality, Level and Season level for these values")
     if not stamped:
         lines.append("  failed: the newest login in the login list is not at the time of the cache's account_login_ms")
     lines.append(f"roster: {n} account rows of version {meta.get('account_version')} under rule {meta.get('account_rule')}; the engine "
                  f"played the login's level {played('level')}, season level {played('epLevel')}, quality {played('quality')} of {n}; "
                  f"/account lists {equal} of {n} with the newest login's quality, level and season level")
-    ok = (n > 0 and not lines[:-1] and len(listed_rows) == n == len(newest) == listed and equal == n and len(set(ids)) == n)
+    ok = (n > 0 and not lines[:-1] and len(listed_rows) == n == len(newest) and equal == n and len(set(ids)) == n)
     return lines, ok
-
-
-CARD_LV = re.compile(r'<span class="lv">Lvl\. ([^<]*)</span>')
-CARD_FRAME = re.compile(r'<img class="frame" src="([^"]*)"')
-TOK_LV = re.compile(r'<text class="lv"[^>]*>Lvl\. ([^<]*)</text>')
-TOK_FRAME = re.compile(r'<image class="frm" href="([^"]*)"')
-FRM_AT = re.compile(r'<image class="frm" href="[^"]*" x="([^"]*)" y="([^"]*)" width="([^"]*)" height="([^"]*)"')
-LV_AT = re.compile(r'<text class="lv" x="([^"]*)" y="([^"]*)"')
-DATA_LEVELS = re.compile(r'data-levels="([^"]*)"')
-LEVEL_TEXT = re.compile(r"[0-9]+")
-
-
-def _tile(block, lv_re, frame_re, lv_mark, frame_mark):
-    """`(level text or None, frame URL or None)` of one tile's markup, or None when it cannot be read: a level or a frame
-    that appears twice, a mark the pattern does not read, or a level text that is not a whole number ("nan")."""
-    lvs, frames = lv_re.findall(block), frame_re.findall(block)
-    if len(lvs) > 1 or len(frames) > 1 or len(lvs) != block.count(lv_mark) or len(frames) != block.count(frame_mark):
-        return None
-    if lvs and not LEVEL_TEXT.fullmatch(lvs[0]):
-        return None
-    return (lvs[0] if lvs else None, unescape(frames[0]) if frames else None)
-
-
-def _drawn_at(block):
-    """Whether an own token's quality frame image has exactly the token rectangle's x, y, width and height, and its level
-    text's x and y lie inside the rectangle (a number that cannot be read fails). A token with neither passes."""
-    r = RECT_TEXT.search(block)
-    frames, lvs = FRM_AT.findall(block), LV_AT.findall(block)
-    if not r:
-        return not frames and not lvs
-    try:
-        x, y, w, h = (float(v) for v in r.groups())
-        if len(frames) != block.count('class="frm"') or len(lvs) != block.count('class="lv"'):
-            return False
-        if any(tuple(float(v) for v in f) != (x, y, w, h) for f in frames):
-            return False
-        return all(x <= float(lx) <= x + w and y <= float(ly) <= y + h for lx, ly in lvs)
-    except ValueError:
-        return False
 
 
 def _is_int(x):
@@ -1467,14 +1284,13 @@ def levels_lines(app, st, hero_decode=None, use_ep=None):
     winner (the default page for the best, `?file=&rank=` for the others) and compares each hero tile with records derived
     here: the stored battle's hero records read with the check's own query and decoded by `hero_decode` (the pack's protobuf
     class), else the login list by the Design's rules written out again, then `tools.formation_card.display_level` with the
-    rule's season-growth flag and the art map's level base. It passes when, in every view, the team row lists exactly the
-    team's units with the expected level and frame (none for a pet or subordinate), the board holds exactly the tokens of the
-    units on saved squares with the same, no enemy token shows either, `data-levels` is the expected source, no rule lacks a
+    rule's season-growth flag and the art map's level base. It passes when, in every view, the list of units is exactly the
+    team's with the expected level and frame (none for a pet or subordinate), those with a cell are exactly the
+    units on saved squares with the same, the levels' source is the expected one, no rule lacks a
     flag, and `levels.hero_record` equals `hero_decode` for every stored record and the stored record equals the login its
-    file names (all nine fields). A value that cannot be read (a missing or doubled level, "nan", a mark the pattern does not
-    match) fails; tiles read are compared with the tiles called for, so an empty match is never "all equal". "The newest
-    login", "no record" and "no frame file" are counted and do not fail. HTML comments are dropped before reading. No login
-    list passes only when no tile of any view shows a level or a frame. `use_ep` is `{rule: bool}` from the pack: when given,
+    file names (all nine fields). "The newest
+    login", "no record" and "no frame file" are counted and do not fail. No login
+    list passes only when no unit of any view shows a level or a frame. `use_ep` is `{rule: bool}` from the pack: when given,
     a login list whose flag for any of those rules differs or is missing fails, and the expected level uses the pack's flag;
     None compares nothing and the expected level uses the login list's flag."""
     b = st["board"]
@@ -1554,10 +1370,11 @@ def _team_view(app, s, i, c, lv, hero_decode, hist, cache, amap, root, squares, 
     order = [t for kind, t, _ in units if kind == "hero"]
     query = dict(BOARD_VIEW) if i == 0 else dict(BOARD_VIEW, file=[c["file"]], rank=[str(c["winner"]["rank"])])
     with _no_pictures():  # this line reads no picture, so none is drawn for it
-        page = pages.stage_page(app, s, query)
+        page = pages.stage_doc(app, s, query)
     if page is None:
         raise ValueError("no page")
-    page = COMMENT.sub("", page)
+    ui.render(page)
+    (card,), about = page["props"]["cards"], page["props"]["about"]
     if order != list(c["winner"]["order"]):
         bad["cards"].add(s)
     inputs = c["entry"].get("inputs")
@@ -1610,29 +1427,17 @@ def _team_view(app, s, i, c, lv, hero_decode, hist, cache, amap, root, squares, 
     cards_exp, toks_exp, hero_tiles = [], [], {"cards": [], "tokens": []}
     for kind, tid, slot in units:
         rec, lvl, frame = expect(tid) if kind == "hero" else (None, None, None)
-        cards_exp.append((kind != "hero", tid, lvl, frame))
+        cards_exp.append((kind, tid, lvl, frame))
         if kind == "hero":
             hero_tiles["cards"].append((rec, frame))
         if slot is not None and str(slot) in squares:
-            toks_exp.append((tid, kind == "pet", lvl or "", frame or ""))
+            toks_exp.append((kind, tid, lvl, frame))
             if kind == "hero":
                 hero_tiles["tokens"].append((rec, frame))
-    cards_read = []
-    for pet, tid, inner in HCARD.findall(page):
-        t = _tile(inner, CARD_LV, CARD_FRAME, 'class="lv"', 'class="frame"')
-        cards_read.append(None if t is None else (bool(pet), int(tid), *t))
-    cards_ok = page.count('class="hcard') == len(cards_read) and cards_read == cards_exp
-    own_read, tokens_ok = [], page.count('<g class="tok ') == len(TOKEN.findall(page))
-    for kind, pet, tid, block in TOKEN.findall(page):
-        t = _tile(block, TOK_LV, TOK_FRAME, 'class="lv"', 'class="frm"')
-        if t is None or (kind == "foe" and t != (None, None)):
-            tokens_ok = False
-        elif kind == "own":
-            tokens_ok = tokens_ok and _drawn_at(block)
-            own_read.append((int(tid), bool(pet), t[0] or "", t[1] or ""))
-    tokens_ok = tokens_ok and sorted(own_read) == sorted(toks_exp)
-    tags = DATA_LEVELS.findall(page)
-    tag_ok = page.count("data-levels") == len(tags) and tags == ([tag] if tag else [])
+    read = [(u["kind"], u["id"], None if u["level"] is None else str(u["level"]), u["frame"], u["cell"] is not None) for u in card["units"]]
+    cards_ok = [u[:4] for u in read] == cards_exp
+    tokens_ok = [u[:4] for u in read if u[4]] == toks_exp
+    tag_ok = (about["levels"] and about["levels"]["source"]) == tag
     for ok, key in ((cards_ok, "cards"), (tokens_ok, "tokens"), (tag_ok, "tag")):
         if not ok:
             bad[key].add(s)
@@ -1728,11 +1533,10 @@ def _board_pets(app, best):
         return None
 
 
-def _card_problems(app, s, best, default, board_page_, digest_, pack_cards, squares):
+def _card_problems(app, s, best, heading, board_card, digest_, pack_cards, squares):
     """What differs between the picture `digest_` of a stage page and the page's team: the card built again must hash to
     it, and that card is compared with sources the picture did not come from."""
     from gamelab.web import mode_cards
-    heading = unescape(re.search(r"<h1>(.*?)</h1>", default, re.S).group(1))
     rule = app.db.execute("SELECT rule FROM stages WHERE stage=?", (s,)).fetchone()[0]
     own = (pages.team_levels(app, best, rule) or {}).get("heroes", {})
     m = app.site.match(best["entry"], best["winner"])
@@ -1763,8 +1567,8 @@ def _card_problems(app, s, best, default, board_page_, digest_, pack_cards, squa
         if (None if u["cell"] is None else list(u["cell"])) != (None if cell is None else list(cell)):
             bad.append("cells")
             break
-    shown = {int(tid): (got.group(1) if (got := CARD_LV.search(inner)) else None) for pet, tid, inner in HCARD.findall(board_page_) if not pet}
-    drawn = {u["tid"]: None if u["look"]["level"] is None else str(u["look"]["level"]) for u in units if u["kind"] == "hero"}
+    shown = {u["id"]: u["level"] for u in board_card["units"] if u["kind"] == "hero"}
+    drawn = {u["tid"]: u["look"]["level"] for u in units if u["kind"] == "hero"}
     if drawn != {t: shown.get(t) for t in drawn}:
         bad.append("levels")
     a = pages.artifact_of(app, best)
@@ -1782,23 +1586,30 @@ def _card_problems(app, s, best, default, board_page_, digest_, pack_cards, squa
 
 
 def _cards(page):
-    """(the top card's text, [(attributes, text) of each `other` card]) of a stage page. The top card is the one card
-    without the class `other`; "" when there is none or more than one, so another card never stands in for it."""
-    top, other = [], []
-    for classes, attrs, inner in CARD.findall(page or ""):
-        if "other" in classes.split():
-            other.append((attrs, inner))
-        else:
-            top.append(inner)
-    return top[0] if len(top) == 1 else "", other
+    """(the top card, [each other card]) of a stage's document; None when the first card is another search's, so that it never stands in for it."""
+    cards = page["props"]["cards"] if page else []
+    top = cards[0] if cards and cards[0]["tag"] not in ("earlier", "later") else None
+    return top, cards[1:] if top else cards
+
+
+def _digest(card):
+    """The name of a card's picture, None where it shows its board."""
+    got = DIGEST.fullmatch((card["picture"] or {}).get("url") or "") if card else None
+    return got and got.group(1)
+
+
+def _why(page, key="picture"):
+    """Why a page has no picture, from its closed fold; None when it does not say it."""
+    said = (page and page["props"]["about"][key]) or ""
+    return said.partition(": ")[2].rstrip(".") if said.startswith("No picture: ") else None
 
 
 def _drawn(app, s, page, wait, query=None):
-    """`page`, rendered again while it says a picture is still being drawn, for at most `wait` seconds."""
+    """`page`, made again while it says a picture is still being drawn, for at most `wait` seconds."""
     until = time.time() + (DRAW_WAIT_SECONDS if wait is None else wait)
-    while page is not None and 'data-drawing="1"' in page and time.time() < until:
+    while page is not None and any((c["picture"] or {}).get("state") == "drawing" for c in page["props"]["cards"]) and time.time() < until:
         time.sleep(0.5)
-        page = pages.stage_page(app, s, query)
+        page = pages.stage_doc(app, s, query)
     return page
 
 
@@ -1828,25 +1639,24 @@ def formation_lines(app, st, pack_cards, wait=None):
         default, board_page_ = st["cards"][s]
         default = _drawn(app, s, default, wait)
         top = _cards(default)[0]
-        got = PICTURE.findall(top)
-        if len(got) != 1:
-            reason = NO_PICTURE.search(default or "")
-            if got or reason is None or '<svg class="field"' not in top:
+        got = _digest(top)
+        if got is None:
+            text = _why(default)
+            if top is None or top["picture"] is not None or text is None:
                 neither.append(s)
                 continue
-            text = unescape(reason.group(1)).rstrip(".")
             if text not in OWN_REASONS:
                 not_own.append(s)
             why[re.sub(r"[0-9]+", "N", text)] += 1
             continue
         pictures += 1
-        problem = _file_problem(app, got[0])
+        problem = _file_problem(app, got)
         if problem is None:
             opened += 1
         else:
             bad_files.append((s, problem))
         try:
-            problems = _card_problems(app, s, best, default, board_page_, got[0], pack_cards, st["board"]["squares"])
+            problems = _card_problems(app, s, best, default["props"]["heading"], board_page_["props"]["cards"][0], got, pack_cards, st["board"]["squares"])
         except Exception as ex:  # noqa: BLE001 - a value that raises is a failed card, not a crash
             problems = [type(ex).__name__]
         if problems:
@@ -1952,19 +1762,18 @@ def second_lines(app, st, wait=None):
             if len(others) != 1:
                 bad.append((s, f"{len(others)} second cards"))
                 continue
-            attrs, block = others[0]
+            card = others[0]
             token = hashlib.sha1(f"{cand['file']}\n{int(cand['winner']['rank'])}".encode("utf-8")).hexdigest()[:12]
-            own = _drawn(app, s, pages.stage_page(app, s, {"team": [token]}), wait, {"team": [token]})
-            got, its = PICTURE.findall(block), PICTURE.findall(_cards(own)[0])
+            own = _drawn(app, s, pages.stage_doc(app, s, {"team": [token]}), wait, {"team": [token]})
+            got = _digest(card)
             problems = [label for label, right in (
-                ("relation", f'data-rel="{relation}"' in attrs),
-                ("team", f'data-team="{token}"' in attrs),
-                ("link", f'<a href="/stage/{int(s)}?team={token}">details</a>' in block),
-                ("picture", got == its and len(got) <= 1)) if not right]
-            if not problems and not got:
-                reason = NO_PICTURE.search(own or "")
-                text = unescape(reason.group(1)).rstrip(".") if reason else None
-                if text in OWN_REASONS and '<svg class="field"' in block:
+                ("relation", card["tag"] == relation),
+                ("team", card["token"] == token),
+                ("link", card["href"] == f"/stage/{int(s)}?team={token}"),
+                ("picture", got == _digest(_cards(own)[0]))) if not right]
+            if not problems and got is None:
+                text = _why(own)
+                if text in OWN_REASONS and card["picture"] is None:
                     why[re.sub(r"[0-9]+", "N", text)] += 1
                     continue
                 problems = ["no picture"]
@@ -1992,6 +1801,11 @@ OWN_REASONS = (redraw_cards.REASONS["what_if"],)
 MODE_REASONS = {"the site cache's hero records are not this account's": "another account's hero records"}
 
 
+def _no_picture(tech):
+    """Why a team of a result page has no picture, from its part of the page's Details; None when that does not say it."""
+    return next((n.removeprefix("No picture: ") for n in tech["notes"] if n.startswith("No picture: ")), None)
+
+
 def mode_team_lines(app):
     """The inventory of the mode pages' teams (WEB-13): how many are design A pictures, why the others are the page's own
     board or row, and the size of the picture folder. Never fails; [] without a modes folder."""
@@ -2006,23 +1820,15 @@ def mode_team_lines(app):
             if res["error"] is not None or not res["name"]:
                 continue
             try:
-                page = modes_pages.result_page(app, account, res["name"], {})
+                props = modes_pages.result_doc(app, account, res["name"], {})["props"]
             except Exception:  # noqa: BLE001 - modes_lines names the file
                 continue
-            tech = (page or "").split('<ol class="slots">')[1:]
-            for i, chunk in enumerate((page or "").split('<section class="stagecard modes-team"')[1:]):
-                section = chunk.split("</section>")[0]
+            for team, tech in zip(props.get("teams", []), props["details"]["teams"]):
                 teams += 1
-                if 'class="modecard"' in section:
+                if team["picture"] and team["picture"]["state"] == "ready":
                     pictured += 1
                     continue
-                said = re.search(r"<p>No picture: (.*?)</p>", tech[i]) if i < len(tech) else None
-                if REASONS[1] in section:
-                    text = "no saved squares"
-                elif 'data-drawing="1"' in section:
-                    text = "still being drawn"
-                else:
-                    text = unescape(said.group(1)).rstrip(".") if said else "no reason given"
+                text = "still being drawn" if team["picture"] else (_no_picture(tech) or "no reason given").rstrip(".")
                 why[re.sub(r"[0-9]+", "N", MODE_REASONS.get(text, text))] += 1
     reasons = ", ".join(f"{n} x {t}" for t, n in sorted(why.items(), key=lambda kv: (-kv[1], kv[0])))
     folder = mode_cards.out_root(app) if app.art_root is not None or getattr(app, "cards_root", None) else None
@@ -2076,7 +1882,6 @@ BEING_WRITTEN_SECONDS = 10  # an invalid-JSON file saved within this long of the
 
 
 DRAW_WAIT_SECONDS = 180  # how long the check waits for the pictures of one page to be drawn
-REASONS = ("No picture:", "Squares not saved")  # the plain words a page uses when a team has no picture
 
 
 def _wide_webp(path):
@@ -2090,37 +1895,34 @@ def _wide_webp(path):
         return False
 
 
-def _picture_problem(app, account, page):
-    """None when every team of the page has a picture that opens as a WebP of sensible size (at least 500 px wide and 5000
-    bytes), or a board with the plain reason it has no picture; "drawing" when a picture is still being made; else the reason
+def _picture_problem(app, account, props):
+    """None when every team of a result page's document has a picture that opens as a WebP of sensible size (at least 500 px wide and
+    5000 bytes), or its units with the plain reason it has no picture; "drawing" when a picture is still being made; else the reason
     it fails, in words."""
-    import re
     from gamelab.web import mode_cards
-    teams = page.count('class="stagecard modes-team"')
-    if not teams:
+    if not props["teams"]:
         return "its page holds no team"
-    if 'data-drawing="1"' in page:
+    if any(t["picture"] and t["picture"]["state"] == "drawing" for t in props["teams"]):
         return "drawing"
-    shown = re.findall(r'class="modecard" src="/modes-card/[^/"]+/([0-9a-f]{16})\.webp"', page)
-    for name in shown:
-        path = mode_cards.served(app, account, name)
-        if path is None or path.stat().st_size < 5000 or not _wide_webp(path):
-            return "a picture is not a WebP of sensible size"
-    if len(shown) < teams:  # the others show the page's own board: that needs the reason it has no picture
-        if page.count('class="hcard"') == 0 or not any(r in page for r in REASONS):
+    for team, tech in zip(props["teams"], props["details"]["teams"]):
+        if team["picture"]:
+            path = mode_cards.served(app, account, team["picture"]["url"].rpartition("/")[2].removesuffix(".webp"))
+            if path is None or path.stat().st_size < 5000 or not _wide_webp(path):
+                return "a picture is not a WebP of sensible size"
+        elif not team["units"] or not _no_picture(tech):
             return "a team has neither a picture nor the reason it has none"
     return None
 
 
 def modes_lines(app, wait=DRAW_WAIT_SECONDS, sleep=None):
     """The `modes:` line (WEB-12) and whether it passes: every `.json` file under the work folder's `modes/<account>/` is
-    rendered as `/modes/<account>/<name>` (`modes_pages.result_page`, handed the account's files read once, not once per
-    page); it renders when the file has no error of its own and its page holds a team card. A file that does not is named
+    drawn as `/modes/<account>/<name>` (`modes_pages.result_doc`, handed the account's files read once, not once per
+    page); it renders when the file has no error of its own, the renderer takes its document and that holds a team. A file that does not is named
     with its reason, and fails the check. A file that is not valid JSON and was saved less than `BEING_WRITTEN_SECONDS` ago
     is a search still writing it: it is left out of the count and the line says how many (`; S being written, skipped`).
     An app with no modes folder set (`modes_root` None, as most tests build it) prints nothing and passes; one whose folder
     is missing prints 0 of 0."""
-    from gamelab.web import modes, modes_pages
+    from gamelab.web import modes, modes_pages, ui
     root = getattr(app, "modes_root", None)
     if root is None:
         return [], True
@@ -2144,11 +1946,13 @@ def modes_lines(app, wait=DRAW_WAIT_SECONDS, sleep=None):
                 until = time.time() + wait
                 while True:
                     try:
-                        page = modes_pages.result_page(app, account, res["name"] or "-", {}, loaded) if res["name"] else None
+                        doc = modes_pages.result_doc(app, account, res["name"], {}, loaded) if res["name"] else None
+                        problem = (_picture_problem(app, account, doc["props"]) if doc and doc["props"]["state"] == "shown"
+                                   else "its page holds no team")
+                        if problem is None:
+                            ui.render(doc)
                     except Exception as ex:
-                        page = f"raised {type(ex).__name__}"
-                    problem = (_picture_problem(app, account, page) if page and "cannot be shown" not in page
-                               else "its page holds no team card")
+                        problem = f"raised {type(ex).__name__}"
                     if problem != "drawing" or time.time() >= until:
                         break
                     (sleep or time.sleep)(1)

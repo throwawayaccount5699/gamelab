@@ -69,3 +69,9 @@ node_modules/
 
 # Skills that only the agents read, installed by scripts/agent_skills.py
 .claude/agent-skills/
+
+# The React pages: the bundle, Astryx's style files and the fonts, written by scripts/webui_build.py
+webui/dist/
+gamelab/web/static/astryx.css
+gamelab/web/static/astryx-theme.css
+gamelab/web/static/wix-madefor-*

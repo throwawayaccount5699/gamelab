@@ -7,8 +7,9 @@ Design (ENV-2):
 - One private file per account, `WORK/keys/<name>.uid`, holding the uid and nothing else. One value per file,
   because the commit check treats each file's whole stripped content as a forbidden string (READ IN CODE
   `scripts/check_no_game_data.py`); a map of uids in one file would guard none of them.
-- Optional non-secret settings by name in `WORK/keys/accounts.json`: `serial` (the emulator, `host:port`) and
-  `unlabelled` (true for at most one account: saved results with no account recorded belong to it).
+- Optional non-secret settings by name in `WORK/keys/accounts.json`: `serial` (the emulator, `host:port` or adb's own
+  name `emulator-N`) and `unlabelled` (true for at most one account: saved results with no account recorded belong
+  to it).
 - No default account and no environment variable. `pick` takes a name, a uid, or decides from the uids actually
   seen, and refuses when that is ambiguous.
 
@@ -26,11 +27,22 @@ NAME_RE = re.compile(r"[a-z][a-z0-9]{1,15}")
 RESERVED = frozenset({"newest", "login", "template", "auto", "none", "all"})
 UID_MAX = 2**63 - 1
 SETTING_KEYS = ("serial", "unlabelled")
-_SERIAL_RE = re.compile(r"[A-Za-z0-9._-]+:[0-9]{1,5}")
+_SERIAL_RE = re.compile(r"[A-Za-z0-9._-]+:([0-9]{1,5})")
+_EMULATOR_RE = re.compile(r"emulator-([0-9]{4})")
 
 
 class AccountError(ValueError):
     """A registry file, a setting or a choice is wrong. The message never holds a uid or a file's content."""
+
+
+def is_serial(value):
+    """`host:port`, or `emulator-N` with N the even console port adb gives an emulator, 5554 to 5682."""
+    if not isinstance(value, str):
+        return False
+    if m := _EMULATOR_RE.fullmatch(value):
+        return int(m[1]) in range(5554, 5683, 2)
+    m = _SERIAL_RE.fullmatch(value)
+    return bool(m) and 0 < int(m[1]) < 65536
 
 
 def _keys_folder(folder):
@@ -105,9 +117,9 @@ def settings(folder=None):
         for key, value in entry.items():
             if key not in SETTING_KEYS:
                 raise AccountError(f"accounts.json: {name} has an unknown setting")
-            if key == "serial" and not (isinstance(value, str) and _SERIAL_RE.fullmatch(value)
-                                        and 0 < int(value.rsplit(":", 1)[1]) < 65536):
-                raise AccountError(f"accounts.json: the serial of {name} must be host:port")
+            if key == "serial" and not is_serial(value):
+                raise AccountError(f"accounts.json: the serial of {name} must be host:port, or emulator-N with N an "
+                                   "even number from 5554 to 5682")
             if key == "unlabelled" and not isinstance(value, bool):
                 raise AccountError(f"accounts.json: unlabelled of {name} must be true or false")
         if entry.get("unlabelled"):

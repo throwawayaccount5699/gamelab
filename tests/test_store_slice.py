@@ -17,6 +17,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 import pc  # noqa: E402
 import pc_remote  # noqa: E402
+import tests  # noqa: E402,F401  (its guard, also when this file is run by itself)
 from tools import history, push, records, store_slice  # noqa: E402
 
 RUN_A, RUN_B = "aaaa000000000001", "bbbb000000000002"

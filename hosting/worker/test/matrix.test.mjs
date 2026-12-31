@@ -4,11 +4,10 @@ import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
-import vm from 'node:vm'
 import { gunzipSync } from 'node:zlib'
 import worker, { makeHandler } from '../src/index.mjs'
 import { find, keyOf } from '../src/packs.mjs'
-import { SCRIPT, SIGN_IN } from '../src/signin.mjs'
+import { SIGN_IN, TROUBLE } from '../src/signin.mjs'
 import { Authenticator, CODE, digestOf, fileOf, HOST, KEY, keyFrom, ORIGIN, pack, PREFIX, seal, secretOf, sha256, Site, tokenIn, unpack, vectors } from './support.mjs'
 
 const make = options => new Site(makeHandler, options)
@@ -38,11 +37,11 @@ const CLOSED = ['/', '/line/1', '/stage/1', '/stage/1?view=x', '/stage/999', '/m
   '/today', '/upgrades', '/stats', '/synergy', '/guide', '/search', '/search?q=x', '/search/titles.json', '/lore/unlisted',
   '/lore/unlisted/1', '/api/job/0123456789ab', '/share/1/a.png', '/stage-card/0123456789abcdef.webp',
   '/modes-card/a/0123456789abcdef.webp', '/404', '/favicon.ico', '/robots.txt', '/auth', '/auth/', '/auth/login/options',
-  '/auth/register/', '/auth/register%2f', '//stage/1', '/stage/1/', '/auth/../account', '/auth/login%2f..%2faccount', '/authx',
+  '/auth/register/', '/auth/register%2f', '/auth/device', '/auth/device?x=1', '/auth/device/', '//stage/1', '/stage/1/', '/auth/../account', '/auth/login%2f..%2faccount', '/authx',
   '/%2e%2e/account', '/lore/../account', '/lore/%2e%2e/account', '/lore/archive/../../account', '/lore/', '/lore//', '//lore', '/Lore',
   '/lore/unlisted/', '/lore/%75nlisted', '/lore/archive/', '/lore/archive/a/b', '/lore/archive/a/../../unlisted', '/lore/chapter/x', '/lore/chapter/1/',
   '/lore/line/1x', '/lore/talk/1', '/lore/plot/', '/glossary/', '/glossary/account', '/glossary%2f..%2faccount', '/glossary%0a', '/glossary;/account',
-  '/static/', '/static/a/b', '/static/../account', '/art/unit/x', '/art/unit/1/', '/pic/', '/pic/a/b', '/%zz', '/%E9',
+  '/static/', '/static/a/b', '/static/../account', '/art/scene/shore.webp', '/art/unit/x', '/art/unit/1/', '/pic/', '/pic/a/b', '/%zz', '/%E9',
   `/${'a'.repeat(8000)}`, `/${PREFIX}/${fileOf('/account', false)}`, `/${fileOf('/account', false)}`, '/p/000.bin',
   `/${'f'.repeat(32)}/p/000.bin`, `/${PREFIX}/${fileOf('/share/1/a.png', false)}`]
 
@@ -93,7 +92,7 @@ test(`open: ${OPEN.length} addresses are answered without a session from the pub
     const reply = await site.fetch('GET', address)
     assert.equal(reply.status, 200, address)
     assert.deepEqual(await bytes(reply), stored(site, address, true))
-    assert.equal(reply.headers.get('Cache-Control'), /^\/(art|pic)\//.test(address) ? 'private, max-age=86400' : 'no-store')
+    assert.equal(reply.headers.get('Cache-Control'), /^\/(art|pic)\/|\.woff2$/.test(address) ? 'private, max-age=86400' : 'no-store')
     headers(reply)
     const head = await site.fetch('HEAD', address)
     assert.deepEqual([head.status, (await bytes(head)).length], [200, 0])
@@ -136,12 +135,18 @@ test(`with a session: all ${FULL.length} addresses are the full copy, byte for b
     assert.equal(reply.status, address === '/404' ? 404 : 200, address)
     assert.equal(reply.headers.get('Content-Type'), type)
     assert.equal(sha256(await bytes(reply)), digest, address)
-    assert.equal(reply.headers.get('Cache-Control'), type.startsWith('image/') ? 'private, no-store' : 'no-store')
+    assert.equal(reply.headers.get('Cache-Control'), /^\/art\/scene\/|\.woff2$/.test(address) ? 'private, max-age=86400'
+      : type.startsWith('image/') ? 'private, no-store' : 'no-store', address)
     headers(reply)
     const head = await site.fetch('HEAD', address, { token })
     assert.deepEqual([head.status, (await bytes(head)).length], [reply.status, 0])
     assert.deepEqual(site.assets.reads, Array(2).fill(path(address, false)))
   }
+})
+
+test('a packed font keeps its day too', async () => {
+  const reply = await make().fetch('GET', '/static/face.woff2', { headers: { 'Accept-Encoding': 'gzip' } })
+  assert.equal(reply.headers.get('Cache-Control'), 'private, max-age=86400')
 })
 
 test('with a session every address of the contract is looked up under its full digest', async () => {
@@ -164,6 +169,16 @@ test('with a session: an address that is not in the copy, or has no key, is the 
     assert.deepEqual(await bytes(reply), stored(site, '/404', false))
   }
   assert.equal((await site.fetch('POST', '/stage/1', { token })).status, 401)
+})
+
+test('a slash too many or a capital letter leads to the address that was meant, with a session only', async () => {
+  const site = make()
+  const token = await site.signIn()
+  for (const [a, to] of [['/stage/1/', '/stage/1'], ['/Stage/1?q=1', '/stage/1?q=1'], ['/Lore/archive/Abc1_2', '/lore/archive/Abc1_2'], ['/lore//', '/lore'], ['/stage/999/', '/stage/999'], ['//other.example/', '//other.example']]) {
+    const reply = await site.fetch('GET', a, { token })
+    assert.deepEqual([reply.status, reply.headers.get('Location')], [308, `${ORIGIN}${to}`], a)
+    headers(reply)
+  }
 })
 
 test('/search with any query, also a broken one, is the page of /search, with a session only', async () => {
@@ -203,7 +218,7 @@ test('a missing pack, a damaged header and a failing store are a 500 that is not
     const token = await site.signIn()
     for (const [a, more] of [['/stage/1', { token }], ['/lore', { token }], ['/lore', {}]]) {
       const reply = await quiet(() => site.fetch('GET', a, more))
-      assert.deepEqual([reply.status, reply.headers.get('Cache-Control'), await reply.text()], [500, 'no-store', 'error\n'])
+      assert.deepEqual([reply.status, reply.headers.get('Cache-Control'), await reply.text()], [500, 'no-store', TROUBLE])
       headers(reply)
     }
   }
@@ -269,7 +284,7 @@ test('D1 fails: 503, nothing served or signed in; a visitor without a cookie doe
   await quiet(async () => {
     for (const a of ['/stage/1', '/lore', '/nothing']) {
       const reply = await site.fetch('GET', a, { token })
-      assert.deepEqual([reply.status, reply.headers.get('Cache-Control'), await reply.text()], [503, 'no-store', 'unavailable\n'])
+      assert.deepEqual([reply.status, reply.headers.get('Cache-Control'), await reply.text()], [503, 'no-store', TROUBLE])
       headers(reply)
     }
     for (const p of ['/auth/login/options', '/auth/login/verify', '/auth/register/options', '/auth/register/verify', '/auth/logout']) {
@@ -362,56 +377,6 @@ test('the sign-in page: fixed, with links to Lore and Glossary, and its files ar
     assert.ok(!/ on[a-z]+=|<script>|<style|style=/.test(html) || type !== 'text/html') // the policy allows none of them
   }
   assert.deepEqual(site.assets.reads, [])
-})
-
-test("the page's own script registers a device and signs in, against the real handler", async () => {
-  const site = make()
-  const device = await Authenticator.make()
-  site.db.invite(CODE, site.secs + 600)
-  const nodes = {}
-  for (const id of ['login', 'logout', 'register', 'note']) nodes[id] = { id }
-  let token
-  let reloads = 0
-  const buffer = b => new Uint8Array(b).buffer
-  const text = b => Buffer.from(b).toString('base64url')
-  // what a browser does between the script and the device: bytes in, bytes out
-  const credentials = {
-    async create({ publicKey: o }) {
-      assert.ok(o.challenge instanceof vm.runInContext('Uint8Array', context))
-      const made = device.create({ challenge: text(o.challenge), user: { id: text(o.user.id) } })
-      return browser(made)
-    },
-    async get({ publicKey: o }) { return browser(await device.get({ challenge: text(o.challenge) })) },
-  }
-  const browser = made => ({ id: made.id, type: made.type, rawId: buffer(Buffer.from(made.rawId, 'base64url')),
-    response: Object.fromEntries(Object.entries(made.response).map(([k, v]) => [k, buffer(Buffer.from(v, 'base64url'))])) })
-  const context = vm.createContext({ atob, btoa, document: { getElementById: id => nodes[id] }, navigator: { credentials },
-    location: { reload() { reloads++ } },
-    async fetch(path, { method, headers, body }) {
-      assert.equal(method, 'POST')
-      const reply = await site.post(path, body, { headers, token })
-      token = tokenIn(reply) ?? token
-      return reply
-    } })
-  vm.runInContext(SCRIPT, context)
-  const button = {}
-  const form = { querySelector: () => button, elements: { code: { value: 'WRONG23456' } } }
-  await nodes.register.onsubmit({ preventDefault() {}, target: form })
-  assert.equal(nodes.note.textContent, 'This code is not valid. Ask for a new one.')
-  form.elements.code.value = CODE
-  await nodes.register.onsubmit({ preventDefault() {}, target: form })
-  assert.equal(nodes.note.textContent, 'This device is registered.')
-  await nodes.login.onclick({ target: button })
-  assert.equal(nodes.note.textContent, '')
-  assert.equal(reloads, 1)
-  assert.equal((await site.fetch('GET', '/stage/1', { token })).status, 200)
-  await nodes.logout.onclick({ target: button })
-  assert.equal(nodes.note.textContent, 'Signed out.')
-  assert.equal((await site.fetch('GET', '/stage/1', { token })).status, 401)
-  token = await site.signIn(device)
-  site.db.fail = true
-  await quiet(() => nodes.logout.onclick({ target: button }))
-  assert.match(nodes.note.textContent, /the session could not be deleted on the server and is still valid/)
 })
 
 test('the pages keep to the policy of forms and of the base address', async () => {

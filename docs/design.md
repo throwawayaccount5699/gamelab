@@ -42,6 +42,10 @@ registers the six battle modules through its exported `igame_module_register`. I
 is modified. The IPA stays the reference build for everything else, and the Mach-O path stays for
 `tools.check_native selfcheck` and the synthetic tests.
 
+Device mode runs only on macOS: the natives call Apple's libm, which other platforms round differently (READ IN CODE
+`load_device`). So it does not run on the PC, where the project lives now; losing this check is accepted (maintainer decision
+2026-12-31).
+
 ## Imported work
 
 The imported notes and tools (in `afk-work/completed-work/`) are earlier work on the same build (the IPA,
@@ -210,20 +214,28 @@ mention "the other group" mean earlier work by this project's own author; it is 
 Programs outside Python that the work uses. They are never committed. Agents ask the user before installing one
 (AGENTS.md, section 3) and add a row once it has been used.
 
-**They live on the tools drive** (ENV-1, 2026-12-04), so any Apple-silicon Mac runs the project. Its tools folder (`GAMELAB_TOOLS_DIR`, else the link `~/.local/gamelab-tools`) holds
+The project lives on the PC (Ubuntu under WSL), whose tools `scripts/setup_linux.sh` installs ("On Linux", below the table).
+
+**On a Mac they live on the tools drive** (ENV-1, 2026-12-04). Its tools folder (`GAMELAB_TOOLS_DIR`, else the link `~/.local/gamelab-tools`) holds
 self-contained arm64 builds, none linked against Homebrew (`otool -L` shows system libraries only):
 
 | Path in the tools folder | What | Linked from |
 |---|---|---|
 | `node-v22.23.4-darwin-arm64/` | official nodejs.org tarball build (`process.release.sourceUrl`) | `~/.local/node`, `~/.local/bin/{node,npm,npx}` |
 | `java/jdk-25.0.5.1.jdk/` | Oracle's `jdk-25.0.5.1`, the whole bundle (`Contents/Home` is `JAVA_HOME`) | `~/Library/Java/JavaVirtualMachines/` (so `/usr/libexec/java_home` finds it) |
-| `ghidra/ghidra_12.1.4_PUBLIC/`, `ghidra/ghidra_12.2_PUBLIC/` | the release folders as they were, 12.1.4 with its self-built macOS decompiler | `~/ghidra` |
+| `ghidra/ghidra_12.1.4_PUBLIC/`, `ghidra/ghidra_12.2_PUBLIC/` | the release folders as they were: 12.1.4, which REA runs, with its self-built macOS decompiler; 12.2, which opens the imported analysed project | `~/ghidra` |
 | `bin/gh`, `bin/cpp2il` | release binaries (cpp2il ad-hoc signed) | `~/.local/bin/` |
 | `npm-cache/` | npm cache (`npm_config_cache`) holding `rea-agents@6.8.0`, so `npx` starts REA offline | set by `scripts/rea_mcp.sh` |
 | none: `hosting/wrangler/` in the repository | Cloudflare's deploy tool, `wrangler` 4.177.0 with a lockfile, installed by `npm ci --ignore-scripts --prefix hosting/wrangler` (WEB-15) | started by `gamelab/web/publish.py` |
 | `claude-memory/` | Claude Code's memory for a main checkout (worktrees keep theirs per Mac) | `~/.claude/projects/<the checkout's path, every character but letters and digits as ->/memory` |
 
-`sh scripts/setup_machine.sh TOOLS_DIR` makes the links (once per Mac, safe to run again; a real file in a link's place is
+**On Linux** (x86-64, WSL2 too) `sh scripts/setup_linux.sh` fills `~/.local/gamelab-tools` itself, with no sudo and no change to a
+shell profile: `ghidra/ghidra_12.1.4_PUBLIC/` (for REA), `ghidra/ghidra_12.2_PUBLIC/` (for the imported project),
+`java/jdk-25.0.5.1+2/` (Eclipse Temurin), `gh/gh_2.108.0_linux_amd64/` and `platform-tools/` (adb 37.0.3). Each version's sha256 and its source stand in the script; Google gives none for
+platform-tools, only a SHA-1. It fetches 1306 MB, once; `--print` shows what is missing and changes nothing. Node is not among them: `scripts/rea_mcp.sh`
+takes the one on `PATH`, which must be `^22.23.4 || ^24.22.1 || >=26.12.1` (`engines` of rea-agents 6.8.0) and not that of Windows.
+
+**On a Mac** `sh scripts/setup_machine.sh TOOLS_DIR` makes the links (once per Mac, safe to run again; a real file in a link's place is
 renamed `<name>.local-backup-<timestamp>`, never deleted; `--print` shows them and changes nothing). TOOLS_DIR may be
 left out when `GAMELAB_TOOLS_DIR` or the link `~/.local/gamelab-tools`, which it also makes, names the folder. It links
 MuMuPlayer and AdbAutoPlayer into `~/Applications` from `GAMELAB_APPS_DIR`, else from `Applications` beside the tools
@@ -231,13 +243,45 @@ folder (a real app there is kept), runs the MuMuPlayer and AdbAutoPlayer data li
 needed (it copies a Mac's emulator data onto the drive's `Applications/Portable Data` when the drive has none),
 `uv sync` (needs the network once per Mac: Python 3.12 and the wheels go to uv's cache in `$HOME`, and `.venv` is
 rebuilt when the Mac's username differs) and `git config core.hooksPath .githooks`, then lists what is left by
-hand: `gh auth login`, `gh auth setup-git`, the `gamelab-ship` keychain (below), restart Claude Code. No credential is on the drive (`gh` keeps its
-login in the Mac's keychain; the token that publishes is in a second keychain, see `scripts/publish.py`).
+hand: `gh auth login`, `gh auth setup-git`, the `gamelab-ship` keychain (no longer needed: nothing is published from the Mac
+any more, see below), restart Claude Code. No credential is on the drive (`gh` keeps its
+login in the Mac's keychain).
 
-The maintainer makes that keychain once per Mac, with a password of its own. It locks after five minutes and on sleep, and
-`-T ""` makes macOS ask at every read (answer Allow, not Always Allow). The token is a fine-grained one for the public
-repository only, with write access to contents, pull requests and workflows. `read` waits for it and does not show it.
-Run the lines one at a time: pasted whole, a line can be taken as the password or as the token.
+**The tokens that publish** belong on the PC: nothing is signed or published from the Mac any more (maintainer decision
+2026-12-31). There are two, each a fine-grained one with an entry of its own:
+
+- for the public repository only, with write access to contents, pull requests and workflows; its login is in
+  `WORK/keys/publish.login`;
+- for `scripts/ship.py private`, for the private repository only, with write access to contents and workflows, of the login
+  that owns it. Write that login to `WORK/keys/private.login`. The checkout needs the remote, with one address, the plain
+  `https` one that GitHub shows for cloning (no login or token in it, not ssh):
+
+```sh
+git remote add private ADDRESS
+```
+
+The command also needs `WORK/keys/publish.login`, the login that owns the public repository, and `origin` must be the plain
+`https` address of a repository of that login.
+
+Each of the two tokens is in `~/.config/gamelab-ship/LOGIN.token`, encrypted
+(scrypt, AES-256-GCM) under a passphrase that the maintainer types at the terminal for each use; nothing remembers it. Once per
+machine and login, `put` asks for the passphrase twice and then for the token, and `check` asks GitHub whose it is:
+
+```sh
+.venv/bin/python scripts/vault.py put LOGIN
+.venv/bin/python scripts/vault.py check LOGIN
+```
+
+The hosted deploy has a third one, stored with `put cloudflare`; `check` is not for it and refuses that name.
+
+The passphrase has at least 16 characters, 8 of them different, because whoever copies the file can guess at it without end:
+take five or more random words. The store protects a
+token at rest. It does not stop a program that runs as the same user while the token is in use, or one that changes the scripts.
+
+On macOS the scripts read the same two from a keychain instead. It was made once per Mac, with a password of its own. It locks
+after five minutes and on sleep, and `-T ""` makes macOS ask at every read (answer Allow, not Always Allow). `read` waits for the
+token and does not show it. Run the lines one at a time: pasted whole, a line can be taken as the password or as the token. The
+second login needs the `K=`, `read` and `printf` lines again.
 
 ```sh
 K="$HOME/Library/Keychains/gamelab-ship.keychain-db"
@@ -246,31 +290,27 @@ read -rs T
 printf 'add-generic-password -a LOGIN -s gamelab-ship -T "" -w %s "%s"\n' "$T" "$K" | security -i; unset T
 ```
 
-`scripts/ship.py private` needs a second entry in that keychain, for the login that owns the private repository. Write that
-login to `WORK/keys/private.login`, then run the `K=`, `read` and `printf` lines again with it as LOGIN and with its own
-token: a fine-grained one for the private repository only, with write access to contents and workflows. The checkout needs
-the remote, with one address, the plain `https` one that GitHub shows for cloning (no login or token in it, not ssh):
-
-```sh
-git remote add private ADDRESS
-```
+On both systems, while git or `gh` has the token, `scripts/publish.py` lets it follow no setting of the user: not `~/.gitconfig`,
+not the settings of `gh`, and only the hooks of the project. A proxy that only `~/.gitconfig` names is not used either: name it
+in the variable `https_proxy`. A setting in the checkout itself that is not in the list `ALLOWED` there stops the push by name.
 
 | Tool | Used for | Version used | Install | Output goes to |
 |---|---|---|---|---|
 | Python | everything | 3.11+ (3.12.16 used; 3.11.18 for the gate's second compile) | `uv sync` installs the version in `.python-version` if missing (AGENTS.md, section 3); `scripts/setup_machine.sh` adds 3.11 with `uv python install 3.11` for `scripts/pr_gate.py` | |
 | `uv` | builds `.venv` from `pyproject.toml` and `uv.lock` (`uv sync`), and the Python it needs; CI pins the same version | 0.13.10 | release tarball into `~/.local/bin` | |
-| `gh` | coordination issue, pull requests; `scripts/session_start.py` | 2.106.0 | release binary in the tools folder's `bin/`, linked into `~/.local/bin`; `gh auth login` and `gh auth setup-git` per Mac | |
+| `gh` | pull requests; `scripts/session_start.py` | 2.106.0 | release binary in the tools folder's `bin/`, linked into `~/.local/bin`; `gh auth login` and `gh auth setup-git` per Mac | |
+| Chrome or `chrome-headless-shell`, and Node | `scripts/web_look.py`: what a page looks like in a browser (policy violations, side scroll, small targets and texts, covered table heads) | chrome-headless-shell 159.0.8154.112 (linux64), Node 22.23.4 | already on the PC; `GAMELAB_CHROME` names the file, and `LD_LIBRARY_PATH` its libraries where the system lacks them. Without it the browser cases of the tests skip | its lines only; the browser's profile is temporary |
 | UnityPy (pip, pinned) | `tools.scan_bundles`: TextAssets inside Unity bundles, and descriptors in any bundle object (LD-3, LD-7); `tools.hero_art`: atlas sprites (OPT-14). texture2ddecoder (1.0.6, pinned in `pyproject.toml`) decodes the device's ASTC icons there | 1.25.4 | `pyproject.toml` | `afk-work/bundles/` |
 | cryptography, lz4 (pip, pinned) | `gamelab/pkg.py`: Blowfish and LZ4 blocks of the game's asset container (LD-7) | 50.0.2, 4.4.5 | `pyproject.toml` | `afk-work/igame/` |
 | macOS `unzip`, `otool`/`nm`/`c++filt` (Xcode CLT), `ar`/`tar`, `strings` | IPA listing, Mach-O `cryptid`, exported native symbols (LD-1, LD-2, LD-7) | macOS 27.2 stock | built in | `afk-work/ios-ipa/` |
 | Cpp2IL | class and method names from the IL2CPP binary + metadata (LD-1, LD-2) | 2022.1.0-pre-release.21 (OSX-ARM64) | release binary in the tools folder's `bin/`, linked into `~/.local/bin`; on macOS it is killed at launch until ad-hoc signed (`codesign -s - -f`). Run: `--force-binary-path <UnityFramework> --force-metadata-path <global-metadata.dat> --force-unity-version 2021.3.48f1 --output-as diffable-cs`; add `--use-processor attributeinjector` for method addresses (LD-4) | `afk-work/il2cpp/` |
 | Il2CppDumper | `dump.cs` with method RVAs, `script.json` (every method address, string-literal slots), `stringliteral.json`, `il2cpp.h` struct layouts (LD-1, LD-2) | 6.7.46 on .NET 6.0.36 (imported, run on iOS 1.8.21) | maintainer-supplied | `afk-work/il2cpp/il2cpp_dump/` |
-| Ghidra | the imported analysed project of `UnityFramework` (601,467 functions, named from Il2CppDumper's method addresses) | 12.2 (`ghidra_12.2_PUBLIC_20261016`), JDK 25, for that project; 12.1.4 (`ghidra_12.1.4_PUBLIC_20260921`, zip SHA-256 `ddac49f9…d2d4db` as published) for REA | official release zip, unpacked in the tools folder's `ghidra/` | `ghidra_project/` in the imported project folder |
+| Ghidra | the imported analysed project of `UnityFramework` (601,467 functions, named from Il2CppDumper's method addresses) | 12.2 (`ghidra_12.2_PUBLIC_20261016`, zip SHA-256 `2c2cd776…a7be67` as published), JDK 25, for that project; 12.1.4 (`ghidra_12.1.4_PUBLIC_20260921`, zip SHA-256 `ddac49f9…d2d4db` as published) for REA | official release zip, unpacked in the tools folder's `ghidra/` | `ghidra_project/` in the imported project folder |
 | unluac | translates the game's Lua 5.4 bytecode to readable Lua (the imported `lua_source/`) | jar sha256 `98be0fa84ac7` (no version in its manifest) | imported copy | `tools/` in the imported project folder |
 | REA (MCP server) | `inspect_il2cpp_metadata` with the binary: types, methods and method addresses as an evidence bundle; `inspect_analysis_view` to query it (LD-2) | as connected to the session, provider version not recorded | MCP server `rea` in Claude Code; the default route for binary questions (AGENTS.md section 5). Ghidra-backed queries need the settings in [REA with Ghidra](#rea-with-ghidra). CLI for one-off commands only: `npx -y rea-agents@6.8.0 <command> --json` | `afk-work/rea/` |
 | `llvm-objdump` (Xcode) | method bodies in `UnityFramework`'s separate `il2cpp` code section, which `otool -tV` (only `__text`) skips (LD-1, LD-4, LD-5); its output feeds `tools.il2cpp_xref` (which methods load a string literal) | Xcode stock | `xcrun llvm-objdump -d --no-show-raw-insn --section=il2cpp` (about 20M lines, 50 s) | scratch, not kept |
 | `rvictl` + `tcpdump` | passive capture of your own iPhone's traffic over USB (LD-4): `rvictl -s <UDID>` adds `rvi0`, then `sudo tcpdump -i rvi0 -s 0 -U -w <WORK>/captures/<name>.pcap 'tcp port 10000 or tcp port 80'`. The file is a classic pcap header followed by pcapng blocks, which `tools.pcap_streams` reads | tcpdump 4.99.1 (Apple 161), macOS 27.2.1 stock; device UDID from `xcrun devicectl list devices` | built in; tcpdump needs root | `afk-work/captures/` |
-| MuMuPlayer Pro (macOS) + its bundled `adb` 1.0.41, in-VM `tcpdump` 4.9.2 and `iptables` | Android client for live testing: offline runs against the server, passive own-session captures, pulling the APK (LD-11, LD-12, SRV-2) | 1.4.11, Android 12 arm64 VM, root | maintainer-installed on the tools drive; setup in [emulator.md](emulator.md) | `afk-game/` (APK), `afk-work/android/`, `afk-work/captures/` |
+| LDPlayer (Windows) + its bundled `adb`, in-VM `tcpdump` 4.99.3 and `iptables` 1.8.7 | Android client for live testing: passive own-session captures; no offline mode. Before it MuMuPlayer Pro 1.4.11 on a Mac: offline runs against the server, pulling the APK (LD-11, LD-12, SRV-2) | v14.0.41.1, Android 14 x86_64 VM, root | installed on the PC's Windows side; setup in [emulator.md](emulator.md) | `afk-game/` (APK), `afk-work/android/`, `afk-work/captures/` |
 | `<Wireshark>` | your own traffic captures (LD-4) | `<version>` | `<how>` | `afk-work/captures/` |
 
 ### REA with Ghidra
@@ -290,8 +330,8 @@ a change. Check from a session with `binary_session` `{}` (`result.tool_availabi
 | Setting | Value here | Why |
 |---|---|---|
 | `GHIDRA_INSTALL_DIR` | the tools folder's `ghidra/ghidra_12.1.4_PUBLIC`, else `~/ghidra/ghidra_12.1*` | without it REA searches `PATH` for a launcher and may find none |
-| `JAVA_HOME` | the tools folder's `java/jdk-25*.jdk/Contents/Home`, else `/usr/libexec/java_home -v 25` | GUI-started clients do not inherit the shell's `PATH` Java |
-| `PATH`, `npm_config_cache` | the tools folder's Node (else `~/.local/node`) first; the tools folder's `npm-cache/`, else npm's default cache | `npx` needs Node, and the cache lets it start `rea-agents@6.8.0` with no network |
+| `JAVA_HOME` | the tools folder's `java/jdk-25*.jdk/Contents/Home`, else `/usr/libexec/java_home -v 25`; on Linux its `java/jdk-25*` | GUI-started clients do not inherit the shell's `PATH` Java |
+| `PATH`, `npm_config_cache` | the tools folder's Node for this platform (else `~/.local/node`, else the one on `PATH`) first; the tools folder's `npm-cache/`, else npm's default cache | `npx` needs Node, and the cache lets it start `rea-agents@6.8.0` with no network |
 | `REA_GHIDRA_SEED_FILE` | `afk-work/rea/UnityFramework.seeds`, written by `tools.rea_seeds` from Il2CppDumper's `script.json` (341,252 method names) | REA applies the names before auto-analysis, so a fresh 12.1.4 analysis comes up named. REA 6.8.0 reads no project-path or checkpoint setting (READ IN CODE: no `REA_GHIDRA_PROJECT_PATH` or `REA_GHIDRA_CHECKPOINT_DIR` anywhere in its `dist/`; an earlier version of this table listed them as ASSUMED). Format rules in `tools/rea_seeds.py`; REA's own parser accepts all 341,252 lines |
 | `GHIDRA_HEADLESS_MAXMEM` | `8G` | `UnityFramework` is far larger than the 2G default in `support/analyzeHeadless`, which reads this variable |
 | `REA_GHIDRA_STARTUP_TIMEOUT_MS` | `86400000` (24 h) | default 330 s covers import plus auto-analysis; a fresh analysis of this binary needs much more (maintainer decision 2026-12-08: no time limit for the first Ghidra import of UnityFramework, which exceeded 3600 s). Changeable live with `update_analysis_settings` `ghidra.startup_timeout_ms` |
@@ -344,7 +384,7 @@ resumable), and imports nothing from `gamelab/sim/` beyond the hosted runtime's 
 
 Learning helpers for the optimizer (OPT-53, [sim/optimizer.md](sim/optimizer.md#learned-move-order-opt-53)):
 `gamelab/learn/` (pure Python: the learned move order, the stored damage tables, the example rows and the picture
-reader), `tools/learn.py` (the move-order back-test) and `tools/examples.py` (lineup pictures to example rows).
+reader), `tools/learn.py` (the move-order back-test; `export` and `rank`: how many battles an order of teams needs to find the best one, OPT-80), `tools/learn_net.py` (learned orders of teams: boosted trees and a set net, in a separate environment of the work folder) and `tools/examples.py` (lineup pictures to example rows).
 
 Primal Lord (OPT-59, [sim/optimizer.md](sim/optimizer.md#primal-lord-opt-59)): `tools/primal.py` rebuilds the recorded
 battles of the mode (`back-test`), prints the open boss, its pool and the starts (`show`) and searches a team from a shared
@@ -358,6 +398,10 @@ the counters, the row states, the tables of roles and entrances. The rule is in 
 interval counters". Neither sends a request. The day sheet (SRV-19): `sheet` resolves each day's battle in Dream Realm,
 Dura's Trials and Dream Hunt with the helpers of `tools.modes` (`tools/today_sheet.py`; `--verify` compares the two) and
 names the saved team for exactly that battle (`gamelab/web/today.py`, which also draws the page `/today`).
+
+The simulator's second engine (SIM-23): `GAMELAB_SIM_ENGINE=luajit` plays the battles on LuaJIT, off by default. `gamelab/luajit` holds the
+translator of Lua 5.4 bytecode (Rust), the patches for LuaJIT, Lua 5.4's library on it, and the switch; its docstring says how
+they fit together. `tools/luajit_build.py` builds it into the work folder. A missing or stale build is refused.
 
 Game routes (ENV-4 part 3, [emulator.md](emulator.md#routes)): a route is a file of screens and steps,
 `tools/macros/<name>.toml`. `gamelab/macro.py` loads it and holds every stop rule (pure Python, no device);
@@ -378,9 +422,11 @@ is built and counts as missing until its file exists.
 | Chore | Command |
 |---|---|
 | Session start | `scripts/session_start.py` |
-| Gate of a tree (PC first, then here; once per tree) | `scripts/gate.py` |
+| Gate of a tree (PC first, then here; once per tree; on the PC itself whole) | `scripts/gate.py` |
 | A step's check: only the tests a change can affect | `scripts/pr_gate.py --changed`; `scripts/affected.py --list` names them |
 | Where a command's time goes, as a flame graph | `scripts/flame.py run DIR -- CMD`, then `scripts/flame.py svg DIR OUT.svg` |
+| Make or renew the LuaJIT engine of the simulator (after a game update, too); is it usable | `python -m tools.luajit_build`, `python -m tools.luajit_build --status` |
+| Is the simulator faster than before a change, and are its battles the same (one recorded battle at a time, or one small search) | `scripts/sim_bench.py engine --base REV`, `scripts/sim_bench.py search CAPTURE --base REV` |
 | The map of what each test file uses, for the step's check (again after a full run, when it has grown old) | `scripts/flame.py run DIR --no-samples -- .venv/bin/python scripts/pytest_parts.py`, then `scripts/affected.py --learn DIR` |
 | Gate of this machine | `scripts/pr_gate.py` |
 | Tests in parts | `scripts/pytest_parts.py` |
@@ -390,18 +436,20 @@ is built and counts as missing until its file exists.
 | Whether a request the client only stores from changes the account on the server | `python -m tools.scrape evidence` |
 | Quiet run | `scripts/q.py` |
 | A live battle gave another damage than the search | `tools.fetch_records run --own`, then `tools.own_records` (the engine) and `tools.primal back-test CAPTURES --records` (our input) |
-| Issue row and claim | `scripts/issue_row.py` |
-| One row of the task queue in the private notes: read it, claim it, set its status, remove it, or the next free ID (then `scripts/notes.py push -m TEXT`) | `scripts/queue_row.py claim ID` |
+| One row of the task queue in the private notes: read it, claim it, set its status, remove it, or the next free ID (then `scripts/notes.py commit -m TEXT`) | `scripts/queue_row.py claim ID` |
 | Publish a batch of finished items (or one) as one commit with its pull request, and merge it (the maintainer runs it) | `scripts/ship.py BRANCH` |
 | Send unfinished branches, checked, to the private repository (the maintainer runs it) | `scripts/ship.py private BRANCH... [--replace]` |
 | The steps that `ship.py` uses, one by one (`item`, `land PR`), and a comment there | `scripts/publish.py comment PR FILE` |
+| Store, check, list or use a token that publishes, on Linux (the maintainer runs it) | `scripts/vault.py put LOGIN` |
+| Which logins with write rights lie outside the token store of this machine: reads only, needs no passphrase | `scripts/machine_check.py` |
 | Open, edit or comment a pull request of a private repository | `scripts/pr_open.py` |
 | CI wait | `scripts/land.py PR` |
 | Report block | `scripts/pr_gate.py --report` |
 | Personal check of a text before it is posted (the hooks check commits and pushes) | `scripts/check_personal.py --text FILE` |
 | Personal check of the hosted texts | `scripts/check_personal.py --github` |
 | Local list of personal strings, for a new machine, account or contributor | `scripts/check_personal.py --seed` |
-| A measurement, a fix, a lead's result, a plan or review findings into the private notes (then `scripts/notes.py push -m TEXT`) | `scripts/notes.py add KIND FILE` |
+| A measurement, a fix, a lead's result, a plan or review findings into the private notes (then `scripts/notes.py commit -m TEXT`) | `scripts/notes.py add KIND FILE` |
+| Does a second machine hold everything of this one, by content (`make` on each, then `compare`); `delta` packs what is missing | `scripts/move_manifest.py make ROOT... -o FILE` |
 | Archive branch carried over as one commit | `scripts/carry.py start BRANCH --base-ref REF` |
 | Is a repository's past on GitHub clean before it goes public (branches, tags, runs, replaced commits, features) | `scripts/flip_check.py all --ids FILE` |
 | Something private was published: back to private at once (`--drill` changes nothing, `status` counts who may have it) | `scripts/incident.py private --repo OWNER/NAME` |
@@ -444,6 +492,7 @@ is built and counts as missing until its file exists.
 | Fetch queue | `python -m tools.fetch_queue plan QUEUE` |
 | Site build in a copy, after an update of the engine code or the pack (the swap stays by hand) | `scripts/site_rebuild.py CAPTURES... --acct NAME` |
 | Site restart | `scripts/site_restart.py` |
+| The website's React pages: fetch the packages (once a machine), build after a change, is the build current | `scripts/webui_build.py --install`, then `scripts/webui_build.py`, `scripts/webui_build.py --check` |
 | Hosted copy: render and check, upload, a new device, ask the real site (WEB-15) | `python -m tools.web export`, `publish`, `gate invite`, `probe` |
 | Mode play by AdbAutoPlayer | `python -m tools.capture_run` |
 | Can AdbAutoPlayer's settings spend? (settings only: every `--online` run also refuses while a dialog's confirm button shows; what neither catches, see "Not covered" in [tools/autoplay.py](../tools/autoplay.py)) | `python -m tools.autoplay --check-settings` |
@@ -454,7 +503,7 @@ is built and counts as missing until its file exists.
 | Record check progress | `python -m tools.record_deep summary` |
 | Arena advice | `python -m tools.arena advise DIR --acct NAME` |
 | Arena back-test | `python -m tools.arena advise --backtest --acct NAME` |
-| PC status | `scripts/pc.py check` |
+| PC status, over SSH or on the PC itself | `scripts/pc.py check` |
 | PC processors that our runs, gates and tests may use, live ones too | `scripts/pc.py threads N`; 0 lifts the limit |
 | PC inputs | `scripts/pc.py inputs --push` |
 | Is a login token left in what the PC gets or has (after every push of captures) | `scripts/pc.py sweep` |
@@ -465,6 +514,9 @@ is built and counts as missing until its file exists.
 | After a capture with client-played battles, an engine change, a new pack or a new hotfix file: does the engine give what followed each captured start (first `scripts/pc.py start NAME --tree TREE --audit -- tools.verdict check --play`, `wait NAME`, `fetch NAME`) | `python -m tools.verdict check --run NAME` |
 | After a capture: how many battle starts carry an influence level, and which (LD-15; plays nothing) | `python -m tools.verdict levels` |
 | Test files of one step, on the PC, with what is not committed (no gate) | `scripts/pc.py test PATH` |
+| Was the Linux side up all day: minutes present, restarts and gaps (`install` once starts the beat of each minute, `uninstall` ends it) | `scripts/heartbeat.py report --hours 24` |
+| Keep WSL up from the start of Windows on, with one scheduled task (on the PC, as administrator; `-DryRun` first, then `-Status` and `-Remove`) | `scripts/windows_startup.ps1 -Distro DISTRO -User USER` |
+| Does another history store hold a battle that this one lacks (after a store was copied or moved; reads only, exit 1 when it does) | `python -m tools.history compare OTHER` |
 
 ### Making a new pack the pack in use
 

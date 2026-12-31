@@ -8,9 +8,11 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 from gamelab.web import check, modes, modes_pages
 from tests.test_web_server import SQUARES, Served, XSS
+from tests.web_nav import nav_links
 from tests.web_writers import stop_first
 
 HERO_A, HERO_B, SUB = 1, 2, 55  # hero 1 gets the subordinate 55 (its name is the XSS string) in `setUp`
@@ -86,6 +88,32 @@ class ModesCase(Served):
         self.app.modes_root = self.root
         return self
 
+    def index(self):
+        """Every account's facts, from which `/modes` takes the lines and the open mode."""
+        names = modes_pages.names_doc(self.app)
+        accounts = [modes_pages._account_doc(self.app, names, a) for a in modes.accounts(self.app.modes_root)]
+        return {**modes_pages.modes_doc(self.app)["props"], "accounts": accounts}
+
+    def opened_mode(self, key, account=None):
+        """The props of `/modes?mode=KEY`."""
+        return modes_pages.modes_doc(self.app, {"mode": [key]}, account)["props"]
+
+    def one(self, path):
+        """The props of `/modes/<path>`, a result's address with its query."""
+        at = urlsplit(path)
+        return modes_pages.result_doc(self.app, *at.path.split("/"), parse_qs(at.query))["props"]
+
+    def listed(self, part=None):
+        """The rows of `/modes` in the page's order: all, or those of one list of a mode (`best`, `passed`, `past`, `other`)."""
+        return [row for a in self.index()["accounts"] for m in a["modes"] for name in modes_pages.ROWS if part in (None, name) for row in m[name]]
+
+
+def words(x):
+    """Every text of a document's part but those of `details`, which only a maintainer opens."""
+    if isinstance(x, dict):
+        return " ".join(words(v) for k, v in x.items() if k != "details")
+    return " ".join(map(words, x)) if isinstance(x, list) else x if isinstance(x, str) else ""
+
 
 class Listing(ModesCase):
     def test_best_per_mode_newest_first_with_links_and_the_nav_link(self):
@@ -99,20 +127,23 @@ class Listing(ModesCase):
         self.begin()
         s, h, body = self.get("/modes")
         self.assertEqual(s, 200)
-        for want in ("Dream Hunt", "Dream Realm", "Dura&#x27;s Trials", "Legend Trial", "Union Campaign", "Account 1", "Account 2"):
+        for want in ("Dura&#x27;s Trials", "Main account", 'href="/modes/acct1/dream-hunt-b"', 'href="/modes/acct2">Second account'):
             self.assertIn(want, body)
-        self.assertLess(body.index('data-result="dream-hunt-b"'), body.index('data-result="dream-hunt-a"'))  # newest first
-        self.assertIn('href="/modes/acct1/dream-hunt-b"', body)
-        self.assertIn("5 of 5 bosses beaten, 100.0 s in total", body)
-        self.assertIn('<a href="/modes">Modes</a>', self.get("/")[2])
+        one, two = self.index()["accounts"]
+        self.assertEqual([m["label"] for m in one["modes"]], ["Dream Hunt", "Dream Realm", "Dura's Trials", "Legend Trial", "Union Campaign"])
+        self.assertEqual((one["label"], two["label"], [m["key"] for m in two["modes"]]), ("Main account", "Second account", ["dream-hunt"]))
+        best = one["modes"][0]["best"]
+        self.assertEqual([x["href"] for x in best], ["/modes/acct1/dream-hunt-b", "/modes/acct1/dream-hunt-a"])  # newest first
+        self.assertIn("5 of 5 bosses beaten, 100.0 s in total", best[0]["text"])
+        self.assertEqual(nav_links(self.get("/")[2])["Modes"], "/modes")
 
     def test_the_team_library_beside_a_dream_hunt_is_not_listed(self):
         self.put("acct1", "dream-hunt-a.json", hunt(group=1))
         self.put("acct1", "dream-hunt-a.teams.jsonl", None, raw='{"library":1}\n')
         self.assertEqual(modes.files(self.root, "acct1"), ["dream-hunt-a.json"])
-        _, _, body = self.begin().get("/modes")
-        self.assertIn('data-result="dream-hunt-a"', body)
-        self.assertNotIn("dream-hunt-a.teams", body)
+        self.begin()
+        self.assertEqual([x["result"] for x in self.listed()], ["dream-hunt-a"])
+        self.assertNotIn("dream-hunt-a.teams", json.dumps(self.index()))
         self.assertEqual(self.get("/modes/acct1/dream-hunt-a.teams")[0], 404)
 
     def test_a_tower_floor_ranks_by_the_share_of_battles_won(self):
@@ -148,9 +179,10 @@ class Listing(ModesCase):
         reasons = {e["source"][0]: e["reason"] for e in ents if not e["best"]}
         self.assertEqual(set(reasons), {"x1.json", "x2.json", "x3.json"})
         self.assertTrue(all("beaten by the team of x4.json" in r for r in reasons.values()))
-        _, _, body = self.begin().get("/modes")
-        self.assertIn("Other results (3)", body)
-        self.assertIn("5 of 5 bosses beaten, 50.0 s in total (best of 3 test battles, not yet checked on fresh ones)", body)
+        self.begin()
+        self.assertEqual(len(self.listed("other")), 3)
+        self.assertIn("Other results (3)", self.get("/modes?mode=dream-hunt")[2])
+        self.assertIn("5 of 5 bosses beaten, 50.0 s in total (best of 3 test battles, not yet checked on fresh ones)", [x["text"] for x in self.listed("best")])
 
     def test_a_better_validation_beats_a_search_and_the_card_names_the_basis(self):
         self.put("a1", "search.json", hunt(group=1, kills=4, ms=200000))
@@ -160,11 +192,11 @@ class Listing(ModesCase):
         best = next(e for e in ents if e["best"])
         self.assertEqual(best["source"], ("val.json", "teams"))
         self.assertEqual((best["basis"], best["basis_n"]), ("held", 10))
-        _, _, page = self.begin().get("/modes/a1/val")
-        self.assertIn("5 of 5 bosses beaten, 150.0 s in total (best of 10 fresh test battles)", page)
-        self.assertIn("the best saved result of its kind", page)
-        _, _, page = self.get("/modes/a1/search")
-        self.assertIn("not the best saved result: Not yet checked on fresh test battles, unlike the best team", page)
+        page = self.begin().one("a1/val")
+        self.assertEqual((page["text"], page["standing"]), ("5 of 5 bosses beaten, 150.0 s in total (best of 10 fresh test battles)", "best"))
+        page = self.one("a1/search")
+        self.assertEqual(page["standing"], "other")
+        self.assertIn("Not yet checked on fresh test battles, unlike the best team", page["why"])
 
     def test_held_out_numbers_are_preferred_and_the_same_team_in_two_files_is_one_entry(self):
         val = {"seeds": list(range(10)), "best": {"best_of": {"kills": 4, "cost_ms": 210000}}}
@@ -176,9 +208,8 @@ class Listing(ModesCase):
         self.assertEqual({s[0] for s in e["sources"]}, {"a.json", "b.json"})
         self.assertEqual((e["basis"], e["score"]), ("held", (4, -210000)))
         self.assertEqual(e["source"][0], "b.json")
-        _, _, body = self.begin().get("/modes")
-        self.assertEqual(body.count("<tr data-result="), 1)
-        self.assertIn("The same team is in 1 other saved result", body)
+        self.begin()
+        self.assertEqual([x["notes"] for x in self.listed()], [["The same team is in 1 other saved result."]])
 
     def test_a_start_team_of_a_file_is_an_entry_too(self):
         doc = hunt(group=1, kills=2, ms=300000)
@@ -189,9 +220,9 @@ class Listing(ModesCase):
         self.assertEqual([(e["source"], e["best"]) for e in sorted(ents, key=lambda e: e["source"][1])],
                          [(("s.json", "start"), True), (("s.json", "teams"), False)])
         self.begin()
-        self.assertIn("This is the start team of the file", self.get("/modes/a1/s?team=start")[2])
-        self.assertIn("This is the searched team of the file", self.get("/modes/a1/s")[2])
-        self.assertIn("/modes/a1/s?team=start", self.get("/modes")[2])
+        self.assertIn("This is the start team of the file.", self.one("a1/s?team=start")["details"]["lines"])
+        self.assertIn("This is the searched team of the file.", self.one("a1/s")["details"]["lines"])
+        self.assertIn("/modes/a1/s?team=start", [x["href"] for x in self.listed()])
 
     def test_dream_realm_by_mean_damage_and_towers_by_floor(self):
         self.put("a1", "r1.json", lineup("dream-realm", 4001, 5e9, std=7))
@@ -221,10 +252,9 @@ class Listing(ModesCase):
             self.db.execute("INSERT OR REPLACE INTO meta VALUES ('account_login_ms', '3000')")
         self.put("a1", "hunt.json", hunt())
         self.begin()
-        _, _, page = self.get("/modes/a1/old")
-        self.assertIn("Made before your last level-up", page)
-        self.assertIn("Made before your last level-up", self.get("/modes")[2])
-        self.assertNotIn("last level-up", self.get("/modes/a1/hunt")[2])  # Dream Hunt plays standard levels
+        self.assertIn(modes_pages.MAYBE, self.one("a1/old")["notes"])
+        self.assertIn(modes_pages.MAYBE, words(self.index()))
+        self.assertEqual(self.one("a1/hunt")["fresh"], "current")  # Dream Hunt plays standard levels
 
     def test_empty_folder_and_account_with_no_results(self):
         self.begin()
@@ -232,10 +262,8 @@ class Listing(ModesCase):
         (self.root / "acct1").mkdir()
         (self.keys / "acct1.uid").touch()
         (self.root / "state").mkdir()  # not an account
-        _, _, body = self.get("/modes")
-        self.assertIn("Account 1", body)
-        self.assertIn("No saved results yet", body)
-        self.assertNotIn(">state<", body)
+        self.assertEqual([(a["id"], a["modes"], a["details"]["files"]) for a in self.index()["accounts"]], [("acct1", [], [])])
+        self.assertIn("No saved results yet", self.get("/modes")[2])
 
     def test_unreadable_half_written_and_unknown_files_are_listed_with_their_reason(self):
         self.put("a1", "good.json", hunt())
@@ -250,12 +278,13 @@ class Listing(ModesCase):
         self.begin()
         s, _, body = self.get("/modes")
         self.assertEqual(s, 200)
-        for f in ("half.json", "empty.json", "list.json", "arena.json", "weird.json", "bad name.json", "badshape.json"):
-            self.assertIn(f, body)
-        self.assertIn("not valid JSON", body)
-        self.assertIn("unknown mode &#x27;arena&#x27;", body)
-        self.assertIn("unknown shape", body)
-        self.assertIn("Files that could not be used", body)
+        acct = self.index()["accounts"][0]
+        self.assertEqual({f["file"] for f in acct["details"]["files"] if not f["href"]},
+                         {"half.json", "empty.json", "list.json", "arena.json", "weird.json", "bad name.json", "badshape.json"})
+        why = {f["file"]: f["why"] for f in acct["details"]["files"]}
+        for f, want in (("half.json", "not valid JSON"), ("arena.json", "unknown mode 'arena'"), ("weird.json", "unknown shape")):
+            self.assertIn(want, why[f])
+        self.assertIn("Files that could not be used (7)", body)
         self.assertEqual(self.get("/modes/a1/half")[0], 200)
         self.assertIn("cannot be shown", self.get("/modes/a1/half")[2])
         self.assertEqual(self.get("/modes/a1/good")[0], 200)
@@ -264,10 +293,10 @@ class Listing(ModesCase):
     def test_a_file_added_between_two_requests_shows_on_the_next_load(self):
         self.put("a1", "one.json", hunt(group=1))
         self.begin()
-        self.assertNotIn("two.json", self.get("/modes")[2])
+        self.assertEqual({x["result"] for x in self.listed()}, {"one"})
         self.assertEqual(self.get("/modes/a1/two")[0], 404)
         self.put("a1", "two.json", hunt(group=2, kills=5))
-        self.assertIn("two.json", self.get("/modes")[2])
+        self.assertEqual({x["result"] for x in self.listed()}, {"one", "two"})
         self.assertEqual(self.get("/modes/a1/two")[0], 200)
         (self.root / "a1" / "two.json").unlink()
         self.assertEqual(self.get("/modes/a1/two")[0], 404)
@@ -278,7 +307,7 @@ class Listing(ModesCase):
         self.begin()
         for path in ("/modes/a1/..%2Fsecret", "/modes/a1/../secret", "/modes/..%2F/secret", "/modes/a1/%2e%2e%2fsecret",
                      "/modes/a1/one.json", "/modes/a1/nope", "/modes/nope/one", "/modes/state/one", "/modes/a1/one%00",
-                     "/modes/a1/", "/modes/a1/one/x", "/modes/%2e%2e/modes/a1/one"):
+                     "/modes/nope", "/modes/state", "/modes/%2e%2e", "/modes/nope/", "/modes/a1/one/x", "/modes/%2e%2e/modes/a1/one"):
             self.assertEqual(self.get(path)[0], 404, path)
         self.assertEqual(self.get("/modes/a1/one")[0], 200)
         self.assertEqual(self.get("/modes/a1/one", host="evil.example")[0], 403)  # the loopback check
@@ -289,8 +318,8 @@ class Listing(ModesCase):
         self.begin()
         for path in ("/modes", "/modes/a1/one"):
             s, h, body = self.get(path)
-            self.assertIn('<div id="live" data-refresh="30">', body)
-            self.assertIn('<script src="/static/live.js" defer></script>', body)
+            self.assertIn('<main id="live" data-refresh="30">', body)
+            self.assertIn('<script src="/static/live.js" defer="">', body)
             self.assertNotRegex(body, r"<script(?![^>]*src=)")
             self.assertNotIn("style=", body)
             self.assertNotIn("http-equiv", body)
@@ -333,11 +362,10 @@ class Rules(ModesCase):
         self.assertFalse(got["better.json"]["best"])
         self.assertEqual(got["better.json"]["reason"], "never best: hero 99 is not on the account's roster")
         self.begin().app.modes_now = NOW
-        _, _, body = self.get("/modes")
-        self.assertIn("is not on your roster", body)
-        self.assertIn("Can&#x27;t be played", self.get("/modes/a1/better")[2])
-        self.assertLess(body.index('data-result="good"'), body.index("Other results"))
-        self.assertGreater(body.index('data-result="better"'), body.index("Other results"))
+        self.assertEqual([x["result"] for x in self.listed("best")], ["good"])
+        other = {x["result"]: x["notes"] for x in self.listed("other")}
+        self.assertEqual((set(other), other["better"][0].endswith("is not on your roster.")), ({"better"}, True))
+        self.assertIn("Can't be played", self.one("a1/better")["why"])
 
     def test_a_hire_is_usable_until_ts_plus_the_days_and_never_best_after(self):
         for hired, ok in (({str(HERO_B): NOW - 29 * 86400}, True), ({str(HERO_B): NOW - 30 * 86400}, True),
@@ -353,11 +381,11 @@ class Rules(ModesCase):
 
     def test_no_roster_means_no_check_and_the_page_says_so(self):
         self.assertTrue(self.best()["better.json"]["best"])
-        _, _, body = self.begin().get("/modes")
-        self.assertIn("Your roster has not been read yet", body)
+        self.begin()
+        self.assertIn("Your roster has not been read yet", self.index()["accounts"][0]["fresh"]["reasons"][0]["text"])
         roster_file(self.root, "a1", [HERO_A, HERO_B])
-        self.assertIn("checked against your roster as of", self.get("/modes")[2])
-        self.assertNotIn(">roster-a1<", self.get("/modes")[2])  # the roster file is not a result
+        self.assertIn("checked against your roster as of", self.index()["accounts"][0]["fresh"]["reasons"][0]["text"])
+        self.assertNotIn("roster-a1", [x["result"] for x in self.listed()])  # the roster file is not a result
         self.assertEqual(modes.accounts(self.root), ["a1"])  # `state` is no account
 
     def test_an_unreadable_roster_file_is_ignored(self):
@@ -387,11 +415,10 @@ class Rules(ModesCase):
         best = next(e for e in dr if e["best"])
         self.assertEqual(best["source"], ("dream-realm-climb-b.json", "teams"))
         self.assertIn("fresh test battles", best["score_text"])
-        _, _, body = self.begin().get("/modes")
-        self.assertIn("Dream Realm: name not known yet", body)
-        page = self.get("/modes/a1/dream-realm-climb-b")
-        self.assertEqual(page[0], 200)
-        self.assertIn("standard level 700", page[2])  # inside Details
+        self.begin()
+        self.assertIn("Dream Realm: name not known yet (improved team)", [x["title"] for x in self.listed("best")])
+        self.assertEqual(self.get("/modes/a1/dream-realm-climb-b")[0], 200)
+        self.assertIn("standard level 700", " ".join(self.one("a1/dream-realm-climb-b")["details"]["lines"]))
 
 
 class ValueScores(ModesCase):
@@ -426,11 +453,11 @@ class ValueScores(ModesCase):
         self.add("d1.json", "battle-drills", 5e9, "damage")
         _, _, body = self.begin().get("/modes")
         for want in ("Heroic Gauntlet", "Battle Drills", "12 kills", "5 billion damage"):
-            self.assertIn(want, body)
+            self.assertIn(want, visible(body))
         self.assertNotIn("unknown mode", body)
         code, _, page = self.get("/modes/a1/k1")
         self.assertEqual(code, 200)
-        self.assertIn("12 kills on average", page)
+        self.assertIn("12 kills on average", visible(page))
         self.assertNotIn("12 damage", page)
 
     def two(self, name, *kills, **more):
@@ -453,14 +480,13 @@ class ValueScores(ModesCase):
                                                   ("new", "", 1, 23, 2), ("new", "?stage=4002", 2, 8, 3), ("new", "?stage=9", 1, 23, 2)):
             with self.subTest(name=name, query=query):
                 text = visible(page := self.get(f"/modes/a1/{name}{query}")[2])
-                self.assertIn(f"Heroic Gauntlet: level {level} {kills} kills (average", text)
-                self.assertIn(f"Other teams of this result: {3 - level}. Heroic Gauntlet: level {3 - level} .", text)
+                self.assertRegex(text, rf"Heroic Gauntlet: level {level} a1 From your login .*? {kills} kills \(average")
+                self.assertIn(f"Other teams of this result: {3 - level}. Heroic Gauntlet: level {3 - level}", text)
                 self.assertIn(f"?stage={4003 - level}", page)
                 self.assertEqual(re.findall(rf'data-tid="{HERO_A}">[^<]*square (\d+)', page), [str(square)])
-                self.assertIn("not the best saved result" if (name, level) == ("old", 1) else "the best saved result", text)
-        body = self.get("/modes")[2]
-        for want in ("/modes/a1/old?stage=4001", "/modes/a1/new?stage=4001", "?stage=4002"):
-            self.assertIn(want, body)
+                self.assertIn("Not the best saved result" if (name, level) == ("old", 1) else "The best saved result", text)
+        self.assertGreaterEqual({x["href"] for x in self.listed()}, {"/modes/a1/old?stage=4001", "/modes/a1/new?stage=4001"})
+        self.assertIn("?stage=4002", words(self.index()))
 
     def test_the_level_is_in_the_title_and_no_wins_are_said(self):
         self.add("k1.json", "heroic-gauntlet", 12, "kills")
@@ -471,7 +497,7 @@ class ValueScores(ModesCase):
             if named:
                 self.names()
             for name, level in (("k1", 1), ("k2", 2), ("d1", None)):
-                text = visible(self.get(f"/modes/a1/{name}")[2])
+                text = words(self.one(f"a1/{name}"))
                 label = "Battle Drills" if level is None else "Heroic Gauntlet"
                 self.assertIn(f"{label}: level {level}" if named and level else f"{label}: {modes_pages.UNKNOWN}", text)
                 self.assertNotRegex(text, r"won \d+ of")
@@ -518,16 +544,16 @@ class CrystalSquare(ModesCase):
                 self.assertFalse(got[name + ".json"]["best"])
                 self.assertEqual(got[name + ".json"]["problem_list"], [("crystal", 7)])
         self.begin()
-        self.assertIn(modes.CRYSTAL_TEXT[1:].replace("'", "&#x27;"), self.get("/modes")[2])
-        self.assertIn(modes.CRYSTAL_TEXT[1:].replace("'", "&#x27;"), self.get("/modes/a1/hero")[2])
-        self.assertNotIn("crystal", self.get("/modes/a1/good")[2])
+        self.assertIn(modes.CRYSTAL_TEXT[1:], words(self.index()))
+        self.assertIn(modes.CRYSTAL_TEXT[1:], self.one("a1/hero")["why"])
+        self.assertNotIn("crystal", json.dumps(self.one("a1/good")))
 
     def test_alone_it_is_still_not_best(self):
         self.side()
         self.put("a1", "hero.json", lineup("dura", 4101, 5e9))
         self.assertFalse(self.load()["hero.json"]["best"])
         self.begin()
-        self.assertIn('data-result="hero"', self.get("/modes")[2])
+        self.assertEqual([x["result"] for x in self.listed("other")], ["hero"])
 
     def test_squares_the_file_does_not_say_come_from_the_side_file_or_are_not_known(self):
         path = self.put("a1", "old.json", lineup("dura", 4101, 5e9, placed_=False))
@@ -552,7 +578,7 @@ class CrystalSquare(ModesCase):
         self.put("a1", "hero.json", lineup("dura", 4101, 5e9))
         roster_file(self.root, "a1", [HERO_A])
         self.begin()
-        body = self.get("/modes/a1/hero")[2]
+        body = self.one("a1/hero")["why"]
         self.assertIn("do not use this formation", body)
         self.assertIn("is not on your roster", body)
 
@@ -575,8 +601,13 @@ class Detail(ModesCase):
     def test_dream_hunt_with_five_fields_draws_five_boards_with_extra_units_artifact_and_results(self):
         self.put("a1", "hunt.json", hunt(fields=5, val={"best": {"best_of": {"kills": 5, "cost_ms": 99000}}, "seeds": [1, 2]}))
         _, _, body = self.begin().get("/modes/a1/hunt")
-        self.assertEqual(body.count('<svg class="field"'), 5)
-        self.assertEqual(body.count('class="stagecard modes-team"'), 5)
+        page = self.one("a1/hunt")
+        self.assertEqual([(t["title"].split(":")[0], t["artifact"]["text"], t["board"] is None) for t in page["teams"]],
+                         [(f"Field {n}", "Artifact: Test Spell, level not saved.", False) for n in range(1, 6)])
+        self.assertEqual([(u["id"], u["name"], u["square"]) for u in page["teams"][0]["units"] if u["kind"] == "sub"],
+                         [(55, "Heroa's second unit", 8), (70, "Hero2's second unit", None)])
+        self.assertEqual(body.count('<svg class="board"'), 5)
+        self.assertEqual(body.count('class="formation"'), 5)
         self.assertIn("Field 5", body)
         self.assertIn("Test Spell", body)  # artifact name
         self.assertIn("Hero1", body.replace("Heroa", "Hero1") if "Heroa" in body else body)
@@ -593,11 +624,10 @@ class Detail(ModesCase):
 
     def test_a_team_with_squares_beyond_the_heroes_without_a_known_subordinate_draws_extra_units(self):
         self.put("a1", "x.json", hunt(fields=1, slots=[1, 7, 8, 9, 10]))  # heroes 1 and 2 have a subordinate each (hero 2's: the profile's 70)
-        _, _, body = self.begin().get("/modes/a1/x")
-        self.assertEqual(body.count('data-kind="sub"'), 2)
-        self.assertEqual(body.count('data-kind="extra"'), 1)
-        self.assertIn("extra unit (unit 0, extra): square 10", body)
-        self.assertIn("no unit this site knows of", body)
+        page = self.begin().one("a1/x")
+        self.assertEqual([(u["kind"], u["id"], u["square"]) for u in page["teams"][0]["units"]],
+                         [("hero", 1, 1), ("hero", 2, 7), ("sub", 55, 8), ("sub", 70, 9), ("extra", 0, 10)])
+        self.assertIn("no unit this site knows of", " ".join(page["details"]["teams"][0]["notes"]))
 
     def test_pets_and_tower_floor_titles(self):
         self.put("a1", "legend-trial-t1-f148.json", lineup("legend-trial", 4201, 8e9, slots=(1, 7, 8, 7), pets=[(56, 7)]))
@@ -613,7 +643,7 @@ class Detail(ModesCase):
         doc["stages"]["4101"]["placed"] = []
         self.put("a1", "x.json", doc)
         _, _, body = self.begin().get("/modes/a1/x")
-        self.assertEqual(body.count('<svg class="field"'), 0)
+        self.assertEqual(body.count('<svg class="board"'), 0)
         self.assertIn("The squares and the artifact of this result are not known yet", body)
         self.assertIn("no square", body)
 
@@ -654,7 +684,8 @@ class Review(ModesCase):
         self.assertTrue(ents["checked.json"]["best"])
         self.assertFalse(ents["unchecked.json"]["best"])
         self.assertIn("not checked on other seeds yet", ents["unchecked.json"]["reason"])
-        _, _, body = self.begin().get("/modes")
+        self.begin()
+        body = words(self.index())
         self.assertIn("Not yet checked on fresh test battles", body)
         self.assertIn("best of 3 test battles, not yet checked on fresh ones", body)
 
@@ -666,13 +697,13 @@ class Review(ModesCase):
     def test_2_an_unplaced_result_says_the_squares_and_the_pet_are_not_saved_and_names_the_extra_units(self):
         self.put("a1", "legend-trial-t1-f1.json", lineup("legend-trial", 4201, 8e9, placed_=False, rule_pets=True))
         _, _, body = self.begin().get("/modes/a1/legend-trial-t1-f1")
-        self.assertEqual(body.count('<svg class="field"'), 0)
+        self.assertEqual(body.count('<svg class="board"'), 0)
         self.assertIn("The squares and the artifact of this result are not known yet", body)
         self.assertIn("A camp pet (and its extra unit) may have fought too", body)  # this app has no card tables
         self.assertIn("Also fielded, on squares not saved:", body)
         self.assertIn("Heroa&#x27;s second unit", body)  # hero 1's subordinate (55) and hero 2's (70) are named
         self.assertEqual(body.count('data-kind="sub"'), 2)
-        self.assertEqual(body.count('class="hcard"') + body.count('class="hcard pet"'), 4)  # two heroes and their two subordinates
+        self.assertEqual(body.count("Square not saved"), 4)  # two heroes and their two subordinates
 
     def test_2_every_unplaced_real_result_file_says_where_its_squares_are_from(self):
         from gamelab import paths
@@ -694,7 +725,7 @@ class Review(ModesCase):
         self.start()
         self.app.modes_root = root
         for a, name in unplaced:
-            text = visible(self.get(f"/modes/{a}/{name}")[2])
+            text = words(self.one(f"{a}/{name}"))
             said = ["of this result are not known yet" in text, "worked out from the formation" in text, "as saved in this result" in text]
             self.assertEqual(sum(said), 1, name)  # no stored battles in this app: the file, `tools.starts` or neither
 
@@ -712,8 +743,9 @@ class Review(ModesCase):
         doc = json.loads(path.read_text())
         doc["login_ms"] = 1_000_000_000_000  # 2001-09-09
         path.write_text(json.dumps(doc))
-        _, _, body = self.begin().get("/modes")
-        self.assertIn("your roster as of 2001-09-09", body)
+        self.begin()
+        body = words(self.index())
+        self.assertIn("your roster as of your login of 9 Sep", body)
         self.assertNotIn("logged in since", body)  # the page no longer warns: the roster is refreshed by itself
 
     def test_5_one_boss_is_one_group_whatever_the_file_kind_and_damage_is_the_mean_per_seed(self):
@@ -826,8 +858,8 @@ MODE_NAMES = {"version": 1, "modes": {"dream-hunt": "Dream Hunt", "dura": "Dura'
 
 def visible(body):
     """The text of the live area outside the closed Details fold, tags and attributes removed."""
-    live = body[body.index('<div id="live"'):body.index('<script src="/static/live.js"')]
-    live = re.sub(r'<details class="tech".*?</details>', "", live, flags=re.S)
+    live = body[re.search('<(?:main|div) id="live"', body).start():body.index('<script src="/static/live.js"')]
+    live = re.sub(r'<details class="tech details".*?</details>', "", live, flags=re.S)
     return re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", live)))
 
 
@@ -861,12 +893,12 @@ class Words(ModesCase):
         self.put("acct1", "legend-trial-t1-f99.json", lineup("legend-trial", 4298, 8e9))
         self.put("acct1", "dura-t4-f33.json", lineup("dura", 4132, 8e9))
         self.begin()
-        text = visible(self.get("/modes")[2])
+        text = words(self.index())
         for want in ("Dream Hunt: Alpha Maw, Beta Veil, Gamma Shroom, Delta Brute, Epsilon Star", "Dream Realm: Test Harvester, Endless",
                      "Dream Realm: Test Harvester, level 5", "Legend Trial: Test Tower of Dawn, floor 99",
-                     "Dura's Trials: Test Treasure, floor 33", "Account 1", "300 billion damage"):
+                     "Dura's Trials: Test Treasure, floor 33", "Main account", "300 billion damage"):
             self.assertIn(want, text)
-        page = visible(self.get("/modes/acct1/hunt-x")[2])
+        page = words(self.one("acct1/hunt-x"))
         self.assertIn("Field 3: Gamma Shroom", page)  # each field is headed by its boss
 
     def test_an_id_with_no_name_says_so_and_the_id_stays_in_the_details(self):
@@ -874,7 +906,7 @@ class Words(ModesCase):
         self.begin()
         body = self.get("/modes/acct1/legend-trial-x")[2]
         self.assertIn("Legend Trial: name not known yet", visible(body))
-        self.assertIn("9999", body[body.index('<details class="tech"'):])
+        self.assertIn("9999", body[body.index('<details class="tech details"'):])
         self.assertNotIn("9999", visible(body))
 
     def test_the_visible_part_has_none_of_the_internal_words_on_any_mode_page(self):
@@ -895,7 +927,7 @@ class Words(ModesCase):
         self.put("acct1", "bad.json", None, raw="{ not json")
         self.put("acct1", "odd.json", {"inputs": {"battle": {"kind": "arena"}}, "stages": {}})
         self.begin()
-        pages_ = ["/modes"] + [f"/modes/acct1/{n[:-5]}" for n in modes.files(self.root, "acct1")]
+        pages_ = ["/modes", *(f"/modes?mode={m['key']}" for m in self.index()["accounts"][0]["modes"])] + [f"/modes/acct1/{n[:-5]}" for n in modes.files(self.root, "acct1")]
         pages_.append("/modes/acct1/hunt-x?team=start")
         for path in pages_:
             status, _, body = self.get(path)
@@ -903,11 +935,11 @@ class Words(ModesCase):
             text = visible(body)
             for pat in FORBIDDEN:
                 self.assertIsNone(re.search(pat, text, re.I), f"{path}: {pat!r} in {re.search(pat, text, re.I).group(0)!r}" if re.search(pat, text, re.I) else "")
-            self.assertIn('<details class="tech"', body, path)
-            self.assertNotIn("<details class=\"tech\" open", body)
+            self.assertIn('<details class="tech details"', body, path)
+            self.assertNotIn("<details class=\"tech details\" open", body)
 
     def test_damage_reads_in_words(self):
-        for v, want in ((300e9, "300 billion"), (1.2e12, "1.2 trillion"), (45e3, "45 thousand"), (812, "812"), (2.5e6, "2.5 million")):
+        for v, want in ((300e9, "300 billion"), (1.2e12, "1.2 trillion"), (1.236e12, "1.24 trillion"), (77.77e12, "77.8 trillion"), (45e3, "45 thousand"), (812, "812"), (2.5e6, "2.5 million"), (999.6e9, "1 trillion"), (999.7e3, "1 million"), (999.4e9, "999 billion")):
             self.assertEqual(modes.damage_text(v), want)
         self.assertEqual(modes.damage_text(None), "unknown")
 
@@ -962,24 +994,9 @@ class Twins(ModesCase):
         self.assertIn("Elijah", text)
         self.assertIn("Lailah", text)
         self.assertNotIn("Elijah & Lailah", text)
-        self.assertRegex(body, r'class="tok own ring-blue" data-tid="84"')
-        self.assertRegex(body, r'class="tok own pet ring-pink" data-tid="5016"')
-        self.assertIn("hcard ring-blue", body)
-        self.assertIn("hcard pet ring-pink", body)
-
-    def test_each_twin_token_draws_its_own_half_of_the_one_portrait(self):
-        from gamelab.web import board
-        face = "/art/unit/84"  # the cache's art map gives 84 and 5016 the same file
-        units = [{"tid": 84, "cell": (-8, -11), "name": "Elijah", "face": face, "half": "l", "ring": "blue"},
-                 {"tid": 5016, "cell": (-7, -10), "name": "Lailah", "face": face, "half": "r", "ring": "pink", "pet": True}]
-        svg = board.field_svg([], {"1": [-8, -11], "7": [-7, -10]}, units)
-        self.assertIn('viewBox="0 0 90 248"', svg)
-        self.assertIn('viewBox="90 0 90 248"', svg)
-        self.assertEqual(svg.count(f'<image href="{face}"'), 2)
-        self.assertIn('class="rg"', svg)
-        html_ = board.team_html([dict(units[0]), dict(units[1], pet=True)])
-        self.assertIn('class="face half-l"', html_)
-        self.assertIn('class="face half-r"', html_)
+        self.assertEqual([(u["id"], u["name"], u["half"], u["number"]) for u in self.one("acct1/t")["teams"][0]["units"]],
+                         [(84, "Elijah", "l", 1), (5016, "Lailah", "r", 2)])  # one portrait, a half each
+        self.assertIn('aria-label="The formation: 1 Elijah, 2 Lailah"', body)
 
     def test_the_real_portrait_has_blue_hair_on_the_left_and_pink_on_the_right(self):
         from gamelab import paths
@@ -1076,8 +1093,9 @@ class Pictures(ModesCase):
     def wait_for_cards(self, path, n=5):
         import time
         for _ in range(300):
-            body = self.get(path)[2]
-            if body.count('class="modecard"') >= n:
+            status, _, body = self.get(path)
+            self.assertEqual(status, 200, body)  # an error does not turn into a picture
+            if body.count('class="card"') >= n:
                 return body
             time.sleep(0.2)
         self.fail("the pictures were not drawn in time: " + visible(body)[:300])
@@ -1102,7 +1120,7 @@ class Pictures(ModesCase):
             if not getattr(self, "app", None):
                 self.begin()
             self.app.mode_cards = None
-            text = visible(self.get("/modes/acct1/u")[2])
+            text = words(self.one("acct1/u"))
             return [x for x in (may, fought, none) if x in text]
         self.assertEqual(note({"9": 2}), [fought])
         self.assertEqual(note({"9": 3}), [none])
@@ -1112,20 +1130,20 @@ class Pictures(ModesCase):
         t["std_rules"] = {"9001": dict(t["std_rules"]["9001"], no_pet=1), "9003": dict(t["std_rules"]["9001"], no_pet=0)}
         self.assertEqual(note({"9": 2}, std=9003), [fought])
         self.assertEqual(note({"9": 2}, std=9001), [])
-        self.assertIn("No camp pet fought.", visible(self.get("/modes/acct1/u")[2]))
+        self.assertIn("No camp pet fought.", words(self.one("acct1/u")))
         path.unlink()
         self.app.mode_cards = None
-        self.assertIn(may, visible(self.get("/modes/acct1/u")[2]))
+        self.assertIn(may, words(self.one("acct1/u")))
 
     def test_a_placed_team_is_a_design_a_picture_made_once_and_served(self):
         self.put("acct1", "h.json", hunt(fields=2))
         self.begin()
         first = self.get("/modes/acct1/h")[2]
         self.assertIn('data-refresh="4"', first)  # still drawing: a quick refresh
-        self.assertIn("Drawing this picture", visible(first))
+        self.assertIn("Drawing the picture", visible(first))
         body = self.wait_for_cards("/modes/acct1/h", 2)
         self.assertIn('data-refresh="30"', body)
-        urls = re.findall(r'<img class="modecard" src="(/modes-card/acct1/[0-9a-f]{16}\.webp)"', body)
+        urls = re.findall(r'<img class="card" src="(/modes-card/acct1/[0-9a-f]{16}\.webp)"', body)
         self.assertEqual(len(set(urls)), 2)  # one picture per field (each has its own title)
         status, headers, data = self.get(urls[0])
         self.assertEqual((status, headers["Content-Type"]), (200, "image/webp"))
@@ -1152,7 +1170,7 @@ class Pictures(ModesCase):
         self.begin()
         a = self.wait_for_cards("/modes/acct1/h", 1)
         b = self.wait_for_cards("/modes/acct1/h?team=start", 1)
-        urls = {re.search(r'class="modecard" src="([^"]+)"', x).group(1) for x in (a, b)}
+        urls = {re.search(r'class="card" src="([^"]+)"', x).group(1) for x in (a, b)}
         self.assertEqual(len(urls), 2, "the two teams are drawn as two pictures")
         for _ in range(2):  # open both again and again
             for path in ("/modes/acct1/h", "/modes/acct1/h?team=start"):
@@ -1251,7 +1269,7 @@ class Pictures(ModesCase):
             os.utime(facts_file, (time.time() + avg, time.time() + avg))  # a new mtime: the cached file is read again
         facts(20.0)
         body = self.wait_for_cards("/modes/acct1/dura-t4-f1", 1)
-        first = re.search(r'class="modecard" src="(/modes-card/acct1/[0-9a-f]{16}\.webp)"', body).group(1)
+        first = re.search(r'class="card" src="(/modes-card/acct1/[0-9a-f]{16}\.webp)"', body).group(1)
         self.assertIn("average winning battle 20.0 s", visible(body))
         facts(30.0)
         body = self.get("/modes/acct1/dura-t4-f1")[2]
@@ -1263,7 +1281,7 @@ class Pictures(ModesCase):
         doc["stages"]["4101"]["placed"][0]["slots"] = [7, 1, 8]
         self.put("acct1", "dura-t4-f1.json", doc)
         body = self.wait_for_cards("/modes/acct1/dura-t4-f1", 1)
-        second = re.search(r'class="modecard" src="(/modes-card/acct1/[0-9a-f]{16}\.webp)"', body).group(1)
+        second = re.search(r'class="card" src="(/modes-card/acct1/[0-9a-f]{16}\.webp)"', body).group(1)
         self.assertNotEqual(first, second)
         self.get("/modes/acct1/dura-t4-f1")
         self.assertEqual([p.name for p in (self.app.cards_root / "acct1").glob("*.webp")], [second.rsplit("/", 1)[1]])
@@ -1320,10 +1338,9 @@ class Pictures(ModesCase):
 
     def test_the_picture_is_shown_at_most_720_px_wide(self):
         from gamelab.web import mode_cards
-        css = (Path(__file__).resolve().parent.parent / "gamelab" / "web" / "static" / "board.css").read_text(encoding="utf-8")
+        css = (Path(__file__).resolve().parent.parent / "gamelab" / "web" / "static" / "ui.css").read_text(encoding="utf-8")
         self.assertEqual(mode_cards.MAX_WIDTH, 720)
-        self.assertIn("img.modecard", css)
-        self.assertIn("max-width: 720px", css)
+        self.assertRegex(css, r"\.formation \.card \{[^}]*max-width: 720px")
 
     def test_the_picture_route_only_serves_a_digest_of_a_listed_account(self):
         self.put("acct1", "h.json", hunt(fields=1))
@@ -1342,23 +1359,23 @@ class Pictures(ModesCase):
         self.begin()
         self.app.card_tables_path = self.base / "web" / "missing.json"
         body = self.get("/modes/acct1/h")[2]
-        self.assertEqual(body.count('<svg class="field"'), 1)
-        self.assertNotIn("modecard", body)
-        self.assertIn("No picture: no card_tables.json", body[body.index('<details class="tech"'):])
+        self.assertEqual(body.count('<svg class="board"'), 1)
+        self.assertNotIn('class="card"', body)
+        self.assertIn("No picture: no card_tables.json", body[body.index('<details class="tech details"'):])
 
     def test_a_result_without_saved_squares_draws_the_team_row_only(self):
         self.put("acct1", "u.json", lineup("legend-trial", 4300, 1e9, placed_=False))
         self.begin()
         body = self.get("/modes/acct1/u")[2]
-        self.assertNotIn("modecard", body)
-        self.assertEqual(body.count('<svg class="field"'), 0)
+        self.assertNotIn('class="card"', body)
+        self.assertEqual(body.count('<svg class="board"'), 0)
         self.assertIn("The squares and the artifact of this result are not known yet", visible(body))
 
     def test_another_accounts_cache_does_not_draw_a_picture(self):
         self.put("acct2", "h.json", hunt(fields=1))
         self.begin()
         body = self.get("/modes/acct2/h")[2]
-        self.assertNotIn("modecard", body)
+        self.assertNotIn('class="card"', body)
         self.assertIn("not this account", body)
 
     def test_the_twins_and_turrets_are_labelled_on_the_picture(self):
@@ -1402,12 +1419,12 @@ class Pictures(ModesCase):
         for pets in ([], [(77, 3)]):  # none although the rule gives 56; another one
             self.ruled(9, pets)
             body = self.get("/modes/acct1/r")[2]
-            self.assertNotIn("modecard", body)
+            self.assertNotIn('class="card"', body)
             self.assertNotIn("data-drawing", body)
             self.assertIn("so no pet is shown", visible(body))
             self.assertNotIn('data-kind="pet"', body)
-            self.assertIn("are not the ones rule 9 gives this team", body[body.index('<details class="tech"'):])
-            self.assertEqual(body.count('<svg class="field"'), 1)  # the heroes' squares are right
+            self.assertIn("are not the ones rule 9 gives this team", body[body.index('<details class="tech details"'):])
+            self.assertEqual(body.count('<svg class="board"'), 1)  # the heroes' squares are right
         self.ruled(9, [(56, 3)])
         self.assertNotIn("so no pet is shown", self.wait_for_cards("/modes/acct1/r", 1))
 
@@ -1576,12 +1593,12 @@ class Wording(ModesCase):
 
     def test_the_field_line_names_the_battles_it_counts(self):
         self.put("a1", "h.json", hunt(group=1, fields=1, attempts=10))
-        text = visible(self.begin().get("/modes/a1/h")[2])
+        text = words(self.begin().one("a1/h"))
         self.assertIn("In the 3 test battles run while improving the team, this boss was beaten 2 times, fastest 30.0 s", text)
 
     def test_a_standard_level_mode_says_it_scales_levels(self):
         self.put("a1", "h.json", hunt(group=1, fields=1))
-        text = visible(self.begin().get("/modes/a1/h")[2])
+        text = words(self.begin().one("a1/h"))
         self.assertIn("scales every hero's level, so no level is shown", text)
         self.assertNotIn("same fixed level", text)
 
@@ -1792,20 +1809,20 @@ class Refresh(unittest.TestCase):
         self.roster(5000)
         self.material(600)
         ref = self.make()
-        html_, busy = modes_pages.refresh_note(App(ref), "a1")
-        self.assertTrue(busy)
-        self.assertIn("Updating your heroes from your latest login", html_)
+        got = modes_pages._refresh_state(App(ref), "a1")
+        self.assertEqual(got["state"], "running")
+        self.assertIn("Updating your heroes from your latest login", got["text"])
         ref.join()
         self.now += 5000
         self.material(600)
         self.outcome = (1, "web: some heroes failed twice: the old account rows stay")
-        modes_pages.refresh_note(App(ref), "a1")
+        modes_pages._refresh_state(App(ref), "a1")
         ref.join()
-        html_, busy = modes_pages.refresh_note(App(ref), "a1")
-        self.assertFalse(busy)
-        self.assertIn("could not be updated", html_)
-        self.assertNotRegex(html_, r"\d{6}")
-        self.assertEqual(modes_pages.refresh_note(type("A", (), {"refresher": None})(), "a1"), ("", False))
+        got = modes_pages._refresh_state(App(ref), "a1")
+        self.assertEqual(got["state"], "failed")
+        self.assertIn("could not be updated", got["text"])
+        self.assertNotRegex(got["text"], r"\d{6}")
+        self.assertIsNone(modes_pages._refresh_state(type("A", (), {"refresher": None})(), "a1"))
 
 
 class RosterFolders(unittest.TestCase):
@@ -1958,7 +1975,7 @@ class Facts(FactsCase):
         self.app.facts = self.facts
         self.get("/modes")
         self.facts.join()
-        self.assertIn("average winning battle 30.0 s", visible(self.get("/modes")[2]))
+        self.assertIn("average winning battle 30.0 s", words(self.index()))
 
 
 CELLS = {"1": [-3, -1], "3": [-3, -3], "7": [-3, -7], "8": [-3, -8], "9": [-3, -9]}  # a field that is not the cache's stage set
@@ -2008,9 +2025,9 @@ class Played(FactsCase):
 
     def assertCells(self, body, *squares):
         """The board draws exactly CELLS, with a token on each square of `squares`."""
-        self.assertEqual(body.count('<svg class="field"'), 1)
-        self.assertEqual(body.count('class="hex sq"'), len(CELLS))
-        self.assertEqual(body.count('class="hex own"'), len(squares))
+        self.assertEqual(body.count('<svg class="board"'), 1)
+        self.assertEqual(body.count("<polygon") - body.count('class="taken"'), len(CELLS))
+        self.assertEqual(body.count('class="taken"'), len(squares))
         for s in squares:
             self.assertRegex(body, rf'data-kind="\w+" data-tid="\d+">[^<]*square {s}<')
         self.assertNotIn("is not on the saved board", body)
@@ -2031,8 +2048,8 @@ class Played(FactsCase):
         self.store()
         self.answer(path, artifact=False, teams=False, why="played on another script pack than the one in use")
         body = self.page()
-        self.assertIn('class="hex sq"', body)
-        self.assertEqual(body.count('class="hex sq"'), len(CELLS))
+        self.assertIn("<polygon", body)
+        self.assertEqual(body.count("<polygon") - body.count('class="taken"'), len(CELLS))
         text = visible(body)
         self.assertIn("are from the 1 stored winning battles of this team", text)
         self.assertIn("Artifact: Other Spell, level 20.", text)
@@ -2053,12 +2070,12 @@ class Played(FactsCase):
         path = self.old()
         self.answer(path, artifact=False, teams=False, why="no capture holds the template")
         body = self.page()
-        fold = body[body.index('<details class="tech"'):]
+        fold = body[body.index('<details class="tech details"'):]
         self.assertIn(self.NOT_KNOWN, visible(body))
         self.assertNotIn("template", visible(body))
         self.assertIn("no capture holds the template", fold)
         self.assertIn("-m tools.starts", fold)
-        self.assertEqual(body.count('<svg class="field"'), 0)
+        self.assertEqual(body.count('<svg class="board"'), 0)
         self.assertEqual(self.counted(), [
             "mode results: 0 of 1 results with a best team have every part on the page: squares, board, extra units, artifact, and no pet the rule contradicts; not known 1",
             "  squares from the file itself 0, stored battles 0, tools.starts 0", "  not known: 1 x no capture holds the template"])
@@ -2067,23 +2084,23 @@ class Played(FactsCase):
     def test_an_odd_digit_in_the_side_files_cells_never_breaks_a_page(self):
         self.answer(self.old(), cells={"\u00b2": [0, 1], "1": [0, 0]})
         body = self.page()  # "\u00b2".isdigit() is true and int() refuses it
-        self.assertEqual(body.count('<svg class="field"'), 0)
+        self.assertEqual(body.count('<svg class="board"'), 0)
         self.assertIsNone(modes.field_cells({"\u00b2": [0, 1]}))
 
     def test_a_dura_result_with_no_cells_draws_no_board_and_says_so(self):
         self.old()
         self.store()
         body = self.page()
-        self.assertEqual(body.count('<svg class="field"'), 0)
+        self.assertEqual(body.count('<svg class="board"'), 0)
         self.assertIn("The squares of this field are not known yet, so the board is not drawn.", visible(body))
-        self.assertIn("-m tools.starts", body[body.index('<details class="tech"'):])
+        self.assertIn("-m tools.starts", body[body.index('<details class="tech details"'):])
         self.assertIn("  shown without the board, units: 1", self.counted())  # the made-up battles hold no second units
 
     def test_a_field_known_to_have_a_stages_squares_stands_on_them_without_cells(self):
         self.old(kind="legend-trial", stage=4201, new={"slots": [1, 7], "pets": []})
         body = self.page()
-        self.assertEqual(body.count('<svg class="field"'), 1)
-        self.assertEqual(body.count('class="hex sq"'), len(self.app.squares))
+        self.assertEqual(body.count('<svg class="board"'), 1)
+        self.assertEqual(body.count("<polygon") - body.count('class="taken"'), len(self.app.squares))
         self.assertNotIn("not known yet, so the board", visible(body))
 
     NO_BOARD = "The squares of this field are not known yet, so the board is not drawn."
@@ -2099,10 +2116,10 @@ class Played(FactsCase):
             with self.subTest(what):
                 put()
                 body = self.page()
-                self.assertEqual(body.count('<svg class="field"'), 0)
-                self.assertNotIn("modecard", body)
+                self.assertEqual(body.count('<svg class="board"'), 0)
+                self.assertNotIn('class="card"', body)
                 self.assertIn(self.NO_BOARD, visible(body))
-                tech = body[body.index('<details class="tech"'):]
+                tech = body[body.index('<details class="tech details"'):]
                 self.assertEqual("-m tools.starts" in tech, command)  # it reads lineup files only
                 self.assertEqual("the pack does not give this field the squares of a stage" in tech, not command)
                 self.assertTrue([t for t in self.counted() if t.startswith("  shown without the board")], self.counted())
@@ -2114,7 +2131,7 @@ class Played(FactsCase):
     def test_a_dream_realm_boss_on_a_stage_field_has_its_board(self):
         self.climb(4001)
         body = self.page()
-        self.assertEqual(body.count('<svg class="field"'), 1)
+        self.assertEqual(body.count('<svg class="board"'), 1)
         self.assertNotIn(self.NO_BOARD, visible(body))
 
     def test_a_hunt_draws_only_its_known_fields(self):
@@ -2122,7 +2139,7 @@ class Played(FactsCase):
             self.db.execute("UPDATE meta SET value=? WHERE key='stage_fields'", (json.dumps({"9": [1, 3]}),))
         self.put("a1", "x.json", hunt(fields=3))
         body = self.page()
-        self.assertEqual(body.count('<svg class="field"'), 2)
+        self.assertEqual(body.count('<svg class="board"'), 2)
         self.assertEqual(visible(body).count(self.NO_BOARD), 1)
 
     def test_a_cache_that_does_not_say_which_fields_draws_none_and_names_the_build(self):
@@ -2130,9 +2147,9 @@ class Played(FactsCase):
             self.db.execute("DELETE FROM meta WHERE key='stage_fields'")
         self.climb(4001)
         body = self.page()
-        self.assertEqual(body.count('<svg class="field"'), 0)
+        self.assertEqual(body.count('<svg class="board"'), 0)
         self.assertIn(self.NO_BOARD, visible(body))
-        self.assertIn("tools.web build --part stages", body[body.index('<details class="tech"'):])
+        self.assertIn("tools.web build --part stages", body[body.index('<details class="tech details"'):])
 
     def test_the_build_keeps_the_fields_with_the_squares_of_a_stage(self):
         from unittest import mock
@@ -2231,14 +2248,13 @@ class Grouped(Words):
     def test_runs_of_floors_are_one_row_and_a_break_or_another_team_starts_a_new_one(self):
         self.names()
         self.files()
-        body = self.begin().get("/modes")[2]
-        text = visible(body)
+        text = visible(self.begin().get("/modes?mode=dura")[2])
         self.assertIn("Test Treasure, floors 2 to 4", text)
         self.assertIn("one team, 3 of 3 test battles on every floor", text)
         self.assertNotIn("floors 2 to 5", text)
         self.assertIn("floor 5", text)
         self.assertIn("floor 6", text)
-        self.assertEqual(body.count('data-group="1"'), 1)
+        self.assertEqual([r["floors"] for r in self.listed()], [[2, 4], None, None])
         self.assertNotIn("passed", text)  # progress unknown: nothing is folded
 
     def test_floors_at_or_below_the_finished_floor_go_in_a_closed_fold(self):
@@ -2249,25 +2265,19 @@ class Grouped(Words):
         doc = json.loads(path.read_text())
         doc["progress"] = {"dura": {"4": 3}}
         path.write_text(json.dumps(doc))
-        body = self.begin().get("/modes")[2]
+        body = self.begin().get("/modes?mode=dura")[2]
         fold = body[body.index("Floors you"):]
         self.assertIn("floors 2 to 3", fold)  # the run is cut where the finished floor (3) is
         self.assertNotIn("floors 2 to 3", body[:body.index("Floors you")])
-        self.assertRegex(body, r"<details data-key=\"acct1-dura-passed\">")  # closed: no `open`
+        self.assertRegex(body, r"<details data-key=\"dura-passed\">")  # closed: no `open`
 
-    def test_a_grouped_row_shows_small_portraits_side_by_side_not_full_cards(self):
+    def test_a_grouped_row_shows_its_five_portraits_in_one_line(self):
         self.names()
         self.files()
-        body = self.begin().get("/modes")[2]
-        row = body[body.index('<tr data-group="1"'):]
-        row = row[:row.index("</tr>")]
-        self.assertIn('class="mini-team"', row)
-        self.assertEqual(row.count('class="mini"'), 2)  # the two heroes of the made-up team
-        self.assertNotIn("hcard", row)  # no full portrait card in the row
-        css = (Path(__file__).resolve().parent.parent / "gamelab" / "web" / "static" / "board.css").read_text(encoding="utf-8")
-        self.assertRegex(css, r"\.mini img[^}]*width: 48px")
-        self.assertRegex(css, r"\.mini-team \{[^}]*flex-wrap: nowrap")  # one line at any width
-        self.assertRegex(css, r"max-width: 40rem\) \{\s*/\*[^\n]*\n\s*\.modes-list tr\[data-group\] \{ display: block; \}\s*\.modes-list tr\[data-group\] td \{ display: block")  # on a phone the text goes under them
+        self.begin()
+        self.assertEqual([[t["id"] for t in team] for team in self.opened_mode("dura")["open"]["best"]["rows"][0]["teams"]], [[1, 2]])
+        css = (Path(__file__).resolve().parent.parent / "gamelab" / "web" / "static" / "ui.css").read_text(encoding="utf-8")
+        self.assertRegex(css, r"\.team \{[^}]*repeat\(5, minmax\(0, 1fr\)\)")  # one line at any width
 
     def test_a_tower_headline_has_no_damage_and_the_damage_is_in_details(self):
         self.names()
@@ -2276,9 +2286,8 @@ class Grouped(Words):
         shown = visible(body)
         self.assertIn("won 3 of 3 test battles", shown)
         self.assertNotIn("damage", shown)
-        self.assertIn("damage on average", body[body.index('<details class="tech"'):])
-        lst = visible(self.get("/modes")[2])
-        self.assertNotIn("damage", lst.split("Test Treasure, floors")[0] + lst.split("Test Treasure, floors")[1][:200])
+        self.assertIn("damage on average", body[body.index('<details class="tech details"'):])
+        self.assertNotIn("damage", words(self.listed()))
 
     SAME = "The same team won every test battle on floors {} of Test Treasure. The squares, pet and artifact are the same on all of them."
 
@@ -2298,12 +2307,12 @@ class Grouped(Words):
             self.begin()
 
     def shown(self):
-        """[(the floors a row names, its result)] of /modes: the made-up tower begins at floor 2."""
-        rows = re.findall(r'<tr[^>]* data-result=.*?</tr>', self.get("/modes")[2], re.S)
-        return [(re.search(r"floors? (\d+(?: to \d+)?)", r).group(1), re.sub("<[^>]+>", "", re.findall(r"<td>.*?</td>", r, re.S)[1])) for r in rows]
+        """[(the floors a row names, its result)] of /modes by floor, whatever list a row is in: the made-up tower begins at floor 2."""
+        rows = [(re.search(r"floors? (\d+(?: to \d+)?)", x["title"]).group(1), x["text"]) for x in self.listed()]
+        return sorted(rows, key=lambda x: int(x[0].split()[0]))
 
     def page(self, n):
-        return visible(self.get(f"/modes/acct1/dura-t4-f{n}")[2])
+        return words(self.one(f"acct1/dura-t4-f{n}"))
 
     ALL = "one team, 3 of 3 test battles on every floor"
 
@@ -2434,14 +2443,14 @@ class Grouped(Words):
         doc = json.loads(path.read_text())
         doc["progress"] = {"legend-trial": {"season": 7, "levels": {"1": 3}}}
         path.write_text(json.dumps(doc))
-        body = self.begin().get("/modes")[2]
-        self.assertIn("Floors you've passed", body)
+        body = self.begin().get("/modes?mode=legend-trial")[2]
+        self.assertIn("Floors you&#x27;ve passed", body)
         doc["progress"] = {"legend-trial": {"season": 6, "levels": {"1": 3}}}  # another season's panel: not this tower
         path.write_text(json.dumps(doc))
-        self.assertNotIn("Floors you", self.get("/modes")[2])
+        self.assertEqual(self.listed("passed"), [])
         doc["progress"] = {"legend-trial": {"levels": {"1": 3}}}  # no season in the file: nothing is folded
         path.write_text(json.dumps(doc))
-        self.assertNotIn("Floors you", self.get("/modes")[2])
+        self.assertEqual(self.listed("passed"), [])
 
     def test_progress_as_tools_web_writes_it_folds_the_floors_the_account_finished(self):
         """The roster file comes from `tools.web._tower_progress` (its reply read faked), then the page: a season tower of 3 floors
@@ -2468,16 +2477,19 @@ class Grouped(Words):
         doc["progress"] = json.loads(json.dumps(prog))  # as the file holds it
         path.write_text(json.dumps(doc))
         self.assertEqual(prog["legend-trial"]["season"], 7)
-        self.assertIn("Floors you've passed", self.begin().get("/modes")[2])
+        self.begin()
+        self.assertEqual(len(self.listed("passed")), 2)  # floors 2 and 3 of the tower
 
-    def test_a_grouped_row_keeps_the_made_before_your_last_level_up_note(self):
+    def test_a_grouped_row_says_that_its_team_may_have_changed(self):
         self.names()
         self.files()
         self.put("acct1", "realm.json", lineup("dream-realm", 4001, 5e9, login=9000))  # a newer login than the floors' 1000
-        text = visible(self.begin().get("/modes")[2])
-        self.assertIn("Test Treasure, floors 2 to 4", text)
-        row = text[text.index("Test Treasure, floors 2 to 4"):][:300]
-        self.assertIn("Made before your last level-up.", row)
+        self.begin()
+        row = next(x for x in self.listed("best") if x["title"] == "Test Treasure, floors 2 to 4")
+        self.assertEqual((row["fresh"], row["notes"]), ("older", [modes_pages.MAYBE]))
+        self.put("acct1", "dura-t4-f2.json", lineup("dura", 4102, 5e9, start=START, login=9000))  # one floor of the run was tested since
+        row = next(x for x in self.listed("best") if x["floors"] == [2, 4])
+        self.assertEqual((row["fresh"], row["notes"]), ("older", ["Floors 2, 4: something this team uses may have changed since its test; it may still win."]))
 
 
 class ModeList(ModesCase):
@@ -2488,11 +2500,11 @@ class ModeList(ModesCase):
         super().setUp()
         self.names()
 
-    def rows(self, body=None):
-        """[(text, [[hero ids] per line of portraits])] of the listed rows."""
-        body = body or (self.app if hasattr(self, "app") else self.begin()) and self.get("/modes")[2]
-        return [(r, [[int(t) for t in re.findall(r'data-tid="(\d+)"', m)] for m in r.split('<div class="mini-team">')[1:]])
-                for r in re.findall(r'<tr[^>]* data-result=.*?</tr>', body, re.S)]
+    def rows(self, part=None):
+        """[(title, [[hero ids] per line of portraits])] of the listed rows of one list, or of all."""
+        if not hasattr(self, "app"):
+            self.begin()
+        return [(x["title"], [[t["id"] for t in team] for team in x["teams"]]) for x in self.listed(part)]
 
     def counted(self):
         from gamelab.web import modes_pages
@@ -2508,9 +2520,7 @@ class ModeList(ModesCase):
     def test_a_row_of_the_other_results_shows_them_too(self):
         self.put("acct1", "a.json", lineup("dura", 4101, 5e9, wins=3))
         self.put("acct1", "b.json", lineup("dura", 4101, 5e9, wins=1))
-        body = self.begin().get("/modes")[2]
-        fold = body[body.index("Other results (1)"):body.index('<details class="tech"')]
-        self.assertEqual([h for _t, h in self.rows(fold)], [[[1, 2]]])
+        self.assertEqual([h for _t, h in self.rows("other")], [[[1, 2]]])
 
     def test_a_three_field_hunt_shows_a_line_per_distinct_team(self):
         doc = hunt(fields=3)
@@ -2527,9 +2537,9 @@ class ModeList(ModesCase):
         self.put("acct1", "odd.json", doc)
         self.put("acct1", "half.json", None, raw="{")
         self.begin()
-        status, _, body = self.get("/modes")
+        status, _, body = self.get("/modes?mode=dura")
         self.assertEqual(status, 200)
-        self.assertNotIn("mini-team", body)
+        self.assertNotIn('class="team"', body)
         self.assertEqual(self.counted(), (["mode rows: 0 of 0 result rows with a team show its portraits"], True))
 
     def test_the_count_sees_a_row_without_its_team(self):
@@ -2537,9 +2547,9 @@ class ModeList(ModesCase):
         from gamelab.web import modes_pages
         self.put("acct1", "a.json", lineup("dura", 4101, 5e9))
         self.begin()
-        real = modes_pages._mini_team
-        for wrong in (lambda app, heroes: "", lambda app, heroes: real(app, [HERO_A, 99])):
-            with mock.patch.object(modes_pages, "_mini_team", wrong):
+        real = modes_pages._tiles
+        for wrong in (lambda app, heroes: [], lambda app, heroes: real(app, [HERO_A, 99])):
+            with mock.patch.object(modes_pages, "_tiles", wrong):
                 self.assertEqual(self.counted(), (["mode rows: 0 of 1 result rows with a team show its portraits"], False))
 
     def test_only_a_registered_account_is_listed(self):
@@ -2551,8 +2561,7 @@ class ModeList(ModesCase):
         (self.keys / "acct6.uid").touch()  # registered, no results folder
         (self.keys / "state.key").touch()
         self.assertEqual(modes.accounts(self.root), ["acct1"])
-        body = self.begin().get("/modes")[2]
-        self.assertEqual(re.findall(r'data-account="([^"]+)"', body), ["acct1"])
+        self.assertEqual(self.begin().index()["others"], [])
         for name in ("state", "start-teams", "acct5"):
             self.assertEqual(self.get(f"/modes/{name}/h")[0], 404)
 
@@ -2561,7 +2570,7 @@ class ModeList(ModesCase):
         for f in self.keys.iterdir():
             f.unlink()
         self.begin()
-        self.assertIn("No account folder with saved results yet.", self.get("/modes")[2])  # an empty registry
+        self.assertEqual(self.index()["empty"], "no-accounts")  # an empty registry
         self.keys.rmdir()
         self.assertEqual(modes.accounts(self.root), [])
         status, _, body = self.get("/modes")
@@ -2585,9 +2594,10 @@ class ModeList(ModesCase):
         roster_file(self.root, "acct1", [HERO_A, HERO_B])
         path = self.root / "state" / "roster-acct1.json"
         path.write_text(json.dumps(dict(json.loads(path.read_text()), progress={"dura": {"4": 60}})))
-        body = self.begin().get("/modes")[2]
+        body = self.begin().get("/modes?mode=dura")[2]
         self.assertIn("Every saved floor of this mode is one you have passed.", body)
-        self.assertEqual(re.findall(r'data-tower="none">([^<]*)<', body), ["Test Vault: not simulated yet", "Lost Vault: not simulated yet"])
+        dura = self.index()["accounts"][0]["modes"][0]
+        self.assertEqual((dura["none"], dura["towers"]), ("passed", [{"name": n, "state": "unsimulated"} for n in ("Test Vault", "Lost Vault")]))
 
     def test_a_tower_with_only_results_that_are_not_best_was_simulated(self):
         towers = [dict(MODE_NAMES["towers"][0], kind="dura", lo=5000 + i, hi=5000 + i, name=n) for i, n in enumerate(("Test Vault", "Lost Vault"))]
@@ -2595,9 +2605,9 @@ class ModeList(ModesCase):
             self.db.execute("INSERT OR REPLACE INTO meta VALUES ('mode_names', ?)", (json.dumps(dict(MODE_NAMES, towers=towers)),))
         self.put("acct1", "dura-t4-f1.json", lineup("dura", 5000, 5e9))
         roster_file(self.root, "acct1", [HERO_A])  # hero B is not owned (any more): the result is never best
-        body = self.begin().get("/modes")[2]
+        body = self.begin().get("/modes?mode=dura")[2]
         self.assertIn("Other results (1)", body)
-        self.assertEqual(re.findall(r'data-tower="none">([^<]*)<', body),
+        self.assertEqual(re.findall(r'<p class="muted">((?:Test|Lost) Vault: [^<]*)<', body),
                          ["Test Vault: no saved result that can be played now; see Other results", "Lost Vault: not simulated yet"])
 
 
@@ -2645,12 +2655,11 @@ class PrimalLord(ModesCase):
         self.assertFalse(got[("a.json", "teams")]["best"])
         self.assertEqual((best["basis"], best["basis_n"], best["score"]), ("held", 8, (6.5e11,)))
         want = ("650 billion damage as the typical best of 3 tries (average 625 billion, best test battle 800 billion) "
-                "(typical best of 3 tries, measured over 8 fresh test battles)")
+                "(measured over 8 fresh test battles)")
         self.assertEqual(best["score_text"], want)
-        _, _, page = self.begin().get("/modes/a1/b")
-        self.assertIn(want, visible(page))
-        self.assertIn("the best saved result of its kind", page)
-        self.assertIn("Fresh seeds in this file: 650 billion damage as the typical best of 3 tries", page)
+        page = self.begin().one("a1/b")
+        self.assertEqual((page["text"], page["standing"]), (want, "best"))
+        self.assertIn("Fresh seeds in this file: 650 billion damage as the typical best of 3 tries", " ".join(page["details"]["lines"]))
 
     def test_without_validation_it_ranks_by_its_own_typical_best_and_a_file_with_only_damage_by_the_mean(self):
         self.put("a1", "own.json", lord(best=4.6e11))
@@ -2660,7 +2669,7 @@ class PrimalLord(ModesCase):
         own, mean, one = got[("own.json", "teams")], got[("mean.json", "teams")], got[("one-try.json", "teams")]
         self.assertEqual((own["basis"], own["basis_n"], own["score"]), ("own", 3, (4.6e11,)))
         self.assertEqual(own["score_text"], "460 billion damage as the typical best of 3 tries (average 400 billion, best test "
-                         "battle 500 billion) (typical best of 3 tries, measured over 3 test battles, not yet checked on fresh ones)")
+                         "battle 500 billion) (measured over 3 test battles, not yet checked on fresh ones)")
         self.assertEqual((mean["score"], mean["best"]), ((7e11,), True))
         self.assertEqual(mean["score_text"], "700 billion damage (average of 2 test battles, not yet checked on fresh ones)")
         self.assertEqual(one["score"], (2e11,))  # one try a day: the typical best of it is the average
@@ -2682,12 +2691,10 @@ class PrimalLord(ModesCase):
         self.assertEqual(got[("s.json", "start")]["score"], (2.5e11,))
         self.assertEqual([modes.read(self.root, "a1", f)["role"] for f in ("s.json", "t.json")], ["search", "start"])
         self.begin()
-        page = self.get("/modes/a1/s?team=start")[2]
-        self.assertIn("This is the start team of the file", page)
-        self.assertIn("Primal Lord: name not known yet (starting team)", visible(page))
-        self.assertIn("Primal Lord: name not known yet (improved team)", visible(self.get("/modes/a1/s")[2]))
-        self.assertIn("/modes/a1/s?team=start", self.get("/modes")[2])
-        self.assertIn("The same team is in 1 other saved result", self.get("/modes")[2])
+        self.assertEqual(self.one("a1/s?team=start")["title"], "Primal Lord: name not known yet (starting team)")
+        self.assertEqual(self.one("a1/s")["title"], "Primal Lord: name not known yet (improved team)")
+        self.assertIn("/modes/a1/s?team=start", [x["href"] for x in self.listed()])
+        self.assertIn("The same team is in 1 other saved result.", words(self.index()))
 
     def test_two_teams_that_differ_only_in_the_pets_square_are_two_entries(self):
         start = {"teams": [lord_team(pets=((56, 9),))], **lord_part((9e11,), 9e11)}
@@ -2706,7 +2713,7 @@ class PrimalLord(ModesCase):
         self.assertIn("(unit 56, pet): square 8", body)
         self.assertEqual(body.count('data-kind="extra"'), 0)
         self.assertNotIn("(unit 55, sub): square 8", body)  # the pet's square is not handed to hero 1's second unit
-        self.assertEqual(body.count('<svg class="field"'), 1)
+        self.assertEqual(body.count('<svg class="board"'), 1)
         self.put("a1", "q.json", lord(squares=(1, 7, 8), pets=((56, 9), (57, 10))))  # a second unit, then the pet and its unit
         team = modes.read(self.root, "a1", "q.json")["teams"][0]
         self.assertEqual((team["slots"], team["pets"]), ([1, 7, 8, 9, 10], [(56, 9), (57, 10)]))
@@ -2745,7 +2752,7 @@ class PrimalLord(ModesCase):
         got = {k[0]: e for k, e in self.entries(modes.read_roster(self.root, "a1")).items()}
         self.assertEqual({f: e["best"] for f, e in got.items()}, {"good.json": False, "lacks.json": False, "hired.json": True})
         self.begin().app.modes_now = NOW
-        self.assertIn("Can&#x27;t be played", self.get("/modes/a1/lacks")[2])
+        self.assertIn("Can't be played", self.one("a1/lacks")["why"])
 
     def test_a_file_with_no_readable_team_or_boss_is_listed_with_its_reason_and_never_raises(self):
         base = {"mode": "primal-lord", "boss": LORD_BOSS}
@@ -2806,8 +2813,8 @@ class PrimalLord(ModesCase):
         self.assertEqual(self.get("/modes")[0], 200)
         for name in docs:
             s, _, page = self.get(f"/modes/a1/{name}")
-            self.assertEqual((s, page.count('class="stagecard modes-team"')), (200, 1), name)
-        self.assertIn("The squares of this result are not known yet", self.get("/modes/a1/squares-odd")[2])
+            self.assertEqual((s, page.count('class="formation"')), (200, 1), name)
+        self.assertIn("The squares of this result are not known yet", words(self.one("a1/squares-odd")))
 
     def test_a_file_without_the_mode_key_is_read_as_before(self):
         team = {"artifact": 8001, "heroes": [HERO_A, HERO_B], "squares": [1, 7, 8]}
@@ -2833,12 +2840,11 @@ class PrimalLord(ModesCase):
         self.put("a1", "hunt.json", hunt())
         self.begin()
         _, _, body = self.get("/modes")
-        self.assertIn('<h3 data-mode="primal-lord">Primal Lord</h3>', body)
-        self.assertLess(body.index('data-mode="primal-lord"'), body.index('data-result="primal-lord-x"'))
+        self.assertIn('href="/modes?mode=primal-lord#open"', body)
         self.assertIn('href="/modes/a1/primal-lord-x"', body)
         self.assertIn("600 billion damage as the typical best of 3 tries", visible(body))
         s, _, page = self.get("/modes/a1/primal-lord-x")
-        self.assertEqual((s, page.count('class="stagecard modes-team"')), (200, 1))
+        self.assertEqual((s, page.count('class="formation"')), (200, 1))
         self.assertIn("Test Spell", page)
         self.assertEqual(check.modes_lines(self.app), (["modes: 2 of 2 result files render"], True))
         self.put("a1", "primal-lord-bad.json", {"mode": "primal-lord", "boss": LORD_BOSS, "teams": []}, mtime=1_000_000)
@@ -2855,7 +2861,7 @@ class PrimalLord(ModesCase):
         start = {"teams": [lord_team(squares=(7, 1))], **lord_part((1e11, 2e11, 3e11), 2.5e11)}
         self.put("acct1", "primal-lord-x.json", lord(start=start, held=([6e11] * 8, 6e11)))
         self.begin()
-        for path in ("/modes", "/modes/acct1/primal-lord-x", "/modes/acct1/primal-lord-x?team=start"):
+        for path in ("/modes?mode=primal-lord", "/modes/acct1/primal-lord-x", "/modes/acct1/primal-lord-x?team=start"):
             status, _, body = self.get(path)
             text = visible(body)
             self.assertEqual(status, 200, path)
@@ -2865,10 +2871,10 @@ class PrimalLord(ModesCase):
             for pat in FORBIDDEN:
                 self.assertIsNone(re.search(pat, text, re.I), f"{path}: {pat!r}")
         body = self.get("/modes/acct1/primal-lord-x")[2]
-        details = body[body.index('<details class="tech"'):]
+        details = body[body.index('<details class="tech details"'):]
         self.assertIn(f"group or stage ids {LORD_BOSS}", details)
         self.assertIn(f"boss {LORD_BOSS} at 40% of its health ({4 * 10 ** 12} of {10 ** 13})", details)
-        self.assertIn(f"<h4>Boss {LORD_BOSS}</h4>", details)
+        self.assertRegex(details, rf"<h2[^>]*>Boss {LORD_BOSS}</h2>")
 
     def test_a_file_that_names_the_bosss_unit_shows_its_name_and_keeps_the_ids_in_details(self):
         with self.db:  # a unit that shares the boss's number is still not its name
@@ -2877,7 +2883,7 @@ class PrimalLord(ModesCase):
         start = {"teams": [lord_team(squares=(7, 1))], **lord_part((1e11, 2e11, 3e11), 2.5e11)}
         self.put("acct1", "named.json", dict(lord(start=start, held=([6e11] * 8, 6e11)), boss_unit=LORD_UNIT))
         self.begin()
-        for path, title in (("/modes", "Primal Lord: Test Puppeteer"),
+        for path, title in (("/modes?mode=primal-lord", "Primal Lord: Test Puppeteer"),
                             ("/modes/acct1/named", "Primal Lord: Test Puppeteer (improved team)"),
                             ("/modes/acct1/named?team=start", "Primal Lord: Test Puppeteer (starting team)")):
             status, _, body = self.get(path)
@@ -2891,9 +2897,9 @@ class PrimalLord(ModesCase):
             for pat in FORBIDDEN:
                 self.assertIsNone(re.search(pat, text, re.I), f"{path}: {pat!r}")
         body = self.get("/modes/acct1/named")[2]
-        self.assertIn(f"boss {LORD_BOSS} is unit {LORD_UNIT}", body[body.index('<details class="tech"'):])
-        for page in (body, self.get("/modes/acct1/named?team=start")[2]):  # the pill over the team
-            self.assertIn('<div class="pill">Primal Lord: Test Puppeteer</div>', page)
+        self.assertIn(f"boss {LORD_BOSS} is unit {LORD_UNIT}", body[body.index('<details class="tech details"'):])
+        for path in ("acct1/named", "acct1/named?team=start"):
+            self.assertEqual(self.one(path)["teams"][0]["title"], "Primal Lord: Test Puppeteer")
         res = modes.read(self.root, "acct1", "named.json")
         self.assertEqual([t["boss_unit"] for v in res["variants"] for t in v["teams"]], [LORD_UNIT, LORD_UNIT])
 
@@ -2914,7 +2920,332 @@ class PrimalLord(ModesCase):
             (self.root / "acct1" / f"{name}.json").unlink()
         self.put("acct1", "lacks.json", docs["lacks"])
         body = self.get("/modes/acct1/lacks")[2]
-        self.assertIn(f"boss {LORD_BOSS} is unit {LORD_UNIT + 1}", body[body.index('<details class="tech"'):])
+        self.assertIn(f"boss {LORD_BOSS} is unit {LORD_UNIT + 1}", body[body.index('<details class="tech details"'):])
         self.assertNotIn("is unit", modes.read(self.root, "acct1", "lacks.json")["tech"][0])
         self.put("acct1", "no-key.json", docs["no-key"])
         self.assertFalse(any("is unit" in t for t in modes.read(self.root, "acct1", "no-key.json")["tech"]))
+
+
+# ---- the document of `/modes`: plain facts, and what is said of them
+SHEET_LOGIN, SHEET_DAY = NOW // 86400 * 86400 + 3600, NOW // 86400 * 86400
+
+
+class DocCase(ModesCase):
+    names = Words.names
+
+    def setUp(self):
+        super().setUp()
+        self.names()
+        self.begin()
+        self.app.modes_now = NOW
+        self.app.today_root = self.root.parent / "today"
+        self.app.today_root.mkdir()
+
+    def sheet(self, rows=(), **since):
+        """A day sheet of acct1, written by hand in the shape `gamelab.web.today` reads: everything is as it is since 5000 ms but `since`."""
+        old = {"common": 5000, "heroes": {str(HERO_A): 5000, str(HERO_B): 5000}, "artifacts": {"8001": 5000, "8002": 5000}}
+        doc = {"version": 2, "account": "acct1", "newest_login": SHEET_LOGIN, "rows": list(rows), "roster": {"key": "0" * 16, "since": {**old, **since}}}
+        (self.app.today_root / "acct1-sheet.json").write_text(json.dumps(doc), encoding="utf-8")
+
+    def week(self, group, number=14, day=0):
+        date = time.strftime("%Y-%m-%d", time.gmtime(SHEET_DAY + day * 86400))
+        return {"mode": "dream-hunt", "date": date, "group": group, "std_level": 9002, "week": number, "weeks": 16}
+
+    def plain(self, doc, page):
+        self.assertEqual(json.loads(json.dumps(doc)), doc)  # lists, texts, numbers: nothing a renderer cannot read
+        self.assertEqual((set(doc), doc["page"]), ({"page", "title", "banners", "props"}, page))
+        self.assertNotRegex(json.dumps(doc), r"<p|<a |&#x27;|&amp;|\bNone\b")
+        return doc["props"]
+
+    def modes(self, account=0):
+        self.plain(modes_pages.modes_doc(self.app), "Modes")
+        return {m["key"]: m for m in self.index()["accounts"][account]["modes"]}
+
+
+class ModesDoc(DocCase):
+    def test_a_row_is_a_link_a_name_a_result_and_the_heroes(self):
+        self.put("acct1", "dura-t4-f1.json", lineup("dura", 4101, 5e9, login=1_600_000_000_000), mtime=1_600_000_060)
+        self.put("acct1", "half.json", None, raw="{", mtime=1_600_000_000)
+        doc = modes_pages.modes_doc(self.app)
+        self.assertEqual(doc["title"], "Modes")
+        props = self.plain(doc, "Modes")
+        self.assertEqual((props["refresh"], props["empty"], props["account"]), (30, None, "Main account"))
+        acct = self.index()["accounts"][0]
+        self.assertEqual((acct["id"], acct["label"], acct["updating"]), ("acct1", "Main account", None))
+        self.assertIn("Your roster has not been read yet", acct["fresh"]["reasons"][0]["text"])
+        self.assertEqual([(m["key"], m["label"], m["none"], len(m["best"])) for m in acct["modes"]], [("dura", "Dura's Trials", None, 1)])
+        row = acct["modes"][0]["best"][0]
+        self.assertEqual([[(t["id"], t["name"], t["face"]) for t in team] for team in row.pop("teams")], [[(1, "Heroa", None), (2, "Hero2", None)]])
+        self.assertEqual(row, {"result": "dura-t4-f1", "href": "/modes/acct1/dura-t4-f1", "title": "Dura's Trials: Test Treasure, floor 2",
+                               "condition": None, "floors": None, "text": "won 3 of 3 test battles", "notes": [], "standing": "best",
+                               "score": {"before": "won ", "value": "3 of 3", "unit": " test battles", "note": None}, "fresh": "current", "week": None, "played": "13 Sep"})
+        self.assertEqual([(f["file"], f["href"], f["mode"], f["role"], f["saved"]) for f in acct["details"]["files"]],
+                         [("dura-t4-f1.json", "/modes/acct1/dura-t4-f1", "dura", "result", "2020-09-13 12:27 UTC"), ("half.json", None, "", "", "2020-09-13 12:26 UTC")])
+
+    def test_floors_of_one_formation_are_one_row_and_the_passed_ones_are_counted(self):
+        for n in range(1, 5):
+            self.put("acct1", f"dura-t4-f{n}.json", lineup("dura", 4100 + n, 5e9, start=START))
+        roster_file(self.root, "acct1", [HERO_A, HERO_B])
+        path = self.root / "state" / "roster-acct1.json"
+        path.write_text(json.dumps(dict(json.loads(path.read_text()), progress={"dura": {"4": 3}})))
+        dura = self.modes()["dura"]
+        self.assertEqual([(r["title"], r["floors"]) for r in dura["best"] + dura["passed"]],
+                         [("Test Treasure, floors 4 to 5", [4, 5]), ("Test Treasure, floors 2 to 3", [2, 3])])
+        self.assertEqual((dura["passed_floors"], dura["none"]), (2, None))
+
+    def test_why_there_is_nothing(self):
+        props = self.plain(modes_pages.modes_doc(self.app), "Modes")
+        self.assertEqual((props["empty"], props["modes"]), ("no-accounts", []))
+        self.keys.rmdir()
+        self.assertEqual(modes_pages.modes_doc(self.app)["props"]["empty"], "not-set-up")
+        self.app.modes_root = None
+        self.assertEqual(modes_pages.modes_doc(self.app)["props"]["empty"], "no-folder")
+        self.app.hosted = "1 Jan 2027"
+        self.assertIsNone(modes_pages.modes_doc(self.app)["props"]["refresh"])
+
+    def test_a_login_alone_makes_no_team_old(self):
+        self.put("acct1", "dura-t4-f1.json", lineup("dura", 4101, 5e9, login=6000))
+        self.put("acct1", "hunt.json", hunt())
+        said = lambda: [(m["best"][0]["fresh"], m["best"][0]["notes"]) for m in self.modes().values()]  # noqa: E731
+        hunts = ("current", [])  # standard levels: never old
+        self.sheet()
+        self.assertEqual(said(), [hunts, ("current", [])])
+        changed = "Something this team uses has changed since its test; it may still win."
+        self.sheet(heroes={str(HERO_A): 5000, str(HERO_B): 7000})
+        self.assertEqual(said(), [hunts, ("older", [changed.replace("has changed", "may have changed")])])  # the file names no artifact
+        self.sheet(common=7000, artifacts={"8001": 7000, "8002": 7000})
+        self.put("acct1", "dura-t4-f1.json", lineup("dura", 4101, 5e9, login=6000, start=START))
+        self.assertEqual(said()[1][0], "older")
+        climb = {"boss": 4001, "std_level": 7, "login_ms": 6000, "damage": [3e9], "teams": [{"artifact": 8001, "heroes": [HERO_A], "squares": [1]}]}
+        self.put("acct1", "lord.json", dict(climb, mode="primal-lord"))
+        lord_ = self.modes()["primal-lord"]["best"][0]
+        self.assertEqual((lord_["fresh"], lord_["notes"]), ("older", [changed]))
+        (self.app.today_root / "acct1-sheet.json").unlink()  # without a sheet nothing says what a login changed
+        self.put("acct1", "new.json", lineup("dream-realm", 4001, 5e9, login=9000))
+        got = self.modes()["dura"]["best"][0]
+        self.assertEqual((got["fresh"], got["notes"]), ("older", [changed.replace("has changed", "may have changed")]))
+        self.assertNotIn("level-up", self.get("/modes?mode=dura")[2])
+
+    def test_a_bare_start_file_stands_under_the_mode_its_name_says(self):
+        team = {"heroes": [HERO_A, HERO_B], "squares": [1, 7], "artifact": 8001}
+        for name in ("primal-lord-1-start", "dream-hunt-w1-start", "dream-realm-start", "notes"):
+            self.put("acct1", f"{name}.json", {"teams": [team]})
+        got = self.modes()
+        self.assertEqual({k: [r["result"] for r in m["other"]] for k, m in got.items()},
+                         {"dream-hunt": ["dream-hunt-w1-start"], "dream-realm": ["dream-realm-start"], "primal-lord": ["primal-lord-1-start"]})
+        self.assertEqual(got["primal-lord"]["other"][0]["title"], "Primal Lord: name not known yet")
+        acct = self.index()["accounts"][0]
+        self.assertEqual([f["file"] for f in acct["details"]["files"] if not f["href"]], ["notes.json"])
+        self.assertIn("does not say which mode", acct["details"]["files"][2]["why"])
+
+    def test_a_week_that_is_over_is_not_best(self):
+        self.put("acct1", "past.json", hunt(group=1, kills=5))
+        self.put("acct1", "now.json", hunt(group=2))
+        week = {"state": "unknown", "number": None, "of": None}
+        self.assertEqual([r["week"] for r in self.modes()["dream-hunt"]["best"]], [week, week])  # no sheet
+        for rows in ([self.week(2, day=-1)], [{"mode": "dream-hunt", "date": 5}, 7]):  # of another day, or odd
+            self.sheet(rows)
+            self.assertEqual(len(self.modes()["dream-hunt"]["best"]), 2, rows)
+        self.sheet([self.week(2), self.week(3, 15, day=1)])
+        got = self.modes()["dream-hunt"]
+        self.assertEqual([(r["result"], r["standing"], r["week"]["state"], r["title"].split(":")[0]) for r in got["best"] + got["past"]],
+                         [("now", "best", "now", "Dream Hunt, week 14 of 16"), ("past", "past", "past", "Dream Hunt, a past week")])
+        self.assertEqual((got["best"][0]["week"]["number"], got["best"][0]["week"]["of"]), (14, 16))
+        (self.root / "acct1" / "now.json").unlink()
+        self.assertEqual((self.modes()["dream-hunt"]["none"], self.modes()["dream-hunt"]["best"]), ("past", []))
+        self.assertIn("Past weeks (1)", self.get("/modes?mode=dream-hunt")[2])
+
+    def test_a_team_that_won_no_battle_is_never_best(self):
+        self.put("acct1", "dura-t4-f1.json", lineup("dura", 4101, 5e9, wins=0))
+        self.put("acct1", "hunt.json", hunt(kills=0))
+        got = self.modes()
+        for key in ("dura", "dream-hunt"):
+            self.assertEqual((got[key]["best"], got[key]["none"], [(r["standing"], r["notes"]) for r in got[key]["other"]]),
+                             ([], "nowin", [("nowin", ["No winning team yet."])]), key)
+        self.assertEqual(got["dura"]["towers"], [{"name": "Test Treasure", "state": "nowin"}])
+        self.assertIn("No winning team yet.", visible(self.get("/modes")[2]))
+
+    def test_primal_lord_rows_name_the_share_that_makes_them_two(self):
+        self.put("acct1", "a.json", lord(best=9e11, share=0.4))
+        self.put("acct1", "b.json", lord(best=9e11, share=0.025))
+        self.put("acct1", "c.json", lord(best=9e11, share=None))
+        rows = {r["result"]: r["condition"] for r in self.modes()["primal-lord"]["best"]}
+        self.assertEqual(rows, {"a": "with the boss at 40% of its health", "b": "with the boss at 2.5% of its health", "c": None})
+        self.assertIn("name not known yet, with the boss at 40% of its health", visible(self.get("/modes?mode=primal-lord")[2]))
+
+    def test_the_words_for_one_and_for_several_files_with_the_same_team(self):
+        for n in range(3):
+            self.put("acct1", f"h{n}.json", hunt())
+            if n:
+                self.assertEqual(self.modes()["dream-hunt"]["best"][0]["notes"],
+                                 [f"The same team is in {n} other saved result{'s' if n > 1 else ''}."])
+
+
+    def test_a_mode_is_one_line_and_only_the_open_one_has_rows_and_pictures(self):
+        for n in (1, 5):
+            self.put("acct1", f"dura-t4-f{n}.json", lineup("dura", 4100 + n, 5e9))
+        self.put("acct1", "hunt.json", hunt())
+        self.put("acct2", "union.json", lineup("union-campaign", 4301, 9e9))
+        props = self.plain(modes_pages.modes_doc(self.app), "Modes")
+        hunt_, dura = props["modes"]
+        self.assertEqual((dura["href"], dura["results"], dura["top"]["title"], dura["top"]["teams"]), ("/modes?mode=dura", 2, "Dura's Trials: Test Treasure, floor 6",
+                         [[{"id": 1, "name": "Heroa", "face": None}, {"id": 2, "name": "Hero2", "face": None}]]))
+        self.assertEqual((props["open"], props["others"], props["details"]["files"]), (None, [{"label": "Second account", "href": "/modes/acct2"}], []))
+        self.assertNotIn("<img", self.get("/modes")[2])
+        opened = modes_pages.modes_doc(self.app, {"mode": ["dura"]})
+        props = self.plain(opened, "Modes")
+        self.assertEqual((opened["title"], [r["result"] for r in props["open"]["best"]["rows"]]), ("Modes: Dura's Trials", ["dura-t4-f1", "dura-t4-f5"]))
+        self.assertEqual(props["open"]["best"]["same"], [])
+        self.assertEqual([f["file"] for f in props["details"]["files"]], ["dura-t4-f1.json", "dura-t4-f5.json"])
+        self.assertIsNone(modes_pages.modes_doc(self.app, {"mode": ["union-campaign"]})["props"]["open"])  # none of this account
+        second = modes_pages.modes_doc(self.app, {}, "acct2")
+        self.assertEqual((second["title"], second["props"]["modes"][0]["href"]), ("Modes, Second account", "/modes/acct2?mode=union-campaign"))
+        self.assertIn("Union Campaign", self.get("/modes/acct2")[2])
+        self.assertEqual(self.opened_mode("union-campaign", "acct2")["open"]["close"], "/modes/acct2")
+
+    def test_a_note_that_every_row_has_is_said_once(self):
+        rows = [{"notes": ["a", "b"]}, {"notes": ["b"]}]
+        self.assertEqual(modes_pages._once(rows), (["b"], [{"notes": ["a"]}, {"notes": []}]))
+        self.assertEqual(modes_pages._once(rows[:1]), ([], rows[:1]))
+        self.assertEqual(modes_pages._once([]), ([], []))
+
+
+class ResultDoc(DocCase):
+    def opened(self, name, **query):
+        doc = modes_pages.result_doc(self.app, "acct1", name, {k: [v] for k, v in query.items()})
+        return doc["title"], self.plain(doc, "ModeResult")
+
+    def test_a_result_is_a_title_a_date_a_standing_and_its_teams(self):
+        self.put("acct1", "dura-t4-f1.json", lineup("dura", 4101, 15e9, login=1_600_000_000_000, start=START, slots=(1, 7, 8, 9), pets=[(56, 9)]), mtime=1_599_999_000)
+        title, p = self.opened("dura-t4-f1")
+        self.assertEqual((title, p["title"], p["mode"]), ("Dura's Trials: Test Treasure, floor 2",) * 2 + ({"key": "dura", "label": "Dura's Trials"},))
+        self.assertEqual({k: p[k] for k in ("state", "account", "text", "standing", "why", "fresh", "played", "condition", "week", "others", "refresh", "updating")},
+                         {"state": "shown", "account": "Main account", "text": "won 3 of 3 test battles", "standing": "best", "why": None, "fresh": "current",
+                          "played": "13 Sep", "condition": None, "week": None, "others": [], "refresh": 30, "updating": None})
+        team = p["teams"][0]
+        self.assertEqual((team["title"], team["picture"], team["board"], team["artifact"]),
+                         ("Test Treasure, floor 2", None, None, {"text": "Artifact: Other Spell, level 25.", "icon": None}))
+        self.assertEqual([(u["id"], u["kind"], u["name"], u["square"], u["cell"], u["href"]) for u in team["units"]],
+                         [(1, "hero", "Heroa", 1, None, "/hero/1"), (2, "hero", "Hero2", 7, None, "/hero/2"), (55, "sub", "Heroa's second unit", 8, None, None),
+                          (70, "sub", "Hero2's second unit", None, None, None), (56, "pet", team["units"][4]["name"], 9, None, None)])
+        details = p["details"]
+        self.assertIn("Save time of the file: 2020-09-13 12:10 UTC.", details["lines"][0])
+        self.assertIn("Login of the heroes: 2020-09-13 12:26 UTC.", details["lines"])
+        self.assertEqual(p["back"], "/modes?mode=dura#open")
+        self.assertEqual(details["damage"], "Damage: won 3 of 3 test battles, 5 billion damage on average; each floor: won 3 of 3 test battles, 5 billion damage on average.")
+        self.assertEqual([t["title"] for t in details["teams"]], ["Floor 4101 (tower 4, floor 1 by the file name)"])
+        page = self.get("/modes/acct1/dura-t4-f1")[2]
+        self.assertIn("<title>Dura&#x27;s Trials: Test Treasure, floor 2 - Stage browser</title>", page)
+        self.assertNotIn("12:10", visible(page))  # one date: the file's time is not when the team was played
+
+    def test_the_board_is_the_fields_squares_and_the_cells_of_the_units(self):
+        self.put("acct1", "hunt.json", hunt(fields=2))
+        team = self.opened("hunt")[1]["teams"][1]
+        self.assertEqual({tuple(c) for c in team["board"]["squares"]}, {tuple(c) for c in SQUARES.values()})
+        self.assertEqual([u["cell"] for u in team["units"]][:3], [list(SQUARES[k]) for k in sorted(SQUARES, key=int) if int(k) in (1, 7, 8)])
+        self.assertIsNone(team["units"][3]["cell"])  # its square is not saved
+
+    def test_a_file_that_cannot_be_read(self):
+        self.put("acct1", "half.json", None, raw="{", mtime=1_600_000_000)
+        _title, p = self.opened("half")
+        self.assertEqual((p["state"], p["account"], p["back"], p["details"]["teams"]), ("unreadable", "Main account", "/modes", []))
+        self.assertIn("Save time of the file: 2020-09-13 12:26 UTC.", p["details"]["lines"][0])
+        self.assertIn("not valid JSON", p["details"]["lines"][1])
+        self.assertIsNone(modes_pages.result_doc(self.app, "acct1", "nope"))
+        self.assertIsNone(modes_pages.result_doc(self.app, "nope", "half"))
+
+    def test_the_list_and_the_page_say_the_same_of_a_teams_age(self):
+        self.put("acct1", "dura-t4-f1.json", lineup("dura", 4101, 5e9, login=6000, slots=(1, 7, 8)))
+        self.put("acct1", "lord.json", dict(lord(best=9e11), login_ms=6000))
+        for since, want in (({}, ("current", "current")), ({"heroes": {str(HERO_A): 7000, str(HERO_B): 5000}}, ("older", "older")),
+                            ({"artifacts": {"8001": 5000, "8002": 7000}}, ("older", "current"))):  # the Primal Lord team has the first one
+            self.sheet(**since)
+            rows = {x["result"]: x for x in self.listed()}
+            pages_ = {name: self.opened(name)[1] for name in ("dura-t4-f1", "lord")}
+            self.assertEqual(tuple(rows[n]["fresh"] for n in pages_), want, since)
+            for name, p in pages_.items():
+                self.assertEqual(p["fresh"], rows[name]["fresh"], name)
+                self.assertEqual([n for n in p["notes"] if n.startswith("Something")], [n for n in rows[name]["notes"] if n.startswith("Something")], name)
+
+    def test_the_standing_of_a_past_week_and_of_a_team_that_won_nothing(self):
+        self.put("acct1", "past.json", hunt(group=1))
+        self.put("acct1", "none.json", lineup("dura", 4101, 5e9, wins=0))
+        self.sheet([self.week(2)])
+        title, p = self.opened("past")
+        self.assertEqual((p["standing"], p["week"]["state"], title.split(":")[0], p["title"]), ("past", "past", "Dream Hunt, a past week", title))
+        self.assertEqual(self.opened("none")[1]["standing"], "nowin")
+        for name, want in (("past", "The best saved result of a week that is over"), ("none", "No winning team yet")):
+            text = visible(self.get(f"/modes/acct1/{name}")[2])
+            self.assertIn(want, text)
+            self.assertNotIn("The best saved result of its kind", text)
+
+    def test_the_condition_is_in_the_title_and_a_bare_start_file_has_its_modes_name(self):
+        self.put("acct1", "a.json", lord(share=0.4))
+        self.put("acct1", "primal-lord-1-start.json", {"teams": [{"heroes": [HERO_A], "squares": [1], "artifact": 8001}]})
+        title, p = self.opened("a")
+        self.assertEqual((title, p["condition"]), ("Primal Lord: name not known yet, with the boss at 40% of its health", "with the boss at 40% of its health"))
+        _title, p = self.opened("primal-lord-1-start")
+        self.assertEqual((p["mode"]["label"], p["text"], p["standing"]), ("Primal Lord", "no score saved", "other"))
+        self.assertTrue(any(x == "Kind of file: primal-lord, role teams." for x in p["details"]["lines"]), p["details"]["lines"])  # no part without a value
+
+    def test_why_a_team_cannot_be_used_is_said_once(self):
+        roster_file(self.root, "acct1", [HERO_A])
+        self.put("acct1", "dura-t4-f1.json", lineup("dura", 4101, 5e9))
+        _title, p = self.opened("dura-t4-f1")
+        self.assertEqual((p["standing"], p["why"]), ("other", "Can't be played: Hero2 is not on your roster."))
+        self.assertEqual([n for n in p["notes"] if "roster" in n], [])
+
+    def test_the_teams_of_a_file_with_several_groups_link_to_each_other(self):
+        doc = lineup("heroic-gauntlet", 4001, 30, slots=(1, 7, 8))
+        doc["stages"]["4002"] = lineup("heroic-gauntlet", 4002, 24)["stages"]["4002"]
+        doc["inputs"]["score"] = "kills"
+        self.put("acct1", "g.json", doc)
+        for query, other in (({}, 2), ({"stage": "4002"}, 1)):
+            self.assertEqual(self.opened("g", **query)[1]["others"],
+                             [{"number": other, "title": f"Heroic Gauntlet: level {other}", "href": f"/modes/acct1/g?stage={4000 + other}"}])
+
+    def test_a_result_in_pieces_is_the_whole_text(self):
+        for text, value in (("won 3 of 3 test battles", "3 of 3"), ("12.5 billion damage (average of 10 fresh test battles)", "12.5"),
+                            ("4 trillion damage as the typical best of 3 tries (average 3, best 5) (measured over 20)", "4"), ("one team, 3 of 3", None), ("no score", None), (None, None)):
+            got = modes_pages._score(text)
+            self.assertEqual(got and got["value"], value, text)
+            self.assertEqual("".join(v or "" for v in got.values()) if got else text, text)
+
+    def test_the_page_says_what_the_picture_says(self):
+        from unittest import mock
+        from gamelab.web import mode_cards
+        card = {"footer": "Whose levels.", "units": [{"kind": "hero", "tid": 1, "look": {"level": 99, "tier": "Test tier", "set": {"kind": "mixed", "tier": "V"}}}, {"kind": "pet", "tid": 9}]}
+        self.assertEqual(mode_cards.looks(card), {1: {"level": 99, "tier": "Test tier", "charm": "Mixed V"}})
+        for gems, words in (({"kind": "none"}, None), ({"kind": "partial", "gems": [1, 2]}, "2 of 3 charms"), ({"kind": "set", "name": "Try", "tier": "IV"}, "Try IV"), ({"kind": "plain", "tier": "II"}, "Charm II")):
+            self.assertEqual(mode_cards.looks({"units": [{"kind": "hero", "tid": 1, "look": {"set": gems}}]})[1]["charm"], words)
+        self.put("acct1", "hunt.json", hunt(fields=1))
+        with mock.patch.object(mode_cards, "build_card", return_value=(card, "newest")), mock.patch.object(mode_cards, "picture", return_value=("ready", "/modes-card/x.webp")):
+            team = self.opened("hunt")[1]["teams"][0]
+        self.assertEqual((team["units"][0]["level"], team["units"][0]["tier"], team["units"][0]["charm"], team["records"]), (99, "Test tier", "Mixed V", "Whose levels."))
+
+    def test_a_picture_has_a_state(self):
+        from unittest import mock
+        from gamelab.web import mode_cards
+        self.put("acct1", "hunt.json", hunt(fields=1))
+        for state, url, want, refresh in (("ready", "/modes-card/x.webp", {"state": "ready", "url": "/modes-card/x.webp"}, 30),
+                                          ("drawing", None, {"state": "drawing", "url": None}, 4), ("failed", "a reason", None, 30)):
+            with mock.patch.object(mode_cards, "build_card", return_value=({}, "newest")), mock.patch.object(mode_cards, "picture", return_value=(state, url)):
+                p = self.opened("hunt")[1]
+            self.assertEqual((p["teams"][0]["picture"], p["refresh"]), (want, refresh))
+            self.assertEqual("No picture: a reason" in p["details"]["teams"][0]["notes"], state == "failed")
+
+    def test_the_picture_is_of_the_login_the_file_names_for_the_page_and_the_check(self):
+        from unittest import mock
+        from gamelab.web import mode_cards, today
+        self.put("acct1", "lord.json", lord())
+        self.sheet()
+        real = today.read_results
+
+        def found(*args):  # as for a climb that the second machine ran: its login is on record elsewhere
+            results, newest = real(*args)
+            return [dict(r, login_ms=6000) for r in results], newest
+        loaded = modes.load_account(self.root, "acct1")
+        with mock.patch.object(today, "read_results", found), mock.patch.object(mode_cards, "build_card", side_effect=mode_cards.CardUnavailable("x")) as build:
+            played = [modes_pages.result_doc(self.app, "acct1", "lord", {}, x)["props"]["played"] for x in (None, loaded)]
+        self.assertEqual([c.args[2]["login_ms"] for c in build.call_args_list], [None, None])
+        self.assertEqual(played, ["1 Jan", None])

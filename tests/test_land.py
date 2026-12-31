@@ -47,7 +47,7 @@ class Env:
     def git(self, *a):
         self.git_calls.append(a)
         reply = self.replies.get(a[0], proc(stdout="a" * 40 + "\n" if a[0] == "rev-parse" else ""))
-        if a[:2] == ("merge-base", "--is-ancestor") and a[3] == "origin/main" and reply.returncode in (0, 1):
+        if a[:2] == ("merge-base", "--is-ancestor") and a[3] == land.MAIN and reply.returncode in (0, 1):
             reply = proc(self.on_main)
         if a[0] == "push" and not reply.returncode:
             self.views = list(self.after_push)
@@ -74,11 +74,10 @@ class Env:
     def clock(self):
         return self.now
 
-    def run(self, merge=False, timeout=1800, pr=7):
+    def run(self, merge=False, timeout=1800, pr=7, **more):
         out = io.StringIO()
-        with mock.patch.object(land.issue_row, "main", side_effect=AssertionError("a merge posts nothing")):
-            code = land.land(pr, merge, timeout, 30, gh=self.gh, sleep=self.sleep, clock=self.clock, out=out,
-                             git=self.git, personal=self.personal, data=self.data, credential=self.credential)
+        code = land.land(pr, merge, timeout, 30, gh=self.gh, sleep=self.sleep, clock=self.clock, out=out, git=self.git,
+                         personal=self.personal, data=self.data, credential=self.credential, **more)
         return code, out.getvalue()
 
     @property
@@ -225,9 +224,10 @@ class PushTest(unittest.TestCase):
         head = "a" * 40
         self.assertEqual(env.git_calls, [
             ("fetch", "origin", "pull/7/head", "refs/heads/main"), ("rev-parse", "--verify", "FETCH_HEAD"),
-            ("merge-base", "--is-ancestor", head, "origin/main"), ("merge-base", "--is-ancestor", "origin/main", head),
+            ("merge-base", "--is-ancestor", head, "refs/remotes/origin/main"),
+            ("merge-base", "--is-ancestor", "refs/remotes/origin/main", head),
             ("push", "--no-follow-tags", "origin", f"{head}:refs/heads/main")])
-        self.assertEqual(env.ranges, [f"origin/main..{head}"])
+        self.assertEqual(env.ranges, [f"refs/remotes/origin/main..{head}"])
 
     def test_main_moved_exits_8_rebase_needed(self):
         env, out = self.refused(8, merge_base=proc(1))
@@ -263,7 +263,7 @@ class PushTest(unittest.TestCase):
             self.assertEqual((got, env.merged), (code, []), out)
             self.assertIn(says, out)
             self.assertIn("the game data check", out)
-            self.assertEqual(env.data_ranges, ["origin/main.." + "a" * 40])
+            self.assertEqual(env.data_ranges, ["refs/remotes/origin/main.." + "a" * 40])
 
     def test_a_personal_check_that_cannot_run_is_never_a_pass(self):
         for n in (2, 4, -9):
@@ -392,7 +392,7 @@ class SameFolderTest(unittest.TestCase):
             asked, before = [], os.getcwd()
             os.chdir(other)  # called from another checkout, with git's own pointer to it as well
             try:
-                with mock.patch.object(land.issue_row, "ROOT", here), \
+                with mock.patch.object(land.github, "ROOT", here), \
                         mock.patch.dict(os.environ, GIT_DIR=str(other / ".git")), \
                         mock.patch.object(land.publisher, "asks", return_value=True), \
                         mock.patch.object(land.publisher, "check_address", asked.append):
@@ -434,7 +434,7 @@ class RealGitTest(unittest.TestCase):
     def main_log(self):
         return self.git("rev-list", "main", cwd="origin.git").stdout.split()
 
-    def land(self, head):
+    def land(self, head, **more):
         self.git("push", "-q", "../origin.git", f"{head}:refs/pull/7/head", cwd="fork")
         env = Env([view(OK, head=head)])
 
@@ -445,14 +445,32 @@ class RealGitTest(unittest.TestCase):
                 env.views = list(env.after_push)
             return p
         env.git = git
-        return env, *env.run(merge=True)
+        return env, *env.run(merge=True, **more)
 
     def test_a_fork_pull_request_of_several_commits_is_pushed_whole(self):
         one, two, three = self.commit("1"), self.commit("2"), self.commit("3")
         env, code, out = self.land(three)  # the commits exist only in the fork and under pull/7/head
         self.assertEqual(code, 0, out)
         self.assertEqual(self.main_log(), [three, two, one, self.root])  # the same commits, no merge commit
-        self.assertEqual(env.ranges, [f"origin/main..{three}"])
+        self.assertEqual(env.ranges, [f"refs/remotes/origin/main..{three}"])
+
+    def test_with_an_address_no_remote_is_asked(self):
+        one, two = self.commit("1"), self.commit("2")
+        self.git("push", "-q", "../origin.git", f"{self.root}:refs/tags/v0", cwd="fork")
+        self.git("remote", "set-url", "origin", "/made/up")
+        env, code, out = self.land(two, to=str(self.tmp / "origin.git"))
+        self.assertEqual((code, self.main_log()), (0, [two, one, self.root]), out)
+        self.assertEqual(env.ranges, [f"refs/remotes/origin/main..{two}"])
+        self.assertEqual(self.git("rev-parse", "refs/remotes/origin/main").stdout.strip(), two)  # as after a push to origin
+        self.assertEqual(self.git("tag").stdout, "")
+
+    def test_with_an_address_main_moved_on_the_server_only(self):
+        head = self.commit("1")
+        self.git("checkout", "-q", "-b", "other", self.root, cwd="fork")
+        self.commit("another session's merge")
+        self.git("push", "-q", "../origin.git", "other:main", cwd="fork")
+        env, code, out = self.land(head, to=str(self.tmp / "origin.git"))
+        self.assertEqual((code, env.merged), (8, []), out)
 
     def test_a_tag_on_the_head_is_not_pushed_along(self):
         head = self.commit("1")
@@ -484,6 +502,46 @@ class RealGitTest(unittest.TestCase):
         self.assertEqual((code, env.merged), (8, []), out)
         self.assertIn("rebase needed", out)
         self.assertEqual(self.git("rev-parse", "refs/remotes/origin/main").stdout.strip(), moved)
+
+    def shadowed(self, commit):
+        """Each kind of local ref that git takes for the short name origin/main before the remote-tracking one, at `commit`."""
+        self.git("fetch", "-q", str(self.tmp / "fork"), commit)
+        for ref in ("refs/tags/origin/main", "refs/heads/origin/main"):
+            for to in ("origin", str(self.tmp / "origin.git")):
+                self.git("update-ref", ref, commit)
+                yield to
+                self.git("update-ref", "-d", ref)
+
+    def test_a_local_ref_named_origin_main_hides_no_rebase(self):
+        head = self.commit("1")
+        self.git("checkout", "-q", "-b", "other", self.root, cwd="fork")
+        moved = self.commit("another session's merge")
+        self.git("push", "-q", "../origin.git", "other:main", cwd="fork")
+        for commit in (self.root, head):  # an old main; the head itself, as if it were merged already
+            for to in self.shadowed(commit):
+                env, code, out = self.land(head, to=to)
+                self.assertEqual((code, env.merged, self.main_log()), (8, [], [moved, self.root]), out)
+                self.assertIn("rebase needed", out)
+
+    def test_a_local_ref_named_origin_main_hides_no_commit_from_the_checks(self):
+        (self.tmp / "fork" / "x.pcap").write_text("made up\n", encoding="utf-8")
+        self.git("add", "x.pcap", cwd="fork")
+        bad = self.commit("a forbidden file")
+        self.git("rm", "-q", "x.pcap", cwd="fork")
+        head = self.commit("gone again")
+
+        def personal(env, commits):
+            return proc(int(bad in self.git("rev-list", commits).stdout.split()), stdout="a finding\n")
+        work = {"GAMELAB_WORK_DIR": str(self.tmp / "work")}
+        for name, check, says in (("data", lambda env, commits: land.data_check(commits), "x.pcap: blocked extension"),
+                                  ("personal", personal, "a finding")):
+            with mock.patch.object(Env, name, check), mock.patch.object(land.github, "ROOT", self.tmp / "clone"), \
+                    mock.patch.dict(os.environ, work):
+                for commit in (self.root, bad):  # an old main; the bad commit, which the range would then leave out
+                    for to in self.shadowed(commit):
+                        env, code, out = self.land(head, to=to)
+                        self.assertEqual((code, env.merged, self.main_log()), (1, [], [self.root]), out)
+                        self.assertIn(says, out)
 
 
 if __name__ == "__main__":

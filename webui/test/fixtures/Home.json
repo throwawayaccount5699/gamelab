@@ -1,0 +1,327 @@
+{
+  "page": "Home",
+  "title": "Main account",
+  "shell": {
+    "audience": "site",
+    "hosted": false,
+    "current": "/",
+    "section": "/",
+    "banners": []
+  },
+  "props": {
+    "hosted": false,
+    "refresh": 30,
+    "account": "Main account",
+    "fresh": {
+      "line": [
+        {
+          "text": "From your login "
+        },
+        {
+          "text": "yesterday"
+        },
+        {
+          "text": "."
+        }
+      ],
+      "amber": null,
+      "later": null,
+      "also": [],
+      "rows": [
+        {
+          "name": "Your newest login",
+          "when": [
+            {
+              "text": "yesterday"
+            }
+          ],
+          "renew": "A new one counts here as soon as it is read."
+        }
+      ]
+    },
+    "day": {
+      "title": "Do now",
+      "at": null,
+      "next": false
+    },
+    "waiting": 2,
+    "said": null,
+    "steps": [
+      {
+        "kind": "play",
+        "title": "Play stage 12",
+        "sub": "AFK stages, 11 of 40 done",
+        "state": "stale",
+        "href": "/stage/12",
+        "button": "See the formation",
+        "reason": "Won 3 of 3 test battles.",
+        "team": [
+          {
+            "id": 1,
+            "href": "/hero/1",
+            "name": "Bramblewright",
+            "face": "/art/unit/1"
+          },
+          {
+            "id": 2,
+            "href": "/hero/2",
+            "name": "Test Hero",
+            "face": "/art/unit/2"
+          },
+          {
+            "id": 3,
+            "href": "/hero/3",
+            "name": "Ash & Oak",
+            "face": "/art/unit/3"
+          },
+          {
+            "id": 4,
+            "href": "/hero/4",
+            "name": "Fern",
+            "face": "/art/unit/4"
+          },
+          {
+            "id": 5,
+            "href": "/hero/5",
+            "name": "Moss",
+            "face": null
+          }
+        ],
+        "meter": {
+          "done": 11,
+          "cap": 40,
+          "reach": 15
+        }
+      },
+      {
+        "kind": "sweep",
+        "title": "Sweep Test Tower",
+        "sub": "Floors 3 to 5",
+        "state": "sweep",
+        "href": "/today",
+        "button": "See it on Today",
+        "reason": null,
+        "team": [],
+        "meter": {
+          "done": 2,
+          "cap": 8,
+          "reach": 5
+        }
+      }
+    ],
+    "upgrade": {
+      "said": null,
+      "href": "/upgrades",
+      "name": "Test Charm",
+      "from": 1,
+      "to": 3,
+      "icon": "/art/fairy/1",
+      "costs": [
+        {
+          "name": "Blue Dust",
+          "amount": "30"
+        }
+      ],
+      "after": "After you win Test Tower floor 8",
+      "changed": false,
+      "claim": "Claim 2 rewards first",
+      "note": "4 of 5 teams use it."
+    },
+    "panel": {
+      "summary": "1 of 2 ready. Resets at 00:00 UTC.",
+      "closed": "Closed today",
+      "rows": [
+        {
+          "group": "line",
+          "name": "AFK stages",
+          "href": "/today",
+          "state": "stale",
+          "meter": {
+            "done": 11,
+            "cap": 40,
+            "reach": 15
+          },
+          "reach": "Your teams reach stage 15",
+          "icon": null,
+          "team": [
+            {
+              "id": 1,
+              "href": "/hero/1",
+              "name": "Bramblewright",
+              "face": "/art/unit/1"
+            },
+            {
+              "id": 2,
+              "href": "/hero/2",
+              "name": "Test Hero",
+              "face": "/art/unit/2"
+            },
+            {
+              "id": 3,
+              "href": "/hero/3",
+              "name": "Ash & Oak",
+              "face": "/art/unit/3"
+            },
+            {
+              "id": 4,
+              "href": "/hero/4",
+              "name": "Fern",
+              "face": "/art/unit/4"
+            },
+            {
+              "id": 5,
+              "href": "/hero/5",
+              "name": "Moss",
+              "face": null
+            }
+          ],
+          "foes": [],
+          "figure": null,
+          "note": null
+        },
+        {
+          "group": "dura",
+          "name": "Test Tower",
+          "href": "/today",
+          "state": "sweep",
+          "meter": {
+            "done": 2,
+            "cap": 8,
+            "reach": 5
+          },
+          "reach": "Sweep 3 to 5",
+          "icon": null,
+          "team": [],
+          "foes": [],
+          "figure": null,
+          "note": null
+        },
+        {
+          "group": "legend",
+          "name": "Tower of Tests",
+          "href": "/modes",
+          "state": "closed",
+          "meter": null,
+          "reach": null,
+          "icon": "/art/faction/1",
+          "team": [],
+          "foes": [],
+          "figure": null,
+          "note": null
+        },
+        {
+          "group": "other",
+          "name": "Made-up Boss",
+          "href": "/today",
+          "state": "stale",
+          "meter": null,
+          "reach": null,
+          "icon": null,
+          "team": [
+            {
+              "id": 1,
+              "href": "/hero/1",
+              "name": "Bramblewright",
+              "face": "/art/unit/1"
+            },
+            {
+              "id": 2,
+              "href": "/hero/2",
+              "name": "Test Hero",
+              "face": "/art/unit/2"
+            },
+            {
+              "id": 3,
+              "href": "/hero/3",
+              "name": "Ash & Oak",
+              "face": "/art/unit/3"
+            }
+          ],
+          "foes": [
+            {
+              "id": 9,
+              "name": "Gloomtoad",
+              "face": "/art/unit/9",
+              "href": null
+            }
+          ],
+          "figure": {
+            "value": "12",
+            "unit": "billion damage"
+          },
+          "note": "Average of 10 test battles."
+        },
+        {
+          "group": "other",
+          "name": "Made-up Week",
+          "href": "/modes",
+          "state": "missing",
+          "meter": null,
+          "reach": null,
+          "icon": null,
+          "team": [],
+          "foes": [],
+          "figure": null,
+          "note": "Open until 9 Oct."
+        }
+      ]
+    },
+    "panel_broken": false,
+    "others": [
+      {
+        "name": "Made-up Fair",
+        "text": "No simulation yet.",
+        "opens": null,
+        "closes": [
+          {
+            "text": "Closes on "
+          },
+          {
+            "text": "5 Oct (in 3 days)"
+          },
+          {
+            "text": "."
+          }
+        ]
+      }
+    ],
+    "ends": [
+      {
+        "name": "Made-up Fair",
+        "when": [
+          {
+            "text": "5 Oct (in 3 days)"
+          }
+        ],
+        "near": true
+      }
+    ],
+    "ends_broken": false,
+    "season": {
+      "when": [
+        {
+          "text": "The season ends on "
+        },
+        {
+          "text": "9 Oct (in 7 days)"
+        },
+        {
+          "text": "."
+        }
+      ],
+      "days": 7
+    },
+    "details": {
+      "notes": [
+        "built with another pack <b>"
+      ],
+      "commands": [
+        {
+          "text": "Make a new upgrade plan",
+          "code": "python -m made.up"
+        }
+      ]
+    },
+    "headline": "Play stage 12, then sweep three floors"
+  }
+}

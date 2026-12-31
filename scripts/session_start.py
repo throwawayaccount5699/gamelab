@@ -1,19 +1,17 @@
-"""Print what a session needs at start (AGENTS.md section 3) in one short screen.
+"""Print what a session needs at start in one short screen.
 
-Why: every session ran the same half-dozen commands by hand (uv sync, the coordination issue, open pull requests,
-the journal) and read the whole 12 KB issue body to find the few rows still open. This prints only the open rows,
-the last comments, the open pull requests and the newest journal headings, so the agent's context starts small.
+Why: every session ran the same half-dozen commands by hand (uv sync, the task queue, open pull requests, the journal).
+This prints the size of the queue, the claimed items, the open pull requests and the newest journal headings, so the
+agent's context starts small.
 
-The issue and the journal are in the private notes checkout (`gamelab.paths.notes_dir`, ENV-7), the pull requests in
+The queue and the journal are in the private notes checkout (`gamelab.paths.notes_dir`), the pull requests in
 this repository. Without that checkout, as on an outside contributor's machine, one line says so and the rest is
 printed. When the files that let the personal check find the accounts' own values are missing or older than the newest
 capture, it writes them again (`tools.accounts seeds`, then the local list) and `account seeds: refreshed` gives their
 number; when that fails the line says what to run. It is silent where there are no captures.
 
-It cannot load MCP tools: the closing line reminds the agent to load REA (AGENTS.md section 3).
-
-Only issues, comments and pull requests of the owner, members and collaborators are printed, the rest as a count:
-sessions act on this text, and in a public repository anyone can write some (ENV-7, `scripts/issue_row.py`). The
+Only pull requests of the owner, members and collaborators are printed, the rest as a count:
+sessions act on this text, and in a public repository anyone can write some (`scripts/github.py`). The
 `privacy:` line says whether the hooks are installed, whether commits here carry the noreply address, how many
 patterns the local list has, how many lines the allow file lets pass, what
 `scripts/check_personal.py --github` found in the hosted texts (patterns, and the accounts' own values), and until which
@@ -21,12 +19,13 @@ day the repository's interaction limit holds, which GitHub ends after six months
 it is renewed. A part that could not be read says `not checked`; nothing personal is
 printed.
 
-    .venv/bin/python scripts/session_start.py [--comments N] [--no-sync]
+    .venv/bin/python scripts/session_start.py [--no-sync]
 
 Needs `gh` signed in. It writes three things only: what `uv sync` does to `.venv/`, the seed files in WORK/keys, and the
 renewed interaction limit on GitHub.
 """
 import argparse
+import collections
 import datetime
 import json
 import os
@@ -37,7 +36,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import check_personal  # noqa: E402
-import issue_row  # noqa: E402
+import github  # noqa: E402
+import notes  # noqa: E402
+import queue_row  # noqa: E402
 from gamelab import paths  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -55,8 +56,8 @@ def run(*cmd, check=False):
 
 
 def gh(*args):
-    """The output of gh in this repository; issue_row.Stop when it is missing, signed out or fails."""
-    return issue_row.code_gh(*args)
+    """The output of gh in this repository; github.Stop when it is missing, signed out or fails."""
+    return github.code_gh(*args)
 
 
 def personal(*args):
@@ -125,7 +126,7 @@ def limit_state():
         if not limit.get("expires_at"):
             return "NO interaction limit"
         left = datetime.datetime.fromisoformat(limit["expires_at"]) - datetime.datetime.now(datetime.timezone.utc)
-    except (issue_row.Stop, ValueError, TypeError):  # TypeError: a time without a zone
+    except (github.Stop, ValueError, TypeError):  # TypeError: a time without a zone
         return "interaction limit not checked"
     state = f"interaction limit {limit.get('limit')} until {limit['expires_at'][:10]}"
     if left >= datetime.timedelta(days=RENEW_DAYS):
@@ -135,7 +136,7 @@ def limit_state():
                             f"limit={limit['limit']}", "-f", "expiry=six_months"))
         if new["expires_at"] <= limit["expires_at"]:
             raise ValueError
-    except (issue_row.Stop, ValueError, KeyError, TypeError):
+    except (github.Stop, ValueError, KeyError, TypeError):
         return f"{state}, NOT renewed"
     return f"interaction limit renewed until {new['expires_at'][:10]}"
 
@@ -185,18 +186,6 @@ def seeds_line():
     return f"account seeds: refreshed ({done})"
 
 
-def open_rows(body):
-    """Table rows of the issue whose Status column does not start with 'done' (claimed or in progress)."""
-    rows = []
-    for line in body.splitlines():
-        cells = [c.strip() for c in line.strip().strip("|").split("|")]
-        if len(cells) < 5 or not re.fullmatch(r"[A-Z]+-\d+", cells[0]):
-            continue
-        if not cells[-1].lower().startswith(("done", "answered")):
-            rows.append(f"  {cells[0]:<9} {cells[-2][:24]:<24} {cells[-1][:90]}")
-    return rows
-
-
 def journal_heads(notes, n=3):
     """The newest headings of NOTES/docs/journal.md."""
     try:
@@ -207,33 +196,20 @@ def journal_heads(notes, n=3):
     return heads[-n:]
 
 
-def print_issue(comments_shown, outside):
-    """The coordination issue's open rows and last comments, read from the notes checkout."""
+def queue_lines(folder):
+    """The task queue in the notes: how many items, how many in each section, and the ones that are claimed."""
     try:
-        issues, outside["issue"] = issue_row.coordination_issues(issue_row.gh)
-        if len(issues) == 1:
-            data = json.loads(issue_row.gh("issue", "view", issues[0], "--json", "body,comments"))
-    except issue_row.GhFailed:
-        print("coordination issue: gh cannot read it from the notes checkout "
-              "(cannot read claims; say so before claiming)")
-        return
-    except issue_row.Stop:
-        issues = []
-    if len(issues) > 1:
-        print(f"coordination issue: {len(issues)} open issues have its title (#{', #'.join(issues)}); "
-              f"cannot read claims, say so before claiming")
-        return
-    if not issues:
-        print("coordination issue: NOT FOUND (cannot read claims; say so before claiming)")
-        return
-    comments, outside["comment"] = issue_row.inside(data["comments"])
-    rows = open_rows(data["body"])
-    print(f"\ncoordination issue #{issues[0]}: {len(rows)} rows not done")
-    print("\n".join(rows))
-    print(f"\nlast {comments_shown} comments:")
-    for c in comments[-comments_shown:]:
-        first = " ".join(c["body"].split())[:300]
-        print(f"  [{c['createdAt'][:16]}] {first}")
+        text = queue_row.read_queue(folder)
+        rows = [r for r in queue_row.read_tables(text)[0] if queue_row.id_of(r)]
+    except notes.Stop as e:
+        return [f"queue: cannot be read ({e}); say so before claiming"]
+    claimed = [queue_row.id_of(r) for r in rows
+               if "status" in r.columns and queue_row.CLAIMED.match(r.cells[queue_row.column(r, "Status")])]
+    sections = collections.Counter(r.section for r in rows)
+    return [f"queue: {len(rows)} items (scripts/queue_row.py list)", *(f"  {n:>3} {name}" for name, n in sections.items()),
+            f"  claimed: {', '.join(claimed) or 'none'}",
+            *([f"  {'; '.join(double.values())}: no command writes until {queue_row.QUEUE} is corrected"]
+              if (double := queue_row.doubles(text)) else [])]
 
 
 def pc_line():
@@ -245,7 +221,6 @@ def pc_line():
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--comments", type=int, default=3, help="how many of the issue's last comments to show")
     ap.add_argument("--no-sync", action="store_true", help="skip uv sync")
     a = ap.parse_args(argv)
 
@@ -263,34 +238,33 @@ def main(argv=None):
     if seeds:
         print(seeds)
     try:
-        notes = paths.notes_dir()
+        folder = paths.notes_dir()
     except paths.InsideRepoError:
-        notes = None
+        folder = None
         print("notes: folder refused, it is this repository or inside a source tree")
     outside = {}
-    if notes:
-        print(f"notes: {notes.name} ok")
-        print_issue(a.comments, outside)
+    if folder:
+        print(f"notes: {folder.name} ok")
+        print("\n" + "\n".join(queue_lines(folder)))
     else:
-        print(issue_row.NO_NOTES)
+        print("queue: not available (no notes checkout)")
 
     try:
-        prs, outside["pull request"] = issue_row.pull_requests(gh, "open")
-    except issue_row.Stop:
+        prs, outside["pull request"] = github.pull_requests(gh, "open")
+    except github.Stop:
         prs = []
     print(f"\nopen pull requests: {len(prs)}")
     for p in prs:
         print(f"  #{p['number']} {p['headRefName']}: {p['title'][:100]}")
-    if issue_row.outside_line(outside):
-        print("\n" + issue_row.outside_line(outside))
+    if github.outside_line(outside):
+        print("\n" + github.outside_line(outside))
 
     pc = pc_line()
     if pc:
         print(f"\n{pc}")
 
-    if notes:
-        print("\nnewest journal sections: " + " | ".join(journal_heads(notes)))
-    print("\nNext: load REA (ToolSearch '+rea', then binary_session {}) and report Ghidra's tool_availability.")
+    if folder:
+        print("\nnewest journal sections: " + " | ".join(journal_heads(folder)))
 
 
 if __name__ == "__main__":

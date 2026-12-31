@@ -2,6 +2,7 @@
 import unittest
 from pathlib import Path
 
+import tests  # noqa: F401  (its guard)
 from tools import srv_run
 
 LOG = """[01:00:00] session 1 connected from ('127.0.0.1', 50000)

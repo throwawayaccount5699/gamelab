@@ -65,6 +65,7 @@ from pathlib import Path
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from gamelab import luajit  # noqa: E402
 from gamelab.sim import search_key  # noqa: E402
 from tools import accounts, lineup, lineup_seeds, record_file, run_cost  # noqa: E402
 
@@ -91,6 +92,7 @@ def code_digest(root=ROOT):
     h = hashlib.sha256()
     for f in files:
         h.update(f.relative_to(root).as_posix().encode() + b"\0" + f.read_bytes() + b"\0")
+    h.update(luajit.digest())  # nothing for the stock engine
     return h.hexdigest()[:16]
 
 

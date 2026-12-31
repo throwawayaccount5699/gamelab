@@ -14,7 +14,7 @@ change, its test cases (the failing ones first) and the command that checks it. 
 to become a script, and which mistakes a check in code should catch from now on.
 
 Finish in one of two ways, never with "waiting":
-- **Done:** what changed, each check with its result, and the commit.
+- **Done:** the plan, with every part named above.
 - **Questions:** what is blocked, and what you need decided. Give your recommendation.
 
 If you are told that your budget is used up, stop and hand back what you have.

@@ -90,7 +90,6 @@ class NotesCase(unittest.TestCase):
         self.git(self.tmp, "clone", "-q", str(self.origin), str(self.notes))
         self.write(self.notes / JOURNAL, "# Journal\n")
         self.write(self.notes / FINDINGS, "# Findings\n")
-        self.write(self.notes / ".gitattributes", f"{JOURNAL} merge=union\n{FINDINGS} merge=union\n")
         self.git(self.notes, "add", "-A")
         self.git(self.notes, "commit", "-q", "-m", "start")
         self.git(self.notes, "push", "-q", "origin", "HEAD:main")
@@ -123,23 +122,11 @@ class NotesCase(unittest.TestCase):
     def head(self, repo=None):
         return self.git(repo or self.notes, "rev-parse", "main")
 
-    def other_pushes(self, path=JOURNAL, text="## The other session's entry\n\n- Flumph.\n"):
-        """Another clone appends to `path` (or creates it) and pushes."""
-        other = self.tmp / "other"
-        if not other.exists():
-            self.git(self.tmp, "clone", "-q", str(self.origin), str(other))
-        self.git(other, "pull", "-q")
-        file = other / path
-        self.write(file, (file.read_text(encoding="utf-8") + "\n" if file.exists() else "") + text)
-        self.git(other, "add", "-A")
-        self.git(other, "commit", "-q", "-m", "other")
-        self.git(other, "push", "-q", "origin", "HEAD:main")
-
 
 class Where(NotesCase):
     def test_no_notes_folder_exits_3(self):
         os.environ["GAMELAB_NOTES_DIR"] = str(self.tmp / "nope")
-        for argv in (["where"], ["add", "journal", "x"], ["push", "-m", "x"]):
+        for argv in (["where"], ["add", "journal", "x"], ["commit", "-m", "x"]):
             self.assertEqual(self.run_(*argv), 3)
             self.assertEqual(self.out, "notes: not available\n")
 
@@ -149,7 +136,7 @@ class Where(NotesCase):
 
     def test_folder_inside_the_repository_is_refused(self):
         os.environ["GAMELAB_NOTES_DIR"] = str(ROOT / "docs")
-        for argv in (["where"], ["add", "journal", "x"], ["push", "-m", "x"]):
+        for argv in (["where"], ["add", "journal", "x"], ["commit", "-m", "x"]):
             self.assertEqual(self.run_(*argv), 2)
             self.assertIn("refusing", self.out)
 
@@ -196,7 +183,7 @@ class Add(NotesCase):
     def test_not_on_main_writes_nothing(self):
         self.git(self.notes, "switch", "-q", "-c", "side")
         self.assertEqual(self.add(), 2)
-        self.assertEqual(self.run_("push", "-m", "x"), 2)
+        self.assertEqual(self.run_("commit", "-m", "x"), 2)
         self.assertEqual(self.status(), "")
 
     def test_foreign_changes_write_nothing(self):
@@ -218,7 +205,7 @@ class Add(NotesCase):
                 change()
                 before, head = self.status(), self.head()
                 self.assertEqual(self.add(), 2)
-                self.assertEqual(self.run_("push", "-m", "x"), 2)
+                self.assertEqual(self.run_("commit", "-m", "x"), 2)
                 self.assertEqual((self.status(), self.head()), (before, head))
                 self.git(self.notes, "reset", "-q", "--hard")
                 self.git(self.notes, "clean", "-qfd")
@@ -227,7 +214,7 @@ class Add(NotesCase):
         self.assertEqual(self.add(), 0)
         with open(self.notes / JOURNAL, "a", encoding="utf-8", newline="\n") as f:
             f.write("by hand\n")
-        self.assertEqual(self.run_("push", "-m", "x"), 2)
+        self.assertEqual(self.run_("commit", "-m", "x"), 2)
         self.assertEqual(self.add("findings"), 2)
 
     def test_not_a_checkout_and_a_code_checkout_are_refused(self):
@@ -257,7 +244,7 @@ class Add(NotesCase):
         before = (self.notes / JOURNAL).read_bytes()
         self.assertEqual(self.add(text=ENTRY.rstrip("\n")), 2)
         self.assertEqual((self.notes / JOURNAL).read_bytes(), before)
-        self.assertEqual(self.run_("push", "-m", "x"), 0, self.out)
+        self.assertEqual(self.run_("commit", "-m", "x"), 0, self.out)
         self.assertEqual(self.add(), 2)  # also once it is committed
 
     def test_unknown_kind(self):
@@ -266,27 +253,57 @@ class Add(NotesCase):
         self.assertEqual(self.status(), "")
 
 
-class Push(NotesCase):
-    def test_commits_and_pushes_every_added_file(self):
+class Commit(NotesCase):
+    def test_commits_every_added_file(self):
         self.add()
         self.add("plan:ENV-7")
-        self.assertEqual(self.run_("push", "-m", "two notes"), 0, self.out)
+        self.assertEqual(self.run_("commit", "-m", "two notes"), 0, self.out)
+        self.assertEqual(self.out, "committed: 2 file(s); 1 commit(s) wait for the maintainer's push\n")
         self.assertEqual(self.status(), "")
-        self.assertEqual(self.head(), self.head(self.origin))
-        self.assertEqual(self.git(self.origin, "log", "-1", "--format=%s", "main"), "two notes")
-        self.assertIn(ENTRY.strip(), self.git(self.origin, "show", f"main:{JOURNAL}"))
-        self.assertEqual(self.run_("push", "-m", "again"), 0)
-        self.assertEqual(self.out, "notes: nothing to push\n")
+        self.assertEqual(self.git(self.notes, "log", "-1", "--format=%s"), "two notes")
+        self.assertEqual(self.git(self.notes, "show", f"HEAD:{JOURNAL}"), "# Journal\n\n" + ENTRY.strip())
+        self.assertEqual(self.git(self.notes, "show", "HEAD:docs/plans/ENV-7.md"), ENTRY.strip())
+
+    def test_nothing_to_commit(self):
+        head = self.head()
+        self.assertEqual(self.run_("commit", "-m", "x"), 0)
+        self.assertEqual(self.out, "notes: nothing to commit; 0 commit(s) wait for the maintainer's push\n")
+        self.assertEqual(self.head(), head)
+
+    def test_it_sends_nothing_and_counts_the_commits_that_wait(self):
+        sent = self.head(self.origin)
+        for n, kind in enumerate(("journal", "findings"), 1):
+            self.add(kind)
+            self.assertEqual(self.run_("commit", "-m", "mine"), 0, self.out)
+            self.assertIn(f"; {n} commit(s) wait for the maintainer's push\n", self.out)
+        self.assertEqual(self.head(self.origin), sent)
+        self.origin.rename(self.tmp / "away.git")
+        self.add("plan:ENV-7")
+        self.assertEqual(self.run_("commit", "-m", "mine"), 0, self.out)  # no network is needed
+        self.assertIn("; 3 commit(s) wait for the maintainer's push\n", self.out)
+        self.assertEqual((self.status(), self.head(self.tmp / "away.git")), ("", sent))
+
+    def test_a_checkout_that_does_not_know_origin_gives_no_count(self):
+        self.git(self.notes, "remote", "remove", "origin")
+        self.add()
+        self.assertEqual((self.run_("commit", "-m", "x"), self.out), (0, "committed: 1 file(s)\n"))
+
+    def test_push_is_no_command(self):
+        self.add()
+        head = self.head()
+        with self.assertRaises(SystemExit) as stop, contextlib.redirect_stderr(io.StringIO()):
+            notes.main(["push", "-m", "x"])
+        self.assertEqual((stop.exception.code, self.head(), self.head(self.origin)), (2, head, head))
 
     def test_empty_message(self):
         self.add()
-        self.assertEqual(self.run_("push", "-m", " "), 2)
+        self.assertEqual(self.run_("commit", "-m", " "), 2)
 
     def test_data_check_stops_the_commit(self):
         head = self.head()
         self.add(text="Zorblatt " + "ab" * 600)
         before = self.status()
-        self.assertEqual(self.run_("push", "-m", "x"), 1)
+        self.assertEqual(self.run_("commit", "-m", "x"), 1)
         self.assertIn(JOURNAL, self.out)
         self.assertEqual((self.head(), self.status()), (head, before))
 
@@ -301,8 +318,8 @@ class Push(NotesCase):
 
         self.add()
         with mock.patch.object(notes, "data_check", then_edit):
-            self.assertEqual(self.run_("push", "-m", "x"), 0, self.out)
-        self.assertEqual(self.git(self.origin, "show", f"main:{JOURNAL}"), "# Journal\n\n" + ENTRY.strip())
+            self.assertEqual(self.run_("commit", "-m", "x"), 0, self.out)
+        self.assertEqual(self.git(self.notes, "show", f"HEAD:{JOURNAL}"), "# Journal\n\n" + ENTRY.strip())
         self.assertIn("by hand", (self.notes / JOURNAL).read_text(encoding="utf-8"))
         self.assertEqual(self.add("findings"), 2)  # the hand edit is still there, and still not the tools' own
 
@@ -325,13 +342,13 @@ class Push(NotesCase):
         head = self.head()
         self.add()
         with self.during_the_data_check(stage):
-            self.assertEqual(self.run_("push", "-m", "x"), 2, self.out)
+            self.assertEqual(self.run_("commit", "-m", "x"), 2, self.out)
         self.assertRegex(self.out, r"\A[^\n]*index changed during the data check[^\n]*nothing committed[^\n]*\n\Z")
         self.assertEqual((self.head(), self.head(self.origin)), (head, head))
         self.assertEqual(self.git(self.notes, "diff", "--cached", "--name-only"), "hand.md")  # theirs stays staged
         self.git(self.notes, "rm", "-q", "-f", "hand.md")
-        self.assertEqual(self.run_("push", "-m", "x"), 0, self.out)
-        self.assertEqual(self.git(self.origin, "show", "--format=", "--name-only", "main"), JOURNAL)
+        self.assertEqual(self.run_("commit", "-m", "x"), 0, self.out)
+        self.assertEqual(self.git(self.notes, "show", "--format=", "--name-only", "HEAD"), JOURNAL)
 
     def side_branch(self):
         """A branch `side` with a commit that no data check read; returns the commit."""
@@ -362,7 +379,7 @@ class Push(NotesCase):
             self.out = out.getvalue()
             return code
 
-        for name, command in (("add", lambda: self.add("findings")), ("push", lambda: self.run_("push", "-m", "x")),
+        for name, command in (("add", lambda: self.add("findings")), ("commit", lambda: self.run_("commit", "-m", "x")),
                               ("set", lambda: queue("set", "ENV-3", "half")),
                               ("claim", lambda: queue("claim", "ENV-3")),
                               ("done", lambda: queue("done", "ENV-3"))):
@@ -392,85 +409,9 @@ class Push(NotesCase):
         os.environ["GAMELAB_WORK_DIR"] = os.path.relpath(self.tmp / "work")  # relative to here, not to the notes
         head = self.head()
         self.add(text="Zorblatt FLUMPH-key-0001")
-        self.assertEqual(self.run_("push", "-m", "x"), 1)
+        self.assertEqual(self.run_("commit", "-m", "x"), 1)
         self.assertNotIn("0001", self.out)
         self.assertEqual(self.head(), head)
-
-    def test_rebases_first_and_keeps_both_entries(self):
-        self.other_pushes()
-        self.add()
-        self.assertEqual(self.run_("push", "-m", "mine"), 0, self.out)
-        text = self.git(self.origin, "show", f"main:{JOURNAL}")
-        for line in ("## A made-up entry", "- **Zorblatt** counted to three.", "## The other session's entry", "- Flumph."):
-            self.assertEqual(text.count(line), 1, line)
-        self.assertEqual(self.git(self.origin, "rev-list", "--count", "--merges", "main"), "0")
-
-    def race(self, times):
-        """Another clone pushes just before each of the first `times` pushes; returns the list of pushes tried."""
-        real, tried = notes.git, []
-
-        def git(folder, *args):
-            if args[0] == "push":
-                tried.append(args)
-                if len(tried) <= times:
-                    self.other_pushes(FINDINGS, f"Race {len(tried)}.\n")
-            return real(folder, *args)
-
-        patch = mock.patch.object(notes, "git", git)
-        patch.start()
-        self.addCleanup(patch.stop)
-        return tried
-
-    def test_rejected_once_is_tried_again(self):
-        tried = self.race(1)
-        self.add()
-        self.assertEqual(self.run_("push", "-m", "mine"), 0, self.out)
-        self.assertEqual(len(tried), 2)
-        self.assertEqual(self.head(), self.head(self.origin))
-
-    def test_rejected_twice_gives_up(self):
-        tried = self.race(5)
-        self.add()
-        self.assertEqual(self.run_("push", "-m", "mine"), 4)
-        self.assertIn("not pushed", self.out)
-        self.assertEqual(len(tried), 2)
-        self.assertEqual(self.git(self.notes, "log", "-1", "--format=%s"), "mine")
-
-    def test_no_network_keeps_the_commit_and_a_later_push_sends_it(self):
-        self.add()
-        self.origin.rename(self.tmp / "away.git")
-        self.assertEqual(self.run_("push", "-m", "mine"), 4)
-        self.assertIn("not pushed", self.out)
-        self.assertEqual((self.status(), self.git(self.notes, "log", "-1", "--format=%s")), ("", "mine"))
-        (self.tmp / "away.git").rename(self.origin)
-        self.assertEqual(self.run_("push", "-m", "unused"), 0, self.out)
-        self.assertEqual(self.head(), self.head(self.origin))
-
-    def test_an_entry_added_during_the_push_asks_for_another_push(self):
-        real, late = notes.git, []
-
-        def git(folder, *args):
-            if args[0] == "fetch" and not late:  # after the commit, when the lock is free again
-                late.append(notes.main(["add", "findings", str(self.tmp / "entry.md")]))
-            return real(folder, *args)
-
-        self.other_pushes("docs/plans/ENV-7.md", "Another plan.\n")
-        self.add()
-        with mock.patch.object(notes, "git", git):
-            self.assertEqual(self.run_("push", "-m", "mine"), 4, self.out)
-        self.assertEqual(late, [0])
-        self.assertRegex(self.out, r"not pushed: a change arrived [^\n]*during the push[^\n]*run `push` again\n\Z")
-        self.assertNotIn("conflict", self.out)
-        self.assertEqual(self.run_("push", "-m", "late"), 0, self.out)
-        self.assertEqual((self.status(), self.head()), ("", self.head(self.origin)))
-
-    def test_conflict_leaves_the_commit_and_no_rebase_behind(self):
-        self.other_pushes("docs/plans/ENV-7.md", "Another plan.\n")
-        self.add("plan:ENV-7")
-        self.assertEqual(self.run_("push", "-m", "mine"), 4)
-        self.assertIn("docs/plans/ENV-7.md", self.out)
-        self.assertEqual(self.git(self.notes, "symbolic-ref", "--short", "HEAD"), "main")
-        self.assertEqual((self.status(), self.git(self.notes, "log", "-1", "--format=%s")), ("", "mine"))
 
 
 if __name__ == "__main__":

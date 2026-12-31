@@ -1,0 +1,18 @@
+{
+  "page": "Heroes",
+  "title": "Heroes, page 2",
+  "shell": {"audience": "site", "hosted": false, "current": "/heroes?page=2&faction=1", "section": "/heroes", "banners": []},
+  "props": {
+    "account": {"label": "Main account", "fresh": {"line": [{"text": "From your login today."}], "warning": null, "reasons": [],
+      "sources": [{"name": "Hero list", "login": "2 Jan", "renew": "Read anew after a login."}]}},
+    "filters": [{"name": "Faction", "options": [{"label": "All", "on": false, "count": "120", "href": "/heroes"}, {"label": "Red & blue", "on": true, "count": "103", "href": "/heroes?faction=1", "icon": "/art/faction/7"},
+      {"label": "Green", "on": false, "count": "0", "href": null}]}],
+    "count": 103, "of": 120, "clear": "/heroes",
+    "pager": {"page": 2, "last": 3, "previous": "/heroes?faction=1", "next": "/heroes?faction=1&page=3", "jumps": [{"page": 1, "href": "/heroes?faction=1"}, {"page": 3, "href": "/heroes?faction=1&page=3"}]},
+    "heroes": [
+      {"id": 7, "name": "Anna <b>", "face": "/art/unit/7", "icon": "/art/faction/7", "faction": "Red & blue", "job": "Mage", "own": {"state": "owned", "text": "Quality 9, level 120"}},
+      {"id": 8, "name": "Bert", "face": null, "faction": "Red & blue", "job": "Tank", "own": {"state": "hired", "text": "Hired until 5 Jan"}},
+      {"id": 9, "name": "Cleo", "face": null, "faction": "Red & blue", "job": "Tank", "own": {"state": "not", "text": "Not owned"}}
+    ]
+  }
+}

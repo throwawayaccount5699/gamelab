@@ -218,11 +218,11 @@ def glossary(lua, text, keys):
     return out
 
 
-def to_html_stats(texts, labels):
-    """Run `richtext.to_html` over `texts`: (unknown tag count, unknown link count, bare sprite count)."""
+def markup_stats(texts, labels):
+    """Run `richtext.to_nodes` over `texts`: (unknown tag count, unknown link count, bare sprite count)."""
     unknown = unknown_link = bare = 0
     for t in texts:
-        _, s = richtext.to_html(t, labels)
+        _, s = richtext.to_nodes(t, labels)
         unknown += sum(s["unknown"].values())
         unknown_link += s["unknown_link"]
         bare += s["bare_sprite"]
@@ -242,6 +242,19 @@ def fallback(texts):
 
 
 _LINK_TEXT = re.compile(r"<link=([^<>]*)>(.*?)</link>", re.S)
+
+
+def link_words(texts):
+    """{key: the words that `texts` most often link to it with}; the numbers that
+    some links hold ("150%") are no name of what they lead to."""
+    found = {}
+    for t in texts:
+        for key, inner in _LINK_TEXT.findall(t or ""):
+            said = " ".join(re.sub(r"<[^<>]*>", "", inner).split())
+            if re.search(r"[^\W\d_]", said):
+                n = found.setdefault(key, {})
+                n[said] = n.get(said, 0) + 1
+    return {key: min(n, key=lambda said: (-n[said], said)) for key, n in found.items()}
 
 
 def empty_links(texts, labels):
@@ -306,7 +319,7 @@ def summarize(docs, gl, n_heroes):
     pics = [k for k in found if entry[k]["kind"] == "picture"]
     labels = {k: (v["en"] if v["status"] in shown_status else "") for k, v in gl.items()
               if v["kind"] != "none" and re.fullmatch(r"[A-Za-z0-9_]+", k)}
-    unknown, unknown_link, _ = to_html_stats(texts + [v["en"] for v in gl.values() if v["status"] in shown_status],
+    unknown, unknown_link, _ = markup_stats(texts + [v["en"] for v in gl.values() if v["status"] in shown_status],
                                              labels)
     blank = sorted(set(empty_links(texts, labels)))
     season_text = season_keys[0] if len(season_keys) == 1 else season_keys

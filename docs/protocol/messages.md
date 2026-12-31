@@ -33,8 +33,12 @@ new modules), marked "hot update 1463096 only" in Evidence, from `python -m tool
 WORK/protos-hotupdate-1463096 --base WORK/protos --note "hot update 1463096 only"` (PROTO-7). No shipped row
 changed.
 
-Totals: 3,034 table rows (1,446 C→S, 1,441 S→C, 147 push), 2,754 SCHEMA, 256 DECODED,
-24 IMPLEMENTED, 0 VERIFIED (recounted from the table on 2026-12-26; the rows come from the shipped and hot-update schema sets).
+Patch 1479368 adds more. Of its new rows only the 2 that a capture holds are here (`1163/1`, both directions), marked "hot
+update 1479368 only". They come from `python -m tools.find_descriptors WORK/igame-hotupdate-1479368/Pb/igame.pbe --out DIR` and
+then `python -m tools.catalog DIR --base WORK/protos-hotupdate-1463096 --note "hot update 1479368 only"`, which prints them all.
+
+Totals: 3,036 table rows (1,447 C→S, 1,442 S→C, 147 push), 2,754 SCHEMA, 258 DECODED,
+24 IMPLEMENTED, 0 VERIFIED (recounted from the table on 2026-12-31; the rows come from the shipped and hot-update schema sets).
 
 | ID | Name | Dir | Pair | Feature | Status | Evidence |
 |---|---|---|---|---|---|---|
@@ -2908,6 +2912,8 @@ Totals: 3,034 table rows (1,446 C→S, 1,441 S→C, 147 push), 2,754 SCHEMA, 256
 | `1162/13` | `grid_arena.recallAll` (`msg.GridArenaBoard`) | S→C | `1162/13` | grid_arena | SCHEMA | `cs/grid_arena/grid_arena.proto` (hot update 1463096 only) |
 | `1162/14` | `grid_arena.buyChallenge` (`msg.Empty`) | C→S | `1162/14` | grid_arena | SCHEMA | `cs/grid_arena/grid_arena.proto` (hot update 1463096 only) |
 | `1162/14` | `grid_arena.buyChallenge` (`grid_arena.Dn_BuyChallenge`) | S→C | `1162/14` | grid_arena | SCHEMA | `cs/grid_arena/grid_arena.proto` (hot update 1463096 only) |
+| `1163/1` | `card_trade.openPanel` (`msg.Empty`) | C→S | `1163/1` | card_trade | DECODED | `cs/card_trade/card_trade.proto` (hot update 1479368 only); decoded: yes |
+| `1163/1` | `card_trade.openPanel` (`card_trade.Dn_OpenPanel`) | S→C | `1163/1` | card_trade | DECODED | `cs/card_trade/card_trade.proto` (hot update 1479368 only); decoded: yes |
 | `push/11` | `push.newFriendID` (`int64`) | push | none | push | SCHEMA | `cs/push/push.proto` |
 | `push/12` | `push.rmFriend` (`int64`) | push | none | push | SCHEMA | `cs/push/push.proto` |
 | `push/13` | `push.newMysticalCode` (`bool`) | push | none | push | SCHEMA | `cs/push/push.proto` |

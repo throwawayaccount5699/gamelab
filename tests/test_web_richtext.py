@@ -1,7 +1,29 @@
 """gamelab.web.richtext on invented text. No game files."""
+import html
 import unittest
 
-from gamelab.web.richtext import to_html
+from gamelab.web import ui
+from gamelab.web.richtext import to_nodes
+
+# {kind: (tag, class)} as in webui/src/parts/Rich.jsx: the tests below read the nodes as the HTML that React draws of them
+KINDS = {"highlight": ("b", "hl"), "stress": ("b", "st"), "highlight_dark": ("b", "hl dk"), "bold": ("b", None), "struck": ("s", None),
+         "enhanced": ("span", "enh"), "player": ("span", "ours"), "muted": ("span", "muted")}
+
+
+def _html(node):
+    if isinstance(node, str):
+        return html.escape(node, quote=True).replace("\n", "<br>")
+    inner = "".join(map(_html, node["nodes"]))
+    if node["kind"] == "link":
+        return f'<a class="kw" href="/glossary#k-{node["key"]}">{inner}</a>'
+    tag, name = KINDS[node["kind"]]
+    return f'<{tag} class="{name}">{inner}</{tag}>' if name else f"<{tag}>{inner}</{tag}>"
+
+
+def to_html(text, glossary):
+    nodes, stats = to_nodes(text, glossary)
+    return "".join(map(_html, nodes)), stats
+
 
 G = {"Zap": "Zap label", "A_1": "Alpha"}
 
@@ -111,6 +133,34 @@ class RichText(unittest.TestCase):
         h, s = to_html("<male>a</male><female>b</female>", G)
         self.assertEqual(h, "ab")
         self.assertEqual(s["unknown"], {"male": 1, "female": 1})
+
+
+class Nodes(unittest.TestCase):
+    """The same text as the data that a React page draws (webui/src/parts/Rich.jsx)."""
+
+    def test_nodes_are_texts_and_kinds(self):
+        nodes, stats = to_nodes("a & b\r\n<style=highlight>x<s>y</s></style><zz>z", G)
+        self.assertEqual(nodes, ["a & b\n", {"kind": "highlight", "nodes": ["x", {"kind": "struck", "nodes": ["y"]}]}, "z"])
+        self.assertEqual(stats["unknown"], {"zz": 1})
+
+    def test_a_link_has_its_key_and_the_label_only_without_a_text(self):
+        self.assertEqual(to_nodes('<link=Zap>t</link><link=A_1><sprite name="s"></link><link=Nope>in</link>', G)[0],
+                         [{"kind": "link", "key": "Zap", "nodes": ["t"]}, {"kind": "link", "key": "A_1", "nodes": ["Alpha"]}, "in"])
+
+    def test_no_text(self):
+        self.assertEqual(to_nodes(None, G)[0], [])
+
+    def test_react_draws_every_kind_with_its_tag_and_class(self):
+        text = ("<style=highlight>a\nb</style><style=stress>'q' \"r\" & <</style><style=highlight_dark>c</style><b>d</b><s>e</s>"
+                "<color=#FFFFFF>f</color><player_name><link=Zap>g</link><link=A_1></link>")
+        nodes = [*to_nodes(text, G)[0], {"kind": "muted", "nodes": ["-"]}]
+        self.assertEqual({n["kind"] for n in nodes if not isinstance(n, str)}, {*KINDS, "link"})
+        page = ui.render({"page": "LoreCases", "title": "T", "props": {"back": [], "cases": [{"name": [], "text": nodes}]}})
+        self.assertIn(f'{to_html(text, G)[0]}<span class="muted">-</span>'.replace("<br>", "<br/>"), page)
+
+    def test_a_kind_that_react_does_not_know_is_an_error(self):
+        with self.assertRaisesRegex(ui.RenderError, 'rich text has no kind "blink"'):
+            ui.render({"page": "LoreCases", "title": "T", "props": {"back": [], "cases": [{"name": [{"kind": "blink", "nodes": []}], "text": []}]}})
 
 
 if __name__ == "__main__":

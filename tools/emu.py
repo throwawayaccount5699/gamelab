@@ -12,12 +12,14 @@
     python -m tools.emu screenshot <name>        # -> WORK/emu-logs/<name>.png
     python -m tools.emu pull-pack                # the hot-update igame.pkg + .bin -> WORK/android/hotupdate-<patch>/
 
-Why: the real client runs in MuMuPlayer (Android 12, root adb), and live testing needs the same few adb steps
-again and again (LD-11, LD-12, SRV-3, PROTO-5). MEASURED (MuMuPlayer 1.4.11 on a Mac,
-1 run each): `adb shell` is already root; `tcpdump` 4.9.2 and `iptables` with `-m owner` are on the device;
-`10.0.2.2:<port>` in the VM reaches the Mac's `127.0.0.1:<port>`; `tcpdump -i wlan0` writes link type 1
-(Ethernet), which `tools.pcap_streams` reads; with the isolation below the launched client made no outside
-connection and held `files/data/igame.pkg` open (LD-12).
+Why: the real client runs in an Android emulator with root adb, and live testing needs the same few adb steps again
+and again (LD-11, LD-12, SRV-3, PROTO-5). The emulator is LDPlayer 14 on the PC (Android 14): `tcpdump -i wlan0`,
+its pull and a screenshot work, but its `iptables` has no `owner` match, so `isolate on` ends with exit 1 and
+`redirect on` and a `launch` without `--online` refuse (MEASURED, 1 run, for the match; READ IN CODE, `isolated`, for
+the refusals). Offline mode was measured with the emulator before it, MuMuPlayer 1.4.11 on a Mac (1 run each):
+`10.0.2.2:<port>` in the VM reached the host's `127.0.0.1:<port>`, and with the isolation below the launched client
+made no outside connection and held `files/data/igame.pkg` open (LD-12). `wlan0` gives link type 1 (Ethernet), which
+`tools.pcap_streams` reads. Setup and facts: docs/emulator.md.
 
 Rules (AGENTS.md, section 1, and the maintainer's capture decision in docs/design.md):
 - Offline mode = `isolate on`. The game's UID gets an iptables chain that lets through loopback and `10.0.2.2`
@@ -34,9 +36,11 @@ capture pulled mid-run decodes (MEASURED, 2 of 2 pulled captures: both end on a 
 the login of the right account). It leaves the capture running and writes only under `captures/partial/`, never
 `captures/streams/` or `captures/*.pcap`, which other tools read as "every capture".
 
-Settings: GAMELAB_ADB (default: the adb bundled with MuMuPlayer.app in ~/Applications, then /Applications, else
-`adb` on PATH), GAMELAB_ADB_SERIAL (default 127.0.0.1:16384, VM 0), GAMELAB_PACKAGE (default
-com.farlightgames.igame.gp).
+Settings: GAMELAB_ADB (on the PC the `ldplayer-adb` helper of docs/emulator.md, because Linux's own adb does not reach
+LDPlayer; default on Linux: the one scripts/setup_linux.sh installs, never an adb.exe of Windows; on a Mac: the adb
+bundled with MuMuPlayer.app in ~/Applications, then /Applications; else `adb` on PATH),
+GAMELAB_ADB_SERIAL (on the PC emulator-5554; default 127.0.0.1:16384, the Mac's VM 0),
+GAMELAB_PACKAGE (default com.farlightgames.igame.gp).
 """
 import argparse
 import hashlib
@@ -54,10 +58,12 @@ if __package__ in (None, ""):
 from gamelab.paths import work_dir  # noqa: E402
 from tools import pcap_streams  # noqa: E402
 
-# MuMuPlayer's bundled adb, where the app may be (scripts/setup_machine.sh links ~/Applications to the tools drive).
-MUMU_ADBS = tuple(str(apps / "MuMuPlayer.app/Contents/MacOS/MuMuEmulator.app/Contents/MacOS/tools/adb")
-                  for apps in (Path.home() / "Applications", Path("/Applications")))
-MUMU_ADB = next((c for c in MUMU_ADBS if Path(c).is_file()), MUMU_ADBS[0])  # one path, for tools.accounts
+if sys.platform.startswith("linux"):  # the folder of scripts/setup_linux.sh
+    MUMU_ADBS = (str(Path(os.environ.get("GAMELAB_TOOLS_DIR") or Path.home() / ".local/gamelab-tools")
+                     / "platform-tools/adb"),)
+else:  # MuMuPlayer's bundled adb, where the app may be (scripts/setup_machine.sh links ~/Applications to the tools drive)
+    MUMU_ADBS = tuple(str(apps / "MuMuPlayer.app/Contents/MacOS/MuMuEmulator.app/Contents/MacOS/tools/adb")
+                      for apps in (Path.home() / "Applications", Path("/Applications")))
 SERIAL = os.environ.get("GAMELAB_ADB_SERIAL", "127.0.0.1:16384")
 PACKAGE = os.environ.get("GAMELAB_PACKAGE", "com.farlightgames.igame.gp")
 HOST_GW = "10.0.2.2"  # the Mac's loopback as seen from the VM (MEASURED, 1 run)
@@ -66,6 +72,7 @@ DNS_PORTS = (53, 853)
 CAPTURE_FILTER = "tcp and not port 5555 and not port 17408 and not port 18432"  # adbd, MuMu services (MEASURED)
 DEVICE_PCAP = "/data/local/tmp/gamelab-capture.pcap"
 DEVICE_PID = "/data/local/tmp/gamelab-capture.pid"
+DEVICE_LOG = "/data/local/tmp/gamelab-capture.log"  # what tcpdump says, for a start that fails
 PACK_FILES = ("igame.pkg", "igame.pkg.bin")
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
@@ -74,13 +81,27 @@ class NoCapture(Exception):
     """`peek`: no capture is running on the device, or its tcpdump is gone."""
 
 
+class AdbRefused(SystemExit):
+    """There is an adb or a setting for one, and it cannot be used: not the same as a machine without adb."""
+
+
 def adb_path():
-    if os.environ.get("GAMELAB_ADB"):
-        return os.environ["GAMELAB_ADB"]
+    """The adb to use, by the rules of the head of this file. Exits when there is none, with `AdbRefused` when
+    GAMELAB_ADB names no program or the only adb is one of Windows."""
+    named = os.environ.get("GAMELAB_ADB")
+    if named:
+        if not shutil.which(named):
+            raise AdbRefused(f"GAMELAB_ADB names no program that can be run: {named}")
+        return named
     for c in MUMU_ADBS:
         if Path(c).is_file():
             return c
     found = shutil.which("adb")
+    if sys.platform.startswith("linux"):
+        windows = found and Path(found).resolve().suffix.lower() == ".exe"
+        if windows or not found:
+            raise (AdbRefused if windows else SystemExit)(
+                "no adb: run scripts/setup_linux.sh, or set GAMELAB_ADB (the only way to use an adb.exe of Windows)")
     if not found:
         sys.exit("no adb: set GAMELAB_ADB")
     return found
@@ -101,13 +122,16 @@ def sh(command, check=False):
 def connect():
     subprocess.run([adb_path(), "connect", SERIAL], capture_output=True, text=True)
     if sh("getprop sys.boot_completed").strip() != "1":
-        sys.exit(f"emulator at {SERIAL} not booted: start MuMuPlayer (VM 0) first")
+        sys.exit(f"emulator at {SERIAL} not booted: open it first, or name the open one in GAMELAB_ADB_SERIAL")
 
 
 # --- pure helpers (unit-tested) ---
 
 def parse_uid(dumpsys):
-    m = re.search(r"\buserId=(\d+)", dumpsys)
+    """The game's UID from the whole `dumpsys package` output: `userId=` (Android 12) or `appId=` (Android 14), read
+    only inside the game's own `Package [...]` block. Isolation rests on it, so no other number may pass for it."""
+    block = re.search(rf"^  Package \[{re.escape(PACKAGE)}\].*\n((?: {{4}}.*\n?)*)", dumpsys, re.M)
+    m = block and re.search(r"^    (?:userId|appId)=(\d+)", block.group(1), re.M)
     return int(m.group(1)) if m else None
 
 
@@ -247,7 +271,7 @@ def redirect_commands(uid, names, ports, on, server_port=10000):
 
 
 def game_uid():
-    uid = parse_uid(sh(f"dumpsys package {PACKAGE} | grep -m1 userId"))
+    uid = parse_uid(sh(f"dumpsys package {PACKAGE}"))
     if uid is None:
         sys.exit(f"{PACKAGE} is not installed on {SERIAL}")
     return uid
@@ -256,6 +280,11 @@ def game_uid():
 def isolated(uid):
     return is_isolated(sh("iptables -S OUTPUT"), sh("ip6tables -S OUTPUT"), uid,
                        sh(f"iptables -S {CHAIN} 2>/dev/null"), sh(f"ip6tables -S {CHAIN} 2>/dev/null"))
+
+
+def iptables_readable():
+    """A listing of OUTPUT always names the chain's policy. Without root there is none, and "not isolated" is a guess."""
+    return all("-P OUTPUT " in sh(f"{ipt} -S OUTPUT") for ipt in ("iptables", "ip6tables"))
 
 
 def account_of_serial(serial=None, settings=None):
@@ -353,7 +382,8 @@ def cmd_status(_):
     print(f"device {SERIAL}: Android {sh('getprop ro.build.version.release').strip()}, root: "
           f"{'yes' if 'uid=0' in sh('id') else 'no'}")
     print(f"game {PACKAGE} {name} ({code}), uid {uid}, running: {pid or 'no'}")
-    print(f"isolation (offline mode): {'ON' if isolated(uid) else 'off'}; "
+    isolation = "ON" if isolated(uid) else "off" if iptables_readable() else "unknown (iptables cannot be read: no root?)"
+    print(f"isolation (offline mode): {isolation}; "
           f"rejected so far: {reject_count(sh(f'iptables -L {CHAIN} -n -v -x 2>/dev/null'))}")
     live, pid_text = _capture_state()
     print(f"capture running: {'yes' if live else 'no (stale pid file)' if pid_text else 'no'}")
@@ -461,19 +491,25 @@ def cmd_capture(args):
     if args.action == "start":
         if sh(f"cat {DEVICE_PID} 2>/dev/null").strip():
             sys.exit("a capture is already running: `capture stop <name>` first")
-        sh(f"rm -f {DEVICE_PCAP}; (setsid nohup tcpdump -i wlan0 -s 0 -U -w {DEVICE_PCAP} '{CAPTURE_FILTER}' >/dev/null 2>&1 & "
+        sh(f"rm -f {DEVICE_PCAP}; (setsid nohup tcpdump -i wlan0 -s 0 -U -w {DEVICE_PCAP} '{CAPTURE_FILTER}' >/dev/null 2>{DEVICE_LOG} & "
            f"echo $! > {DEVICE_PID})")
         time.sleep(1)
-        print(f"capturing on wlan0 (pid {sh(f'cat {DEVICE_PID}').strip()})")
+        pid = capture_pid()
+        if pid is None:
+            why = sh(f"cat {DEVICE_LOG} 2>/dev/null").strip() or "it said nothing"
+            # it may run all the same, when only the reading of its /proc entry failed
+            sh(f"kill $(cat {DEVICE_PID}) 2>/dev/null; rm -f {DEVICE_PID} {DEVICE_PCAP} {DEVICE_LOG}")
+            sys.exit(f"no capture: tcpdump was not found running: {why}")
+        print(f"capturing on wlan0 (pid {pid})")
         return 0
-    pid = sh(f"cat {DEVICE_PID} 2>/dev/null").strip()
-    if not pid:
+    pid, text = _capture_state()
+    if not text:
         sys.exit("no capture running")
-    sh(f"kill -INT {pid}; sleep 1; rm -f {DEVICE_PID}")
+    sh(f"kill -INT {pid}; sleep 1; rm -f {DEVICE_PID}" if pid else f"rm -f {DEVICE_PID}")  # stale: only collect
     dest = work_dir("captures") / f"android-{safe_name(args.name)}.pcap"
     dest.parent.mkdir(parents=True, exist_ok=True)
     adb("pull", DEVICE_PCAP, str(dest))
-    sh(f"rm -f {DEVICE_PCAP}")
+    sh(f"rm -f {DEVICE_PCAP} {DEVICE_LOG}")
     print(f"-> {dest} ({dest.stat().st_size} bytes); split with `python -m tools.pcap_streams {dest}`")
     return 0
 

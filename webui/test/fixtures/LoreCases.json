@@ -1,0 +1,15 @@
+{
+  "page": "LoreCases",
+  "title": "Investigation log",
+  "shell": {"audience": "public", "hosted": true, "current": "/lore/cases", "section": "/lore", "banners": []},
+  "props": {
+    "back": [{"href": "/lore", "name": ["Lore"]}],
+    "toggle": {"path": "/lore/cases", "shown": "m"},
+    "cases": [
+      {"name": ["The lost lamp"], "text": ["Seen by ", {"kind": "highlight", "nodes": ["two"]}, " people,\nsays ",
+        {"kind": "link", "key": "Lamp", "nodes": ["the keeper"]}, "."]},
+      {"name": ["The lost lamp"], "text": ["Found again."]},
+      {"name": [{"kind": "muted", "nodes": ["Case 2"]}], "text": [{"kind": "muted", "nodes": ["-"]}]}
+    ]
+  }
+}

@@ -1,0 +1,69 @@
+{
+  "page": "LoreGroup",
+  "title": "Notes, The old mill",
+  "shell": {
+    "audience": "public",
+    "hosted": true,
+    "current": "/lore/archive/Mill",
+    "section": "/lore",
+    "banners": []
+  },
+  "props": {
+    "heading": [
+      "Notes"
+    ],
+    "zone": [
+      "The old mill"
+    ],
+    "back": [
+      {
+        "href": "/lore/archive?g=m#group-Mill",
+        "name": [
+          "Archive"
+        ]
+      }
+    ],
+    "toggle": null,
+    "texts": [
+      {
+        "name": [
+          "A torn page"
+        ],
+        "pages": [
+          {
+            "text": [
+              "Flour, salt,\nrope."
+            ]
+          },
+          {
+            "title": [
+              "The other side"
+            ],
+            "text": [
+              "Nothing more."
+            ]
+          }
+        ]
+      },
+      {
+        "name": [
+          "Text 2"
+        ],
+        "pages": []
+      }
+    ],
+    "items": [
+      [
+        "A spoon from the mill."
+      ],
+      [
+        {
+          "kind": "muted",
+          "nodes": [
+            "no text"
+          ]
+        }
+      ]
+    ]
+  }
+}

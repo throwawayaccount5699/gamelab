@@ -101,6 +101,16 @@ class SettingsTests(Base):
         self.doc(d)
         self.assertEqual(accounts.settings(self.dir), d)
 
+    def test_an_emulators_own_name_is_a_serial(self):
+        for serial in ("emulator-5554", "emulator-5682"):
+            self.doc({"acct1": {"serial": serial}})
+            self.assertEqual(accounts.settings(self.dir), {"acct1": {"serial": serial}})
+        for serial in ("emulator-5555", "emulator-5552", "emulator-5684", "emulator-05554", "emulator-", "emulator-5554 ",
+                       "emulator-5554\n", "Emulator-5554", "xemulator-5554", "emulator-\u0665\u0665\u0665\u0664"):
+            with self.subTest(serial=serial), self.assertRaisesRegex(AccountError, "emulator-N"):
+                self.doc({"acct1": {"serial": serial}})
+                accounts.settings(self.dir)
+
     def test_errors(self):
         bad = [
             "{not json",

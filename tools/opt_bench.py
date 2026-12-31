@@ -39,6 +39,7 @@ from pathlib import Path
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from gamelab import luajit  # noqa: E402
 from gamelab.sim import optimize  # noqa: E402
 from gamelab.sim.rng import battle_seeds  # noqa: E402
 
@@ -86,7 +87,7 @@ def pack_id():
     root = Path(__file__).resolve().parent.parent
     for f in ENGINE_CODE:
         h.update((root / f).read_bytes())
-    h.update(inspect.getsource(optimize.heroes_for).encode())
+    h.update(inspect.getsource(optimize.heroes_for).encode() + luajit.digest())  # no digest for the stock engine
     return h.hexdigest()[:12]
 
 

@@ -1,0 +1,612 @@
+`pairs` visits number keys in the order of Lua 5.4.
+
+The order decides battles. It follows from where a key goes and from the sizes of both parts, so these are Lua 5.4's now:
+- the main position of a number is its hash % ((size-1)|1), and an integer is its own hash;
+- a hash part of one node exists: it has two nodes here, but holds one key and is full with it, in whichever node that lies;
+- a rehash counts and sizes both parts as luaH_resize does; constructors ask for exact sizes and fill in their order;
+- storing nil under an absent key adds no key; key 0 lives in the hash part (slot 0 of the array part stays nil).
+
+diff --git a/src/lj_api.c b/src/lj_api.c
+index 6369c17..c0bd6ed 100644
+--- a/src/lj_api.c
++++ b/src/lj_api.c
+@@ -953,7 +953,7 @@ LUA_API void lua_settable(lua_State *L, int idx)
+   TValue *o;
+   cTValue *t = index2adr_check(L, idx);
+   lj_checkapi_slot(2);
+-  o = lj_meta_tset(L, t, L->top-2);
++  o = lj_meta_tsetval(L, t, L->top-2, L->top-1);
+   if (o) {
+     /* NOBARRIER: lj_meta_tset ensures the table is not black. */
+     L->top -= 2;
+@@ -974,7 +974,7 @@ LUA_API void lua_setfield(lua_State *L, int idx, const char *k)
+   cTValue *t = index2adr_check(L, idx);
+   lj_checkapi_slot(1);
+   setstrV(L, &key, lj_str_newz(L, k));
+-  o = lj_meta_tset(L, t, &key);
++  o = lj_meta_tsetval(L, t, &key, L->top-1);
+   if (o) {
+     /* NOBARRIER: lj_meta_tset ensures the table is not black. */
+     copyTV(L, o, --L->top);
+@@ -993,6 +993,10 @@ LUA_API void lua_rawset(lua_State *L, int idx)
+   TValue *dst, *key;
+   lj_checkapi_slot(2);
+   key = L->top-2;
++  if (tvisnil(key+1) && !tvisnil(key) && lj_tab_get(L, t, key) == niltv(L)) {
++    L->top = key;  /* Lua 5.4 adds no key for nil. */
++    return;
++  }
+   dst = lj_tab_set(L, t, key);
+   copyTV(L, dst, key+1);
+   lj_gc_anybarriert(L, t);
+@@ -1004,8 +1008,12 @@ LUA_API void lua_rawseti(lua_State *L, int idx, int n)
+   GCtab *t = tabV(index2adr(L, idx));
+   TValue *dst, *src;
+   lj_checkapi_slot(1);
+-  dst = lj_tab_setint(L, t, n);
+   src = L->top-1;
++  if (tvisnil(src) && !lj_tab_getint(t, n)) {
++    L->top = src;
++    return;
++  }
++  dst = lj_tab_setint(L, t, n);
+   copyTV(L, dst, src);
+   lj_gc_barriert(L, t, dst);
+   L->top = src;
+diff --git a/src/lj_asm.c b/src/lj_asm.c
+index b8ed5ff..e756ba0 100644
+--- a/src/lj_asm.c
++++ b/src/lj_asm.c
+@@ -1360,6 +1360,17 @@ static void asm_conv64(ASMState *as, IRIns *ir)
+ 
+ /* -- Memory references --------------------------------------------------- */
+ 
++static void asm_hrefn(ASMState *as, IRIns *ir)
++{
++  const CCallInfo *ci = &lj_ir_callinfo[IRCALL_lj_tab_hrefn];
++  IRRef args[3];
++  args[0] = ASMREF_L;
++  args[1] = ir->op1;
++  args[2] = ir->op2;
++  asm_setupresult(as, ir, ci);
++  asm_gencall(as, ci, args);
++}
++
+ static void asm_newref(ASMState *as, IRIns *ir)
+ {
+   const CCallInfo *ci = &lj_ir_callinfo[IRCALL_lj_tab_newkey];
+@@ -1765,7 +1776,7 @@ static void asm_mod(ASMState *as, IRIns *ir)
+ static void asm_fuseequal(ASMState *as, IRIns *ir)
+ {
+   /* Fuse HREF + EQ/NE. */
+-  if ((ir-1)->o == IR_HREF && ir->op1 == as->curins-1) {
++  if ((ir-1)->o == IR_HREF && ir->op1 == as->curins-1 && !irt_isnum(IR((ir-1)->op2)->t)) {
+     as->curins--;
+     asm_href(as, ir-1, (IROp)ir->o);
+   } else {
+@@ -1851,7 +1862,7 @@ static void asm_ir(ASMState *as, IRIns *ir)
+ 
+   /* Memory references. */
+   case IR_AREF: asm_aref(as, ir); break;
+-  case IR_HREF: asm_href(as, ir, 0); break;
++  case IR_HREF: if (irt_isnum(IR(ir->op2)->t)) asm_hrefn(as, ir); else asm_href(as, ir, 0); break;
+   case IR_HREFK: asm_hrefk(as, ir); break;
+   case IR_NEWREF: asm_newref(as, ir); break;
+   case IR_UREFO: case IR_UREFC: asm_uref(as, ir); break;
+@@ -2357,6 +2368,9 @@ static void asm_setup_regsp(ASMState *as)
+       if ((ir+1)->o != IR_HIOP) break;
+ #endif
+     /* fallthrough */
++    case IR_HREF:
++      if (!irt_isnum(IR(ir->op2)->t)) break;
++    /* fallthrough */
+     /* C calls evict all scratch regs and return results in RID_RET. */
+     case IR_SNEW: case IR_XSNEW: case IR_NEWREF: case IR_BUFPUT:
+       if (REGARG_NUMGPR < 3 && as->evenspill < 3)
+diff --git a/src/lj_ircall.h b/src/lj_ircall.h
+index d43a665..48d4702 100644
+--- a/src/lj_ircall.h
++++ b/src/lj_ircall.h
+@@ -194,6 +194,7 @@ typedef struct CCallInfo {
+   _(ANY,	lj_tab_keyindex,	2,  FL, INT, 0) \
+   _(ANY,	lj_vm_next,		2,  FL, PTR, 0) \
+   _(ANY,	lj_tab_len,		1,  FL, INT, 0) \
++  _(ANY,	lj_tab_hrefn,		3,   L, PGC, CCI_L) \
+   _(ANY,	lj_tab_len_hint,	2,  FL, INT, 0) \
+   _(ANY,	lj_gc_step_jit,		2,  FS, NIL, CCI_L) \
+   _(ANY,	lj_gc_barrieruv,	2,  FS, NIL, 0) \
+diff --git a/src/lj_meta.c b/src/lj_meta.c
+index 1e7262a..2969c36 100644
+--- a/src/lj_meta.c
++++ b/src/lj_meta.c
+@@ -158,7 +158,7 @@ cTValue *lj_meta_tget(lua_State *L, cTValue *o, cTValue *k)
+ }
+ 
+ /* Helper for TSET*. __newindex chain and metamethod. */
+-TValue *lj_meta_tset(lua_State *L, cTValue *o, cTValue *k)
++TValue *lj_meta_tsetval(lua_State *L, cTValue *o, cTValue *k, cTValue *v)
+ {
+   TValue tmp;
+   int loop;
+@@ -179,6 +179,7 @@ TValue *lj_meta_tset(lua_State *L, cTValue *o, cTValue *k)
+ 	if (tvisnil(k)) lj_err_msg(L, LJ_ERR_NILIDX);
+ 	else if (tvisint(k)) { setnumV(&tmp, (lua_Number)intV(k)); k = &tmp; }
+ 	else if (tvisnum(k) && tvisnan(k)) lj_err_msg(L, LJ_ERR_NANIDX);
++	if (v && tvisnil(v)) return &G(L)->tmptv;  /* Lua 5.4 adds no key for nil. */
+ 	return lj_tab_newkey(L, t, k);
+       }
+     } else if (tvisnil(mo = lj_meta_lookup(L, o, MM_newindex))) {
+@@ -197,6 +198,15 @@ TValue *lj_meta_tset(lua_State *L, cTValue *o, cTValue *k)
+   return NULL;  /* unreachable */
+ }
+ 
++TValue *lj_meta_tset(lua_State *L, cTValue *o, cTValue *k) { return lj_meta_tsetval(L, o, k, NULL); }
++
++/* From the interpreter: the value is in the register of the instruction. */
++TValue *lj_meta_tsetv(lua_State *L, cTValue *o, cTValue *k)
++{
++  const BCIns *pc = cframe_pc(cframe_raw(L->cframe));
++  return lj_meta_tsetval(L, o, k, L->base + bc_a(pc[-1]));
++}
++
+ static cTValue *str2num(cTValue *o, TValue *n)
+ {
+   if (tvisnum(o))
+diff --git a/src/lj_meta.h b/src/lj_meta.h
+index 3d6a71c..508c17e 100644
+--- a/src/lj_meta.h
++++ b/src/lj_meta.h
+@@ -24,6 +24,8 @@ LJ_FUNC int lj_meta_tailcall(lua_State *L, cTValue *tv);
+ /* C helpers for some instructions, called from assembler VM. */
+ LJ_FUNCA cTValue *lj_meta_tget(lua_State *L, cTValue *o, cTValue *k);
+ LJ_FUNCA TValue *lj_meta_tset(lua_State *L, cTValue *o, cTValue *k);
++LJ_FUNC TValue *lj_meta_tsetval(lua_State *L, cTValue *o, cTValue *k, cTValue *v);
++LJ_FUNCA TValue *lj_meta_tsetv(lua_State *L, cTValue *o, cTValue *k);
+ LJ_FUNCA TValue *lj_meta_arith(lua_State *L, TValue *ra, cTValue *rb,
+ 			       cTValue *rc, BCReg op);
+ LJ_FUNCA TValue *lj_meta_cat(lua_State *L, TValue *top, int left);
+diff --git a/src/lj_opt_fold.c b/src/lj_opt_fold.c
+index 7fc8383..6727e87 100644
+--- a/src/lj_opt_fold.c
++++ b/src/lj_opt_fold.c
+@@ -2251,7 +2251,7 @@ LJFOLD(FLOAD TNEW IRFL_TAB_HMASK)
+ LJFOLDF(fload_tab_tnew_hmask)
+ {
+   if (LJ_LIKELY(J->flags & JIT_F_OPT_FOLD) && lj_opt_fwd_tptr(J, fins->op1))
+-    return INTFOLD((1 << fleft->op2)-1);
++    return INTFOLD(fleft->op2 == HBITS_ONE ? 1 : (1 << fleft->op2)-1);
+   return NEXTFOLD;
+ }
+ 
+diff --git a/src/lj_parse.c b/src/lj_parse.c
+index 66e5a03..cd59e71 100644
+--- a/src/lj_parse.c
++++ b/src/lj_parse.c
+@@ -1725,11 +1725,13 @@ static void expr_table(LexState *ls, ExpDesc *e)
+   lex_check(ls, '{');
+   while (ls->tok != '}') {
+     ExpDesc key, val;
++    int brk = 0;
+     vcall = 0;
+     if (ls->tok == '[') {
+       expr_bracket(ls, &key);  /* Already calls expr_toval. */
++      brk = !(expr_isk(&key) && key.k == VKSTR);
+       if (!expr_isk(&key)) expr_index(fs, e, &key);
+-      if (expr_isnumk(&key) && expr_numiszero(&key)) needarr = 1; else nhash++;
++      nhash++;
+       lex_check(ls, '=');
+     } else if ((ls->tok == TK_name || (!LJ_52 && ls->tok == TK_goto)) &&
+ 	       lj_lex_lookahead(ls) == '=') {
+@@ -1744,7 +1746,7 @@ static void expr_table(LexState *ls, ExpDesc *e)
+     }
+     expr(ls, &val);
+     if (expr_isk(&key) && key.k != VKNIL &&
+-	(key.k == VKSTR || expr_isk_nojump(&val))) {
++	(key.k == VKSTR || (!brk && expr_isk_nojump(&val)))) {
+       TValue k, *v;
+       if (!t) {  /* Create template table on demand. */
+ 	BCReg kidx;
+@@ -1797,7 +1799,6 @@ static void expr_table(LexState *ls, ExpDesc *e)
+   if (!t) {  /* Construct TNEW RD: hhhhhaaaaaaaaaaa. */
+     BCIns *ip = &fs->bcbase[pc].ins;
+     if (!needarr) narr = 0;
+-    else if (narr < 3) narr = 3;
+     else if (narr > 0x7ff) narr = 0x7ff;
+     setbc_d(ip, narr|(hsize2hbits(nhash)<<11));
+   } else {
+diff --git a/src/lj_record.c b/src/lj_record.c
+index 3e4e24b..529d8f1 100644
+--- a/src/lj_record.c
++++ b/src/lj_record.c
+@@ -1465,6 +1465,14 @@ static TRef rec_idx_key(jit_State *J, RecordIndex *ix, IRRef *rbref,
+       TRef asizeref = emitir(IRTI(IR_FLOAD), ix->tab, IRFL_TAB_ASIZE);
+       if ((MSize)k < t->asize) {  /* Currently an array key? */
+ 	TRef arrayref;
++	if (k == 0) {
++	  if (!tref_isk(ikey)) emitir(IRTGI(IR_EQ), ikey, lj_ir_kint(J, 0));
++	  key = lj_ir_knum_zero(J);
++	  goto hashkey;
++	}
++	/* A counted loop up from a positive constant never reaches key 0. */
++	if (!tref_isk(ikey) && !(tref_ref(ikey) == J->scev.idx && J->scev.dir && J->scev.start && IR(J->scev.start)->i > 0))
++	  emitir(IRTGI(IR_NE), ikey, lj_ir_kint(J, 0));
+ 	rec_idx_abc(J, asizeref, ikey, t->asize);
+ 	arrayref = emitir(IRT(IR_FLOAD, IRT_PGC), ix->tab, IRFL_TAB_ARRAY);
+ 	return emitir(IRT(IR_AREF, IRT_PGC), arrayref, ikey);
+@@ -1488,6 +1496,7 @@ static TRef rec_idx_key(jit_State *J, RecordIndex *ix, IRRef *rbref,
+     }
+   }
+ 
++hashkey:
+   /* Otherwise the key is located in the hash part. */
+ hashpart:
+   if (t->hmask == 0) {  /* Shortcut for empty hash part. */
+@@ -1643,6 +1652,7 @@ TRef lj_record_idx(jit_State *J, RecordIndex *ix)
+ 	goto handlemm;
+       }
+       lj_assertJ(!hasmm, "inconsistent metamethod handling");
++      if (oldv == niltvg(J2G(J)) && tref_isnil(ix->val)) return 0;
+       if (oldv == niltvg(J2G(J))) {  /* Need to insert a new key. */
+ 	TRef key = ix->key;
+ 	if (tref_isinteger(key)) {  /* NEWREF needs a TValue as a key. */
+diff --git a/src/lj_tab.c b/src/lj_tab.c
+index 7c2e6ff..cfc9fb9 100644
+--- a/src/lj_tab.c
++++ b/src/lj_tab.c
+@@ -9,6 +9,8 @@
+ #define lj_tab_c
+ #define LUA_CORE
+ 
++#include <math.h>
++
+ #include "lj_obj.h"
+ #include "lj_gc.h"
+ #include "lj_err.h"
+@@ -31,6 +33,17 @@ static Node *hashkey(const GCtab *t, cTValue *key)
+   /* Only hash 32 bits of lightuserdata on a 64 bit CPU. Good enough? */
+ }
+ 
++/* Lua 5.4's hash of a float that is no integer (l_hashfloat). */
++uint32_t LJ_FASTCALL lj_tab_hashfloat(double d)
++{
++  int e;
++  uint32_t u;
++  d = frexp(d, &e) * 2147483648.0;
++  if (!(d >= -2147483648.0 && d <= 2147483648.0)) return 0;  /* Infinite. */
++  u = (uint32_t)e + (uint32_t)(int64_t)d;
++  return u <= 0x7fffffffu ? u : ~u;
++}
++
+ /* -- Table creation and destruction -------------------------------------- */
+ 
+ /* Create new hash part for table. */
+@@ -38,13 +51,15 @@ static LJ_AINLINE void newhpart(lua_State *L, GCtab *t, uint32_t hbits)
+ {
+   uint32_t hsize;
+   Node *node;
++  int one = hbits == HBITS_ONE;
++  if (one) hbits = 1;
+   lj_assertL(hbits != 0, "zero hash size");
+   if (hbits > LJ_MAX_HBITS)
+     lj_err_msg(L, LJ_ERR_TABOV);
+   hsize = 1u << hbits;
+   node = lj_mem_newvec(L, hsize, Node);
+   setmref(t->node, node);
+-  setfreetop(t, node, &node[hsize]);
++  setfreetop(t, node, one ? NULL : &node[hsize]);
+   t->hmask = hsize-1;
+ }
+ 
+@@ -187,7 +202,7 @@ GCtab * LJ_FASTCALL lj_tab_dup(lua_State *L, const GCtab *kt)
+     Node *node = noderef(t->node);
+     Node *knode = noderef(kt->node);
+     ptrdiff_t d = (char *)node - (char *)knode;
+-    setfreetop(t, node, (Node *)((char *)getfreetop(kt, knode) + d));
++    setfreetop(t, node, isonenode(kt) ? NULL : (Node *)((char *)getfreetop(kt, knode) + d));
+     for (i = 0; i <= hmask; i++) {
+       Node *kn = &knode[i];
+       Node *n = &node[i];
+@@ -207,7 +222,7 @@ void LJ_FASTCALL lj_tab_clear(GCtab *t)
+   clearapart(t);
+   if (t->hmask > 0) {
+     Node *node = noderef(t->node);
+-    setfreetop(t, node, &node[t->hmask+1]);
++    if (!isonenode(t)) setfreetop(t, node, &node[t->hmask+1]);
+     clearhpart(t);
+   }
+ }
+@@ -291,86 +306,43 @@ void lj_tab_resize(lua_State *L, GCtab *t, uint32_t asize, uint32_t hbits)
+   }
+ }
+ 
+-static uint32_t countint(cTValue *key, uint32_t *bins)
++/* Lua 5.4's rehash. nums[i]: integer keys in (2^(i-1), 2^i]. Key 0 belongs to the hash part. */
++static uint32_t countint(cTValue *key, uint32_t *nums)
+ {
+-  lj_assertX(!tvisint(key), "bad integer key");
+   if (tvisnum(key)) {
+-    int64_t i64;
+-    int32_t k;
+-    if (lj_num2int_cond(numV(key), i64, k, (uint32_t)i64 < LJ_MAX_ASIZE)) {
+-      bins[(k > 2 ? lj_fls((uint32_t)(k-1)) : 0)]++;
++    double d = numV(key);
++    if (d >= 1 && d < LJ_MAX_ASIZE && (double)(uint32_t)d == d) {
++      uint32_t k = (uint32_t)d;
++      nums[k == 1 ? 0 : lj_fls(k-1)+1]++;
+       return 1;
+     }
+   }
+   return 0;
+ }
+ 
+-static uint32_t countarray(const GCtab *t, uint32_t *bins)
+-{
+-  uint32_t na, b, i;
+-  if (t->asize == 0) return 0;
+-  for (na = i = b = 0; b < LJ_MAX_ABITS; b++) {
+-    uint32_t n, top = 2u << b;
+-    TValue *array;
+-    if (top >= t->asize) {
+-      top = t->asize-1;
+-      if (i > top)
+-	break;
+-    }
+-    array = tvref(t->array);
+-    for (n = 0; i <= top; i++)
+-      if (!tvisnil(&array[i]))
+-	n++;
+-    bins[b] += n;
+-    na += n;
+-  }
+-  return na;
+-}
+-
+-static uint32_t counthash(const GCtab *t, uint32_t *bins, uint32_t *narray)
++static void rehashtab(lua_State *L, GCtab *t, cTValue *ek)
+ {
+-  uint32_t total, na, i, hmask = t->hmask;
++  uint32_t nums[32], na = 0, total = 1, i, a, n, opt = 0, two;
++  TValue *array = tvref(t->array);
+   Node *node = noderef(t->node);
+-  for (total = na = 0, i = 0; i <= hmask; i++) {
+-    Node *n = &node[i];
+-    if (!tvisnil(&n->val)) {
+-      na += countint(&n->key, bins);
+-      total++;
+-    }
++  for (i = 0; i < 32; i++) nums[i] = 0;
++  if (t->asize > 0 && !tvisnil(&array[0])) total++;
++  for (i = 1; i < t->asize; i++)
++    if (!tvisnil(&array[i])) { nums[i == 1 ? 0 : lj_fls(i-1)+1]++; na++; total++; }
++  for (i = 0; i <= t->hmask; i++)
++    if (!tvisnil(&node[i].val)) { na += countint(&node[i].key, nums); total++; }
++  na += countint(ek, nums);
++  for (i = 0, two = 1, a = 0, n = 0; two > 0 && na > two/2; i++, two *= 2) {
++    a += nums[i];
++    if (a > two/2) { opt = two; n = a; }
+   }
+-  *narray += na;
+-  return total;
+-}
+-
+-static uint32_t bestasize(uint32_t bins[], uint32_t *narray)
+-{
+-  uint32_t b, sum, na = 0, sz = 0, nn = *narray;
+-  for (b = 0, sum = 0; 2*nn > (1u<<b) && sum != nn; b++)
+-    if (bins[b] > 0 && 2*(sum += bins[b]) > (1u<<b)) {
+-      sz = (2u<<b)+1;
+-      na = sum;
+-    }
+-  *narray = sz;
+-  return na;
+-}
+-
+-static void rehashtab(lua_State *L, GCtab *t, cTValue *ek)
+-{
+-  uint32_t bins[LJ_MAX_ABITS];
+-  uint32_t total, asize, na, i;
+-  for (i = 0; i < LJ_MAX_ABITS; i++) bins[i] = 0;
+-  asize = countarray(t, bins);
+-  total = 1 + asize;
+-  total += counthash(t, bins, &asize);
+-  asize += countint(ek, bins);
+-  na = bestasize(bins, &asize);
+-  total -= na;
+-  lj_tab_resize(L, t, asize, hsize2hbits(total));
++  total -= n;
++  lj_tab_resize(L, t, opt ? opt+1 : 0, hsize2hbits(total));
+ }
+ 
+ void lj_tab_reasize(lua_State *L, GCtab *t, uint32_t nasize)
+ {
+-  lj_tab_resize(L, t, nasize+1, t->hmask > 0 ? lj_fls(t->hmask)+1 : 0);
++  lj_tab_resize(L, t, nasize+1, isonenode(t) ? HBITS_ONE : t->hmask > 0 ? lj_fls(t->hmask)+1 : 0);
+ }
+ 
+ /* -- Table getters ------------------------------------------------------- */
+@@ -436,7 +408,14 @@ cTValue *lj_tab_get(lua_State *L, GCtab *t, cTValue *key)
+ TValue *lj_tab_newkey(lua_State *L, GCtab *t, cTValue *key)
+ {
+   Node *n = hashkey(t, key);
+-  if (!tvisnil(&n->val) || t->hmask == 0) {
++  if (isonenode(t)) {  /* Full with one value, whichever node the keys go to. */
++    Node *other = &noderef(t->node)[n == noderef(t->node)];
++    if (!tvisnil(&n->val) || !tvisnil(&other->val)) {
++      rehashtab(L, t, key);
++      return lj_tab_set(L, t, key);
++    }
++    setnilV(&other->key);  /* There is room for one key, dead ones included. */
++  } else if (!tvisnil(&n->val) || t->hmask == 0) {
+     Node *nodebase = noderef(t->node);
+     Node *collide, *freenode = getfreetop(t, nodebase);
+     lj_assertL(freenode >= nodebase && freenode <= nodebase+t->hmask+1,
+@@ -575,14 +554,14 @@ uint32_t LJ_FASTCALL lj_tab_keyindex(GCtab *t, cTValue *key)
+   TValue tmp;
+   if (tvisint(key)) {
+     int32_t k = intV(key);
+-    if ((uint32_t)k < t->asize)
++    if (inarray(t, k))
+       return (uint32_t)k + 1;
+     setnumV(&tmp, (lua_Number)k);
+     key = &tmp;
+   } else if (tvisnum(key)) {
+     int64_t i64;
+     int32_t k;
+-    if (lj_num2int_cond(numV(key), i64, k, (uint32_t)i64 < t->asize))
++    if (lj_num2int_cond(numV(key), i64, k, (uint32_t)i64 < t->asize) && k != 0)
+       return (uint32_t)k + 1;
+   }
+   if (!tvisnil(key)) {
+@@ -699,3 +678,16 @@ int32_t lj_tab_bseek(GCtab *t, double v)
+   }
+   return 0;
+ }
++
++/* On trace: the place of a number key outside the array part. */
++cTValue *lj_tab_hrefn(lua_State *L, GCtab *t, double v)
++{
++  TValue k;
++  Node *n;
++  k.n = v;
++  n = hashnum(t, &k);
++  do {
++    if (tvisnum(&n->key) && n->key.n == v) return &n->val;
++  } while ((n = nextnode(n)));
++  return niltv(L);
++}
+diff --git a/src/lj_tab.h b/src/lj_tab.h
+index f6b6ee9..d5c436d 100644
+--- a/src/lj_tab.h
++++ b/src/lj_tab.h
+@@ -42,7 +42,21 @@ static LJ_AINLINE Node *hashmask(const GCtab *t, uint32_t hash)
+ #define hashstr(t, s)		hashmask(t, (s)->sid)
+ 
+ #define hashlohi(t, lo, hi)	hashmask((t), hashrot((lo), (hi)))
+-#define hashnum(t, o)		hashlohi((t), (o)->u32.lo, ((o)->u32.hi << 1))
++LJ_FUNC uint32_t LJ_FASTCALL lj_tab_hashfloat(double d);
++
++/* Lua 5.4: a number's main position is its hash % ((size-1)|1); an integer is its own hash. */
++static LJ_AINLINE Node *hashnum(const GCtab *t, cTValue *o)
++{
++  double d = o->n;
++  if (d >= -9223372036854775808.0 && d < 9223372036854775808.0) {
++    int64_t i = (int64_t)d;
++    if ((double)i == d) {
++      uint32_t m = t->hmask | 1;
++      return &noderef(t->node)[(uint64_t)i < 0x80000000u ? (uint32_t)i % m : (uint32_t)((uint64_t)i % m)];
++    }
++  }
++  return &noderef(t->node)[lj_tab_hashfloat(d) % (t->hmask | 1)];
++}
+ #if LJ_GC64
+ #define hashgcref(t, r) \
+   hashlohi((t), (uint32_t)gcrefu(r), (uint32_t)(gcrefu(r) >> 32))
+@@ -50,7 +64,11 @@ static LJ_AINLINE Node *hashmask(const GCtab *t, uint32_t hash)
+ #define hashgcref(t, r)		hashlohi((t), gcrefu(r), gcrefu(r) + HASH_BIAS)
+ #endif
+ 
+-#define hsize2hbits(s)	((s) ? ((s)==1 ? 1 : 1+lj_fls((uint32_t)((s)-1))) : 0)
++/* A hash part of one node, as in Lua 5.4: it has two nodes here, because a mask of 0 means none, but holds one key. It is marked
++** by a freetop of NULL. */
++#define HBITS_ONE	31
++#define isonenode(t)	((t)->hmask == 1 && getfreetop((t), noderef((t)->node)) == NULL)
++#define hsize2hbits(s)	((s) ? ((s)==1 ? HBITS_ONE : 1+lj_fls((uint32_t)((s)-1))) : 0)
+ 
+ LJ_FUNCA GCtab *lj_tab_new(lua_State *L, uint32_t asize, uint32_t hbits);
+ LJ_FUNC GCtab *lj_tab_new_ah(lua_State *L, int32_t a, int32_t h);
+@@ -76,7 +94,7 @@ LJ_FUNCA TValue *lj_tab_setinth(lua_State *L, GCtab *t, int32_t key);
+ LJ_FUNC TValue *lj_tab_setstr(lua_State *L, GCtab *t, const GCstr *key);
+ LJ_FUNC TValue *lj_tab_set(lua_State *L, GCtab *t, cTValue *key);
+ 
+-#define inarray(t, key)		((MSize)(key) < (MSize)(t)->asize)
++#define inarray(t, key)		((key) != 0 && (MSize)(key) < (MSize)(t)->asize)
+ #define arrayslot(t, i)		(&tvref((t)->array)[(i)])
+ #define lj_tab_getint(t, key) \
+   (inarray((t), (key)) ? arrayslot((t), (key)) : lj_tab_getinth((t), (key)))
+@@ -87,6 +105,7 @@ LJ_FUNC uint32_t LJ_FASTCALL lj_tab_keyindex(GCtab *t, cTValue *key);
+ LJ_FUNCA int lj_tab_next(GCtab *t, cTValue *key, TValue *o);
+ LJ_FUNCA MSize LJ_FASTCALL lj_tab_len(GCtab *t);
+ LJ_FUNC int32_t lj_tab_bseek(GCtab *t, double v);
++LJ_FUNC cTValue *lj_tab_hrefn(lua_State *L, GCtab *t, double v);
+ #if LJ_HASJIT
+ LJ_FUNC MSize LJ_FASTCALL lj_tab_len_hint(GCtab *t, size_t hint);
+ #endif
+diff --git a/src/vm_x64.dasc b/src/vm_x64.dasc
+index 9e0f58f..d86e9dc 100644
+--- a/src/vm_x64.dasc
++++ b/src/vm_x64.dasc
+@@ -856,7 +856,7 @@ static void build_subroutines(BuildCtx *ctx)
+   |  mov CARG3, RC
+   |  mov L:RB, L:CARG1
+   |  mov SAVE_PC, PC
+-  |  call extern lj_meta_tset		// (lua_State *L, TValue *o, TValue *k)
++  |  call extern lj_meta_tsetv		// (lua_State *L, TValue *o, TValue *k)
+   |  // TValue * (finished) or NULL (metamethod) returned in eax (RC).
+   |  mov BASE, L:RB->base
+   |  test RC, RC
+@@ -3768,6 +3768,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
+     |.endif
+     |  cmp RCd, TAB:RB->asize		// Takes care of unordered, too.
+     |  jae ->vmeta_tgetv		// Not in array part? Use fallback.
++    |  test RCd, RCd; jz ->vmeta_tgetv
+     |  shl RCd, 3
+     |  add RC, TAB:RB->array
+     |  // Get array slot.
+@@ -3835,6 +3836,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
+     |  checktab TAB:RB, ->vmeta_tgetb
+     |  cmp RCd, TAB:RB->asize
+     |  jae ->vmeta_tgetb
++    |  test RCd, RCd; jz ->vmeta_tgetb
+     |  shl RCd, 3
+     |  add RC, TAB:RB->array
+     |  // Get array slot.
+@@ -3864,6 +3866,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
+     |.endif
+     |  cmp RCd, TAB:RB->asize
+     |  jae ->vmeta_tgetr		// Not in array part? Use fallback.
++    |  test RCd, RCd; jz ->vmeta_tgetr
+     |  shl RCd, 3
+     |  add RC, TAB:RB->array
+     |  // Get array slot.
+@@ -3894,6 +3897,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
+     |.endif
+     |  cmp RCd, TAB:RB->asize		// Takes care of unordered, too.
+     |  jae ->vmeta_tsetv
++    |  test RCd, RCd; jz ->vmeta_tsetv
+     |  shl RCd, 3
+     |  add RC, TAB:RB->array
+     |  cmp aword [RC], LJ_TNIL
+@@ -3971,6 +3975,8 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
+     |  test byte TAB:TMPR->nomm, 1<<MM_newindex
+     |  jz ->vmeta_tsets			// 'no __newindex' flag NOT set: check.
+     |6:
++    |  cmp aword [BASE+RA*8], LJ_TNIL
++    |  je >8				// Lua 5.4 adds no key for nil.
+     |  mov TMP1, ITYPE
+     |  mov L:CARG1, SAVE_L
+     |  mov L:CARG1->base, BASE
+@@ -3988,6 +3994,8 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
+     |7:  // Possible table write barrier for the value. Skip valiswhite check.
+     |  barrierback TAB:RB, ITYPE
+     |  jmp <3
++    |8:
++    |  ins_next
+     break;
+   case BC_TSETB:
+     |  ins_ABC	// RA = src, RB = table, RC = byte literal
+@@ -3995,6 +4003,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
+     |  checktab TAB:RB, ->vmeta_tsetb
+     |  cmp RCd, TAB:RB->asize
+     |  jae ->vmeta_tsetb
++    |  test RCd, RCd; jz ->vmeta_tsetb
+     |  shl RCd, 3
+     |  add RC, TAB:RB->array
+     |  cmp aword [RC], LJ_TNIL
+@@ -4033,6 +4042,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
+     |2:
+     |  cmp RCd, TAB:RB->asize
+     |  jae ->vmeta_tsetr
++    |  test RCd, RCd; jz ->vmeta_tsetr
+     |  shl RCd, 3
+     |  add RC, TAB:RB->array
+     |  // Set array slot.

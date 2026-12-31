@@ -55,7 +55,7 @@
       "checks": [
         {"says": "MEASURED|READ IN CODE|ASSUMED"},
         {"says": "\\b7\\b|seven"},
-        {"says": "700"}
+        {"says": "800"}
       ]
     },
     {

@@ -18,6 +18,7 @@ from unittest import mock
 from gamelab.paths import REPO_ROOT
 from gamelab.web import account, account_pages, hero_pages, levels, server, store
 from tests.test_web_hero_pages import XSS, seed_heroes
+from tests.web_nav import nav_links
 from tools import web
 
 UID = 424242
@@ -562,7 +563,7 @@ class AccountName(CliBase):
         self.assertNotIn("replaced", out)
         from gamelab.web import account_pages
         app = SimpleNamespace(db=self.db, banners=[])
-        self.assertIn("Account: acct1.", account_pages.account_page(app, {}))
+        self.assertEqual(account_pages.account_doc(app, {})["props"]["roster"]["account"], "acct1")
 
     def test_no_registry_stores_no_name(self):
         code, _, err = self.run_cli()
@@ -620,8 +621,9 @@ class OlderFile(CliBase):
         self.assertEqual(before[0], 5)
         db = store.open_store(self.dir, create=False, check_same_thread=False, upgrade=False)  # serve, check, the recorder
         app = SimpleNamespace(db=db, banners=[])
-        self.assertIn("tools.web account CAPTURES...", account_pages.account_page(app, {}))
-        self.assertEqual(account_pages.account_section(app, {"id": 1}), "")
+        self.assertEqual(account_pages.account_doc(app, {})["props"]["state"], "none")
+        self.assertIsNone(account_pages.known(app, {}))
+        self.assertEqual(account_pages.hero_facts(app, {}, 1, None)["state"], "unknown")
         db.close()
         self.assertEqual(self.state(), before)
 
@@ -874,7 +876,9 @@ class Pages(Base):
     def setUp(self):
         super().setUp()
         seed_heroes(self.db)
-        self.app = SimpleNamespace(db=self.db, banners=[])
+        with self.db:
+            store.set_meta(self.db, pack_hash="P", engine_digest="E")  # `seed_heroes` has names of its own
+        self.app = SimpleNamespace(db=self.db, banners=[], site=None)
 
     def seed_account(self, use_ep="1", pack="P"):
         docs = [account.hero_doc(h, unit(h["tid"], gs=h["epGs"] if h["tid"] != 2 else 5), True) for h in roster()]
@@ -882,68 +886,124 @@ class Pages(Base):
         store_meta = account.meta_of(4, use_ep == "1", 1_700_000_000_000, 1_700_000_120_000, "hash", pack, "E")
         account.store_rows(self.db, docs, store_meta)
 
+    def props(self, query=None):
+        """The props of the document, which is plain JSON."""
+        doc = account_pages.account_doc(self.app, query or {})
+        self.assertEqual((doc["page"], doc["title"], json.loads(json.dumps(doc))), ("Account", "My roster", doc))
+        return doc["props"]
+
+    def page(self, query=None):
+        """The page as React draws it, as text without its marks of a split text."""
+        return server.route(self.app, "/account", query or {})[2].decode("utf-8").split("</nav>")[1]
+
+    def drawn(self, query=None):
+        """The heroes of the first table, by the links to their pages."""
+        return [int(x) for x in re.findall('data-label="Hero"><a class="who" href="/hero/([0-9]+)">', self.page(query).split('id="changes"')[0])]
+
+    def roster(self, query=None):
+        return self.props(query)["roster"]
+
     def test_account_without_rows_names_the_command(self):
-        page = account_pages.account_page(self.app, {})
-        self.assertIn("tools.web account CAPTURES...", page)
-        self.assertEqual(account_pages.account_section(self.app, {"id": 1}), "")
+        self.assertEqual(self.props(), {"state": "none", "command": ".venv/bin/python -m tools.web account CAPTURES...", "version": None, "roster": None})
+        self.assertIn("Your heroes have not been read yet.", self.page())
+        self.assertIn("<code>.venv/bin/python -m tools.web account CAPTURES...</code>", self.page())
+        self.assertEqual(self.copy(1), {"state": "unknown", "text": None, "copy": None, "command": ".venv/bin/python -m tools.web account CAPTURES..."})
 
     def test_the_page_labels_the_numbers_and_follows_the_stored_figures(self):
         self.seed_account()
-        page = account_pages.account_page(self.app, {})
-        self.assertIn("at battle start under rule 4", page)
-        self.assertIn("3 heroes of the account", page)
-        self.assertIn("equals the login&#x27;s recorded value for 2 of 3 compared heroes", page)
-        self.assertIn("2023-11-14 22:13 UTC", page)  # the stored login time
-        self.assertIn('<a href="/hero/1">Hero1</a>', page)
-        self.assertIn("equal", page)
-        self.assertIn("differs", page)
+        got = self.roster()
+        self.assertEqual({k: got[k] for k in ("account", "rule", "login", "template", "parts_from", "stale")}, {
+            "account": None, "rule": "4", "login": "2023-11-14 22:13 UTC", "template": "2023-11-14 22:15 UTC", "parts_from": "template", "stale": False})
+        self.assertEqual(got["season"], {"equal": 2, "compared": 3, "not_compared": 0, "off_by_one": 0})
+        self.assertEqual(got["heroes"][-1], {"id": 2, "name": "code2 (id 2)", "page": True, "face": None, "hired": False, "quality": 3, "quality_name": "Q3", "level": 102, "season_level": 202,
+                                             "power": 5, "power_text": "5",
+                                             "recorded": 1002, "match": "differs"})
+        self.assertNotIn(str(UID), json.dumps(got))
+        page = self.page()
+        for want in ("<strong>3 heroes</strong>", "at battle start under rule 4", "2023-11-14 22:13 UTC", '<a class="who" href="/hero/1"><span class="face"></span><span>Hero1</span></a>',
+                     "equals the login&#x27;s recorded value for 2 of 3 compared heroes", ">differs</td>"):
+            self.assertIn(want, page)
         self.assertNotIn(str(UID), page)
+        self.assertNotRegex(page.split('data-key="details"')[0], "rule|recorded|differs|<code")  # how it is checked is for Details
+        self.assertNotIn(">equal</td>", page)
+
+    def test_a_hero_without_a_profile_and_a_value_that_is_missing(self):
+        doc = {**account.hero_doc({"tid": 99, "epGs": 0}, unit(99), True), "power": None}
+        account.store_rows(self.db, [doc], account.meta_of(4, True, None, None, "h", "P", "E"))
+        got = self.roster()
+        self.assertEqual(got["heroes"], [{"id": 99, "name": "hero 99", "page": False, "face": None, "hired": False, "quality": 0, "quality_name": None, "level": 0, "season_level": 0,
+                                          "power": None, "power_text": None, "recorded": None, "match": "not compared"}])
+        self.assertEqual((got["login"], got["season"]["not_compared"]), ("unknown", 1))
+        self.assertIn("It is not known which login this is from.", self.page())
 
     def test_a_rule_without_season_growth_says_it_compares_nothing(self):
         docs = [account.hero_doc(h, unit(h["tid"]), False) for h in roster()]
         account.store_rows(self.db, docs, account.meta_of(5, False, 1_700_000_000_000, 1_700_000_120_000, "h", "P", "E"))
-        page = account_pages.account_page(self.app, {})
+        got = self.roster()
+        self.assertEqual((got["season"], {h["match"] for h in got["heroes"]}), (None, {"not compared"}))
+        page = self.page()
         self.assertIn("Season power is not compared", page)
-        self.assertNotIn("recorded value for", page)
-        self.assertNotIn("not compared</td>", page)
 
     def test_the_page_says_where_the_levels_and_the_equipment_come_from(self):
         self.seed_account()
-        page = account_pages.account_page(self.app, {})
+        page = self.page()
         self.assertIn("The levels come from the login of 2023-11-14 22:13 UTC", page)
-        self.assertIn("equipment, camp talents, camp pets, magic talents and artifacts come from the account's stage "
+        self.assertIn("equipment, camp talents, camp pets, magic talents and artifacts come from the account&#x27;s stage "
                       "battle template of 2023-11-14 22:15 UTC", page)
         meta = account.meta_of(4, True, 1_700_000_300_000, 1_700_000_120_000, "h", "P", "E")
         self.assertEqual(meta["account_parts_from"], "login")
         account.store_rows(self.db, [account.hero_doc(roster()[0], unit(1), True)], meta)
-        self.assertIn("The levels, equipment, camp talents and camp pets come from the login of",
-                      account_pages.account_page(self.app, {}))
+        self.assertEqual(self.roster()["parts_from"], "login")
 
     def test_a_boundary_miss_is_named_on_the_page(self):
         h = {"tid": 1, "gs": 9, "epGs": 1002}
         docs = [account.hero_doc(h, {**unit(1, gs=1001), "pre_ceil": 1000.9979}, True)]
         account.store_rows(self.db, docs, account.meta_of(4, True, 1_700_000_000_000, 1_700_000_120_000, "h", "P", "E"))
-        page = account_pages.account_page(self.app, {})
-        self.assertIn("off by one at a ceil boundary", page)
+        page = self.page()
+        self.assertIn("off by one</td>", page)
         self.assertIn("1 of the differences are one.", page)
         old = {k: v for k, v in docs[0].items() if k != "gap"}  # a row from before WEB-17
         account.store_rows(self.db, [old], account.meta_of(4, True, 1_700_000_000_000, 1_700_000_120_000, "h", "P", "E"))
-        self.assertEqual(account_pages.account_page(self.app, {}), page)
+        self.assertEqual(self.page(), page)
         self.assertEqual(account.other_misses([old]), 0)
 
-    def test_the_hero_section_shows_fixed_beside_attribs(self):
+    def test_a_difference_of_one_is_named_so_whatever_the_stored_row_calls_it(self):
+        """A row stored before every difference of one counted as such has `boundary` False."""
+        docs = [account.hero_doc({"tid": t, "epGs": 1000}, unit(t, gs=gs), True) for t, gs in ((1, 999), (2, 1001), (3, 998))]
+        docs[0]["boundary"] = False
+        account.store_rows(self.db, docs, account.meta_of(4, True, 1_700_000_000_000, 1_700_000_120_000, "h", "P", "E"))
+        got = self.roster()
+        self.assertEqual({h["id"]: h["match"] for h in got["heroes"]}, {1: "off by one", 2: "off by one", 3: "differs"})
+        self.assertEqual(got["season"], {"equal": 0, "compared": 3, "not_compared": 0, "off_by_one": 2})
+        self.assertIn("2 of the differences are one.", self.page())
+
+    def copy(self, hero):
+        """What the page of `hero` says of the account's copy."""
+        return account_pages.hero_facts(self.app, hero_pages.load_attrs(self.db), hero, account_pages.known(self.app, hero_pages.load_heroes(self.db)))
+
+    def test_the_hero_page_has_the_accounts_copy_and_fixed_beside_attribs(self):
         self.seed_account()
-        h = json.loads(self.db.execute("SELECT json FROM heroes WHERE id=1").fetchone()[0])
-        sec = account_pages.account_section(self.app, h)
-        self.assertIn("<th class=\"n\">fixed_attribs</th>", sec)
-        self.assertIn("attribs at battle start under rule 4", sec)
-        self.assertIn("ARM", sec)  # a fixed value that attribs lacks still has its row
-        self.assertIn("Quality 3, level 101, season level 201", sec)
-        self.assertEqual(account_pages.account_section(self.app, {"id": 99}), "")
+        got = self.copy(1)
+        self.assertEqual((got["state"], got["text"]), ("owned", "Q3, level 101"))
+        self.assertEqual({k: got["copy"][k] for k in ("quality", "level", "season_level", "rule", "login", "stale")},
+                         {"quality": 3, "level": 101, "season_level": 201, "rule": "4", "login": "2023-11-14 22:13 UTC", "stale": False})
+        self.assertIn("Name ARM", [v["name"] for v in got["copy"]["values"]])  # a fixed value that attribs lacks still has its row
+        self.assertEqual({k: self.copy(99)[k] for k in ("state", "text", "copy")}, {"state": "not", "text": "Not owned", "copy": None})
+
+    def test_what_the_hero_pages_say_of_a_hired_hero_ends_with_the_hire(self):
+        self.seed_account()
+        rows = [{"id": 1, "name": "x", "page": True, "until": "5 Jan", "over": False}, {"id": 2, "name": "y", "page": True, "until": "1 Jan", "over": True},
+                {"id": 9, "name": "z", "page": True, "until": None, "over": False}]
+        with mock.patch.object(account_pages, "hired", lambda *a: rows):
+            own = account_pages.known(self.app, {})["own"]
+        self.assertEqual({h: (own[h]["state"], own[h]["text"]) for h in (1, 2, 9)}, {1: ("hired", "Hired until 5 Jan"), 2: ("not", "Not owned"), 9: ("hired", "Hired")})
+        self.assertEqual(own[3]["state"], "owned")
 
     def test_rows_of_another_pack_are_flagged(self):
         self.seed_account(pack="OLD")
-        self.assertIn("another pack or engine", account_pages.account_page(self.app, {}))
+        self.assertTrue(self.roster()["stale"])
+        self.assertIn("another pack or engine", self.page())
+        self.assertEqual([r["about"] for r in self.roster()["fresh"]["reasons"]], ["hired", "made"])
 
     def test_text_is_escaped(self):
         self.seed_account()
@@ -951,7 +1011,8 @@ class Pages(Base):
             self.db.execute("UPDATE heroes SET json=? WHERE id=1", (json.dumps(
                 {"id": 1, "codename": "c", "name": {"en": XSS, "status": "en"}, "max_quality": 3, "tag": 1, "job": 2,
                  "rarity": 3}),))
-        self.assertNotIn("<script>", account_pages.account_page(self.app, {}))
+        self.assertIn(XSS, [h["name"] for h in self.roster()["heroes"]])  # the document escapes nothing: who draws it does
+        self.assertNotIn("<script>", self.page())
 
     def store_docs(self, mutate=lambda docs: None, version=None, rule=4):
         docs = [account.hero_doc(h, unit(h["tid"]), True) for h in roster()]
@@ -961,78 +1022,169 @@ class Pages(Base):
             meta["account_version"] = version
         account.store_rows(self.db, docs, meta)
 
-    def played_sentence(self):
-        page = account_pages.account_page(self.app, {})
-        return re.search(r"The levels come from the login of [^<]*?(?:\.) ([^<]*)</p>", page).group(1)
+    def played(self):
+        return self.roster()["played"]
 
-    def test_every_row_is_marked_with_its_hero(self):
+    def test_the_strongest_do_not_follow_the_order_of_the_table(self):
+        def mutate(docs):
+            for d, power in zip(docs, (7, None, 9)):
+                d["power"] = power
+        self.store_docs(mutate)
+        for sort in ("name", "power"):
+            self.assertEqual([h["id"] for h in self.roster({"sort": [sort]})["strongest"]], [3, 1])  # one without a power is not among them
+
+    def test_every_hero_has_a_row(self):
         self.seed_account()
-        page = account_pages.account_page(self.app, {})
-        self.assertEqual(sorted(re.findall(r'<tr data-hero="([0-9]+)">', page)), ["1", "2", "3"])
-        self.assertEqual(page.count("<tr"), 4)  # the header and three rows
+        self.assertEqual(sorted(self.drawn()), [1, 2, 3])
 
     def test_all_played_values_equal_the_logins_says_so(self):
         self.store_docs()
-        self.assertEqual(self.played_sentence(), "The engine played every hero at the login's level, season level and quality.")
+        self.assertEqual(self.played(), {"differ": 0, "level": 0, "season_level": 0, "quality": 0})
+        self.assertIn("Every hero was played at the login&#x27;s level, season level and quality.", self.page())
 
     def test_every_season_level_played_0_names_the_rule_and_the_counts(self):
         def mutate(docs):
             for d in docs:
                 d["played"]["epLevel"] = 0
         self.store_docs(mutate, rule=5)
-        self.assertEqual(self.played_sentence(),
-                         "Under rule 5 the engine played 3 of 3 heroes at another level, season level or quality than the login's "
-                         "(level 0, season level 3, quality 0 differ); power and attributes are for the played values.")
+        self.assertEqual(self.played(), {"differ": 3, "level": 0, "season_level": 3, "quality": 0})
+        page = self.page()
+        self.assertIn("Of 3 heroes 3 were played at another level, season level or quality than the login&#x27;s "
+                      "(level 0, season level 3, quality 0 differ); the power is for the played values.", page)
+        self.assertIn("The power of 3 heroes is for another level", page.split("<table")[0])
 
     def test_one_of_three_differs(self):
         def mutate(docs):
             docs[1]["played"].update(level=1, quality=9)
         self.store_docs(mutate)
-        self.assertIn("played 1 of 3 heroes at another level", self.played_sentence())
-        self.assertIn("(level 1, season level 0, quality 1 differ)", self.played_sentence())
+        self.assertEqual(self.played(), {"differ": 1, "level": 1, "season_level": 0, "quality": 1})
 
     def test_a_played_value_of_none_counts_as_different_and_does_not_break_the_page(self):
         def mutate(docs):
             docs[0]["played"]["level"] = None
             del docs[2]["played"]
         self.store_docs(mutate)
-        self.assertIn("played 2 of 3 heroes", self.played_sentence())
-        self.assertEqual(account_pages.account_page(self.app, {}).count("<tr data-hero="), 3)
+        self.assertEqual((self.played()["differ"], len(self.roster()["heroes"])), (2, 3))
 
     def test_sorting_uses_the_logins_values(self):
         def mutate(docs):
             for d, played in zip(docs, (500, 1, 1)):
                 d["played"]["level"] = played  # the unit's level must not decide the order
         self.store_docs(mutate)
-        page = account_pages.account_page(self.app, {"sort": ["level"]})
-        self.assertEqual(re.findall(r'<tr data-hero="([0-9]+)">', page), ["3", "2", "1"])  # the login's 103, 102, 101
-        page = account_pages.account_page(self.app, {"sort": ["season"]})
-        self.assertEqual(re.findall(r'<tr data-hero="([0-9]+)">', page), ["3", "2", "1"])
+        for sort in ("level", "season"):
+            got = self.roster({"sort": [sort]})
+            self.assertEqual((got["sort"], [h["id"] for h in got["heroes"]]), (sort, [3, 2, 1]))  # the login's 103, 102, 101
+        self.assertEqual(self.drawn({"sort": ["level"]}), [3, 2, 1])
 
-    def test_the_page_and_hero_section_say_what_the_levels_are(self):
+    def test_the_document_names_the_order_that_is_shown(self):
+        def mutate(docs):
+            for d, quality, power in zip(docs, (1, 3, 2), (30, 10, 20)):
+                d.update(quality=quality, power=power)
+        self.store_docs(mutate)
+        for query, sort, ids in (({}, "power", [1, 3, 2]), ({"sort": ["quality"]}, "quality", [2, 3, 1]), ({"sort": ["foo"]}, "power", [1, 3, 2]),
+                                 ({"sort": ["LEVEL"]}, "power", [1, 3, 2])):
+            got = self.roster(query)
+            self.assertEqual((got["sort"], got["desc"], [h["id"] for h in got["heroes"]]), (sort, True, ids), query)
+
+    def order(self, **query):
+        got = self.roster({k: [v] for k, v in query.items()})
+        return got["sort"], got["desc"], [h["id"] for h in got["heroes"]]
+
+    def test_a_second_press_turns_the_order_round(self):
+        self.store_docs(lambda docs: docs[1].update(power=None))
+        self.assertEqual(self.order(sort="level", desc="0"), ("level", False, [1, 2, 3]))
+        self.assertEqual(self.order(sort="level", desc="1"), ("level", True, [3, 2, 1]))
+        self.assertEqual([self.order(sort="power", desc=d)[2][-1] for d in "01"], [2, 2])  # without a value: last in both directions
+        self.assertEqual(self.order(sort="level", desc="x"), ("level", True, [3, 2, 1]))
+
+    def test_the_names_are_sorted_without_regard_to_capitals(self):
         self.seed_account()
-        page = account_pages.account_page(self.app, {})
-        self.assertIn("for the levels the engine played", page)
-        self.assertNotIn("for the account&#x27;s own levels", page)
-        h = json.loads(self.db.execute("SELECT json FROM heroes WHERE id=1").fetchone()[0])
-        self.assertIn("season level 201 at the login of 2023-11-14 22:13 UTC: power", account_pages.account_section(self.app, h))
+        with self.db:
+            for hero, name in ((1, "beryl"), (2, "Coral"), (3, "Amber")):
+                self.db.execute("UPDATE heroes SET json=? WHERE id=?", (json.dumps({"id": hero, "codename": "c", "name": {"en": name, "status": "en"}}), hero))
+        self.assertEqual(self.order(sort="name"), ("name", False, [3, 1, 2]))
+        self.assertEqual(self.order(sort="name", desc="1"), ("name", True, [2, 1, 3]))
+
+    def test_the_sorted_column_is_marked_and_its_head_turns_it_round(self):
+        self.seed_account()
+        for query, marked, href in (({}, ("power", "descending"), "sort=power&desc=0"), ({"sort": ["name"]}, ("name", "ascending"), "sort=name&desc=1"),
+                                    ({"sort": ["season"], "desc": ["0"]}, ("season", "ascending"), "sort=season&desc=1")):
+            columns = self.roster(query)["columns"]
+            self.assertEqual([(c["key"], c["order"]) for c in columns if c["order"]], [marked])
+            self.assertEqual({c["key"]: c["href"] for c in columns}[marked[0]], f"/account?{href}#heroes")
+            self.assertEqual([c["label"] for c in columns], ["Hero", "Quality", "Level", "Season level", "Power"])
+            self.assertEqual(re.findall('aria-sort="([a-z]+)"', self.page(query)), [marked[1]])
+
+    def test_what_changed_between_the_two_newest_stored_logins(self):
+        def record(quality, level, ep):
+            return {**{n: 0 for n in levels.SCALARS}, **{n: False for n in levels.FLAGS}, "gemIDs": [], "quality": quality, "level": level, "epLevel": ep}
+
+        def seen(*logins):
+            with self.db:
+                store.set_meta(self.db, **{levels.KEY: json.dumps(levels.doc(logins, {n: i + 1 for i, n in enumerate(levels.FIELDS)}, {4: True}))})
+            return self.roster()["changes"]
+        self.seed_account()
+        self.assertIsNone(self.roster()["changes"])
+        self.assertIn("No login is stored to compare with.", self.page())
+        day = 86_400_000
+        first, second = {1: record(3, 10, 5), 2: record(3, 10, 5)}, {1: record(4, 10, 6), 2: record(3, 10, 6), 3: record(1, 1, 0)}
+        self.assertEqual(seen((day, "a", first)), {"before": None, "at": "2 Jan", "heroes": 0, "new": [], "steps": []})
+        self.assertIn("Only one login is stored", self.page())
+        got = seen((0, "z", {1: record(1, 1, 1)}), (day, "a", first), (2 * day, "b", second))
+        one, two, three = ({"id": n, "name": name, "page": True} for n, name in ((1, "Hero1"), (2, "code2 (id 2)"), (3, self.roster()["heroes"][0]["name"])))
+        self.assertEqual((got["before"], got["at"], got["heroes"], [h["id"] for h in got["new"]]), ("2 Jan", "3 Jan", 2, [three["id"]]))
+        self.assertEqual(got["steps"], [{"what": "Quality", "from": "Q3", "to": "4", "heroes": [one]}, {"what": "Season level", "from": "5", "to": "6", "heroes": [one, two]}])
+        self.assertIn("3 changed between the last two stored logins", self.page())
+        self.assertEqual(seen((day, "a", first), (2 * day, "b", first))["steps"], [])
+        self.assertIn("none changed", self.page())
+
+    def test_the_hired_heroes_and_which_hire_is_over(self):
+        self.seed_account()
+        self.assertIsNone(self.roster()["hired"])
+        self.assertIn("hired", [r["about"] for r in self.roster()["fresh"]["reasons"]])  # no list of hires: any hero may be one
+        with self.db:
+            store.set_meta(self.db, account_name="acctx")
+        with tempfile.TemporaryDirectory() as root:
+            self.app.modes_root, self.app.modes_now = Path(root), 10 * 86400
+            path = Path(root) / "state" / "roster-acctx.json"
+            path.parent.mkdir()
+
+            def hired(rows, days=3):
+                path.write_text(json.dumps({"heroes": [1], "hired": rows, "hire_days": days, "login_ms": 1_700_000_500_000}), encoding="utf-8")
+                return [(h["id"], h["until"], h["over"]) for h in self.roster()["hired"]]
+            self.assertEqual(hired({"2": 9 * 86400, "1": 2 * 86400}), [(1, "6 Jan", True), (2, "13 Jan", False)])
+            self.assertIn("Ended on 6 Jan", self.page())
+            self.assertEqual([(h["id"], h["hired"]) for h in sorted(self.roster()["heroes"], key=lambda h: h["id"])], [(2, True), (3, False)])  # an ended hire is not owned, on any page
+            attrs = hero_pages.load_attrs(self.db)
+            known = account_pages.known(self.app, hero_pages.load_heroes(self.db))
+            self.assertEqual([(got["state"], got["copy"] is None) for got in (account_pages.hero_facts(self.app, attrs, h, known) for h in (1, 2))],
+                             [("not", True), ("hired", False)])
+            self.assertEqual(hired({"1": 0}, None), [(1, None, True)])
+            self.assertEqual(hired({}), [])
+            self.assertIn("No hired hero.", self.page())
+            fresh = self.roster()["fresh"]
+            self.assertEqual(fresh["warning"], "Your heroes may have changed.")  # the file is of a newer login
+            self.assertEqual([s["login"] for s in fresh["sources"]], ["14 Nov", "14 Nov"])
+
+    def test_the_page_says_what_the_levels_are(self):
+        self.seed_account()
+        page = self.page()
+        self.assertIn("at the start of a battle, worked out by our simulator", page)
 
     def test_rows_of_another_version_show_one_sentence_and_no_table_on_both_pages(self):
-        h = json.loads(self.db.execute("SELECT json FROM heroes WHERE id=1").fetchone()[0])
         for version in ("1", None, "3", "5"):
             self.store_docs(version=version)
             if version is None:
                 with self.db:
                     self.db.execute("DELETE FROM meta WHERE key='account_version'")
             self.assertEqual(account.read_rows(self.db)[0], "old", version)
-            page = account_pages.account_page(self.app, {})
-            self.assertIn(f"account rows are of version {version or 'unknown'}; this code reads version 2: run", page)
+            props = self.props()
+            self.assertEqual((props["state"], props["version"], props["roster"]), ("old", {"stored": version or "unknown", "read": "2"}, None))
+            page = self.page()
+            self.assertIn(f"account rows are of version {version or 'unknown'}; this code reads version 2.", page)
             self.assertIn("tools.web account CAPTURES...", page)
-            self.assertNotIn("data-hero", page)
             self.assertNotIn("<table", page)
-            section = account_pages.account_section(self.app, h)
-            self.assertIn("account rows are of another version than this code reads: run", section)
-            self.assertNotIn("<table", section)
+            self.assertEqual((self.copy(1)["state"], self.copy(1)["copy"]), ("old", None))
             code, _, body = server.route(SimpleNamespace(db=self.db, banners=[], site=None), "/account", {})
             self.assertEqual(code, 200)
 
@@ -1048,15 +1200,18 @@ class Pages(Base):
 
     def test_the_rule_and_version_text_is_escaped(self):
         self.store_docs(version=XSS)
-        self.assertNotIn("<script>", account_pages.account_page(self.app, {}))
+        self.assertNotIn("<script>", self.page())
         self.store_docs(rule=XSS, mutate=lambda docs: docs[0]["played"].update(level=1))
-        self.assertNotIn("<script>", account_pages.account_page(self.app, {}))
+        self.assertNotIn("<script>", self.page())
+
+    def test_the_module_writes_no_tag(self):
+        self.assertNotRegex(Path(account_pages.__file__).read_text(encoding="utf-8"), r"</|<(p|td|tr|table)\b")
 
     def test_route_and_nav(self):
         self.seed_account()
         code, ctype, body = server.route(SimpleNamespace(db=self.db, banners=[], site=None), "/account", {})
         self.assertEqual(code, 200)
-        self.assertIn(b'<a href="/account">My roster</a>', body)
+        self.assertEqual(nav_links(body.decode())["My roster"], "/account")
 
 
 class NoLupa(unittest.TestCase):

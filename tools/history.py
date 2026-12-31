@@ -47,7 +47,12 @@ Held by a process means live, present and free means dead (the holder exited or 
 reused). A forked child closes its copies of the descriptors, so it cannot keep the lock. With no lock file, or no
 `fcntl` or a `flock` error, the run is lockless: live only when its header's `host` is this host and
 `os.kill(pid, 0)` finds the process (a run from before OPT-25, or a platform without `flock`; another host's run is
-merged, since its liveness cannot be known).
+merged, since its liveness cannot be known). On Linux the header's `process` (boot id, start ticks, PID and time
+namespace; not a `runs` column) tells the run's own process from a later one with its number, which means dead; a header
+without it is dead only when the process began over a day after `started_at` (`_reused`). A sweep that cannot show that it
+is in the writer's namespaces cannot tell, and in another PID namespace the number says nothing: the run is live until the
+machine restarts (`_elsewhere`). Where nothing of this can be told, the number decides alone. A lockless header of this host that names process 1 or lower is damaged: the
+sweep names the run in a warning, counts it, leaves its files alone and goes on with the others.
 A lockless run whose process has exited but has not been reaped still counts as live until it is (OPT-40): its
 spool waits, nothing is lost.
 A merged run's lock file is removed, and
@@ -70,6 +75,9 @@ with unreadable JSON is counted and skipped. These rows are team candidates only
 never gains a row, and they carry no uid. Default folders: `lineup/` under the base work folder, the hot-update
 work folder and `GAMELAB_WORK_DIR`, those that exist. The table is created `IF NOT EXISTS` on every open, so a version 1 store from the earlier steps gains it.
 
+Compare: `python -m tools.history compare OTHER` counts, per table, the rows that only this store or only OTHER holds, and
+the shared battles with another outcome, after SQLite's own check of both files; it writes to neither (`compare`).
+
 Battle row fields: stage, site, group, rule, seed, ults, uid, state, buff_id, buff_level, artifact_id,
 artifact_level, artifact_swap, heroes, units ([[kind, tid, square]], kind hero|sub|pet), hero_blobs, data_blob,
 team_blob, input_hash, result, damage, battle_secs, error.
@@ -85,6 +93,7 @@ import socket
 import sqlite3
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 try:
@@ -92,6 +101,7 @@ try:
 except ImportError:  # Windows: no flock, sweep falls back to host and pid
     fcntl = None
 
+from gamelab import luajit
 from gamelab.paths import REPO_ROOT, WORK_DIR_NAME, ensure_outside_repo, hotupdate_work_dir, main_checkout, work_dir
 
 ENGINE_FILES = ("gamelab/sim/host.py", "gamelab/sim/rng.py")
@@ -132,7 +142,7 @@ def engine_digest(root=REPO_ROOT):
         pb = importlib.metadata.version("protobuf")
     except importlib.metadata.PackageNotFoundError:
         pb = ""
-    h.update(b"\0protobuf " + pb.encode())
+    h.update(b"\0protobuf " + pb.encode() + luajit.digest())
     return h.hexdigest()[:16]
 
 
@@ -532,7 +542,8 @@ def start_run(tool, argv, meta, stages, path=None, cli=True):
     meta = meta or {}
     line = {"k": "run", **{c: meta.get(c) for c in RUN_COLS if c in meta}, "tool": tool, "argv": list(argv),
             "stages": {str(k): v for k, v in (stages or {}).items()}, "engine_digest": engine_digest(),
-            "pid": os.getpid(), "host": socket.gethostname(), "started_at": int(time.time())}
+            "pid": os.getpid(), "process": _process_id(os.getpid()), "host": socket.gethostname(),
+            "started_at": int(time.time())}
     line.pop("machine", None)
     spool = base / "spool"
     spool.mkdir(parents=True, exist_ok=True)
@@ -562,10 +573,10 @@ def _header(base, run_id):
     db = base / "battles.db"
     if db.exists():
         with Store(base) as st:
-            row = st.db.execute("SELECT host, pid FROM runs WHERE run_id=?",
+            row = st.db.execute("SELECT host, pid, started_at FROM runs WHERE run_id=?",
                                 (run_id,)).fetchone()
         if row:
-            return {"host": row[0], "pid": row[1]}
+            return {"host": row[0], "pid": row[1], "started_at": row[2]}
     return None
 
 
@@ -596,9 +607,97 @@ def _alive_nt(pid, kernel32=None, get_last_error=None):
         kernel32.CloseHandle(handle)
 
 
-def _alive(pid):
-    if not isinstance(pid, int) or pid <= 0:
+PROC = Path("/proc")
+
+
+def _start_ticks(pid):
+    """Linux: when process `pid` began, in clock ticks since the machine's start; None when it cannot be read. No clock
+    step changes it, but the reader's time namespace shifts it. A /proc of another PID namespace shows another process under the number, so it is not read."""
+    try:
+        if os.readlink(PROC / "self") != str(os.getpid()):
+            return None
+        # the name in brackets may hold blanks and brackets; starttime is field 22, the 20th after it (proc(5))
+        return int((PROC / str(pid) / "stat").read_bytes().rpartition(b")")[2].split()[19])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _where():
+    """Linux: the boot id, and what names this process's PID and time namespaces; None for each that cannot be read."""
+    def read(get, name):
+        try:
+            return get(PROC / name)
+        except (OSError, ValueError):
+            return None
+    return (read(lambda p: p.read_text(encoding="ascii").strip(), "sys/kernel/random/boot_id"),
+            read(os.readlink, "self/ns/pid"), read(os.readlink, "self/ns/time"))
+
+
+def _process_id(pid):
+    """Linux: "<boot id>:<start in ticks>:pid:[<number>]:time:[<number>]", which no other process with the number `pid`
+    has; without the namespaces when they cannot be read, None when the rest cannot."""
+    ticks, (boot, *spaces) = _start_ticks(pid), _where()
+    if ticks is None or boot is None:
+        return None
+    return ":".join([boot, str(ticks), *(spaces if all(spaces) else [])])
+
+
+def _ident(head):
+    """The header's `process` as (boot id, ticks, PID namespace, time namespace), the last two None when it does not name
+    them (nor did the first headers with `process`); None when it cannot be read."""
+    m = re.fullmatch(r"([0-9a-f-]{36}):([0-9]+)(?::(pid:\[[0-9]+\]):(time:\[[0-9]+\]))?", str(head.get("process")))
+    return m and m.groups()
+
+
+def _process_start(pid):
+    """Linux: when process `pid` began, in seconds of today's wall clock; None when it cannot be read. Other systems have
+    no /proc: `ps` on macOS gives the clock as it was at the start, so a clock set back since would make a live run dead."""
+    ticks = _start_ticks(pid)
+    try:
+        boot = next(int(x[6:]) for x in (PROC / "stat").read_bytes().splitlines() if x.startswith(b"btime "))
+    except (OSError, ValueError, StopIteration):
+        return None
+    return None if ticks is None else boot + ticks / os.sysconf("SC_CLK_TCK")
+
+
+START_MARGIN = 86400  # seconds, for a header without `process`: see `_reused`
+
+
+def _reused(head):
+    """Is it shown that the living process with the header's number is not the run's own?
+    A header with `process` (`_process_id`) says so itself, whatever the clock did: by another boot id, or by other ticks
+    when the sweep reads them in the writer's PID and time namespaces. When the header names no namespaces, or they cannot
+    be read here, other ticks show nothing. One without it (every run from before
+    that field) has only `started_at`, a wall clock: the process must have begun over START_MARGIN after it. So a live run
+    survives a clock set forward by up to one day in all (a wrong time zone makes 14 hours at most), and set back by any
+    amount, which only hides a reuse. The price: a finished run that started less than a day before the process that has its
+    number now is held back as live while that process lives; nothing is lost.
+    shortcut: a forward step of over a day while such a run is open (a virtual machine paused that long) still looks like a
+    reuse; no new run on Linux has such a header."""
+    pid, started_at = head["pid"], head.get("started_at")
+    if "process" in head:
+        ident, ticks, (boot, *spaces) = _ident(head), _start_ticks(pid), _where()
+        if ident is None or ticks is None or boot is None:
+            return False
+        return boot != ident[0] or (None not in spaces and spaces == [*ident[2:]] and str(ticks) != ident[1])
+    if type(started_at) is not int or started_at <= 0:
         return False
+    start = _process_start(pid)
+    return start is not None and start > started_at + START_MARGIN
+
+
+def _elsewhere(head):
+    """Did the run start in a PID namespace of this machine start that is not shown to be the sweep's own? Its number then
+    says nothing here, neither by a process that has it nor by none."""
+    ident, (boot, space, _) = _ident(head), _where()
+    return ident is not None and ident[2] is not None and boot in (None, ident[0]) and space != ident[2]
+
+
+def _alive(pid):
+    if pid is None:  # the record names no process
+        return False
+    if type(pid) is not int or pid <= 1:  # damaged: never a signal to it, and no guess whether the run lives
+        raise ValueError(f"no process number: {pid!r}")
     if os.name == "nt":
         return _alive_nt(pid)
     try:
@@ -652,7 +751,7 @@ def _unlink(path):
 
 def sweep(path=None, cli=True):
     base = history_dir(path, cli)
-    total = {**_zero(), "runs_merged": 0, "runs_live": 0, "orphans": 0}
+    total = {**_zero(), "runs_merged": 0, "runs_live": 0, "orphans": 0, "damaged": 0}
     if _spool_only(base):
         return total
     spool = base / "spool"
@@ -665,7 +764,13 @@ def sweep(path=None, cli=True):
             continue
         state = _lock_state(_lock_path(base, run_id))
         if state is None:
-            live = head.get("host") == me and _alive(head.get("pid"))
+            try:
+                live = head.get("host") == me and (_alive(head.get("pid")) and not _reused(head) or _elsewhere(head))
+            except (ValueError, OverflowError):  # OverflowError: os.kill takes no number that long
+                print(f"warning: battle history: the record of run {run_id} is damaged, it names process {head['pid']!r}: "
+                      f"nothing of it is merged, its files stay in {spool}", file=sys.stderr)
+                total["damaged"] += 1
+                continue
         else:
             live = state == "held"
         if live:
@@ -829,6 +934,207 @@ def mark_unfinished(run_ids, path=None, cli=True):
     return out
 
 
+def _attach_ro(db, name, path):
+    """Attach the store file `path` so that nothing is written, not even beside it. In WAL mode SQLite makes a -shm
+    file for every reader, so such a file is read as unchanging (`immutable`); with a -wal beside it that would miss
+    rows, so it is refused."""
+    if not path.is_file():
+        raise ValueError(f"no store at {path}")
+    with open(path, "rb") as f:
+        wal = 2 in f.read(20)[18:20]  # the file format's read and write version: 2 is WAL
+    beside = path.with_name(path.name + "-wal")
+    if wal and beside.exists() and beside.stat().st_size:
+        raise ValueError(f"{path} has changes in its -wal file: close what uses it first")
+    db.execute(f"ATTACH ? AS {name}", (f"{path.as_uri()}?{'immutable=1' if wal else 'mode=ro'}",))
+    ver = db.execute(f"PRAGMA {name}.user_version").fetchone()[0]
+    if ver != SCHEMA_VERSION:
+        raise ValueError(f"{path} has schema version {ver}, this code reads {SCHEMA_VERSION}")
+    db.execute(f"PRAGMA {name}.cache_size = -65536")  # 64 MB: with the sort's share all the memory a compare takes
+
+
+SHOWN = 20  # keys that a compare names per table; the total stands beside them
+
+
+def _check_store(name, path):
+    """ValueError when SQLite finds the file damaged: a row that an index does not list, or a page that is no page.
+    Not found is a changed value inside a whole row: SQLite keeps no checksum."""
+    db = sqlite3.connect("file::memory:", uri=True, timeout=60, isolation_level=None)
+    try:
+        _attach_ro(db, name, path)
+        said = db.execute(f"PRAGMA {name}.integrity_check(1)").fetchone()[0]
+    except sqlite3.OperationalError:  # locked, or not to be opened: that says nothing about damage
+        raise
+    except sqlite3.DatabaseError as e:
+        said = str(e)
+    finally:
+        db.close()
+    if said != "ok":
+        raise ValueError(f"{path} is damaged: {said}")
+
+
+def _columns(db, name, table):
+    return [r[1] for r in db.execute(f'PRAGMA {name}.table_info("{table}")')]
+
+
+def _key(db, name, table):
+    """The columns that name a row: the primary key, else the first unique index over plain columns, else None."""
+    pk = sorted((r[5], r[1]) for r in db.execute(f'PRAGMA {name}.table_info("{table}")') if r[5])
+    if pk:
+        return [c for _, c in pk]
+    for r in db.execute(f'PRAGMA {name}.index_list("{table}")').fetchall():
+        if r[2] and not r[4]:
+            cols = [c[2] for c in db.execute(f'PRAGMA {name}.index_info("{r[1]}")')]
+            if None not in cols:
+                return cols
+    return None
+
+
+def _numbered(db, table):
+    """Is the key a number that SQLite gave (INTEGER PRIMARY KEY)? Then the same key says nothing about the content."""
+    pk = [r[2] for r in db.execute(f'PRAGMA here.table_info("{table}")') if r[5]]
+    return len(pk) == 1 and pk[0].upper() == "INTEGER"
+
+
+def _tally(rows):
+    """(how many, the first SHOWN of them) without keeping the rest."""
+    n, first = 0, []
+    for row in rows:
+        n += 1
+        if n <= SHOWN:
+            first.append(row)
+    return n, first
+
+
+def _only(db, a, b, table, key):
+    """The keys, none of their columns NULL, that `a.table` has and `b.table` has not: both walked in key order."""
+    names = ", ".join(f'x."{c}"' for c in key)
+    same = " AND ".join(f'y."{c}" = x."{c}"' for c in key)
+    whole = " AND ".join(f'x."{c}" IS NOT NULL' for c in key)
+    return _tally(db.execute(f'SELECT {names} FROM {a}."{table}" x WHERE {whole} AND NOT EXISTS '
+                             f'(SELECT 1 FROM {b}."{table}" y WHERE {same})'))
+
+
+def _whole_rows(db, table, cols, key=()):
+    """((only here), (only there)) by whole rows, where equal rows count as often as they stand: for a table without a
+    key, and with `key` for the rows with a NULL in it. SQLite lets any number of those in, so NULL names no row."""
+    names = ", ".join(f'"{c}"' for c in cols)
+    where = "WHERE " + " OR ".join(f'"{c}" IS NULL' for c in key) if key else ""
+    n, first = [0, 0], ([], [])
+    for *row, d in db.execute(f'SELECT {names}, SUM("#") FROM (SELECT {names}, 1 AS "#" FROM here."{table}" {where} '
+                              f'UNION ALL SELECT {names}, -1 FROM there."{table}" {where}) '
+                              f'GROUP BY {names} HAVING SUM("#") <> 0'):
+        side = d < 0
+        n[side] += abs(d)
+        first[side].extend([tuple(row)] * min(abs(d), SHOWN - len(first[side])))
+    return (n[0], first[0]), (n[1], first[1])
+
+
+def _differ(db, table, key, cols):
+    """The keys in both stores whose `cols` are not the same. NOT INDEXED: `there` is read from front to back. A copied
+    store has its rows in the same order, so the look-ups here go forward too; in key order both files would be read
+    all over the disk."""
+    names = ", ".join(f'x."{c}"' for c in key)
+    same = " AND ".join(f'y."{c}" = x."{c}"' for c in key)
+    other = " OR ".join(f'x."{c}" IS NOT y."{c}"' for c in cols)
+    return _tally(db.execute(f'SELECT {names} FROM there."{table}" x NOT INDEXED CROSS JOIN here."{table}" y '
+                             f'ON {same} WHERE {other}'))
+
+
+def _compare_table(db, table, sides, out):
+    if len(sides) == 1:
+        cols = _key(db, sides[0], table) or _columns(db, sides[0], table)
+        names = ", ".join(f'"{c}"' for c in cols)
+        n, first = _tally(db.execute(f'SELECT {names} FROM {sides[0]}."{table}"'))
+        out["tables"][table] = (n, 0) if sides == ["here"] else (0, n)
+        if sides == ["there"]:
+            out["keys"][table, "only there"] = n, first
+        return
+    mine, others = (_columns(db, n, table) for n in ("here", "there"))
+    more = [c for c in others if c not in mine]
+    if more:
+        out["columns"][table] = more
+    cols = [c for c in mine if c in others]
+    key = _key(db, "here", table)
+    if key != _key(db, "there", table):
+        raise ValueError(f"table {table} has another key in the two stores")
+    if not key and len(cols) < len(mine):
+        raise ValueError(f"table {table} has no key, and lacks columns in the other store: its rows cannot be told apart")
+    (here, _), (there, shown) = _whole_rows(db, table, cols, key or ())
+    if key:
+        n, first = _only(db, "there", "here", table, key)
+        here, there, shown = here + _only(db, "here", "there", table, key)[0], there + n, (first + shown)[:SHOWN]
+        if table == "battles" or _numbered(db, table):
+            out["keys"][table, "differ"] = _differ(db, table, key, ("result", "damage", "battle_secs")
+                                                   if table == "battles" else cols)
+    out["tables"][table] = here, there
+    out["keys"][table, "only there"] = there, shown
+
+
+def compare(other, path=None, cli=True):
+    """What does the store `other` (a history folder or its battles.db) hold that this one lacks, and the reverse.
+
+    {"tables": {table: (rows only here, rows only there)}, "shared": battles in both, "differ": those of them with
+    another (result, damage, battle_secs), the outcome that `merge_file` compares too, "columns": {table: [columns only
+    there]}, "keys": {(table, "only there" or "differ"): (total, the first SHOWN keys)}, "spool": (files not merged
+    here, there)}. Every table of either file counts. A row is known by its primary key, else by its unique index
+    (sightings, conflicts), else by all its columns (past_results), as is a row with a NULL in its key. Other columns of a
+    shared row are compared only where the key is a number that SQLite gave.
+
+    ValueError or sqlite3.Error: no comparison was possible; a damaged file is one reason (`_check_store`). A merge that
+    runs meanwhile waits for one query; the longest is the check of the whole file. Its timeout is 60 s, and its spool
+    file stays when that is too short."""
+    mine, other = history_dir(path, cli) / "battles.db", Path(other).expanduser().absolute()
+    if not other.is_file():
+        other = other / "battles.db"
+    spools = [{p.parent.resolve() / "spool", p.resolve().parent / "spool"} for p in (mine, other)]
+    mine, other = mine.resolve(), other.resolve()  # the file itself: a -wal stands beside it and not beside a link
+    if mine.is_file() and other.is_file() and mine.samefile(other):
+        raise ValueError(f"both are the same file: {mine}")
+    with ThreadPoolExecutor(2) as pool:
+        for check in [pool.submit(_check_store, n, p) for n, p in (("here", mine), ("there", other))]:
+            check.result()
+    db = sqlite3.connect("file::memory:", uri=True, timeout=60, isolation_level=None)
+    try:
+        _attach_ro(db, "here", mine)
+        _attach_ro(db, "there", other)
+        db.execute("PRAGMA temp_store = FILE")  # the sort of whole rows goes to the temporary folder
+        tables = {n: {r[0] for r in db.execute(f"SELECT name FROM {n}.sqlite_master WHERE type='table' "
+                                               f"AND name NOT LIKE 'sqlite!_%' ESCAPE '!'")} for n in ("here", "there")}
+        if not all("battles" in t for t in tables.values()):
+            raise ValueError("a store without a battles table")
+        out = {"tables": {}, "columns": {}, "keys": {}}
+        for table in sorted(tables["here"] | tables["there"]):
+            _compare_table(db, table, [n for n in ("here", "there") if table in tables[n]], out)
+        out["shared"] = db.execute("SELECT COUNT(*) FROM there.battles").fetchone()[0] - out["tables"]["battles"][1]
+        out["differ"] = out["keys"].get(("battles", "differ"), (0, []))[0]
+    finally:
+        db.close()
+    out["spool"] = tuple(sum(len(list(d.glob("*.jsonl"))) for d in dirs) for dirs in spools)
+    return out
+
+
+def print_compare(c):
+    """Print what `compare` found; True when this store lacks something or a shared row differs."""
+    for table, (here, there) in c["tables"].items():
+        print(f"{table}: only here {here}, only there {there}")
+    print(f"shared battles {c['shared']}, with another result {c['differ']}")
+    for table, cols in c["columns"].items():
+        print(f"{table}: columns only there: {', '.join(cols)}")
+    for (table, what), (n, first) in c["keys"].items():
+        if n:
+            print(f"{table}: {what}, {len(first)} of {n} shown: {', '.join(canon(k)[:200] for k in first)}")
+    if any(c["spool"]):
+        print(f"spool files not merged: {c['spool'][0]} here, {c['spool'][1]} there")
+    lost = bool(c["columns"]) or any(n for n, _ in c["keys"].values())
+    if lost:
+        print("this store lacks something of the other, or a shared row differs")
+    elif c["spool"][1]:
+        print("not proven: the other's spool files hold battles that are in no store. Merge them there, then compare again")
+    else:
+        print("this store holds every row of the other by its key, and every shared battle has the same outcome")
+    return lost or c["spool"][1] > 0
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="tools.history", description="Battle history store (OPT-21)")
     ap.add_argument("--dir", help="history folder (default: GAMELAB_HISTORY_DIR, else <work>/history)")
@@ -839,7 +1145,17 @@ def main(argv=None):
     mu.add_argument("run_ids", nargs="+", help="run ids, exactly as stored")
     bf = sub.add_parser("backfill", help="import old saved results (lineup/*.json) into past_results")
     bf.add_argument("dirs", nargs="*", help="folders of saved results (default: lineup/ of the work folders)")
+    cp = sub.add_parser("compare", help="which rows of another store this one lacks; reads only. Exit 0: none, "
+                                        "1: some, spool files, or another result, 2: could not compare")
+    cp.add_argument("other", help="the other history folder, or its battles.db")
     args = ap.parse_args(argv)
+    if args.cmd == "compare":
+        try:
+            c = compare(args.other, args.dir, cli=True)
+        except (ValueError, OSError, sqlite3.Error) as e:
+            print(f"cannot compare: {e}", file=sys.stderr)
+            return 2
+        return 1 if print_compare(c) else 0
     if args.cmd == "backfill":
         with Store(history_dir(args.dir, cli=True)) as st:
             c = backfill(st, args.dirs or default_backfill_dirs())
@@ -862,7 +1178,7 @@ def main(argv=None):
         c = sweep(args.dir, cli=True)
         print(summary(c))
         print(f"runs merged {c['runs_merged']}, live {c['runs_live']}, orphans {c['orphans']}, already "
-              f"{c['already']}, truncated {c['truncated']}, bad lines {c['bad_lines']}")
+              f"{c['already']}, truncated {c['truncated']}, bad lines {c['bad_lines']}, damaged {c['damaged']}")
         return 0
     s = stats(args.dir, cli=True)
     print(f"runs {s['runs']} ({s['runs_finished']} finished)")

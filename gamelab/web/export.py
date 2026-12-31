@@ -53,17 +53,22 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from gamelab.paths import REPO_ROOT, ensure_outside_repo
+from gamelab.web import ui
 
 FILE_SEGMENTS = ("art", "modes-card", "pic", "share", "stage-card")
 PACK_TYPES = ("text/html; charset=utf-8", "text/css; charset=utf-8", "text/javascript; charset=utf-8",
-              "application/json; charset=utf-8")
+              "application/json; charset=utf-8", "font/woff2", "image/webp", "image/svg+xml")
 SEARCH, TITLES, NOT_FOUND = "/search", "/search/titles.json", "/404"
+DEVICE = "/auth/device"  # the Worker's page that signs out: a page of the full copy may link it, and it is not in the copy
 PUBLIC_PAGES = ("/glossary", "/lore", "/lore/archive", "/lore/archive/[^/]+", "/lore/cases", "/lore/story", "/lore/chapter/[0-9]+",
                 "/lore/line/[0-9]+", "/lore/talk/[0-9]+/[^/]+", "/lore/plot/[0-9]+")
 # Pages of game data behind the login and outside the account section: where a listed decimal may be part of a longer number
 GAME_PAGES = ("/line/[0-9]+", "/stage/[0-9]+", "/heroes", "/hero/[0-9]+", "/stats", "/synergy")
 PUBLIC_TABLES = ("glossary", "lore_docs", "lore_plots")
-PUBLIC_NAV = '<nav><a href="/lore">Lore</a><a href="/glossary">Glossary</a><a href="/">Sign in</a></nav>'
+# The whole navigation of a visitor's page, byte for byte: the export believes no mark in the page. Only the current page may be marked.
+PUBLIC_LINKS = (("/lore", "Lore"), ("/glossary", "Glossary"), ("/", "Sign in"))
+PUBLIC_NAV = re.compile('<nav data-nav="public">' + "".join(
+    f'<a href="{re.escape(to)}"(?: aria-current="(?:page|true)")?>{re.escape(label)}</a>' for to, label in PUBLIC_LINKS) + "</nav>")
 NO_PREFIX = "0" * 32  # the folder name while WORK/keys/site.prefix does not exist: never deployed
 MAX_FILES, MAX_FILE = 18000, 4 * 1024 * 1024  # below the host's 20,000 files a version; a file the Worker opens well inside 10 ms
 COPY = "/static/copy.js"  # the one reply that holds the date, so an unchanged page stays the same from one export to the next
@@ -202,6 +207,7 @@ def only_with_the_key(name, stored, keys):
 
 
 LINK = re.compile(r"""\s(href|src|action)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))""", re.IGNORECASE)
+STYLE_LINK = re.compile(r"""url\(\s*["']?(?!data:)([^"')\s]+)""")
 ANCHOR = re.compile(r"<a\b([^>]*)>(.*?)</a>", re.DOTALL)
 
 
@@ -238,17 +244,18 @@ def is_public_asset(address):
 
 
 def publicise(text, address):
-    """The public copy of the page: its own navigation, no search box, and each link to a closed address as plain text."""
+    """The public copy of the page: each link to a closed address as plain text, but for the navigation, which stays as it is.
+    ValueError for a page whose navigation is not the visitors' (PUBLIC_NAV) or that has another."""
     def anchor(m):
         href = LINK.search(m[1])
         if href is None:
             return m[0]
         to = resolve(address, html.unescape(href[2] or href[3] or href[4] or ""))
         return m[0] if to is not None and is_public(to) else f"<span>{m[2]}</span>"
-    text, n = re.subn(r"<nav>.*?</nav>", lambda m: "\0", text, flags=re.DOTALL)
-    if n != 1:
-        raise ValueError(f"{n} navigation bars")
-    return ANCHOR.sub(anchor, text).replace("\0", PUBLIC_NAV)
+    nav, bars = PUBLIC_NAV.search(text), len(re.findall(r"<nav\b", text, re.IGNORECASE))
+    if nav is None or bars != 1:
+        raise ValueError(f"{bars} navigation bars" if bars != 1 else "a navigation bar that is not the visitors'")
+    return ANCHOR.sub(anchor, text[:nav.start()]) + nav[0] + ANCHOR.sub(anchor, text[nav.end():])
 
 
 # ---- the public app --------------------------------------------------------------------------------------------------
@@ -307,7 +314,7 @@ class Renderer:
     def _get(self, app, address):
         from gamelab.web import server
         if address == NOT_FOUND:
-            return 200, PACK_TYPES[0], server._nf()
+            return 200, *server.route(app, address, {})[1:]
         if address == COPY:
             text = json.dumps(f"Copy of {app.hosted} (UTC).")
             return 200, PACK_TYPES[2], f'document.getElementById("copy").textContent = {text};\n'.encode("utf-8")
@@ -354,6 +361,8 @@ class Renderer:
                 if public:
                     text = publicise(text, address)
                 body, found = text.encode("utf-8"), followed(text, address)
+            if ctype == PACK_TYPES[1]:  # its fonts and pictures
+                found = dict.fromkeys(resolve(address, m) for m in STYLE_LINK.findall(body.decode("utf-8")))
             return reply("ok", ctype, gzip.compress(body, 9, mtime=0), hashlib.sha256(body).hexdigest(), found)
         except Exception as ex:  # noqa: BLE001 - what is a 500 on the live site is a failure here
             return reply("failed", None, f"{type(ex).__name__}: {ex}")
@@ -368,6 +377,7 @@ _RENDER = None
 
 def _start(make, spec):
     global _RENDER
+    ui.build_no_more()
     _RENDER = make(spec)
 
 
@@ -480,7 +490,8 @@ def crawl(run, seeds, previous=None, store=lambda reply: None):
                     store(reply)
                     for to in reply.links:
                         if not reply.public:
-                            add(False, to)
+                            if to != DEVICE:
+                                add(False, to)
                         elif is_public_asset(to):  # an open page is added by its full copy
                             add(True, to)
     return good, list(dead), failed, used, again
@@ -890,6 +901,7 @@ def export(make, spec, db, out, work, jobs=0, commit=None, banners=(), say=print
     """Write the hosted copy to `out`/assets and say what it holds in five lines; the exit code. `make(spec)` gives a
     Renderer, in each of `jobs` processes (0: in this one). `out` keeps the copy of the last export that passed."""
     began = time.monotonic()
+    ui.built()  # once, here: the processes only read it (`_start`)
     out = ensure_outside_repo(out)
     prefix, keys, new = read_prefix(work), read_cipher(work), out / "assets.new"
     shutil.rmtree(new, ignore_errors=True)

@@ -1543,7 +1543,7 @@ class Seed(Case):
     """--seed with every outside command replaced: a test must not collect the strings of the machine it runs on."""
     ANSWERS = {
         ("git", "log"): f"Ann Zorblatt\nAl Quuxley\0{MAIL}\nal@zorb-laptop.zorbnet.local\0\n"
-                        "Claude\nGitHub\0" "noreply@anthropic.com\n" "noreply@github.com\0\n",
+                        "Claude\nGitHub\nZorbapp Code\0" "noreply@anthropic.com\n" "noreply@github.com\0\n",
         ("id", "-un"): "zorbuser\n",
         ("scutil", "--get"): "Ann\u2019s MacBook Air\n",
         ("hostname",): "zorbhost.local\n",
@@ -1584,7 +1584,7 @@ class Seed(Case):
                       "zorb tailnet", "tailzorb", "zorbmac", "zorbphone", "zorbdisk", "87654321", "zorbgame"):
             self.assertIn(value, listed)
         held = self.read(self.candidates)
-        for value in ("Ann", "Al", "al", "Claude", "GitHub", "noreply@anthropic.com", "localhost", "local"):
+        for value in ("Ann", "Al", "al", "Claude", "GitHub", "Code", "noreply@anthropic.com", "localhost", "local"):
             self.assertNotIn(value, listed)
             self.assertIn(value.casefold(), [h.casefold() for h in held])
         for path in (self.list, self.candidates):
@@ -1595,6 +1595,21 @@ class Seed(Case):
         self.values.write_text("734 612\n", encoding="utf-8")
         self.replies.write_text("98765\n", encoding="utf-8")
         self.assertEqual(self.run_it("--selftest", "--require-local")[0], 0)
+
+    def test_the_checkpoints_of_t3_code_name_no_person(self):
+        tree = self.git("write-tree").decode().strip()
+        real = {"refs/heads/main": "Headperson", "refs/tags/v1": "Tagperson", "refs/remotes/origin/main": "Remoteperson",
+                # A branch or tag may itself be called t3/..., here and in a copy of another machine's refs.
+                "refs/heads/t3/x": "Branchperson", "refs/remotes/t3/x": "Forkperson", "refs/tags/t3/x": "Labelperson",
+                "refs/mac/heads/t3/x": "Copyperson", "refs/mac/remotes/t3/x": "Mirrorperson",
+                "refs/mac/tags/t3/x": "Stampperson", "refs/mac/notes/x": "Otherperson"}
+        for ref, name in {**real, "refs/t3/x/y": "Checkpoint", "refs/mac/t3/x/y": "Checkcopy"}.items():
+            commit = self.git("-c", f"user.name={name}", "-c", f"user.email={name}" "@example.com",
+                              "commit-tree", "-m", "Change", tree).decode().strip()
+            self.git("update-ref", ref, commit)
+        source, values = next(cp.seed_sources(lambda *command: self.git(*command[1:]).decode()))
+        self.assertEqual((source, {v for v in values if v.startswith("Check") or v.endswith("person")}),
+                         ("git history", set(real.values())))
 
     def test_both_files_are_private_whatever_stood_there(self):
         self.addCleanup(os.umask, os.umask(0))

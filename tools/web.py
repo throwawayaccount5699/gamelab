@@ -370,8 +370,9 @@ def _skills_part(args, db, want):
         print(f"  {n} x {msg}")
     docs, _ = build.load_skill_docs(db)
     try:
-        found = skills.link_keys(skills.doc_texts(docs))
-        gl = {k: skills.glossary_doc(v) for k, v in skills.glossary(lua, text, found).items()}
+        texts = skills.doc_texts(docs)
+        found, words = skills.link_keys(texts), skills.link_words(texts)
+        gl = {k: skills.glossary_doc(v) | ({"word": words[k]} if k in words else {}) for k, v in skills.glossary(lua, text, found).items()}
     except clientlua.ClientError as e:
         print(f"web: the client's code failed while reading the glossary: {str(e)[:200]}", file=sys.stderr)
         return 1
@@ -838,7 +839,7 @@ def cmd_export(args):
         if hasattr(signal, name):
             signal.signal(getattr(signal, name), stop)
     from gamelab.paths import InsideRepoError, WORK_DIR_NAME, ensure_outside_repo, main_checkout, work_dir
-    from gamelab.web import export, store
+    from gamelab.web import export, store, ui
     _setup_work()
     work, main_work, now = _art_root().parent, main_checkout().parent / WORK_DIR_NAME, int(time.time())
     try:
@@ -876,6 +877,9 @@ def cmd_export(args):
             return 2
         return export.export(export.site_apps, spec, db, out, work, jobs=args.jobs, commit=_clean_commit(), banners=banners,
                              say=lambda t: print(t, flush=True), note=lambda t: print(t, file=sys.stderr, flush=True))
+    except ui.RenderError as e:  # raised before anything is rendered: the bundle is missing or cannot be built
+        print(f"web: {e}", file=sys.stderr)
+        return 2
     except KeyboardInterrupt:
         shutil.rmtree(out / "assets.new", ignore_errors=True)
         print("web: export stopped, nothing written", file=sys.stderr)
@@ -899,6 +903,8 @@ def cmd_hosted(args):
             return 0
         if args.cmd == "publish":
             publish.Settings(work)  # what is missing is said before the long part, and before a key is made
+            if not args.dry_run:
+                publish.stored_token()  # so is the passphrase asked for
             if args.new_key:
                 print(f"key {publish.add_key(work)} made in WORK/keys/: it writes every file from now on")
             if not args.forget_old_keys:
@@ -1075,7 +1081,7 @@ def main(argv=None):
     g.add_argument("action", choices=("invite", "list", "remove", "revoke"))
     g.add_argument("id", nargs="?", help="for remove: the first characters of a passkey's id")
     sub.add_parser("probe", help="ask the hosted copy without a session: everything private must be refused (WEB-15)")
-    t = sub.add_parser("takedown", help="delete the hosted copy's Worker at Cloudflare, at once and without a question (WEB-15)")
+    t = sub.add_parser("takedown", help="delete the hosted copy's Worker at Cloudflare, at once; it asks for the passphrase of the token only (WEB-15)")
     t.add_argument("--database", action="store_true", help="delete the database of its passkeys too")
     r = sub.add_parser("roster", help="write the account's roster and hires for /modes (WEB-12)")
     r.add_argument("captures", nargs="+", help="capture folders holding a login reply of the account")

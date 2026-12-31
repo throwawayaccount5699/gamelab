@@ -1,0 +1,66 @@
+{
+  "page": "Glossary",
+  "title": "Glossary",
+  "shell": {
+    "audience": "public",
+    "hosted": true,
+    "current": "/glossary",
+    "section": "/glossary",
+    "banners": []
+  },
+  "props": {
+    "words": [
+      {
+        "key": "Amb",
+        "word": "Amber",
+        "text": [
+          "A warm light."
+        ]
+      },
+      {
+        "key": "Arch",
+        "word": "Archer",
+        "text": [
+          "Stands behind ",
+          {
+            "kind": "link",
+            "key": "Amb",
+            "nodes": [
+              "amber"
+            ]
+          },
+          "."
+        ],
+        "picture": {
+          "width": 60,
+          "height": 40
+        }
+      },
+      {
+        "key": "Bell",
+        "word": "Bell",
+        "text": [
+          "Rings once."
+        ]
+      }
+    ],
+    "nameless": [
+      {
+        "key": "Rule",
+        "picture": {
+          "width": 60,
+          "height": 40
+        }
+      },
+      {
+        "text": [
+          "A text without an address."
+        ]
+      },
+      {
+        "key": "Gone",
+        "missing": true
+      }
+    ]
+  }
+}

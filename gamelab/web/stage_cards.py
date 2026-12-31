@@ -120,7 +120,7 @@ def _card(app, stage, cand, match, title, own_levels):
                 unit[key] = pages.plain_name(names, unit["tid"])
         if own_levels is not None and unit["kind"] == "hero" and unit["tid"] in own_levels:
             unit["look"]["level"] = own_levels[unit["tid"]]
-    return card, dict(info, artifact=card["artifact"])
+    return card, dict(info, artifact=card["artifact"], looks=mode_cards.looks(card), footer=card.get("footer"))
 
 
 def _pets(units):

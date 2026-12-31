@@ -1,0 +1,64 @@
+{
+  "page": "Upgrades",
+  "title": "Upgrades",
+  "shell": {"audience": "site", "hosted": false, "current": "/upgrades", "section": "/upgrades", "banners": []},
+  "props": {
+    "account": "acctx", "label": "Main account", "command": "python -m tools.upgrades all --acct acctx", "state": "shown",
+    "refresh": {"state": "failed", "text": "Your heroes could not be updated from your latest login: no <login>.", "seconds": 30},
+    "plan": {
+      "fresh": {
+        "line": [{"text": "From your login 3 days ago."}], "warning": "You have logged in since. Some of it may be done.",
+        "reasons": [{"about": "login", "text": "You have logged in since this plan was made, so some steps may already be bought."}],
+        "sources": [{"name": "Upgrade plan", "login": "1 Jan", "renew": "Made anew on the computer after a login."}]
+      },
+      "login": "2026-01-01 10:00 UTC", "follow": true, "lost": ["income"],
+      "claim": {"rewards": 2, "pays": "60 Blue Dust"},
+      "now": {
+        "items": [
+          {"kind": "buy", "name": "Test Spell", "from": 3, "to": 5, "cost": "1,200 Blue Dust", "pays": null, "why": "all your saved teams use it",
+            "icon": "/art/fairy/1", "costs": [{"name": "Blue Dust", "amount": "1,200"}]},
+          {"kind": "resonance", "name": "Resonance", "from": 4, "to": 6, "cost": "90 Coins", "pays": "3 Red Dust", "why": "", "icon": null, "costs": [{"name": "Coins", "amount": "90"}]},
+          {"kind": "play", "name": "Phantimal 41 to 43", "from": null, "to": null, "cost": null, "pays": "90 Blue Dust", "why": "", "icon": null, "costs": []}
+        ],
+        "set_back": {"name": "Other Spell", "from": 1, "to": 2, "need": 5000, "material": "Blue Dust", "short": 1500, "without": 0}
+      },
+      "trade": [
+        {
+          "family": "Phantom", "why": "your saved teams use different ones", "count": 3, "can": 2, "any": true, "level": 3,
+          "names": ["Ashling (Lightbearer)", "Bramble (Wilder)", "Cinder (Mauler)"], "pick": ["Bramble (Wilder)", "Cinder (Mauler)"],
+          "trade": {
+            "material": "Blue Dust", "left": -40, "short": 20, "need": 60, "name": null, "level": 7, "before": 0,
+            "next": {"reward": "the reward for 2 season stages (2 away)", "amount": 30, "proof": "no saved win reaches it", "covers": true},
+            "also": [{"material": "Red Dust", "need": 5, "have": 2, "later": 4}]
+          }
+        },
+        {"family": "artifact", "why": "", "count": 0, "can": 0, "any": false, "level": null, "names": [], "pick": [], "trade": null}
+      ],
+      "what_if": {
+        "rows": [{"stage": 101, "name": "Phantimal 44", "upgrade": "Bramble (Wilder), 4 levels more", "verdict": "confirmed", "said": "holds up",
+          "with": {"wins": 9, "of": 10}, "without": null}],
+        "whole": [{"name": "Ember (Celestial/Hypogean)", "to": 7, "why": "you cannot pay the whole now, 3 Red Dust short"}]
+      },
+      "held": {"items": [{"name": "Cinder (Mauler)", "icon": "/art/faction/3", "from": 3, "to": 4, "skill": true, "cost": "40 Blue Dust"}],
+        "command": "python -m tools.upgrades value --acct acctx --plan"},
+      "blocked": {
+        "items": [
+          {"name": "Bramble (Wilder)", "icon": null, "from": 3, "to": 4, "short": "3 Red Dust", "why": null, "next": [
+            {"material": "Red Dust", "reward": {"reward": "Tower floor 12 (2 away)", "amount": 6, "proof": "no saved win reaches it"}},
+            {"material": "Blue Dust", "reward": null}]},
+          {"name": "Cinder (Mauler)", "icon": "/art/faction/3", "from": 3, "to": 4, "short": null, "why": "locked in the game for now", "next": []}
+        ],
+        "ends": [{"name": "Dusk (Graveborn)", "why": "its price is not known"}],
+        "idle": [{"names": ["Other Spell"], "for": ["Test Spell"]}], "no_levels": [["Third Spell"]]
+      },
+      "income": null,
+      "holds": [{"name": "Blue Dust", "left": 12500}],
+      "records": [{
+        "where": "Tower one", "family": "Phantom",
+        "teams": [{"source": "saved Legend Trial winners", "fresh": false, "uses": [{"name": "Ashling (Lightbearer)", "teams": 6, "of": 8}, {"name": null, "teams": 2, "of": 8}]}],
+        "records": [{"name": "Ashling (Lightbearer)", "teams": 1234, "of": 5678, "levels": [3, 5, 7], "own": 4}]
+      }],
+      "days": {"left": 9, "date": [{"text": "10 Jan"}]}
+    }
+  }
+}

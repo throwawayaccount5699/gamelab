@@ -6,7 +6,6 @@ import os
 import re
 import signal
 import stat
-import subprocess
 import sys
 import tempfile
 import time
@@ -14,6 +13,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import tests  # noqa: F401  (its guard)
+from gamelab import vault
 from gamelab.paths import REPO_ROOT
 from gamelab.web import export, publish
 from tools import web
@@ -22,6 +23,7 @@ HOST = "stages.site.example"
 PREFIX = "0f1e2d3c4b5a69788796a5b4c3d2e1f0"
 ACCOUNT, DATABASE_ID = "ab12" * 8, "01234567-89ab-cdef-0123-456789abcdef"
 TOKEN = "made-up_token-of-the-tests-0123"
+PHRASE = "made up words for a test"
 ONE, TWO = "3c" * 32, "5a" * 32
 DIGEST = "d" * 64
 TEMPLATE = """// a comment with "quotes"
@@ -57,16 +59,25 @@ class Base(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(text)
             path.chmod(0o755)
-        for p in (mock.patch.dict(os.environ, {"PATH": f"{self.base / 'bin'}{os.pathsep}{os.environ['PATH']}"}),
-                  mock.patch.object(publish, "HOSTING", self.hosting, create=True)):
+        self.asked = mock.Mock(return_value=PHRASE)  # the question for the passphrase, in a store of a temporary home
+        for p in (mock.patch.dict(os.environ, {"PATH": f"{self.base / 'bin'}{os.pathsep}{os.environ['PATH']}", "HOME": str(self.base / "home")}),
+                  mock.patch.object(publish, "HOSTING", self.hosting, create=True), mock.patch.object(vault, "typed", self.asked),
+                  mock.patch.dict(vault.COST, n=2 ** 4)):
             p.start()
             self.addCleanup(p.stop)
+        self.sealed = self.base / "home" / ".config" / "gamelab-ship" / "cloudflare.token"
+        self.store(TOKEN)
+        self.addCleanup(publish.stored_token.cache_clear)
         for name, text in (("site.host", HOST), ("site.prefix", PREFIX), ("cloudflare.account", ACCOUNT), ("cloudflare.database", DATABASE_ID),
-                           ("cloudflare.token", TOKEN), ("site.cipher", f"1 {ONE}")):
+                           ("site.cipher", f"1 {ONE}")):
             self.key(name, text)
         self.out = self.work / "hosting"
         self.said, self.calls = [], []
         self.copy()
+
+    def store(self, token):
+        vault.store("cloudflare", PHRASE, token)
+        publish.stored_token.cache_clear()
 
     def key(self, name, text):
         (self.work / "keys" / name).write_text(text + "\n")
@@ -138,10 +149,11 @@ class Publish(Base):
         self.publish(dry_run=True)
         self.assertEqual(self.calls, [])
         self.assertEqual(self.said, ["publish: 3 files, 3 new or changed since the last publish, 0.0 MiB", "dry run: nothing uploaded"])
+        self.assertEqual(self.asked.call_count, 0)
         self.assertFalse((self.out / "published.json").exists())
 
     def test_a_missing_or_wrong_file_exits_2_and_names_it(self):
-        for name, wrong in (("site.host", "https://x"), ("cloudflare.account", "x"), ("cloudflare.database", "x"), ("cloudflare.token", "a b"),
+        for name, wrong in (("site.host", "https://x"), ("cloudflare.account", "x"), ("cloudflare.database", "x"),
                             ("site.prefix", "x"), ("site.cipher", "x")):
             path = self.work / "keys" / name
             good = path.read_text()
@@ -154,6 +166,38 @@ class Publish(Base):
                 else:
                     self.refused(f"{name} is missing", 2)
             path.write_text(good)
+
+    def test_the_token_comes_from_the_store_and_is_asked_once(self):
+        self.publish()
+        self.assertEqual((self.calls[0][2]["CLOUDFLARE_API_TOKEN"], self.asked.call_count), (TOKEN, 1))
+        self.calls.clear()
+        self.asked.reset_mock()
+        publish.stored_token.cache_clear()  # another command
+        publish.takedown(self.work, database=True, hosting=self.hosting, runner=self.runner(), say=self.said.append)
+        self.assertEqual(([c[2]["CLOUDFLARE_API_TOKEN"] for c in self.calls], self.asked.call_count), ([TOKEN] * 2, 1))
+
+    def test_a_plain_token_file_is_not_read(self):
+        self.key("cloudflare.token", "another-made-up-token-0123")
+        self.publish()
+        self.assertEqual(self.calls[0][2]["CLOUDFLARE_API_TOKEN"], TOKEN)
+
+    def test_without_a_stored_token_nothing_starts_and_nothing_is_asked(self):
+        self.key("cloudflare.token", TOKEN)
+        self.sealed.unlink()
+        for kw in ({}, {"dry_run": True}):
+            self.refused("no token of Cloudflare is stored: the maintainer runs scripts/vault.py put cloudflare", 2, **kw)
+        self.assertEqual(self.asked.call_count, 0)
+
+    def test_a_stored_token_that_cannot_be_used_is_refused(self):
+        self.store("a.b")
+        self.refused("does not have the form of a token of Cloudflare", 2)
+        self.store(TOKEN)
+        self.asked.side_effect = vault.Refused("there is no terminal to type at")
+        self.refused("no terminal", 5)
+        self.asked.reset_mock(side_effect=True)
+        self.sealed.chmod(0o644)
+        self.refused("mode 0644", 5)
+        self.assertEqual(self.asked.call_count, 0)
 
     def test_a_wrangler_that_is_not_the_locked_one_is_never_started(self):
         for path, text, why in ((self.tool / "package-lock.json", None, "package-lock.json is missing"), (self.program, None, "npm ci --ignore-scripts --prefix"),
@@ -378,6 +422,18 @@ class Gate(Base):
             self.assertEqual(sql, f"INSERT OR REPLACE INTO invites (id, hash, expires, tries) VALUES (1, '{sha}', 1600, 0)")
             self.assertNotIn(code.replace("-", ""), sql)
 
+    def test_an_invite_says_where_the_code_is_typed_and_not_the_domain(self):
+        self.gate("invite")
+        self.assertRegex(self.said[0], r", for one device, 10 minutes; type it on that device at /auth/register of the site \(sign-in page, "
+                                       r'"New device\? Enter a code"\); an older code is dead$')
+
+    def test_the_time_at_the_passphrase_is_not_taken_off_the_code(self):
+        clock = [1000]
+        self.asked.side_effect = lambda *a, **k: clock.__setitem__(0, clock[0] + 240) or PHRASE
+        publish.gate(self.work, "invite", hosting=self.hosting, runner=lambda argv, stdin, env, cwd: self.calls.append((argv, env)) or
+                     publish.Ran(0, '[{"results": [], "success": true}]', ""), say=self.said.append, now=lambda: clock[0])
+        self.assertIn(", 1840, 0)", self.sql()[0])
+
     def test_list_and_remove(self):
         rows = [{"id": self.A, "created": 86400, "used": None}, {"id": self.B, "created": 86400, "used": 172800}, {"id": self.C, "created": 1, "used": 2}]
         self.gate("list", rows=rows)
@@ -501,13 +557,18 @@ class Takedown(Base):
 
     def test_what_it_does_need_is_named(self):
         for path, why in ((self.work / "keys" / "cloudflare.account", "cloudflare.account is missing"),
-                          (self.work / "keys" / "cloudflare.token", "cloudflare.token is missing"), (self.program, "wrangler is not installed")):
-            good = path.read_bytes()
-            path.unlink()
+                          (self.sealed, "no token of Cloudflare is stored"), (self.program, "wrangler is not installed")):
+            aside = path.rename(self.base / "aside")  # it keeps its mode
             with self.subTest(why), self.assertRaisesRegex(publish.PublishError, why) as got:
                 self.takedown()
             self.assertEqual((got.exception.code, self.calls), (2, []))
-            path.write_bytes(good)
+            aside.rename(path)
+
+    def test_a_wrong_passphrase_starts_nothing_and_is_asked_once(self):
+        self.asked.return_value = PHRASE + "x"
+        with self.assertRaisesRegex(publish.PublishError, "wrong passphrase") as got:
+            self.takedown(database=True)
+        self.assertEqual((got.exception.code, self.calls, self.said, self.asked.call_count), (5, [], [], 1))
 
     def test_the_manual_way_is_written_down(self):
         text = (REPO_ROOT / "hosting" / "after-deploy.md").read_text(encoding="utf-8")
@@ -551,9 +612,13 @@ class Probe(Base):
         self.assertRegex(self.said[0], r"^probe: (\d+) of \1 requests refused through the domain; 0 cache-eligible; 0 asset paths answer; "
                                        "sign-in page 1 of 1; open pages 2 of 2$")
 
+    def test_the_stage_lines_are_asked_for_as_home_is(self):
+        for path in ("/", "/lines"):
+            self.assertFalse(self.probe({("GET", path): (200, {"cache-control": "no-store"}, b"a table")}), path)
+
     def test_a_private_page_that_is_not_refused_ends_with_the_command_that_takes_the_site_down(self):
         no, want = {"cache-control": "no-store"}, "Take the site down now: `.venv/bin/python -m tools.web takedown`"
-        for key, reply in ((("GET", "/account"), (200, no, b"x")), (("GET", "/account"), (401, no, b"another page")), (("GET", "/p/000.bin"), (404, no, b"")),
+        for key, reply in ((("GET", "/account"), (200, no, b"x")), (("GET", "/auth/device"), (200, no, b"x")), (("GET", "/account"), (401, no, b"another page")), (("GET", "/p/000.bin"), (404, no, b"")),
                            (("GET", "/account"), (401, {**no, "cf-cache-status": "HIT"}, self.REFUSAL)), (("POST", "/account"), (200, no, b""))):
             with self.subTest(key, status=reply[0]):
                 self.assertFalse(self.probe({key: reply}))
@@ -564,6 +629,26 @@ class Probe(Base):
                 self.assertNotIn("takedown", "\n".join(self.notes))
         self.assertFalse(self.probe({("GET", "/lore"): (401, no, self.REFUSAL)}))
         self.assertNotIn("takedown", "\n".join(self.notes))
+
+    def test_the_script_of_cloudflares_bot_protection_makes_no_page_another_one(self):
+        no = {"cache-control": "no-store"}
+
+        def page(ray, more=b""):
+            return (b"<p>sign in</p><script>(function(){function c(){var b=1;if(b){var d='x';d.innerHTML=\"window.__CF$cv$params={r:'" + ray
+                    + b"',t:'MTc5OA=='};var a=2;\"}}if(document.body){c()}})();</script>" + more)
+        paths = [*publish.CLOSED, "/p/000.bin"]
+        with mock.patch.object(self, "REFUSAL", b"<p>sign in</p>"):
+            replies = {("GET", p): (401, no, page(b"a72b%04x" % i)) for i, p in enumerate(paths)}
+            self.assertTrue(self.probe(replies), self.notes)
+            for body in (page(b"a72b", b"<p>private</p>"), page(b"a72b").replace(b"var a=2", b"</script><p>private</p><script>"),
+                         page(b"a72b") + page(b"a72c")):
+                self.assertFalse(self.probe({**replies, ("GET", "/account"): (401, no, body)}), body)
+
+    def test_an_address_that_cloudflare_itself_refuses_is_refused(self):
+        edge, ours = {"server": "cloudflare", "cf-ray": "-"}, {"server": "cloudflare", "cf-ray": "a72b-XXX"}
+        self.assertTrue(self.probe({("GET", "/%2e%2e/account"): (400, edge, b"400")}))
+        for path, status, headers in (("/%2e%2e/account", 400, ours), ("/%2e%2e/account", 200, edge), ("/account", 400, edge)):
+            self.assertFalse(self.probe({("GET", path): (status, headers, b"x")}), (path, status))
 
     def test_every_other_answer_fails(self):
         no = {"cache-control": "no-store"}
@@ -606,15 +691,37 @@ class Cli(Base):
                 mock.patch.object(publish, "publish"), mock.patch.object(publish, "probe", return_value=True):
             self.assertEqual(self.cli("publish", "--new-key")[0], 0)
             before = path.read_bytes()
-            (self.work / "keys" / "cloudflare.token").unlink()
+            self.sealed.unlink()
             code, said = self.cli("publish", "--new-key")
             self.assertEqual((code, path.read_bytes(), ran.call_count), (2, before, 1))
-            self.assertIn("cloudflare.token is missing", said)
+            self.assertIn("no token of Cloudflare is stored", said)
         for both in (("--new-key", "--dry-run"), ("--new-key", "--forget-old-keys")):
             with self.assertRaises(SystemExit):
                 self.cli("publish", *both)
 
-    def test_takedown_asks_nothing_and_exports_nothing(self):
+    def test_a_wrong_passphrase_exits_5_before_the_export(self):
+        path = self.work / "keys" / "site.cipher"
+        before = path.read_bytes()
+        self.asked.return_value = PHRASE + "x"
+        with mock.patch.object(web, "cmd_export") as ran:
+            for more in ((), ("--new-key",), ("--forget-old-keys",)):
+                code, said = self.cli("publish", *more)
+                self.assertEqual((code, ran.call_count, path.read_bytes()), (5, 0, before), said)
+                self.assertIn("wrong passphrase", said)
+
+    def test_a_dry_run_asks_nothing(self):
+        with mock.patch.object(web, "cmd_export", return_value=0):
+            self.assertEqual(self.cli("publish", "--dry-run")[0], 0)
+        self.assertEqual(self.asked.call_count, 0)
+
+    def test_one_publish_asks_once(self):
+        with mock.patch.object(web, "cmd_export", return_value=0), mock.patch.object(publish, "probe", return_value=True), \
+                mock.patch.object(publish.wrangler, "__defaults__", (b"", "error", self.runner())), \
+                mock.patch.object(publish.publish, "__defaults__", (False, False, None, self.runner(), self.said.append)):
+            code, said = self.cli("publish")
+        self.assertEqual((code, len(self.calls), self.asked.call_count), (0, 1, 1), said)
+
+    def test_takedown_asks_for_the_passphrase_only_and_exports_nothing(self):
         for argv, database in ((("takedown",), False), (("takedown", "--database"), True)):
             with mock.patch.object(web, "cmd_export") as ran, mock.patch.object(publish, "probe") as asked, \
                     mock.patch.object(publish, "wrangler", return_value=publish.Ran(0, "", "")) as called:

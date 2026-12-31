@@ -4,6 +4,7 @@ import copy
 import datetime
 import io
 import json
+import re
 import sqlite3
 import tempfile
 import unittest
@@ -11,8 +12,10 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+import pytest
+
 from gamelab.names import CJK
-from gamelab.web import build, search, server, store
+from gamelab.web import build, search, search_pages, server, store, ui
 from tests.test_web_hero_pages import XSS, attr, profile, seed_heroes, seed_skills, tx
 from tests.test_web_lore_build import data as lore_data_base, t, unlisted
 from tests.test_web_synergy_pages import seed_synergy
@@ -82,7 +85,7 @@ class Rows(Base):
         self.assertEqual(counts, dict.fromkeys(search.KINDS, 0))
         self.assertEqual(self.stored(), [])
         meta = store.get_meta(self.db)
-        self.assertEqual((meta["search_version"], meta["search_built_at"]), ("1", "2026-01-02T03:04:05Z"))
+        self.assertEqual((meta["search_version"], meta["search_built_at"]), (str(search.SEARCH_VERSION), "2026-01-02T03:04:05Z"))
         self.assertEqual(json.loads(meta["search_source"])["rows"]["heroes"], 0)
 
     def test_a_cache_with_no_lore_synergy_or_unlisted_rows_skips_those_kinds(self):
@@ -114,7 +117,7 @@ class Rows(Base):
         seed_heroes(self.db)
         seed_skills(self.db)
         self.db.execute("UPDATE hero_skills SET json=replace(json, 'Mastery text EP', 'Mastery <link=Alpha></link> ep')")
-        body = [d for d in self.docs("skill") if d[1] == "/hero/1"][0][3]
+        body = [d for d in self.docs("skill") if d[1] == "/hero/1#skills"][0][3]
         self.assertIn("Mastery Alpha tip ep", body)
         lore = [d for d in self._lore_docs("archive") if d[1].startswith("/lore/archive/G")][0][3]
         self.assertIn("Pagebody Alpha tip", lore)
@@ -134,10 +137,10 @@ class Rows(Base):
         self.assertIn("Desc &amp; <b>x</b> y", body)  # stored text is plain; its `<` and `&` are only escaped for the page
         self.assertFalse(any(c in body for c in "\x07\x02\t"))
         self.assertEqual(body.split("\n"), ["Title1", "Desc &amp; <b>x</b> y"])
-        skill = [d for d in self.docs("skill") if d[1] == "/hero/2?text=mn"][0][3]  # the text outside the season
+        skill = [d for d in self.docs("skill") if d[1] == "/hero/2?text=mn#skills"][0][3]  # the text outside the season
         self.assertIn("Other hero A & B < C", skill)
         self.assertNotIn("&amp;", skill)
-        self.assertIn("Hits for 6 with Alpha and Pic", [d for d in self.docs("skill") if d[1] == "/hero/1"][0][3])
+        self.assertIn("Hits for 6 with Alpha and Pic", [d for d in self.docs("skill") if d[1] == "/hero/1#skills"][0][3])
         for d in self.docs():
             self.assertNotIn("\x02", d[2] + d[3])
             self.assertNotIn("\x03", d[2] + d[3])
@@ -153,24 +156,24 @@ class Rows(Base):
     def test_hidden_hero_pages_have_no_skill_or_story_documents(self):
         self.seed_all()
         self.db.execute("DELETE FROM heroes WHERE id=2")
-        self.assertNotIn("/hero/2", {d[1] for d in self.docs("skill") + self.docs("story")})
-        self.assertIn("/hero/1", {d[1] for d in self.docs("skill") + self.docs("story")})
+        self.assertNotIn("/hero/2", {d[1].partition("#")[0] for d in self.docs("skill") + self.docs("story")})
+        self.assertIn("/hero/1", {d[1].partition("#")[0] for d in self.docs("skill") + self.docs("story")})
 
 
 class Variants(Base):
     def test_a_female_text_and_an_mn_text_go_into_a_second_document_with_only_the_differences(self):
         self.seed_all()
         story = {d[1]: d for d in self.docs("story")}
-        self.assertEqual(set(story), {"/hero/1", "/hero/1?g=f"})
-        self.assertEqual(story["/hero/1"][3], "first fable\nsecond tale")
-        self.assertEqual(story["/hero/1?g=f"][3], "second tale she")
+        self.assertEqual(set(story), {"/hero/1#stories", "/hero/1?g=f#stories"})
+        self.assertEqual(story["/hero/1#stories"][3], "first fable\nsecond tale")
+        self.assertEqual(story["/hero/1?g=f#stories"][3], "second tale she")
         skill = {d[1]: d for d in self.docs("skill")}
-        self.assertIn("/hero/1?text=mn", skill)
-        self.assertIn("Hits for 5 with Alpha", skill["/hero/1?text=mn"][3])
-        self.assertNotIn("Hits for 6", skill["/hero/1?text=mn"][3])
-        self.assertIn("Hits for 6 with Alpha", skill["/hero/1"][3])
-        self.assertNotIn("Hits for 5 with", skill["/hero/1"][3])
-        self.assertIn("/hero/2?text=mn", skill)  # mn and ep differ for hero 2 too: its own variant
+        self.assertIn("/hero/1?text=mn#skills", skill)
+        self.assertIn("Hits for 5 with Alpha", skill["/hero/1?text=mn#skills"][3])
+        self.assertNotIn("Hits for 6", skill["/hero/1?text=mn#skills"][3])
+        self.assertIn("Hits for 6 with Alpha", skill["/hero/1#skills"][3])
+        self.assertNotIn("Hits for 5 with", skill["/hero/1#skills"][3])
+        self.assertIn("/hero/2?text=mn#skills", skill)  # mn and ep differ for hero 2 too: its own variant
         dialogue = {d[1]: d[3] for d in self.docs("dialogue")}
         self.assertIn("Sp: m", dialogue["/lore/plot/500"])
         self.assertIn("Sp: f", dialogue["/lore/plot/500?g=f"])
@@ -190,7 +193,7 @@ class Variants(Base):
         seed_heroes(self.db)
         seed_skills(self.db)
         self.db.execute("UPDATE hero_skills SET json=replace(json, 'Other hero A & B < C', 'Other hero EP') WHERE hero=2")
-        self.assertNotIn("/hero/2?text=mn", {d[1] for d in self.docs("skill")})
+        self.assertNotIn("/hero/2?text=mn#skills", {d[1] for d in self.docs("skill")})
 
 
 class Kinds(Base):
@@ -210,18 +213,23 @@ class Kinds(Base):
         self.assertNotIn("/stats#attr-NOROW", by["stat"])
         self.assertNotIn("/stats#attr-ZERO", by["stat"])
         self.assertEqual(by["chapter"]["/lore/chapter/1"][2:], ("Quillfeather", "Chapter text zorbel\nChapter tip plimm"))
-        self.assertIn("first fable", by["story"]["/hero/1"][3])
-        self.assertEqual(by["archive"]["/lore/cases"][2:], ("Casename", "Casename\nCasetext"))
-        self.assertTrue(any(u.startswith("/lore/archive/G") for u in by["archive"]))
+        self.assertIn("first fable", by["story"]["/hero/1#stories"][3])
+        self.assertEqual(by["archive"]["/lore/cases#case-1"][2:], ("Casename", "Casename\nCasetext"))
+        self.assertTrue(any(u.startswith("/lore/archive/G") and "#text-" in u for u in by["archive"]))
+
+    def test_a_glossary_entry_is_titled_with_the_word_it_explains(self):
+        with self.db:
+            self.db.execute("""UPDATE glossary SET json=json_set(json, '$.word', 'burning') WHERE key='Alpha'""")
+        self.assertEqual({d[1]: d[2] for d in self.docs("glossary")}["/glossary#k-Alpha"], "burning")
 
     def test_line_documents_hold_step_texts_and_plot_summaries(self):
-        line = {d[1]: d for d in self.docs("line")}["/lore/line/10001"]
+        line = {d[1]: d for d in self.docs("line")}["/lore/line/1001"]
         self.assertEqual(line[2], "Frostwake")
         self.assertEqual(line[3].split("\n"), ["s1", "d1", "pd", "ol"])
 
     def test_dialogue_rows_options_and_skip_text(self):
         d = {x[1]: x for x in self.docs("dialogue")}
-        self.assertEqual(d["/lore/plot/500"][2], "Plot 500")
+        self.assertEqual(d["/lore/plot/500"][2], "Conversation 500")
         self.assertEqual(d["/lore/plot/500"][3].split("\n"), ["Sp: hi", "Sp: m", "yes", "sk"])  # the miss row is absent
         self.assertIn("/lore/plot/700", d)
         self.assertNotIn("/lore/plot/600", d)  # no row at all
@@ -245,11 +253,15 @@ class Kinds(Base):
         self.assertNotIn("gone", d["/stage/101"][3])
         self.assertEqual(d["/line/3"][3].split("\n"), ["regular AFK, left (ASSUMED; our label)", "Mistvale"])
 
+    def test_the_index_is_made_without_drawing_a_page(self):
+        with mock.patch.object(ui, "render", side_effect=AssertionError("a machine that builds the cache may have no Node")):
+            self.assertEqual(len(self.docs("guide")), 8)
+
     def test_guide_sections_and_the_default_synergy_page(self):
         g = {x[1]: x for x in self.docs("guide")}
         self.assertEqual([u for u in g if u.startswith("/guide")], [f"/guide#s{i}" for i in range(1, 8)])
         self.assertTrue(g["/guide#s1"][2].startswith("1. What decides a win"))
-        self.assertIn("Single heroes matter more", g["/guide#s1"][3])
+        self.assertIn("Which heroes you take matters more", g["/guide#s1"][3])
         self.assertNotIn("What decides a win", g["/guide#s1"][3])
         self.assertNotIn("Limits", g["/guide#s5"][3])
         self.assertIn("/synergy", g)
@@ -320,7 +332,7 @@ class Query(Base):
                         ("hero", "/hero/3", "Titleonly", ""),
                         ("stage", "/stage/1", "Stage 1", "regular energy light")):
                 self.db.execute("INSERT INTO search (kind, url, title, body) VALUES (?, ?, ?, ?)", row)
-            store.set_meta(self.db, search_version=1)
+            store.set_meta(self.db, search_version=search.SEARCH_VERSION)
 
     def urls(self, q, **kw):
         return [r[1] for r in search.find(self.db, q, **kw)["rows"]]
@@ -414,7 +426,7 @@ class Pages(Base):
                         ("skill", "/hero/1?text=mn", "Hero 1 (skills)", "A <b> & c zork"),
                         ("stage", "/stage/1", "Stage 1", "plain")):
                 self.db.execute("INSERT INTO search (kind, url, title, body) VALUES (?, ?, ?, ?)", row)
-            store.set_meta(self.db, search_version=1, search_source=search.source(self.db))
+            store.set_meta(self.db, search_version=search.SEARCH_VERSION, search_source=search.source(self.db))
 
     def get(self, q=None, **kw):
         query = {k: [str(v)] for k, v in kw.items()}
@@ -423,42 +435,51 @@ class Pages(Base):
         status, _, body = server.route(self.app, "/search", query)
         return status, body.decode()
 
+    def props(self, q, **kw):
+        return search_pages.search_doc(self.app, {"q": [q]} | {k: [str(v)] for k, v in kw.items()})["props"]
+
     def test_without_q_only_the_form(self):
+        got = self.props("")
+        self.assertEqual((got["says"], got["kinds"], got["groups"], got["rows"], got["pager"]), (None, [], [], [], None))
         status, body = self.get()
         self.assertEqual(status, 200)
-        self.assertIn('<form method="get" action="/search"', body)
-        self.assertNotIn("results", body.split("</form>", 1)[1].split("<p class=\"muted\">")[0])
+        self.assertIn('<input type="search" maxLength="200" name="q" value=""/>', body)
         self.assertNotIn("<mark>", body)
         self.assertEqual(self.get("   ")[0], 200)
 
     def test_all_kinds_show_counts_the_top_five_and_a_link_to_the_kind(self):
-        status, body = self.get("energy")
-        self.assertEqual(status, 200)
-        self.assertIn("127 results", body)
-        self.assertIn("Heroes (7)", body)
-        self.assertIn("Dialogue (120)", body)
-        self.assertEqual(body.count("/hero/"), 5 + 0)
-        self.assertIn('href="/search?q=energy&amp;kind=hero">all 7</a>', body)
-        self.assertIn('href="/search?q=energy&amp;kind=dialogue">all 120</a>', body)
-        self.assertNotIn("all 5", body)
-        self.assertLess(body.index("Heroes (7)"), body.index("Dialogue (120)"))  # the table's order
-        self.assertIn("<mark>energy</mark>", body)
+        got = self.props("energy")
+        self.assertEqual(got["says"], "127 results for energy.")
+        self.assertEqual([(k["label"], k["count"], k["on"], k["href"]) for k in got["kinds"]], [
+            ("All kinds", "127", True, "/search?q=energy"), ("Heroes", "7", False, "/search?q=energy&kind=hero"),
+            ("Dialogue", "120", False, "/search?q=energy&kind=dialogue")])  # the table's order
+        self.assertEqual([(g["name"], g["count"], len(g["rows"]), g["href"]) for g in got["groups"]], [
+            ("Heroes", "7", 5, "/search?q=energy&kind=hero"), ("Dialogue", "120", 5, "/search?q=energy&kind=dialogue")])
+        self.assertIn({"text": "energy", "mark": True}, got["groups"][0]["rows"][0]["text"])
+        self.assertIn("<mark>energy</mark>", self.get("energy")[1])
+        self.assertIsNone(self.props("zork")["groups"][0]["href"])  # every hit is already shown
 
     def test_a_kind_view_pages_fifty_at_a_time(self):
-        status, body = self.get("energy", kind="dialogue")
-        self.assertEqual(status, 200)
-        self.assertEqual(body.count('<li><a href="/lore/plot/'), 50)
-        self.assertIn("120 dialogue", body)
-        self.assertIn("page 1 of 3", body)
-        self.assertIn('href="/search?q=energy&amp;kind=dialogue&amp;page=3">3</a>', body)
-        self.assertEqual(self.get("energy", kind="dialogue", page=3)[0], 200)
-        self.assertEqual(body.count("<li>"), 50)
+        got = self.props("energy", kind="dialogue")
+        self.assertEqual((got["says"], len(got["rows"]), got["pager"]["page"], got["pager"]["last"]), ("120 results in Dialogue for energy.", 50, 1, 3))
+        self.assertEqual(got["pager"]["next"], "/search?q=energy&kind=dialogue&page=2")
+        self.assertEqual(len(self.props("energy", kind="dialogue", page=3)["rows"]), 20)
+        self.assertIn("page 2", search_pages.search_doc(self.app, {"q": ["energy"], "kind": ["dialogue"], "page": ["2"]})["title"])
+
+    def test_one_result_is_singular(self):
+        self.assertEqual(self.props("plain")["says"], "1 result for plain.")
 
     def test_no_results_says_so_with_200(self):
-        status, body = self.get("qqqqzzzz")
-        self.assertEqual(status, 200)
-        self.assertIn("No results for <b>qqqqzzzz</b>", body)
+        got = self.props("qqqqzzzz")
+        self.assertEqual((got["says"], got["kinds"]), ("No results for qqqqzzzz.", []))
+        self.assertEqual(self.get("qqqqzzzz")[0], 200)
         self.assertEqual(self.get("- !")[0], 200)
+
+    def test_an_empty_kind_says_how_many_hits_the_others_have(self):
+        got = self.props("energy", kind="stat")
+        self.assertEqual(got["says"], "No result in Attributes for energy. 127 results in other kinds.")
+        self.assertEqual([(k["label"], k["count"], k["on"]) for k in got["kinds"]],
+                         [("All kinds", "127", False), ("Heroes", "7", False), ("Attributes", "0", True), ("Dialogue", "120", False)])
 
     def test_a_page_past_the_end_or_zero_or_not_a_number_is_404(self):
         for kw in (dict(kind="dialogue", page=4), dict(page=0), dict(page="x"), dict(page=2), dict(page=-1),
@@ -484,7 +505,7 @@ class Pages(Base):
     def test_variant_results_are_labelled(self):
         _, body = self.get("zork")
         self.assertIn('/lore/plot/5?g=f">Plot 5</a><span class="muted"> (female text)</span>', body)
-        self.assertIn(' (text outside the season)', body)
+        self.assertIn('(text outside the season)', body)
         self.assertNotIn("(female text)", self.get("plain")[1])
 
     def test_no_index_names_the_build_on_a_new_file_and_on_version_5_and_6_files(self):
@@ -512,27 +533,29 @@ class Pages(Base):
         db.close()
 
     def test_an_index_older_than_the_cache_gets_a_banner(self):
-        self.assertNotIn("older than the cache", self.get("energy")[1])
+        self.assertNotIn("since the search was built", self.get("energy")[1])
         with self.db:
             self.db.execute("INSERT INTO stages VALUES (1, 7, 3, 1, 'k', 's', 't', 1, 4, 5)")
         status, body = self.get("energy")
         self.assertEqual(status, 200)
-        self.assertIn("The search index is older than the cache", body)
-        self.assertIn("older than the cache", self.get("qqqqzzzz")[1])
+        self.assertIn("since the search was built", body)
+        self.assertIn("since the search was built", self.get("qqqqzzzz")[1])
 
     def test_every_page_has_the_search_box_in_the_nav(self):
-        from gamelab.web import pages
-        nav = pages.layout("T", "").split("</nav>")[0]
-        self.assertIn('<form class="search" method="get" action="/search"', nav)
+        nav = self.get("x")[1].split("</nav>")[0]
+        form = re.search('<form class="search"[^>]*>', nav)[0]
+        self.assertIn('action="/search"', form)
+        self.assertIn('method="get"', form)
         self.assertIn('name="q"', nav)
 
+    @pytest.mark.usefixtures("can_draw")
     def test_the_search_page_never_loads_lupa_or_the_host(self):
         code = (
             "import sys, tempfile\nfrom types import SimpleNamespace\n"
             "from gamelab.web import server, store, search\n"
             "d = tempfile.mkdtemp(); db = store.open_store(d)\n"
             "db.execute(\"INSERT INTO search (kind, url, title, body) VALUES ('hero', '/hero/1', 'T', 'energy')\")\n"
-            "store.set_meta(db, search_version=1, search_source=search.source(db)); db.commit()\n"
+            "store.set_meta(db, search_version=search.SEARCH_VERSION, search_source=search.source(db)); db.commit()\n"
             "app = SimpleNamespace(db=db, banners=[], site=None)\n"
             "print(server.route(app, '/search', {'q': ['energy']})[0], server.route(app, '/search', {'q': ['energy'], 'kind': ['hero']})[0])\n"
             "print('lupa' in sys.modules, 'gamelab.sim.host' in sys.modules)\n")
@@ -554,7 +577,7 @@ class Served(unittest.TestCase):
             db = store.open_store(tmp, check_same_thread=False)
             with db:
                 db.execute("INSERT INTO search (kind, url, title, body) VALUES ('hero', '/hero/1', 'T', 'energy storm')")
-                store.set_meta(db, search_version=1, search_source=search.source(db), pack_hash="p", engine_digest="e")
+                store.set_meta(db, search_version=search.SEARCH_VERSION, search_source=search.source(db), pack_hash="p", engine_digest="e")
             app = server.App(db, SimpleNamespace(pack="p", engine="e"), tmp)
             srv = server.make_server(app, 0)
             th = threading.Thread(target=srv.serve_forever, args=(0.01,), daemon=True)
@@ -611,7 +634,7 @@ class Served(unittest.TestCase):
             db = store.open_store(tmp, check_same_thread=False)
             with db:
                 db.execute("INSERT INTO search (kind, url, title, body) VALUES ('hero', '/hero/1', 'T', 'energy storm')")
-                store.set_meta(db, search_version=1, search_source=search.source(db), pack_hash="p", engine_digest="e")
+                store.set_meta(db, search_version=search.SEARCH_VERSION, search_source=search.source(db), pack_hash="p", engine_digest="e")
             app = server.App(db, SimpleNamespace(pack="p", engine="e"), tmp)
             srv = server.make_server(app, 0)
             th = threading.Thread(target=srv.serve_forever, args=(0.01,), daemon=True)
@@ -634,7 +657,7 @@ class Served(unittest.TestCase):
                     body = r.read()
                     c.close()
                     if path == "/heroes":
-                        self.assertEqual((r.status, body), (500, b"error: ProgrammingError\n"))
+                        self.assertEqual((r.status, b"(ProgrammingError)" in body), (500, True))
                     else:  # `/search` answers its own page; only a reply is pinned
                         self.assertTrue(r.status)
                 server.close_cache(app, db)  # a second close does not raise
@@ -770,7 +793,7 @@ class BuildCli(unittest.TestCase):
         self.assertEqual(order, ["_stages_part", "_heroes_part", "_skills_part", "_synergy_part", "_lore_part", "search"])
 
     def test_the_account_command_does_not_make_the_index_stale(self):
-        from gamelab.web import account, search_pages
+        from gamelab.web import account
         d = self.make(7)
         self.assertEqual(self.main(d, "--part", "search")[0], 0)
         db = store.open_store(d)
@@ -858,15 +881,15 @@ class ReviewFixes(Base):
     def test_7_a_shown_name_with_no_body_is_indexed_and_the_archive_zones_are(self):
         d = lore_data()
         d["chapters"].append({"id": 2, "name": t("Lonelychapter"), "order": t("o"), "text": t(""), "tip": t("")})
-        d["lines"].append({"id": 20001, "chapter": 2, "type": 2, "name": t("Lonelyline"), "steps": []})
-        d["lines"].append({"id": 20002, "chapter": 2, "type": 2, "name": t("hidden name", status="miss"), "steps": []})
+        d["lines"].append({"id": 29001, "chapter": 2, "type": 2, "name": t("Lonelyline"), "steps": []})
+        d["lines"].append({"id": 29002, "chapter": 2, "type": 2, "name": t("hidden name", status="miss"), "steps": []})
         d["archive"]["groups"].append({"key": "Z", "order": 2, "zone": 4, "name": t("Grp2"), "zone_name": t("Second zone", "Second zone she")})
         build.build_lore(self.db, d, {}, {"pack_hash": "p"})
         self.db.commit()
         by = {x[1]: x for x in self.docs()}
-        self.assertEqual(by["/lore/line/20001"][2:], ("Lonelyline", ""))
+        self.assertNotIn("/lore/line/29001", by)  # nothing to read in it: no page of the site links to it
         self.assertEqual(by["/lore/chapter/2"][2:], ("Lonelychapter", ""))
-        self.assertNotIn("/lore/line/20002", by)  # a name that is not shown and no body: nothing to find
+        self.assertNotIn("/lore/line/29002", by)  # a name that is not shown and no body: nothing to find
         self.assertEqual(by["/lore/archive"][2:], ("Archive zones", "Zone\nSecond zone"))
         self.assertEqual(by["/lore/archive?g=f"][3], "Second zone she")
 
@@ -881,7 +904,7 @@ class ReviewFixes(Base):
         self.assertEqual(search.stale_why(self.db), "version")
         status, _, body = server.route(self.app, "/search", {"q": ["energy"]})
         self.assertEqual(status, 200)
-        self.assertIn("made by another version of the indexer", body.decode())
+        self.assertIn("built by another version of the site", body.decode())
 
 
 if __name__ == "__main__":

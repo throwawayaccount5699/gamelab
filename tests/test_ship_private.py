@@ -6,6 +6,7 @@ import io
 import json
 import os
 import pty
+import re
 import sys
 import unittest
 from pathlib import Path
@@ -257,6 +258,25 @@ class PrivateTest(Base):
             self.git("remote", "set-url", "origin", origin)
             self.unsent(2, "the same repository as origin", ONE)
 
+    def test_10c_an_origin_of_another_owner(self):
+        other = "https://github.com/" "someone/x.git"
+        self.git("remote", "set-url", "origin", other)
+        os.environ["URL"] = other  # the stand-in has a public main there too
+        self.unsent(2, "origin is not a repository of the login in WORK/keys/publish.login", ONE)
+        self.assertEqual([line for line in self.lines if " fetch " in line], [])
+
+    def test_10d_no_login_that_publishes(self):
+        self.login.unlink()
+        self.unsent(3, "WORK/keys/publish.login is missing", ONE)
+
+    def test_10e_the_setup_text_names_every_login_file(self):
+        text = (Path(ship.__file__).parent.parent / "docs" / "design.md").read_text(encoding="utf-8")
+        setup, end, _ = text.partition("\n**The tokens that publish**")[2].partition("\nEach of the two tokens is in ")
+        self.assertTrue(end, "the setup part of docs/design.md is not where this test looks for it")
+        files = set(re.findall(r"WORK/keys/\w+\.login", ship.__doc__))
+        self.assertEqual(files, {"WORK/keys/private.login", "WORK/keys/publish.login"})
+        self.assertEqual([file for file in sorted(files) if file not in setup], [])
+
     def test_11_any_other_answer(self):
         for answer in ("", "yes", ONE, REPO.upper(), EOFError, KeyboardInterrupt):
             self.answer = answer
@@ -431,6 +451,12 @@ class PrivateTest(Base):
         self.at_push = lambda: None
         self.sent(ONE)
 
+    def test_24b_ctrl_c_at_the_passphrase_on_linux(self):
+        with mock.patch.object(publish, "PLATFORM", "linux"), \
+                mock.patch.object(publish.vault, "token", side_effect=KeyboardInterrupt):
+            out = self.unsent(130, "stopped: nothing sent", ONE, question=True)
+        self.assertTrue(out.endswith("\nstopped: nothing sent\n"), out)
+
     def test_25_no_token_anywhere_but_in_the_calls_that_need_it(self):
         # `run_` looks at the output, the command lines, the environment and the files of every run above.
         self.sent(ONE)
@@ -470,11 +496,7 @@ class PrivateTest(Base):
             self.assertNotIn("nothing sent", out)
 
     def test_28_the_hook_that_refuses_is_heard(self):
-        hook = self.repo / ".git" / "hooks" / "pre-push"
-        hook.parent.mkdir(exist_ok=True)
-        hook.write_text("#!/bin/sh\necho \"a made-up reason, $GH_TOKEN\"\nprintf 'and\\033[2K more\\n' >&2\nexit 1\n",
-                        encoding="utf-8")
-        hook.chmod(0o755)
+        self.hook("#!/bin/sh\necho \"a made-up reason, $GH_TOKEN\"\nprintf 'and\\033[2K more\\n' >&2\nexit 1\n")
         code, out = self.send(ONE)  # `run_` looks for the token
         self.assertEqual((code, self.there()), (5, {}), out)
         self.assertIn("a made-up reason, (token)", out)
@@ -482,10 +504,7 @@ class PrivateTest(Base):
         self.assertEqual(out.splitlines()[-1], "nothing sent")
 
     def test_28d_the_hint_about_grafts_is_no_reason(self):
-        hook = self.repo / ".git" / "hooks" / "pre-push"
-        hook.parent.mkdir(exist_ok=True)
-        hook.write_text("#!/bin/sh\ngit log -1 --format=%s >&2\necho 'hint: a made-up hint' >&2\nexit 1\n", encoding="utf-8")
-        hook.chmod(0o755)
+        self.hook("#!/bin/sh\ngit log -1 --format=%s >&2\necho 'hint: a made-up hint' >&2\nexit 1\n")
         code, out = self.send(ONE)
         self.assertEqual(code, 5)
         self.assertNotIn("graft", out)
@@ -500,10 +519,7 @@ class PrivateTest(Base):
             self.assertIn("NOT KNOWN whether anything was sent", out)
 
     def test_28c_an_encoded_token(self):
-        hook = self.repo / ".git" / "hooks" / "pre-push"
-        hook.parent.mkdir(exist_ok=True)
-        hook.write_text("#!/bin/sh\nprintf 'x-access-token:%s' \"$GH_TOKEN\" | base64\nexit 1\n", encoding="utf-8")
-        hook.chmod(0o755)
+        self.hook("#!/bin/sh\nprintf 'x-access-token:%s' \"$GH_TOKEN\" | base64\nexit 1\n")
         code, out = self.send(ONE)
         self.assertEqual(code, 5)
         self.assertNotIn(base64.b64encode(KEPT[3:-3].encode()).decode()[:12], out)
@@ -562,8 +578,15 @@ class PrivateTest(Base):
 
     def test_29g_settings_that_only_the_address_check_would_see(self):
         self.git("remote", "set-url", "private", PRIVATE.removesuffix(".git"))
-        self.rewrite("pushInsteadOf")
-        self.git("config", f"includeIf.hasconfig:remote.*.url:{PRIVATE}.path", only_there(self.tmp, PRIVATE))
+        pairs = ((f"url.{self.tmp / 'public.git'}.pushInsteadOf", PRIVATE),
+                 (f"includeIf.hasconfig:remote.*.url:{PRIVATE}.path", only_there(self.tmp, PRIVATE)))
+        for key, value in pairs:  # in the checkout they stop it, and in the user's own file the push does not follow them
+            self.git("config", key, value)
+        self.unsent(2, "git must not follow", ONE)
+        os.environ["GIT_CONFIG_GLOBAL"] = str(self.tmp / "global")
+        for key, value in pairs:
+            self.git("config", "--unset", key)
+            self.git("config", "--global", key, value)
         self.sent(ONE)
         self.assertEqual((self.public("*"), self.there()), (self.root, {ONE: self.tips[ONE]}))
 
@@ -577,6 +600,13 @@ class PrivateTest(Base):
         self.git("update-ref", "refs/remotes/origin/main", self.hidden())
         self.unsent(1, "[L1]", ONE)
         self.assertEqual(self.git("rev-parse", "origin/main"), self.root)
+
+    def test_30i_a_false_main_in_the_settings_of_the_user(self):
+        false = self.tmp / "false.git"
+        self.git("init", "-q", "--bare", "-b", "main", str(false))
+        self.git("push", "-q", str(false), f"{self.hidden()}:refs/heads/main")
+        self.insteadof(false)
+        self.unsent(1, "[L1]", ONE)
 
     def test_30b_a_public_main_that_cannot_be_asked(self):
         (self.tmp / "public.git").rename(self.tmp / "away.git")
@@ -719,8 +749,15 @@ class PublicTest(Base):
         (self.tmp / "public").symlink_to("public.git")  # the stand-in for the address without .git, and so for both
         os.environ.update(GIT_ALLOW_PROTOCOL="file", BARE=str(self.tmp / "public"), URL=URL.removesuffix(".git"))
         self.git("remote", "set-url", "origin", URL.removesuffix(".git"))
-        self.git("config", f"url.{other}.pushInsteadOf", URL)
-        self.git("config", f"includeIf.hasconfig:remote.*.url:{URL}.path", only_there(self.tmp, URL))
+        pairs = ((f"url.{other}.pushInsteadOf", URL),
+                 (f"includeIf.hasconfig:remote.*.url:{URL}.path", only_there(self.tmp, URL)))
+        for key, value in pairs:  # in the checkout they stop it, and in the user's own file the push does not follow them
+            self.git("config", key, value)
+        self.refused(2, "git must not follow")
+        os.environ["GIT_CONFIG_GLOBAL"] = str(self.tmp / "global")
+        for key, value in pairs:
+            self.git("config", "--unset", key)
+            self.git("config", "--global", key, value)
         code, out = self.item()
         self.assertEqual((code, self.git("for-each-ref", cwd=other)), (0, ""), out)
         self.assertTrue(self.public())
@@ -762,12 +799,12 @@ class PublicTest(Base):
         view = json.dumps({"headRefName": "env-9-thing", "state": "OPEN", "isDraft": False, "mergeable": "MERGEABLE",
                            "headRefOid": head, "baseRefName": "main",
                            "statusCheckRollup": [{"name": "a", "status": "COMPLETED", "conclusion": "SUCCESS"}]})
-        run_gh, check_head = publish.issue_row.run_gh, publish.check_head
+        run_gh, check_head = publish.github.run_gh, publish.check_head
         for key in (f"url.{other}.pushInsteadOf", "remote.origin.pushurl"):
             def late(*a):
                 check_head(*a)
                 self.git("config", key, URL if key.startswith("url") else str(other))
-            with mock.patch.object(publish.issue_row, "run_gh", lambda folder, args, input=None, env=None:
+            with mock.patch.object(publish.github, "run_gh", lambda folder, args, input=None, env=None:
                                    view if args[:2] == ("pr", "view") else run_gh(folder, args, input, env)), \
                     mock.patch.object(publish, "check_head", late), mock.patch.object(publish.land, "MERGED_WAIT", 0):
                 code, out = self.run_("land", "7")
@@ -779,7 +816,7 @@ class PublicTest(Base):
         os.environ["GIT_ALLOW_PROTOCOL"] = "file"
         for kind, text in (("msg", self.message), ("body", self.body)):
             text.rename(self.work / "publish" / f"env-9-thing.{kind}")
-        run_gh, check_head = publish.issue_row.run_gh, publish.check_head
+        run_gh, check_head = publish.github.run_gh, publish.check_head
 
         def github(folder, args, input=None, env=None):
             if args[:2] != ("pr", "view"):
@@ -793,7 +830,7 @@ class PublicTest(Base):
             check_head(*a)
             self.git("config", "remote.origin.pushurl", str(self.tmp / "other.git"))
         self.main = ship.main
-        with mock.patch.object(publish.issue_row, "run_gh", github), mock.patch.object(publish, "check_head", late), \
+        with mock.patch.object(publish.github, "run_gh", github), mock.patch.object(publish, "check_head", late), \
                 mock.patch.object(ship, "terminal", return_value=True), \
                 mock.patch("builtins.input", return_value="env-9-thing"):
             code, out = self.run_("env-9-thing")
@@ -804,10 +841,7 @@ class PublicTest(Base):
                                                "to main")
 
     def test_a_failed_public_push_shows_no_token(self):
-        hook = self.repo / ".git" / "hooks" / "pre-push"
-        hook.parent.mkdir(exist_ok=True)
-        hook.write_text("#!/bin/sh\nprintf '! [made up] %s\\033[2K\\n' \"$GH_TOKEN\" >&2\nexit 1\n", encoding="utf-8")
-        hook.chmod(0o755)
+        self.hook("#!/bin/sh\nprintf '! [made up] %s\\033[2K\\n' \"$GH_TOKEN\" >&2\nexit 1\n")
         code, out = self.item()  # `run_` looks for the token
         self.assertEqual(code, 5, out)
         self.assertIn("! [made up] (token)\\x1b[2K", out)
@@ -815,8 +849,8 @@ class PublicTest(Base):
     def test_a_failed_gh_shows_no_token(self):
         with contextlib.redirect_stdout(io.StringIO()):
             door = publish.Door(OWNER, f"{OWNER}/x")
-        with mock.patch.object(publish.issue_row, "run_gh", side_effect=publish.issue_row.GhFailed(5, f"bad {TOKEN}\x1b")), \
-                self.assertRaises(publish.issue_row.GhFailed) as stop:
+        with mock.patch.object(publish.github, "run_gh", side_effect=publish.github.GhFailed(5, f"bad {TOKEN}\x1b")), \
+                self.assertRaises(publish.github.GhFailed) as stop:
             door.gh("api", "user")
         self.assertEqual((stop.exception.code, str(stop.exception)), (5, "bad (token)\\x1b"))
 

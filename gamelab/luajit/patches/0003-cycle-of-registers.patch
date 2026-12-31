@@ -1,0 +1,55 @@
+Compile a side trace whose registers form a cycle with those of its parent when no register is free (x64).
+
+LuaJIT gives up there (NYICOAL). One value of the cycle now goes through the scratch slot of the stack.
+
+diff --git a/src/lj_asm.c b/src/lj_asm.c
+index 4818c68..b8ed5ff 100644
+--- a/src/lj_asm.c
++++ b/src/lj_asm.c
+@@ -1949,6 +1949,8 @@ static void asm_head_side(ASMState *as)
+   int32_t spadj, spdelta;
+   int pass2 = 0;
+   int pass3 = 0;
++  Reg pend = RID_NONE;
++  IRRef1 pendref = 0;
+   IRRef i;
+ 
+   if (as->snapno && as->topslot > as->parent->topslot) {
+@@ -2074,9 +2076,28 @@ static void asm_head_side(ASMState *as)
+       checkmclim(as);
+     }
+ 
++    if (pend != RID_NONE) {  /* The cycle is resolved: save its parent register before the first move. */
++      emit_spstore(as, IR(pendref), pend, SPOFS_TMP);
++      checkmclim(as);
++      pend = RID_NONE;
++    }
++
+     /* We're done if no live registers remain. */
+     if (live == RSET_EMPTY)
+       break;
++    if (!(as->freeset & ~live & allow & ((live & RSET_GPR) ? RSET_GPR : RSET_FPR))) {
++      /* No free register: one parent register of the cycle goes through the scratch slot. */
++      IRIns *ir;
++      pend = rset_pickbot((live & RSET_GPR) ? (live & RSET_GPR) : (live & RSET_FPR));
++      pendref = sloadins[pend];
++      ir = IR(pendref);
++      rset_clear(live, pend);
++      rset_clear(allow, pend);
++      ra_free(as, ir->r);
++      emit_spload(as, ir, ir->r, SPOFS_TMP);
++      checkmclim(as);
++      continue;
++    }
+ 
+     /* Break cycles by renaming one target to a temp. register. */
+     if (live & RSET_GPR) {
+@@ -2085,7 +2106,7 @@ static void asm_head_side(ASMState *as)
+ 	lj_trace_err(as->J, LJ_TRERR_NYICOAL);
+       ra_rename(as, rset_pickbot(live & RSET_GPR), rset_pickbot(tmpset));
+     }
+-    if (!LJ_SOFTFP && (live & RSET_FPR)) {
++    else if (!LJ_SOFTFP && (live & RSET_FPR)) {
+       RegSet tmpset = as->freeset & ~live & allow & RSET_FPR;
+       if (tmpset == RSET_EMPTY)
+ 	lj_trace_err(as->J, LJ_TRERR_NYICOAL);

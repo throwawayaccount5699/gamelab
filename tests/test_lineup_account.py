@@ -521,7 +521,7 @@ class AccountFrom(unittest.TestCase):
 class RealSessions(unittest.TestCase):
     def test_fetch_session_logins_are_complete_and_change_no_deployed(self):
         """MEASURED: each fetch session that holds a login carries every top-level Dn_User field of the
-        newest capture login of its uid, and read_account gives the same `deployed` with auto as with none."""
+        newest capture login of its uid up to then (a later patch can add a field), and read_account gives the same `deployed` with auto as with none."""
         from gamelab.paths import WORK_DIR_NAME, main_checkout, work_dir
         streams = work_dir("captures") / "streams"
         if not streams.is_dir():
@@ -542,8 +542,8 @@ class RealSessions(unittest.TestCase):
         fields = lambda u: {f.name for f, _ in u.ListFields()}  # noqa: E731
         checked = 0
         for d in sessions:
-            for _, _, _, u in lineup.scan_captures([d], pool, key)[0]:
-                mine = [r for r in cap_logins if r[3].uid == u.uid]
+            for ms, _, _, u in lineup.scan_captures([d], pool, key)[0]:
+                mine = [r for r in cap_logins if r[3].uid == u.uid and r[0] <= ms]
                 if not mine:
                     continue
                 newest = max(mine, key=lambda r: (r[0], r[1]))[3]

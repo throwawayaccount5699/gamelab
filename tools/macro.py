@@ -788,7 +788,7 @@ def prepare(ap, args):
         raise Stop(2, str(exc)) from None
     if not serial:
         raise Stop(2, f"{name} has no emulator serial in accounts.json "
-                      f"(python -m tools.accounts set {name} --serial HOST:PORT)")
+                      f"(python -m tools.accounts set {name} --serial HOST:PORT|emulator-N)")
     if serial != emu.SERIAL:
         raise Stop(2, f"GAMELAB_ADB_SERIAL is not the serial of {name} (python -m tools.accounts list)")
     peek_name = f"{route.name}-{name}"
@@ -907,6 +907,8 @@ def check_device(plan):
     if state == "stopped":
         raise Stop(routes.DEVICE, f"the game client of {plan.name} is not running: `python -m tools.emu capture "
                                   "start NAME`, then `python -m tools.emu launch --online`")
+    if state == "unasked":
+        raise Stop(routes.DEVICE, accounts.UNASKED.format(plan.name))
     if state != "running":
         raise Stop(routes.DEVICE, f"adb answered something unexpected for {plan.name}")
     try:

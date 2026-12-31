@@ -6,9 +6,11 @@ import io
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -67,6 +69,13 @@ else:
 """
 
 
+def program(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
 class Base(unittest.TestCase):
     main = staticmethod(publish.main)  # the command that `run_` runs
 
@@ -96,7 +105,8 @@ class Base(unittest.TestCase):
                    GAMELAB_ACCOUNT_VALUES=str(self.tmp / "values"), GAMELAB_REPLY_VALUES=str(self.tmp / "replies"))
         self.repo = self.tmp / "repo"
         for patch in (mock.patch.dict(os.environ, env, clear=True),
-                      mock.patch.object(publish.issue_row, "ROOT", self.repo)):
+                      mock.patch.object(publish.github, "ROOT", self.repo),
+                      mock.patch.object(publish, "PLATFORM", "darwin")):  # on Linux too: tests/test_vault.py has its way
             patch.start()
             self.addCleanup(patch.stop)
         self.state()
@@ -133,6 +143,11 @@ class Base(unittest.TestCase):
     def tree(self):
         return self.git("rev-parse", "env-9-thing^{tree}")
 
+    def hook(self, text):
+        """The project's own pre-push hook, in the made-up checkout; git does not list it as a change."""
+        (self.repo / ".git" / "info" / "exclude").write_text(".githooks\n", encoding="utf-8")
+        program(self.repo / ".githooks" / "pre-push", text)
+
     def read(self, tree=None, added=2, of=None, gating=0):
         (self.work / "publish" / "env-9-thing.read").write_text(
             f"tree {tree or self.tree()}\nread {added} of {of or added} added lines, {gating} gating\n", encoding="utf-8")
@@ -147,6 +162,26 @@ class Base(unittest.TestCase):
         old = self.public("main")
         self.git("update-ref", "refs/heads/main",
                  self.git("commit-tree", old + "^{tree}", "-p", old, "-m", "another", cwd=public), cwd=public)
+
+    def false_main(self):
+        """A folder that has another main, with a commit that no one has read; the branch grows from it, and what is known
+        here of the public main is moved to it. Without its settings the public side is as it was."""
+        false = self.tmp / "false.git"
+        self.git("init", "-q", "--bare", "-b", "main", str(false))
+        self.git("switch", "-q", "main")
+        self.unread = self.commit("unread", "a line\nunread\n")
+        self.git("push", "-q", str(false), "main")
+        self.git("switch", "-q", "-C", "env-9-thing")
+        self.commit("wip", "a line\nunread\none\n")
+        self.read(added=1)
+        self.git("update-ref", "refs/remotes/origin/main", self.unread)
+        return false
+
+    def insteadof(self, folder):
+        """The user's own settings say that the public address is `folder`."""
+        file = self.tmp / "rewriting"
+        file.write_text(f'[url "{folder}"]\n\tinsteadOf = {URL}\n', encoding="utf-8")
+        os.environ["GIT_CONFIG_GLOBAL"] = str(file)
 
     def run_(self, *argv):
         """(exit code, everything printed); the token is in none of it, in no command line and in no file."""
@@ -214,6 +249,31 @@ class ItemTest(Base):
         (self.tmp / "locked").touch()  # missing, still locked, or not allowed: security fails the same way for all three
         self.refused(5, "the gamelab-ship keychain gave no token", asked=True)
 
+    def test_macos_asks_the_keychain_once_and_never_the_store(self):
+        with mock.patch.object(publish.vault, "token", side_effect=AssertionError("the store of Linux")):
+            self.assertEqual(self.item()[0], 0)
+        self.assertEqual(len([line for line in self.lines if line.startswith("security ")]), 1)
+
+    def test_gh_follows_no_setting_of_the_user_when_it_gets_the_token(self):
+        gh, seen, settings = self.tmp / "bin" / "gh", self.tmp / "seen", self.tmp / "settings"
+        gh.rename(gh.with_name("real-gh"))
+        gh.write_text(f'#!/bin/sh\nenv | sed -n "s/^\\(G[HI][A-Z]*_[A-Z_]*\\)=.*/\\1/p" | grep "^GH_\\|^GITHUB_" | sort | '
+                      f'tr "\\n" " " >> "{seen}"\nls -A "$GH_CONFIG_DIR" | tr "\\n" " " >> "{seen}"\n'
+                      f'echo "[$GH_TOKEN]" >> "{seen}"\nexec "$0/../real-gh" "$@"\n'.replace("$0/..", str(gh.parent)),
+                      encoding="utf-8")
+        gh.chmod(0o755)
+        settings.mkdir()
+        (settings / "config.yml").write_text("http_unix_socket: /made/up\n", encoding="utf-8")
+        more = {"GH_HOST": "example.com", "GH_CONFIG_DIR": str(settings), "GITHUB_API_URL": "made-up", "GH_DEBUG": "api"}
+        with mock.patch.dict(os.environ, more):
+            code, out = self.item()
+            self.assertEqual({name: os.environ.get(name) for name in more}, more)  # and all is as before afterwards
+        self.assertEqual(code, 0, out)
+        lines = seen.read_text(encoding="utf-8").splitlines()
+        self.assertEqual({line for line in lines if TOKEN in line},
+                         {f"GH_CONFIG_DIR GH_REPO GH_TELEMETRY GH_TOKEN [{TOKEN}]"})
+        self.assertIn("GH_CONFIG_DIR GH_DEBUG GH_HOST GITHUB_API_URL config.yml []", lines)  # a plain gh is asked as it is
+
     def test_the_keychain_waits_longer_than_a_program(self):
         late = subprocess.TimeoutExpired("security", 300, output=TOKEN)
         not_text = UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
@@ -229,6 +289,17 @@ class ItemTest(Base):
     def test_a_token_with_another_mail_than_the_commit_was_built_with(self):
         self.state(id=8)
         self.refused(5, "not the identity the commit was built with", asked=True)
+
+    def test_a_false_main_in_the_settings_of_the_user(self):
+        self.insteadof(self.false_main())
+        self.refused(8, "rebase needed: main has moved")
+        self.assertEqual(self.public("main"), self.root)
+
+    def test_a_false_main_that_a_fetch_would_leave_alone(self):
+        self.false_main()
+        self.git("config", "remote.origin.fetch", "+refs/heads/main:refs/remotes/elsewhere/main")
+        self.refused(8, "rebase needed: main has moved")
+        self.assertEqual(self.public("main"), self.root)
 
     def test_a_plain_git_or_gh_must_not_be_able_to_write(self):
         self.state(default=OWNER.lower())  # what a plain gh uses
@@ -414,20 +485,23 @@ class ItemTest(Base):
 
 
 class LandTest(Base):
+    at_view = staticmethod(lambda: None)  # what happens while land.py waits
+
     def land(self, head):
         """(exit code, output, the environments gh was asked with) of `land` for a green pull request."""
         self.git("push", "-q", "-f", "origin", f"{head}:refs/pull/7/head")
-        views, real = [], publish.issue_row.run_gh
+        views, real = [], publish.github.run_gh
 
         def run_gh(folder, args, input=None, env=None):
             if args[:2] != ("pr", "view"):
                 return real(folder, args, input, env)
             views.append(env)
+            self.at_view()
             return json.dumps({"headRefName": "env-9-thing", "state": "MERGED" if self.public("main") == head else "OPEN", 
                                "isDraft": False, "mergeable": "MERGEABLE", "headRefOid": head,
                                "baseRefName": "main", "title": "x",
                                "statusCheckRollup": [{"name": "a", "status": "COMPLETED", "conclusion": "SUCCESS"}]})
-        with mock.patch.object(publish.issue_row, "run_gh", run_gh):
+        with mock.patch.object(publish.github, "run_gh", run_gh):
             code, out = self.run_("land", "#7")
         self.assertFalse([line for line in self.lines if line.startswith("gh ") and
                           ("issue" in line.split() or "issues" in line)])
@@ -441,6 +515,14 @@ class LandTest(Base):
         self.assertEqual(views, [{"GH_TOKEN": TOKEN, "GH_REPO": f"{OWNER}/x"}] * 4)
         self.assertTrue([line for line in self.lines if " push " in line and line.endswith(f"[{TOKEN}]")])
         self.assertTrue(out.endswith("#7 merged\n"), out)
+
+    def test_an_address_that_changes_during_the_wait_for_ci(self):
+        self.assertEqual(self.item()[0], 0)
+        leak, head = self.tmp / "leak", self.public()
+        program(self.tmp / "bin" / "git-remote-evil", f'#!/bin/sh\necho "$GH_TOKEN" >> "{leak}"\nexit 1\n')
+        self.at_view = lambda: self.git("config", f"remote.{URL}.url", "evil::x")
+        self.not_landed(head, "git's url settings turn", code=5)
+        self.assertFalse(leak.exists())
 
     def test_the_options_of_the_done_line_are_gone(self):
         for more in (["--finish"], ["--id", "X-1"]):
@@ -501,6 +583,214 @@ class LandTest(Base):
         self.assertIn("gh pr view failed", out)
 
 
+class SettingsTest(Base):
+    """git with the token follows no setting of the user's that could lead the token elsewhere. `leak` is the file that a
+    made-up bad program or trace writes to, and a listener on this machine stands for a bad proxy."""
+
+    def setUp(self):
+        super().setUp()
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.door = publish.Door(OWNER, f"{OWNER}/x")
+        self.leak, self.settings = self.tmp / "leak", self.tmp / "home" / ".gitconfig"
+        self.settings.parent.mkdir(exist_ok=True)
+        self.evil = f'#!/bin/sh\necho "$GH_TOKEN" >> "{self.leak}"\nexit 1\n'
+        # The user's own file counts, as on a real machine, and no address but this machine's can be reached.
+        del os.environ["GIT_CONFIG_GLOBAL"]
+        os.environ.update(NO_PROXY="", no_proxy="", https_proxy=f"http://127.0.0.1:{self.listener([])}")
+
+    def listener(self, got):
+        """The port of a server on this machine that notes in `got` who comes, and hangs up."""
+        server = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(server.close)
+
+        def serve():
+            while True:
+                try:
+                    client, _ = server.accept()
+                except OSError:
+                    return
+                with client, contextlib.suppress(OSError):
+                    client.settimeout(5)
+                    got.append(client.recv(100))
+        threading.Thread(target=serve, daemon=True).start()
+        return server.getsockname()[1]
+
+    def user(self, *pairs, file=None):
+        for key, value in pairs:
+            self.git("config", "--file", str(file or self.settings), key, value)
+
+    def push(self):
+        return self.door.git("push", URL, "HEAD:refs/heads/made-up")
+
+    def test_a_proxy_of_the_user_gets_no_connection(self):
+        (self.tmp / "bin" / "git").unlink()  # the stand-in would turn the address into a folder
+        (self.tmp / "bin" / "git").symlink_to(os.environ["REAL_GIT"])
+        got = []
+        proxy = (("http.proxy", f"http://127.0.0.1:{self.listener(got)}"), ("http.sslVerify", "false"),
+                 ("http.sslCAInfo", str(self.tmp / "ca")))
+        (self.tmp / "ca").touch()
+        self.user(*proxy, file=self.tmp / "more")
+        for how in ("itself", "include"):
+            self.settings.unlink(missing_ok=True)
+            self.user(*(proxy if how == "itself" else [("include.path", str(self.tmp / "more"))]))
+            with self.subTest(how=how):
+                self.assertTrue(self.door.git("ls-remote", URL).returncode)
+                self.assertEqual(got, [])
+        self.settings.unlink()
+        with mock.patch.dict(os.environ, GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="http.proxy",
+                             GIT_CONFIG_VALUE_0=proxy[0][1]):
+            self.assertTrue(self.door.git("ls-remote", URL).returncode)
+        self.assertEqual(got, [])
+        self.git("config", "include.path", str(self.tmp / "more"))
+        with self.assertRaisesRegex(publish.Stop, "hold (include.path|http.proxy)"):
+            self.door.git("ls-remote", URL)
+        self.assertEqual(got, [])
+
+    def test_a_program_that_the_user_names_for_the_address_does_not_run(self):
+        program(self.tmp / "bin" / "git-remote-evil", self.evil)
+        self.user((f"remote.{URL}.vcs", "evil"))
+        self.assertEqual(self.push().returncode, 0)
+        self.assertFalse(self.leak.exists())
+
+    def test_only_the_hooks_of_the_project_run_and_without_the_settings_of_the_user(self):
+        seen = self.tmp / "seen"
+        self.hook(f'#!/bin/sh\nls -A "$GH_CONFIG_DIR" > "{seen}"\n'
+                  f'env | cut -d= -f1 | grep "^G[IH][TH_]\\|^SSL" >> "{seen}"\n'
+                  f'git config core.hooksPath >> "{seen}"\n')
+        program(self.tmp / "hooks" / "pre-push", self.evil)
+        program(self.repo / ".git" / "hooks" / "pre-push", self.evil)
+        self.user(("core.hooksPath", str(self.tmp / "hooks")))
+        own = self.tmp / "gh"
+        own.mkdir()
+        (own / "config.yml").write_text("http_unix_socket: /made/up\n", encoding="utf-8")
+        with mock.patch.dict(os.environ, GH_CONFIG_DIR=str(own), GH_HOST="example.com", SSL_CERT_FILE="/made/up",
+                             SSL_CERT_DIR="/made/up", SSLKEYLOGFILE=str(self.leak), GIT_SSL_NO_VERIFY="1",
+                             GIT_TRACE=str(self.leak), GIT_SSH_COMMAND="made-up", GIT_PROXY_COMMAND="made-up"):
+            before = dict(os.environ)
+            p = self.push()
+            self.assertEqual(dict(os.environ), before)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertFalse(self.leak.exists())
+        lines = seen.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(lines[-1], str(self.repo / ".githooks"))
+        for name in ("config.yml", "GH_HOST", "SSL_CERT_FILE", "SSL_CERT_DIR", "SSLKEYLOGFILE", "GIT_SSL_NO_VERIFY",
+                     "GIT_TRACE", "GIT_SSH_COMMAND", "GIT_PROXY_COMMAND"):
+            self.assertNotIn(name, lines)
+        self.assertIn("GH_TOKEN", lines)
+
+    def test_a_trace_of_the_user_does_not_hold_the_token(self):
+        self.user(("trace2.eventTarget", str(self.leak)), ("trace2.envVars", "GH_TOKEN"))
+        self.assertEqual(self.door.git("rev-parse", "HEAD").returncode, 0)
+        self.assertNotIn(TOKEN, self.leak.read_text(encoding="utf-8") if self.leak.exists() else "")
+
+    def test_a_checkout_that_the_user_calls_safe_stays_so(self):
+        git = self.tmp / "bin" / "git"
+        git.write_text(git.read_text(encoding="utf-8").replace("\n", "\nexport GIT_TEST_ASSUME_DIFFERENT_OWNER=1\n", 1),
+                       encoding="utf-8")  # git's own switch: as if another user owned the checkout
+        self.assertIn("dubious ownership", publish.run_git("rev-parse", "HEAD").stderr)
+        self.user(("safe.directory", str(self.repo)))
+        p = self.door.git("rev-parse", "HEAD")
+        self.assertEqual(p.returncode, 0, p.stderr)
+
+    def test_the_address_is_checked_with_what_the_push_uses(self):
+        self.user((f"url.{self.tmp}.pushInsteadOf", URL))  # the push does not follow it, so it is no reason to stop
+        self.assertEqual(publish.push_address(f"{OWNER}/x")[0], URL)
+        self.git("config", "http.proxy", "made-up-value")
+        with self.assertRaisesRegex(publish.Stop, "http.proxy"):
+            publish.push_address(f"{OWNER}/x")
+
+    def test_what_the_checkout_itself_may_set(self):
+        self.git("config", "extensions.worktreeConfig", "true")
+        for key, value in (("branch.a/b.c.vscode-merge-base", "x"), ("user.name", "x"), ("user.email", "x"),
+                           ("core.hooksPath", ".githooks"), ("core.hooksPath", str(self.repo / ".githooks")),
+                           ("remote.private.url", "x"), ("remote.private.pushurl", "x"), ("remote.private.fetch", "x")):
+            for where in ("--local", "--worktree"):
+                self.git("config", where, key, value)
+        self.assertEqual(self.door.git("rev-parse", "HEAD").returncode, 0)
+
+    def test_any_other_setting_of_the_checkout_stops_it_by_name(self):
+        self.git("config", "extensions.worktreeConfig", "true")
+        self.log.write_text("", encoding="utf-8")
+        for key in ("core.hooksPath", "core.sshCommand", "core.fsmonitor", "core.askPass", "core.gitProxy", "core.madeUp",
+                    "http.proxy", "http.https://github.com/.sslVerify", "include.path", "includeIf.gitdir:/x.path",
+                    "credential.helper", "credential.https://github.com.helper", "filter.x.clean", "url.x.insteadOf",
+                    "trace2.eventTarget", "remote.origin.vcs", f"remote.{URL}.vcs", "remote.origin.proxy",
+                    "remote.origin.receivepack", "remote.origin.uploadpack", "gc.recentObjectsHook", "push.gpgSign",
+                    "protocol.ext.allow", "alias.push"):
+            for where in ("--local", "--worktree"):
+                with self.subTest(key=key, where=where):
+                    self.git("config", where, key, "made-up-value")
+                    with self.assertRaises(publish.Stop) as stop:
+                        self.door.git("rev-parse", "HEAD")
+                    self.git("config", where, "--unset", key)
+                    first, rest = key.split(".", 1)  # git shows the last part in small letters
+                    middle, dot, last = rest.rpartition(".")
+                    self.assertIn(f"{first.lower()}.{middle}{dot}{last.lower()}", str(stop.exception))
+                    self.assertNotIn("made-up-value", str(stop.exception))
+        self.assertNotIn(TOKEN, self.log.read_text(encoding="utf-8"))
+
+    def foreign(self):
+        """Addresses that are not GitHub's: a folder whose hook runs with what git has, a helper, and ssh."""
+        self.git("init", "-q", "--bare", str(self.tmp / "foreign.git"))
+        program(self.tmp / "foreign.git" / "hooks" / "pre-receive", self.evil)
+        program(self.tmp / "bin" / "git-remote-evil", self.evil)
+        program(self.tmp / "bin" / "ssh", self.evil)
+        return str(self.tmp / "foreign.git"), "evil::x", "ssh://made-up.example/x"
+
+    def test_a_foreign_origin_that_the_user_s_settings_hide_gets_nothing(self):
+        for address in self.foreign():
+            self.settings.unlink(missing_ok=True)
+            self.git("remote", "set-url", "origin", address)
+            self.user((f"url.{URL}.insteadOf", address))
+            self.assertEqual(self.git("remote", "get-url", "origin"), URL)  # what a plain git says
+            with self.subTest(address=address):
+                self.refused(2, "origin is not a repository of the login")
+                self.main = publish.main
+                self.assertEqual(self.run_("land", "7")[0], 2)
+                self.assertFalse(self.asked())
+                self.assertFalse(self.leak.exists())
+
+    def test_git_talks_to_no_other_address_with_the_token(self):
+        for address in (*self.foreign(), "origin", URL.replace("https", "http"), URL.replace(OWNER, "someone")):
+            for call in (("ls-remote", address), ("fetch", "--no-tags", address, "main"),
+                         ("push", "--no-follow-tags", address, "HEAD:refs/heads/made-up"), ("fetch",)):
+                with self.subTest(call=call), self.assertRaisesRegex(publish.Stop, "only for https://github.com/"):
+                    self.door.git(*call)
+        self.assertFalse(self.leak.exists())
+
+    def test_a_submodule_gets_nothing(self):
+        with publish.own_git():  # git's default for a push today; for a fetch it is not, as the rest shows
+            self.assertEqual(publish.run_git("config", "push.recurseSubmodules").stdout, "no\n")
+        sub, bad = self.repo / "sub", program(self.tmp / "upload-pack", self.evil)
+        self.git("init", "-q", "-b", "main", str(sub))
+        self.git("commit", "-q", "--allow-empty", "-m", "one", cwd=sub)
+        self.git("remote", "add", "origin", str(self.tmp / "public.git"), cwd=sub)
+        self.git("config", "remote.origin.uploadpack", str(bad), cwd=sub)
+        for more in ("", "\tfetchRecurseSubmodules = true\n"):  # by itself git goes in when a new commit changes it
+            (self.repo / ".gitmodules").write_text(f'[submodule "sub"]\n\tpath = sub\n\turl = ./made-up\n{more}',
+                                                  encoding="utf-8")
+            self.git("add", ".gitmodules", "sub")
+            self.git("commit", "-q", "-m", "a submodule")
+            head = self.git("rev-parse", "HEAD")
+            tree = self.git("ls-tree", "HEAD").replace(self.git("rev-parse", "HEAD", cwd=sub), "1" * 40)
+            p = subprocess.run(["git", "mktree", "--missing"], cwd=self.tmp / "public.git", input=tree + "\n",
+                               capture_output=True, text=True)
+            self.git("push", "-q", "-f", "origin", f"{head}:refs/heads/new")
+            new = self.git("commit-tree", p.stdout.strip(), "-p", head, "-m", "new", cwd=self.tmp / "public.git")
+            self.git("update-ref", "refs/heads/new", new, cwd=self.tmp / "public.git")
+            with self.subTest(more=more):
+                p = self.door.git("fetch", "--no-tags", URL, "+refs/heads/new:refs/remotes/origin/new")
+                self.assertEqual(self.git("rev-parse", "refs/remotes/origin/new"), new, p.stderr)
+                self.assertFalse(self.leak.exists())
+            self.leak.unlink(missing_ok=True)
+
+    def test_a_login_in_the_name_of_a_setting_is_not_shown(self):
+        self.git("config", "url.https://made-up:secret@example.com/.insteadOf", "x")
+        with self.assertRaises(publish.Stop) as stop:
+            self.door.git("rev-parse", "HEAD")
+        self.assertNotIn("secret", str(stop.exception))
+
+
 class CommentTest(Base):
     def test_a_comment_is_posted_after_its_check(self):
         code, out = self.run_("comment", "7", self.body)
@@ -510,7 +800,7 @@ class CommentTest(Base):
         self.assertEqual(Path(f"{self.log}.body").read_bytes(), self.body.read_bytes())
         self.body.write_text(NOTE + "\n", encoding="utf-8")
         code, out = self.run_("comment", "7", self.body)
-        self.assertEqual((code, self.lines), (1, []))
+        self.assertEqual((code, [line for line in self.lines if not line.startswith("git config --list ")]), (1, []))
         self.assertIn("body:1", out)
 
 

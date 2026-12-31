@@ -15,8 +15,9 @@ from unittest import mock
 from xml.etree import ElementTree
 
 SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "pytest_parts.py"
-sys.path.insert(0, str(SCRIPT.parent))
+sys.path[:0] = [str(SCRIPT.parent.parent), str(SCRIPT.parent)]
 import pytest_parts  # noqa: E402
+import tests  # noqa: E402,F401  (its guard, also when this file is run by itself)
 
 VERDICT = re.compile(r"[^:]+: (PASS|FAIL|SKIPPED)\b")  # what scripts/pc.py takes for a result line of the gate
 MIXED = """

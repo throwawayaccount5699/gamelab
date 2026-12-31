@@ -257,7 +257,7 @@ class Set(Case):
         out = self.ok("set", "ENV-12", "built")
         self.assertEqual(self.text(), QUEUE.replace("| waits |", "| built |"))
         self.assertEqual(out, "| ENV-12 | Flumph \\| quux | built | Branch `env-12`. |\n"
-                              "next: scripts/notes.py push -m TEXT\n")
+                              "next: scripts/notes.py commit -m TEXT\n")
 
     def test_since_changes_that_cell(self):
         self.ok("set", "ENV-12", "built", "--since", "landed")
@@ -385,7 +385,7 @@ class Next(Case):
 
 
 class Checkout(Case):
-    def test_a_change_is_one_that_push_accepts(self):
+    def test_a_change_is_one_that_commit_accepts(self):
         self.ok("set", "SRV-3", "built")
         self.assertEqual(list(notes.pending(self.notes)), ["queue.md"])
         self.ok("done", "OPT-4")  # a second change on top of the first
@@ -499,11 +499,8 @@ class Together(Case):
         self.assertEqual(notes.pending(self.notes), {})
         self.ok("set", "SRV-3", "x")
 
-    def test_a_claim_during_a_push_waits_and_stays_pending(self):
+    def test_a_claim_during_a_commit_waits_and_stays_pending(self):
         os.environ["GAMELAB_WORK_DIR"] = str(self.tmp / "work")
-        self.git(self.tmp, "init", "-q", "--bare", "origin.git")
-        self.git(self.notes, "remote", "add", "origin", str(self.tmp / "origin.git"))
-        self.git(self.notes, "push", "-q", "origin", "main")
         real = notes.git
         for moment, row_id in (("before", "SRV-3"), ("after", "ENV-12")):  # the commit, always after the data check
             with self.subTest(moment=moment):
@@ -522,19 +519,19 @@ class Together(Case):
 
                 out = io.StringIO()
                 with mock.patch.object(notes, "git", git), contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
-                    code = notes.main(["push", "-m", moment])
+                    code = notes.main(["commit", "-m", moment])
                 error = children[0].communicate(timeout=60)[1]
                 self.assertEqual((code, ended, children[0].returncode), (0, [], 0), out.getvalue() + error)
                 self.assertNotIn("claimed", self.git(self.notes, "show", "HEAD:queue.md").split(row_id)[1].split("\n")[0])
                 self.assertEqual(list(notes.pending(self.notes)), ["queue.md"])
                 self.assertIn("| claiming", self.ok("show", row_id))
 
-    def test_a_held_lock_stops_a_push(self):
+    def test_a_held_lock_stops_a_commit(self):
         self.ok("set", "SRV-3", "x")
         head = self.git(self.notes, "rev-parse", "HEAD")
         err = io.StringIO()
         with mock.patch.object(notes, "LOCK_WAIT", 0.1), notes.locked(self.notes), contextlib.redirect_stderr(err):
-            self.assertEqual(notes.main(["push", "-m", "x"]), 5)
+            self.assertEqual(notes.main(["commit", "-m", "x"]), 5)
         self.assertEqual(err.getvalue().count("\n"), 1)
         self.assertEqual(self.git(self.notes, "rev-parse", "HEAD"), head)
         self.assertEqual(list(notes.pending(self.notes)), ["queue.md"])

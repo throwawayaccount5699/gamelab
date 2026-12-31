@@ -5,6 +5,7 @@ import contextlib
 import importlib.util
 import io
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -736,6 +737,12 @@ class SetAndList(Work):
         for u in (U1, U2):
             self.assertNotIn(str(u), out)
 
+    def test_set_takes_an_emulators_own_name(self):
+        self.assertEqual(run(["set", "acct1", "--serial", "emulator-5554"])[0], 0)
+        self.assertEqual(registry.settings(), {"acct1": {"serial": "emulator-5554"}})
+        self.assertEqual(run(["set", "acct1", "--serial", "emulator-5555"])[0], 2)
+        self.assertEqual(registry.settings(), {"acct1": {"serial": "emulator-5554"}})
+
     def test_bad_serial_leaves_the_file_alone(self):
         run(["set", "acct1", "--serial", "127.0.0.1:16384"])
         before = (self.keys / "accounts.json").read_bytes()
@@ -845,17 +852,35 @@ class LiveGuard(Work):
         return accounts.live_guard(name, run=run, out=self.lines.append, adb="adb")
 
     def test_a_stopped_client_proceeds(self):
-        with self.guard("acct1", self.adb((0, "connected"), (0, "device"), (1, ""))):
+        with self.guard("acct1", self.adb((0, "connected"), (0, "device"), (1, ""), (0, "812"))):
             pass
         self.assertEqual(self.lines, ["client not running"])
-        self.assertEqual([c[-1] for c in self.calls], [self.SERIAL, "get-state", accounts.emu_package()])
+        self.assertEqual([c[-1] for c in self.calls], [self.SERIAL, "get-state", accounts.emu_package(), "system_server"])
 
-    def test_only_connect_get_state_and_pidof_are_ever_issued(self):
-        with self.guard("acct1", self.adb((0, ""), (0, "device"), (1, ""))):
-            pass
-        for argv in self.calls:
-            self.assertIn(argv[1] if argv[1] != "-s" else argv[3], ("connect", "get-state", "shell"))
-        self.assertEqual(self.calls[2][-2], "pidof")
+    def test_only_harmless_commands_are_ever_issued_and_an_emulator_gets_no_connect(self):
+        """LDPlayer's adb helper makes adb root on `connect`, and that can take the device away for a moment."""
+        for serial, first in ((self.SERIAL, ["adb", "connect", self.SERIAL]),
+                              ("emulator-5554", ["adb", "start-server"])):
+            with self.subTest(serial=serial):
+                self.calls.clear()
+                (self.keys / "accounts.json").write_text('{"acct1": {"serial": "%s"}}' % serial)
+                with self.guard("acct1", self.adb((0, ""), (0, "device"), (1, ""), (0, "812"))):
+                    pass
+                on = ["adb", "-s", serial]
+                self.assertEqual(self.calls, [first, [*on, "get-state"],
+                                              [*on, "shell", "pidof", accounts.emu_package()],
+                                              [*on, "shell", "pidof", "system_server"]])
+
+    def test_a_client_that_only_seems_stopped_is_refused(self):
+        """`pidof` that may not see other programs' processes finds nothing: then it does not find Android's own either."""
+        for serial in (self.SERIAL, "emulator-5554"):
+            (self.keys / "accounts.json").write_text('{"acct1": {"serial": "%s"}}' % serial)
+            for answer in ((1, ""), (0, ""), (0, "no number"), (1, "812"), subprocess.TimeoutExpired("adb", 1),
+                           OSError("gone")):
+                with self.subTest(serial=serial, answer=answer), self.assertRaises(accounts.GuardError):
+                    with self.guard("acct1", self.adb((0, ""), (0, "device"), (1, ""), answer)):
+                        self.fail("entered")
+        self.assertEqual(self.lines, [])
 
     def test_a_running_client_is_refused_by_account_name(self):
         with self.assertRaises(accounts.GuardError) as cm:
@@ -873,6 +898,7 @@ class LiveGuard(Work):
                     self.fail("entered")
 
     def test_an_unreachable_device_is_not_checked_and_proceeds(self):
+        self.machine("darwin")
         for answers in (((0, ""), (1, "error: device offline")), ((0, ""), (0, "offline")),
                         (OSError("no adb"),), (subprocess.TimeoutExpired("adb", 1),),
                         ((0, ""), subprocess.TimeoutExpired("adb", 1))):
@@ -882,12 +908,221 @@ class LiveGuard(Work):
                     pass
                 self.assertEqual(self.lines, ["client not checked"])
 
+    def test_an_open_client_on_an_emulator_named_by_its_own_name_is_refused(self):
+        """Also when the wait ran into the time limit and the device answers after all."""
+        (self.keys / "accounts.json").write_text('{"acct1": {"serial": "emulator-5554"}}')
+        for wait in ((0, ""), subprocess.TimeoutExpired("adb", 1)):
+            with self.subTest(wait=wait), self.assertRaisesRegex(accounts.GuardError, "is running") as cm:
+                with self.guard("acct1", self.adb((0, ""), self.GONE, wait, (0, "device"), (0, "4242"))):
+                    self.fail("entered")
+            self.assertNotIn("emulator-5554", str(cm.exception))
+        self.assertEqual(self.calls[-1][:3], ["adb", "-s", "emulator-5554"])
+
+    GONE = (1, "error: device 'emulator-5554' not found")
+
+    def test_an_open_client_is_refused_although_connect_would_take_the_device_away(self):
+        """The helper's `connect` runs `adb root`; adbd restarts and adb calls the open emulator `not found`."""
+        (self.keys / "accounts.json").write_text('{"acct1": {"serial": "emulator-5554"}}')
+        for cut_off in (True, False):
+            away = False
+
+            def run(argv):
+                nonlocal away
+                if argv[1] == "connect":
+                    away = True
+                    if cut_off:
+                        raise subprocess.TimeoutExpired("adb", 10)
+                    return 1, ""
+                if argv[1] == "start-server":
+                    return 0, ""
+                if argv[3] == "wait-for-device":
+                    away = False
+                    return 0, ""
+                return self.GONE if away else (0, "device") if argv[3] == "get-state" else (0, "4242")
+            with self.subTest(cut_off=cut_off), self.assertRaisesRegex(accounts.GuardError, "is running"):
+                with self.guard("acct1", run):
+                    self.fail("entered")
+
+    def test_an_emulator_that_stays_away_for_the_whole_limit_is_closed_and_proceeds(self):
+        (self.keys / "accounts.json").write_text('{"acct1": {"serial": "emulator-5554"}}')
+        with self.guard("acct1", self.adb((0, ""), self.GONE, subprocess.TimeoutExpired("adb", 1), self.GONE)):
+            pass
+        self.assertEqual(self.lines, ["client not checked"])
+        self.assertEqual([c[-1] for c in self.calls], ["start-server", "get-state", "wait-for-device", "get-state"])
+
+    def test_not_found_does_not_prove_an_emulator_closed(self):
+        """The device was there a moment ago; the wait failed; adb's server only just started, which used up the wait;
+        adb looks for no emulator above 5584 by itself."""
+        late, started = subprocess.TimeoutExpired("adb", 1), "* daemon not running; starting now at tcp:5037\n"
+        busy = subprocess.TimeoutExpired("adb", 1, stderr=started.encode())   # bytes, also with text=True
+        for row, port, server, wait, prefix in (
+                ("there again", 5554, (0, ""), (0, ""), ""), ("wait failed", 5554, (0, ""), (1, "error"), ""),
+                ("get-state started it", 5554, (0, ""), late, started), ("the wait started it", 5554, (0, ""), busy, ""),
+                ("no server", 5554, (1, "cannot start"), late, ""), ("server too slow", 5554, late, late, ""),
+                ("port", 5586, (0, ""), late, "")):
+            (self.keys / "accounts.json").write_text('{"acct1": {"serial": "emulator-%d"}}' % port)
+            gone = f"error: device 'emulator-{port}' not found"
+            with self.subTest(row), self.assertRaisesRegex(accounts.GuardError, "could not be asked"):
+                with self.guard("acct1", self.adb(server, (1, gone), wait, (1, prefix + gone))):
+                    self.fail("entered")
+        self.assertEqual(self.lines, [])
+
+    def test_an_emulator_that_was_offline_and_then_goes_away_is_refused(self):
+        (self.keys / "accounts.json").write_text('{"acct1": {"serial": "emulator-5554"}}')
+        for first in ((0, "offline"), (1, "error: device offline"), (1, "error: device unauthorized.")):
+            with self.subTest(first=first), self.assertRaisesRegex(accounts.GuardError, "offline or unauthorized"):
+                with self.guard("acct1", self.adb((0, ""), first, subprocess.TimeoutExpired("adb", 1), self.GONE)):
+                    self.fail("entered")
+
+    def test_a_host_and_port_that_cannot_be_asked_is_refused_on_linux(self):
+        """LDPlayer's helper makes adb root on `connect` there too: `not found` proves nothing."""
+        self.machine("linux")
+        late, gone = subprocess.TimeoutExpired("adb", 1), (1, f"error: device '{self.SERIAL}' not found")
+        for answers in ((late, gone), ((1, ""), gone), ((0, ""), gone), ((0, ""), (0, "offline")), (OSError("no adb"),)):
+            with self.subTest(answers=answers), self.assertRaisesRegex(accounts.GuardError, "emulator-N"):
+                with self.guard("acct1", self.adb(*answers)):
+                    self.fail("entered")
+        self.assertEqual(self.lines, [])
+
+    def test_the_time_limit_holds_for_a_script_that_leaves_its_child_behind(self):
+        with mock.patch.object(accounts, "ADB_TIMEOUT", 0.2):
+            began = time.monotonic()
+            with self.assertRaises(subprocess.TimeoutExpired):
+                accounts._run(["sh", "-c", "sleep 3; :"])
+        self.assertLess(time.monotonic() - began, 2)
+
+    def test_an_emulator_that_cannot_be_asked_is_refused_and_the_refusal_says_what_to_set(self):
+        (self.keys / "accounts.json").write_text('{"acct1": {"serial": "emulator-5554"}}')
+        late = subprocess.TimeoutExpired("adb", 1)
+        for answers in (((0, ""), (1, "error: device offline")), ((0, ""), (0, "offline")), ((0, ""), (1, "")),
+                        ((0, ""), (1, "error: device 'emulator-5556' not found")), ((0, ""), late), (late, late),
+                        (OSError("no adb"),)):
+            with self.subTest(answers=answers), self.assertRaisesRegex(accounts.GuardError, "GAMELAB_ADB") as cm:
+                with self.guard("acct1", self.adb(*answers)):
+                    self.fail("entered")
+            self.assertIn("acct1", str(cm.exception))
+            self.assertNotIn("emulator-5554", str(cm.exception))
+        self.assertEqual(self.lines, [])
+
+    def test_an_emulator_without_an_adb_that_reaches_it_is_refused(self):
+        """No adb at all; and on Linux an adb that nobody named: it answers `not found` for LDPlayer, open or not."""
+        (self.keys / "accounts.json").write_text('{"acct1": {"serial": "emulator-5554"}}')
+        for platform, found in (("darwin", None), ("linux", None), ("linux", "/usr/bin/adb")):
+            with self.subTest(platform=platform, found=found):
+                self.machine(platform, found=found)
+                run = mock.Mock(return_value=self.GONE)
+                with self.assertRaisesRegex(accounts.GuardError, "set GAMELAB_ADB"):
+                    with accounts.live_guard("acct1", run=run, out=self.lines.append):
+                        self.fail("entered")
+                run.assert_not_called()
+        self.assertEqual(self.lines, [])
+
+    def test_linuxs_own_adb_in_the_setting_is_refused_for_an_emulator(self):
+        """It cannot reach LDPlayer and calls it missing, open or not. A program that cannot be read may be one."""
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (self.keys / "accounts.json").write_text('{"acct1": {"serial": "emulator-5554"}}')
+        late = subprocess.TimeoutExpired("adb", 1)
+        for name, head, mode, asked in (("elf", b"\x7fELF\x02", 0o755, False), ("unreadable", b"#!/bin/sh\n", 0o311, False),
+                                        ("script", b"#!/bin/sh\n", 0o755, True), ("adb.exe", b"MZ\x90", 0o755, True)):
+            program = folder / name
+            program.write_bytes(head)
+            program.chmod(mode)
+            with self.subTest(name):
+                self.lines.clear()
+                self.machine("linux", str(program))
+                if asked:
+                    with accounts.live_guard("acct1", run=self.adb((0, ""), self.GONE, late, self.GONE),
+                                             out=self.lines.append):
+                        pass
+                    self.assertEqual(self.lines, ["client not checked"])
+                    continue
+                run = mock.Mock(side_effect=[late, self.GONE])
+                with self.assertRaisesRegex(accounts.GuardError, "set GAMELAB_ADB"):
+                    with accounts.live_guard("acct1", run=run, out=self.lines.append):
+                        self.fail("entered")
+                run.assert_not_called()
+
+    def test_a_failed_adb_call_gives_its_reason(self):
+        """adb prints `device ... not found` on stderr; a pidof that finds nothing prints nothing at all."""
+        for script, want in (("echo out; echo err >&2; exit 0", (0, "out")), ("echo err >&2; exit 1", (1, "err")),
+                             ("echo err >&2; exit 0", (0, "")), ("exit 1", (1, ""))):
+            with self.subTest(script=script):
+                self.assertEqual(accounts._run(["sh", "-c", script]), want)
+
     def test_no_serial_means_no_adb_call(self):
         with self.guard("acct2", self.adb()):
             pass
         self.assertEqual((self.calls, self.lines), ([], ["client not checked"]))
 
+    def test_the_adb_is_the_one_of_tools_emu(self):
+        from tools import emu
+        calls = []
+        run = lambda argv: calls.append(argv[0]) or (0, "device")
+        with mock.patch.object(emu, "adb_path", return_value="/x/adb"):
+            accounts.client_state("127.0.0.1:1", run=run)
+        self.assertEqual(set(calls), {"/x/adb"})
+
+    def machine(self, platform, setting=None, found=None):
+        """`tools.emu` on a made-up machine: GAMELAB_ADB, and what `adb` on PATH is; no MuMuPlayer."""
+        from tools import emu
+        which = shutil.which
+        self.enterContext(mock.patch.dict(os.environ))
+        os.environ.pop("GAMELAB_ADB", None)
+        if setting:
+            os.environ["GAMELAB_ADB"] = setting
+        self.enterContext(mock.patch.object(emu, "MUMU_ADBS", ()))
+        self.enterContext(mock.patch.object(emu.sys, "platform", platform))
+        self.enterContext(mock.patch.object(shutil, "which", lambda n, *a, **k: found if n == "adb" else which(n, *a, **k)))
+
+    def test_an_adb_that_cannot_be_used_is_refused_while_the_game_may_be_open(self):
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        link = folder / "adb"
+        link.symlink_to("/mnt/c/platform-tools/adb.exe")
+        (folder / "plain").touch()
+        for platform in ("darwin", "linux"):
+            for row, setting in (("missing", str(folder / "none")), ("folder", str(folder)), ("tilde", "~/adb"),
+                                 ("not executable", str(folder / "plain"))):
+                with self.subTest(platform=platform, row=row):
+                    self.machine(platform, setting, found="/path/adb")
+                    self.refused("GAMELAB_ADB")
+        with self.subTest("only an adb.exe, on Linux"):
+            self.machine("linux", found=str(link))
+            self.refused("GAMELAB_ADB")
+        with self.subTest("the same on a Mac, which knows no such rule: it is asked"):
+            self.machine("darwin", found=str(link))
+            with self.assertRaisesRegex(accounts.GuardError, "is running"):
+                with accounts.live_guard("acct1", run=self.adb((0, ""), (0, "device"), (0, "4242")), out=self.lines.append):
+                    self.fail("entered")
+        self.assertEqual(self.lines, [])
+
+    def refused(self, word):
+        run = mock.Mock(return_value=(0, "device"))
+        with self.assertRaisesRegex(accounts.GuardError, word) as cm:
+            with accounts.live_guard("acct1", run=run, out=self.lines.append):
+                self.fail("entered")
+        self.assertNotIn(self.SERIAL, str(cm.exception))
+        run.assert_not_called()
+
+    def test_no_adb_at_all_is_not_checked_on_a_mac_and_no_serial_needs_none(self):
+        for platform in ("darwin", "linux"):
+            with self.subTest(platform):
+                self.lines.clear()
+                self.machine(platform)
+                with contextlib.nullcontext() if platform == "darwin" else self.assertRaises(accounts.GuardError):
+                    with accounts.live_guard("acct1", out=self.lines.append):
+                        pass
+                self.machine(platform, "/none/adb")
+                with accounts.live_guard("acct2", out=self.lines.append):  # it has no serial
+                    pass
+                self.assertEqual(self.lines, ["client not checked"] * (2 if platform == "darwin" else 1))
+
+    def test_a_refused_adb_stops_a_route(self):
+        for platform, state in (("linux", "unasked"), ("darwin", "unreachable")):   # tools.macro stops at both
+            self.machine(platform, "/none/adb")
+            self.assertEqual(accounts.client_state(self.SERIAL, run=self.adb()), state)
+
     def test_no_adb_binary_is_not_checked(self):
+        self.machine("darwin")
         with mock.patch.object(accounts, "_adb_binary", return_value=None):
             with accounts.live_guard("acct1", out=self.lines.append):
                 pass
@@ -903,7 +1138,7 @@ class LiveGuard(Work):
             with self.guard("acct2", self.adb()):
                 self.fail("entered")
         self.assertIn("acct2", str(cm.exception))
-        with self.guard("acct1", self.adb((0, ""), (0, "device"), (1, ""))):   # another account's lock is separate
+        with self.guard("acct1", self.adb((0, ""), (0, "device"), (1, ""), (0, "812"))):   # another account's lock is separate
             pass
         other.close()
         with self.guard("acct2", self.adb()):

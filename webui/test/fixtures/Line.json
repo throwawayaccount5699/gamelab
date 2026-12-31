@@ -1,0 +1,15 @@
+{"page": "Line", "title": "AFK stages, line 1 of 2, page 2 of 2",
+ "shell": {"audience": "site", "hosted": false, "current": "/line/3", "section": "/lines", "banners": []},
+ "props": {
+  "account": "Main account",
+  "hosted": false, "name": "AFK stages, line 1 of 2", "season": "Dawn Cup, Season 9",
+  "fresh": {"line": [{"text": "From your login "}, {"text": "today"}, {"text": "."}], "amber": "You have logged in since the plan for the stages ahead was made.", "later": null, "also": [], "rows": [{"name": "Your newest login", "when": [{"text": "today"}], "renew": "A new one counts here as soon as it is read."}]},
+  "place": "next", "next": {"number": 202, "href": "/stage/302"}, "reach": 204, "meter": {"done": 201, "cap": 204, "reach": 204}, "team": [{"id": 1, "name": "Alda", "face": "/art/unit/1", "href": "/hero/1"}, {"id": 2, "name": "Bramblewright", "face": null, "href": null}],
+  "keys": [{"state": "all", "count": 204, "href": "/line/3?page=1", "on": true}, {"state": "every", "count": 201, "href": "/line/3?filter=every", "on": false}, {"state": "some", "count": 1, "href": "/line/3?filter=some", "on": false}, {"state": "nowinner", "count": 1, "href": "/line/3?filter=nowinner", "on": false}, {"state": "none", "count": 1, "href": "/line/3?filter=none", "on": false}],
+  "shown": 204, "pager": {"page": 2, "last": 2, "previous": "/line/3?page=1", "next": null, "jumps": [{"page": 1, "href": "/line/3?page=1"}, {"page": 2, "href": "/line/3?page=2"}]},
+  "cells": [{"href": "/stage/301", "number": 201, "state": "every", "next": false}, {"href": "/stage/302", "number": 202, "state": "some", "next": true}, {"href": "/stage/303", "number": 203, "state": "nowinner", "next": false}, {"href": "/stage/304", "number": null, "state": "none", "next": false}],
+  "plan": {"stale": "login", "login": [{"text": "2 Oct (3 days ago)"}], "newest": [{"text": "5 Oct (today)"}], "battles": 3, "covered": 2, "stages": 3, "teams": 1, "rows": [
+    {"state": "covered", "stages": 2, "runs": [{"first": {"number": 201, "href": "/stage/301"}, "last": {"number": 202, "href": "/stage/302"}}],
+     "team": {"heroes": [{"id": 1, "name": "Alda", "face": "/art/unit/1", "href": "/hero/1"}, {"id": 2, "name": "Bramblewright", "face": null, "href": null}], "won": 5, "of": 6, "secs": "41.0", "held": {"won": 1, "of": 2, "least": "1.2%"}, "lost": [{"number": 202, "href": "/stage/302"}], "carried": true, "unplayed": 0, "errors": {"n": 1, "of": 8}}},
+    {"state": "open", "stages": 1, "runs": [{"first": {"number": 203, "href": "/stage/303"}, "last": null}], "team": null}]},
+  "details": ["Line 3, season 9: regular AFK, left (ASSUMED; our label)."]}}

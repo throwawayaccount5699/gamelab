@@ -45,8 +45,8 @@ import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import issue_row  # noqa: E402
-from issue_row import GhFailed, Stop  # noqa: E402
+import github  # noqa: E402
+from github import GhFailed, Stop  # noqa: E402
 
 CHECK = Path(__file__).resolve().parent / "check_personal.py"
 HERE = "{owner}/{repo}"  # gh fills in this checkout's repository
@@ -56,7 +56,7 @@ PROFILE = ("name", "bio", "blog", "company", "location", "email", "twitter_usern
 CREATED, REWRITTEN, DELETED = "branch_creation", "force_push", "branch_deletion"
 HARMLESS = {"push", "pr_merge", "merge_queue_merge"}  # these only add commits to a ref
 NO_REPLY = re.compile(r"(?:[^@]+@users\.noreply\.github\.com|no-?reply@[^@]+)", re.I)
-gh = issue_row.code_gh
+gh = github.code_gh
 
 
 def api(path, *flags, absent=()):

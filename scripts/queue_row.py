@@ -1,6 +1,6 @@
 """Read and edit one row of the task queue, `queue.md` in the private notes folder (ENV-7).
 
-Why: the open items are a file of the notes, no longer an issue. Reading all of it for one row costs thousands of tokens,
+Why: the open items are a file of the notes. Reading all of it for one row costs thousands of tokens,
 and two sessions that edit it by hand overwrite each other. These commands edit one row and print one line.
 
     .venv/bin/python scripts/queue_row.py show ID
@@ -28,7 +28,7 @@ of `docs/plans`, `docs/reviews` and `docs/leads` of the notes, and in this repos
 
 Writing commands take turns with each other and with `scripts/notes.py add` (its lock; none on native Windows).
 A write needs a notes checkout that `scripts/notes.py` accepts: on `main`, with no change but its own. The new file
-replaces the old one in one step and is recorded, so that `scripts/notes.py push -m TEXT` commits it. Nothing here uses
+replaces the old one in one step and is recorded, so that `scripts/notes.py commit -m TEXT` commits it. Nothing here uses
 the network.
 
 Exit codes: 0 done; 1 the ID is absent, an ID is in two rows, a table lacks a column or a heading, or a table cannot be read;
@@ -283,7 +283,7 @@ def change(folder, edit):
             return 0
         notes.write(folder, ours, QUEUE, old.encode("utf-8"), new.encode("utf-8"))
         print(short(line))
-        print("next: scripts/notes.py push -m TEXT")
+        print("next: scripts/notes.py commit -m TEXT")
         return 0
 
 

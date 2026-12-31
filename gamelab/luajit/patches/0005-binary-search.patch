@@ -1,0 +1,78 @@
+table.bseek(t, v): the game's binary search in C, also on trace. Gives the place, 0 when absent, -1 when the Lua version must do it.
+
+diff --git a/src/lib_table.c b/src/lib_table.c
+index f6f82d3..167893c 100644
+--- a/src/lib_table.c
++++ b/src/lib_table.c
+@@ -149,6 +149,14 @@ LJLIB_LUA(table_move) /*
+   end
+ */
+ 
++LJLIB_CF(table_bseek)		LJLIB_REC(.)
++{
++  cTValue *o = L->base+1;
++  int32_t r = o < L->top && tvistab(L->base) && tvisnum(o) ? lj_tab_bseek(tabV(L->base), numV(o)) : -1;
++  setintV(L->top++, r);
++  return 1;
++}
++
+ LJLIB_CF(table_concat)		LJLIB_REC(.)
+ {
+   GCtab *t = lj_lib_checktab(L, 1);
+diff --git a/src/lj_ffrecord.c b/src/lj_ffrecord.c
+index edbf13c..c08654f 100644
+--- a/src/lj_ffrecord.c
++++ b/src/lj_ffrecord.c
+@@ -1442,6 +1442,18 @@ static void LJ_FASTCALL recff_table_insert(jit_State *J, RecordFFData *rd)
+   }  /* else: Interpreter will throw. */
+ }
+ 
++static void LJ_FASTCALL recff_table_bseek(jit_State *J, RecordFFData *rd)
++{
++  TRef tr = J->base[1];
++  if (tref_istab(J->base[0]) && tref_isnumber(tr)) {
++    if (tref_isinteger(tr)) tr = emitir(IRTN(IR_CONV), tr, IRCONV_NUM_INT);
++    J->base[0] = lj_ir_call(J, IRCALL_lj_tab_bseek, J->base[0], tr);
++  } else {
++    J->base[0] = lj_ir_kint(J, -1);
++  }
++  UNUSED(rd);
++}
++
+ static void LJ_FASTCALL recff_table_concat(jit_State *J, RecordFFData *rd)
+ {
+   TRef tab = J->base[0];
+diff --git a/src/lj_tab.c b/src/lj_tab.c
+index c63117f..7c2e6ff 100644
+--- a/src/lj_tab.c
++++ b/src/lj_tab.c
+@@ -685,3 +685,17 @@ MSize LJ_FASTCALL lj_tab_len_hint(GCtab *t, size_t hint)
+ }
+ #endif
+ 
++
++int32_t lj_tab_bseek(GCtab *t, double v)
++{
++  int32_t lo = 1, hi = (int32_t)lj_tab_len(t);
++  if (tabref(t->metatable) != NULL || (hi && (MSize)hi >= t->asize)) return -1;
++  while (lo <= hi) {
++    int32_t m = (lo + hi) >> 1;
++    cTValue *o = arrayslot(t, m);
++    if (!tvisnum(o)) return -1;
++    if (numV(o) == v) return m;
++    if (v < numV(o)) hi = m - 1; else lo = m + 1;
++  }
++  return 0;
++}
+diff --git a/src/lj_tab.h b/src/lj_tab.h
+index f1712e4..f6b6ee9 100644
+--- a/src/lj_tab.h
++++ b/src/lj_tab.h
+@@ -86,6 +86,7 @@ LJ_FUNC TValue *lj_tab_set(lua_State *L, GCtab *t, cTValue *key);
+ LJ_FUNC uint32_t LJ_FASTCALL lj_tab_keyindex(GCtab *t, cTValue *key);
+ LJ_FUNCA int lj_tab_next(GCtab *t, cTValue *key, TValue *o);
+ LJ_FUNCA MSize LJ_FASTCALL lj_tab_len(GCtab *t);
++LJ_FUNC int32_t lj_tab_bseek(GCtab *t, double v);
+ #if LJ_HASJIT
+ LJ_FUNC MSize LJ_FASTCALL lj_tab_len_hint(GCtab *t, size_t hint);
+ #endif

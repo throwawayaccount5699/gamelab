@@ -1,13 +1,14 @@
-"""Write results into the private notes checkout: add an entry, then commit and push it (ENV-7).
+"""Write results into the private notes checkout: add an entry, then commit it.
 
 Why: this repository is public and holds no results. Measurements, fix records, leads, plans and review findings go to
 a second, private checkout, the notes folder (`scripts/notes.py where` prints it), which
-several sessions share. By hand that is an append, a data check, a commit, a rebase and a push each time.
+several sessions share. By hand that is an append, a data check and a commit each time.
+Nothing here uses the network: agents never push, and the maintainer pushes the notes with git.
 
     .venv/bin/python scripts/notes.py where
     .venv/bin/python scripts/notes.py check             # is the folder whole: the paths that the tools expect
     .venv/bin/python scripts/notes.py add KIND FILE     # FILE holds the entry, UTF-8
-    .venv/bin/python scripts/notes.py push -m TEXT      # commit what `add` wrote, rebase on origin/main, push
+    .venv/bin/python scripts/notes.py commit -m TEXT    # commit what `add` wrote
 
 KIND, and the file under NOTES/docs/ it goes to:
     journal, findings   journal.md, findings.md: appended; the file must exist
@@ -17,17 +18,17 @@ KIND, and the file under NOTES/docs/ it goes to:
 
 `add` and the writing commands of `scripts/queue_row.py` take turns: each holds a lock (`flock`) on a file in the
 checkout's git folder. Native Windows has no such lock, so there nothing protects two commands that run together.
-`push` holds it from its look at the checkout to the end of its commit, not while it talks to origin.
+`commit` holds it from its look at the checkout to its end.
 
 The checkout must be on `main` and hold no change but those of `add` and of `scripts/queue_row.py`, which note the
 SHA-256 of each file they wrote in the checkout's git folder; anything else is refused before a byte is written, and so
 is an unfinished merge, rebase, cherry-pick or revert. An entry that is already there is refused.
-`push` runs this repository's `check_no_game_data.py --staged` in the notes checkout before it commits, and commits
-nothing when the index changed meanwhile. When the push is rejected it rebases and tries once more. An entry's text is
+`commit` runs this repository's `check_no_game_data.py --staged` in the notes checkout before it commits, and commits
+nothing when the index changed meanwhile. It says how many commits wait for the maintainer's push. An entry's text is
 never printed.
 
 Exit codes: 0 done; 1 the data check found something, nothing committed, or `check` misses a path; 2 refused or
-bad use, nothing written; 3 no notes folder; 4 committed but not pushed (no network, a conflict, rejected twice): `push` again finishes it;
+bad use, nothing written; 3 no notes folder;
 5 another command held the lock for 10 seconds, nothing written: run it again.
 """
 import argparse
@@ -256,7 +257,7 @@ def add(kind, name):
         gap = b"" if not old or old.endswith(b"\n\n") else b"\n" if old.endswith(b"\n") else b"\n\n"
         path.parent.mkdir(parents=True, exist_ok=True)
         write(notes, ours, rel, before, old + gap + entry)  # bytes: the old text stays as it is, line ends are \n
-        print(f"added: {rel}, {entry.count(bytes([10]))} lines; next: scripts/notes.py push -m TEXT")
+        print(f"added: {rel}, {entry.count(bytes([10]))} lines; next: scripts/notes.py commit -m TEXT")
         return 0
 
 
@@ -301,23 +302,7 @@ def commit(notes, files, text):
     state_file(notes).unlink(missing_ok=True)
 
 
-def rebase(notes):
-    """Bring in origin's main; Stop(4) when it cannot be reached or conflicts, with the local commits as they were."""
-    if git(notes, "fetch", "-q", "origin", "+refs/heads/main:refs/remotes/origin/main").returncode:
-        raise Stop(4, "not pushed: origin cannot be reached; the commit stays")
-    if git(notes, "merge-base", "--is-ancestor", "origin/main", "HEAD").returncode == 0:
-        return  # nothing new there, and a rebase would flatten a local merge
-    if git(notes, "rebase", "-q", "origin/main").returncode:
-        files = [f for f in git(notes, "diff", "--name-only", "--diff-filter=U", "-z").stdout.split("\0") if f]
-        git(notes, "rebase", "--abort")
-        if not files:  # git does not start a rebase over an uncommitted change
-            raise Stop(4, "not pushed: a change arrived in the notes checkout during the push; the commit stays, "
-                          "run `push` again")
-        raise Stop(4, f"not pushed: the rebase on origin/main stopped, conflicts in {ascii(files)}; "
-                      "the commit stays, rebase it by hand")
-
-
-def push(text):
+def save(text):
     if not text.strip():
         raise Stop(2, "the commit message is empty")
     notes = find_notes()
@@ -325,16 +310,10 @@ def push(text):
         files = sorted(pending(notes))
         if files:
             commit(notes, files, text)
-    for _ in range(2):
-        rebase(notes)
-        ahead = must(notes, "rev-list", "--count", "origin/main..HEAD").strip()
-        if ahead == "0":
-            print("notes: nothing to push")
-            return 0
-        if git(notes, "push", "-q", "origin", "HEAD:refs/heads/main").returncode == 0:
-            print(f"pushed: {ahead} commit(s), {len(files)} file(s) in this one")
-            return 0
-    raise Stop(4, "not pushed: origin refused the push twice; the commit stays")
+    ahead = git(notes, "rev-list", "--count", "origin/main..HEAD")
+    waiting = "" if ahead.returncode else f"; {ahead.stdout.strip()} commit(s) wait for the maintainer's push"
+    print((f"committed: {len(files)} file(s)" if files else "notes: nothing to commit") + waiting)
+    return 0
 
 
 def main(argv=None):
@@ -345,14 +324,14 @@ def main(argv=None):
     p = sub.add_parser("add", help="append an entry")
     p.add_argument("kind", metavar="KIND")
     p.add_argument("file", metavar="FILE")
-    p = sub.add_parser("push", help="commit what `add` wrote, and push")
+    p = sub.add_parser("commit", help="commit what `add` wrote")
     p.add_argument("-m", dest="text", metavar="TEXT", required=True)
     args = ap.parse_args(argv)
     try:
         if args.cmd == "add":
             return add(args.kind, args.file)
-        if args.cmd == "push":
-            return push(args.text)
+        if args.cmd == "commit":
+            return save(args.text)
         if args.cmd == "check":
             return check()
         print(f"notes: {find_notes()}")

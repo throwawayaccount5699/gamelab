@@ -15,9 +15,9 @@
                  "hash differs": "not compared: the battle could not be rebuilt as it was stored"};
   var STATE = {"queued": "Waiting to start...", "running": "Running the test battles again, this takes a moment...",
                "done": "Finished."};
-  function outcome(o) {
+  function outcome(o, damage) {
     if (!o) return "-";
-    return (o.result === 1 ? "won" : "not won") + ", damage " + o.damage + ", " + o.battle_secs + " s";
+    return (o.result === 1 ? "won" : "not won") + ", damage " + damage + ", " + o.battle_secs + " s";
   }
   function show(doc) {
     out.textContent = "";
@@ -38,7 +38,7 @@
     });
     doc.battles.forEach(function (b, i) {
       var r = t.insertRow();
-      [String(i + 1), outcome(b.stored), outcome(b.new), VERDICT[b.kind] || "not run again"].forEach(function (x) {
+      [String(i + 1), outcome(b.stored, b.stored_damage), outcome(b.new, b.new_damage), VERDICT[b.kind] || "not run again"].forEach(function (x) {
         r.insertCell().textContent = x;
       });
     });
@@ -52,18 +52,29 @@
       cb(new DOMParser().parseFromString(text, "text/html"));
     }).catch(function () {});
   }
+  // The server's copy of a fold is as the page first opens: each keeps the state the reader gave it, as live.js does.
+  function swap(old, fresh) {
+    var open = {}, folds = function (el) { return [el].concat(Array.from(el.querySelectorAll("details"))).filter(function (d) { return d.matches("details[data-key]"); }); };
+    folds(old).forEach(function (d) { open[d.dataset.key] = d.open; });
+    folds(fresh).forEach(function (d) { if (d.dataset.key in open) d.open = open[d.dataset.key]; });
+    old.replaceWith(fresh);
+  }
+  function running(on) {
+    btn.disabled = on;
+    (btn.querySelector("span") || btn).textContent = on ? "Running" : "Run this team again";
+  }
   function refresh() {
     var path = window.location.pathname;
     page(path + "?team=" + btn.dataset.team, function (fresh) {
       [".stagecard .sub", "#team .facts", "#teams"].forEach(function (sel) {
         var a = document.querySelector(sel), b = fresh.querySelector(sel);
-        if (a && b) a.replaceWith(b);
+        if (a && b) swap(a, b);
       });
     });
     if (/[?&](team|file|rank)=/.test(window.location.search)) return;
     page(path, function (plain) {
-      var row = plain.querySelector("#teams tr.drawn");
-      var best = row && row.getAttribute("data-team");
+      var row = plain.querySelector("#teams [data-drawn]");
+      var best = row && row.getAttribute("data-drawn");
       if (!best || best === btn.dataset.team || document.getElementById("best-changed")) return;
       var note = document.createElement("p");
       note.id = "best-changed";
@@ -81,8 +92,8 @@
     fetch("/api/job/" + id).then(function (r) { return r.json(); }).then(function (doc) {
       show(doc);
       if (doc.state === "queued" || doc.state === "running") setTimeout(function () { poll(id); }, 1000);
-      else { btn.disabled = false; if (doc.state === "done") refresh(); }
-    }).catch(function () { out.textContent = "Something went wrong while waiting for the result."; btn.disabled = false; });
+      else { running(false); if (doc.state === "done") refresh(); }
+    }).catch(function () { out.textContent = "Something went wrong while waiting for the result."; running(false); });
   }
   document.addEventListener("click", function (ev) {
     var hit = ev.target.closest && ev.target.closest("#replay");
@@ -91,14 +102,14 @@
     out = document.getElementById("replay-out");
     if (!out) return;
     out.setAttribute("data-live-hold", "1");
-    btn.disabled = true;
+    running(true);
     out.textContent = "Starting...";
     fetch("/api/stage/" + btn.dataset.stage + "/replay", {
       method: "POST", headers: {"Content-Type": "application/json"},
       body: JSON.stringify({team: btn.dataset.team})
     }).then(function (r) { return r.json().then(function (d) { return [r.status, d]; }); }).then(function (x) {
-      if (x[0] !== 200) { out.textContent = "It could not be started: " + (x[1].error || x[0]); btn.disabled = false; return; }
+      if (x[0] !== 200) { out.textContent = "It could not be started: " + (x[1].error || x[0]); running(false); return; }
       poll(x[1].job);
-    }).catch(function () { out.textContent = "Something went wrong while starting."; btn.disabled = false; });
+    }).catch(function () { out.textContent = "Something went wrong while starting."; running(false); });
   });
 })();

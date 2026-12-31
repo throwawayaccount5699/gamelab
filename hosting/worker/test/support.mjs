@@ -164,11 +164,12 @@ export function madeUpExport(prefix = PREFIX) {
     add('public', a, HTML, page(`open ${a}`))
   }
   add('full', '/lore/plot/2', HTML, page('private plot')) // an open shape without a public copy
-  for (const copy of ['full', 'public']) add(copy, '/static/site.css', 'text/css; charset=utf-8', 'body { color: #eee }\n')
+  for (const copy of ['full', 'public']) add(copy, '/static/ui.css', 'text/css; charset=utf-8', 'body { color: #eee }\n')
   add('full', '/static/stage.js', 'text/javascript; charset=utf-8', '"private";\n')
+  for (const copy of ['full', 'public']) add(copy, '/static/face.woff2', 'font/woff2', 'made-up font')
   const picture = (copy, a) => add(copy, a, a.endsWith('.webp') ? 'image/webp' : 'image/png', `picture ${a}`)
   for (const a of ['/art/unit/1', '/pic/some_key']) for (const copy of ['full', 'public']) picture(copy, a)
-  for (const a of ['/art/unit/2', '/pic/other_key', '/share/1/a.png', '/stage-card/0123456789abcdef.webp',
+  for (const a of ['/art/unit/2', '/art/scene/shore.webp', '/pic/other_key', '/share/1/a.png', '/stage-card/0123456789abcdef.webp',
     '/modes-card/a/0123456789abcdef.webp']) picture('full', a)
 
   const files = new Map()

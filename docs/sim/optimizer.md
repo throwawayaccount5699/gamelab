@@ -594,7 +594,14 @@ candidate ranking (OPT-22). Code: `tools/history.py`; the hook is in `tools/line
   shared lock: held means the run is live and is left alone; free means the writer is gone, so the run is merged and
   its lock file removed. The kernel drops a lock when its process dies, so another computer's run on a moved drive is
   merged because its lock died with its process. A run with no lock file (written before OPT-25, or a platform
-  without `fcntl` or `flock`) is judged by the old rule: same `host` and a live pid means live. `machine` is no
+  without `fcntl` or `flock`) is judged by the old rule: same `host` and a live pid means live. On Linux
+  a pid that a later process has taken over means dead: the header's `process` (boot id, start ticks, PID and time
+  namespace) has another boot id, or other ticks in the same two namespaces; or, in a
+  header without it, the process began over a day after `started_at`
+  (a finished run younger than that is held back while the process lives). Where the namespaces differ, cannot be read or
+  are not in the header, other ticks show nothing and the run stays live. A pid of another PID namespace says nothing
+  here even when no process has it, so that run stays live until the machine restarts. Where nothing of this can be
+  read, the pid decides. `machine` is no
   longer written (NULL in new rows) or read: `uuid.getnode()` can be random per process,
   so it called live runs dead. An `os.register_at_fork` handler closes a forked child's copies
   of the lock, so a forked worker cannot keep a dead run looking live (MEASURED, 1 run each way). A pass also removes

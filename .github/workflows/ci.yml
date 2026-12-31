@@ -57,5 +57,8 @@ jobs:
         with:
           node-version: "22"
       - run: npm ci --ignore-scripts --prefix hosting/worker
+      # The React pages (webui/): without this step every test that draws one skips.
+      - run: uv run --locked python scripts/webui_build.py --install
+      - run: uv run --locked python scripts/webui_build.py
       # No game data on the runner: tests that need it skip when GAMELAB_WORK_DIR is unset.
       - run: uv run --locked python scripts/pytest_parts.py

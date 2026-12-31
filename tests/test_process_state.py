@@ -83,8 +83,8 @@ def test_6():
 
 def child_pytest(conftest_text, *extra):
     """(exit code, output lines) of a pytest run on the two files above, in a folder of its own."""
-    env = {k: v for k, v in os.environ.items()
-           if k not in ("GAMELAB_WORK_DIR", "GAMELAB_KEEP_AWAKE", "PYTEST_CURRENT_TEST")}
+    env = {"PYTHONPATH": str(CONFTEST.parent.parent), **{k: v for k, v in os.environ.items()
+           if k not in ("GAMELAB_WORK_DIR", "GAMELAB_KEEP_AWAKE", "PYTEST_CURRENT_TEST", "PYTHONPATH")}}  # the conftest imports gamelab
     with tempfile.TemporaryDirectory() as tmp:
         for name, text in (("conftest.py", conftest_text), ("test_a.py", TEST_A), ("test_b.py", TEST_B)):
             with open(Path(tmp) / name, "w", encoding="utf-8", newline="\n") as f:

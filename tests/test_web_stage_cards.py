@@ -1,7 +1,6 @@
 """gamelab.web.stage_cards on a made-up cache, card tables, templates and hero records: no game data, no drawing."""
 import copy
 import json
-import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -167,7 +166,7 @@ class Cards(unittest.TestCase):
         for e in theirs["enemies"]:
             e["name"] = "an unnamed unit"
         self.assertEqual(card, theirs)
-        self.assertEqual({k: v for k, v in info.items() if k != "artifact"}, their_info)
+        self.assertEqual({k: v for k, v in info.items() if k not in ("artifact", "looks", "footer")}, their_info)
 
     def test_the_digest_follows_what_the_picture_shows(self):
         def digest(c=None, match=NO_RUN, **kw):

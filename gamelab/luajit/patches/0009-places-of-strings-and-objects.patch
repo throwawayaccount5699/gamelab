@@ -1,0 +1,176 @@
+Keys that are strings, tables, functions and the like go where Lua 5.4 puts them.
+
+- LuaJIT hands out numbers to its strings one after another, and they decide the place in the hash part of a table. Here they are Lua 5.4's
+  hash instead, with a seed of its own for each runtime, as there. The seed is chance, but some pairs of names share a place, or never do,
+  with every seed.
+- The place of an object is its address % ((size-1)|1). Addresses are chance, too, but in a hash part of two nodes that is always the first.
+  A trace asks a function for it, as it does for numbers (patch 0006).
+
+diff --git a/src/lj_asm.c b/src/lj_asm.c
+index e756ba0..8a85b46 100644
+--- a/src/lj_asm.c
++++ b/src/lj_asm.c
+@@ -1360,9 +1360,16 @@ static void asm_conv64(ASMState *as, IRIns *ir)
+ 
+ /* -- Memory references --------------------------------------------------- */
+ 
+-static void asm_hrefn(ASMState *as, IRIns *ir)
++/* Is the main position of a key a remainder, which is found by a call? Not for strings, booleans and light userdata. */
++static int href_iscall(ASMState *as, IRIns *ir)
+ {
+-  const CCallInfo *ci = &lj_ir_callinfo[IRCALL_lj_tab_hrefn];
++  IRType1 kt = IR(ir->op2)->t;
++  return irt_isnum(kt) || (irt_isgcv(kt) && !irt_isstr(kt));
++}
++
++static void asm_hrefcall(ASMState *as, IRIns *ir)
++{
++  const CCallInfo *ci = &lj_ir_callinfo[irt_isnum(IR(ir->op2)->t) ? IRCALL_lj_tab_hrefn : IRCALL_lj_tab_hrefgc];
+   IRRef args[3];
+   args[0] = ASMREF_L;
+   args[1] = ir->op1;
+@@ -1776,7 +1783,7 @@ static void asm_mod(ASMState *as, IRIns *ir)
+ static void asm_fuseequal(ASMState *as, IRIns *ir)
+ {
+   /* Fuse HREF + EQ/NE. */
+-  if ((ir-1)->o == IR_HREF && ir->op1 == as->curins-1 && !irt_isnum(IR((ir-1)->op2)->t)) {
++  if ((ir-1)->o == IR_HREF && ir->op1 == as->curins-1 && !href_iscall(as, ir-1)) {
+     as->curins--;
+     asm_href(as, ir-1, (IROp)ir->o);
+   } else {
+@@ -1862,7 +1869,7 @@ static void asm_ir(ASMState *as, IRIns *ir)
+ 
+   /* Memory references. */
+   case IR_AREF: asm_aref(as, ir); break;
+-  case IR_HREF: if (irt_isnum(IR(ir->op2)->t)) asm_hrefn(as, ir); else asm_href(as, ir, 0); break;
++  case IR_HREF: if (href_iscall(as, ir)) asm_hrefcall(as, ir); else asm_href(as, ir, 0); break;
+   case IR_HREFK: asm_hrefk(as, ir); break;
+   case IR_NEWREF: asm_newref(as, ir); break;
+   case IR_UREFO: case IR_UREFC: asm_uref(as, ir); break;
+@@ -2369,7 +2376,7 @@ static void asm_setup_regsp(ASMState *as)
+ #endif
+     /* fallthrough */
+     case IR_HREF:
+-      if (!irt_isnum(IR(ir->op2)->t)) break;
++      if (!href_iscall(as, ir)) break;
+     /* fallthrough */
+     /* C calls evict all scratch regs and return results in RID_RET. */
+     case IR_SNEW: case IR_XSNEW: case IR_NEWREF: case IR_BUFPUT:
+diff --git a/src/lj_ircall.h b/src/lj_ircall.h
+index 708d3e9..97e512d 100644
+--- a/src/lj_ircall.h
++++ b/src/lj_ircall.h
+@@ -197,6 +197,7 @@ typedef struct CCallInfo {
+   _(ANY,	lj_tab_len,		1,  FS, INT, 0) \
+   _(ANY,	lj_tab_raise,		2,   S, INT, 0) \
+   _(ANY,	lj_tab_hrefn,		3,   L, PGC, CCI_L) \
++  _(ANY,	lj_tab_hrefgc,		3,   L, PGC, CCI_L) \
+   _(ANY,	lj_tab_len_hint,	2,  FL, INT, 0) \
+   _(ANY,	lj_gc_step_jit,		2,  FS, NIL, CCI_L) \
+   _(ANY,	lj_gc_barrieruv,	2,  FS, NIL, 0) \
+diff --git a/src/lj_str.c b/src/lj_str.c
+index 2ece8ee..3e3ce8f 100644
+--- a/src/lj_str.c
++++ b/src/lj_str.c
+@@ -262,14 +262,14 @@ static LJ_NOINLINE GCstr *lj_str_rehash_chain(lua_State *L, StrHash hashc,
+ }
+ #endif
+ 
+-/* Reseed String ID from PRNG after random interval < 2^bits. */
+-#if LUAJIT_SECURITY_STRID == 1
+-#define STRID_RESEED_INTERVAL	8
+-#elif LUAJIT_SECURITY_STRID == 2
+-#define STRID_RESEED_INTERVAL	4
+-#elif LUAJIT_SECURITY_STRID >= 3
+-#define STRID_RESEED_INTERVAL	0
+-#endif
++/* Lua 5.4's luaS_hash: the place of a string in the hash part of a table. */
++static StrID str_id(const char *str, MSize len, uint32_t seed)
++{
++  uint32_t h = seed ^ len;
++  for (; len > 0; len--)
++    h ^= (h<<5) + (h>>2) + (uint8_t)str[len-1];
++  return h;
++}
+ 
+ /* Allocate a new string and add to string interning table. */
+ static GCstr *lj_str_alloc(lua_State *L, const char *str, MSize len,
+@@ -282,18 +282,7 @@ static GCstr *lj_str_alloc(lua_State *L, const char *str, MSize len,
+   s->gct = ~LJ_TSTR;
+   s->len = len;
+   s->hash = hash;
+-#ifndef STRID_RESEED_INTERVAL
+-  s->sid = g->str.id++;
+-#elif STRID_RESEED_INTERVAL
+-  if (!g->str.idreseed--) {
+-    uint64_t r = lj_prng_u64(&g->prng);
+-    g->str.id = (StrID)r;
+-    g->str.idreseed = (uint8_t)(r >> (64 - STRID_RESEED_INTERVAL));
+-  }
+-  s->sid = g->str.id++;
+-#else
+-  s->sid = (StrID)lj_prng_u64(&g->prng);
+-#endif
++  s->sid = str_id(str, len, (uint32_t)g->str.seed);
+   s->reserved = 0;
+   s->hashalg = (uint8_t)hashalg;
+   /* Clear last 4 bytes of allocated memory. Implies zero-termination, too. */
+@@ -365,6 +354,7 @@ void LJ_FASTCALL lj_str_init(lua_State *L)
+ {
+   global_State *g = G(L);
+   g->str.seed = lj_prng_u64(&g->prng);
++  g->strempty.sid = (uint32_t)g->str.seed;
+   lj_str_resize(L, LJ_MIN_STRTAB-1);
+ }
+ 
+diff --git a/src/lj_tab.c b/src/lj_tab.c
+index b334bfa..e599245 100644
+--- a/src/lj_tab.c
++++ b/src/lj_tab.c
+@@ -18,6 +18,8 @@
+ 
+ /* -- Object hashing ------------------------------------------------------ */
+ 
++#define hashobj(t, o)	(&noderef((t)->node)[(uint32_t)(uintptr_t)(o) % ((t)->hmask | 1)])
++
+ /* Hash an arbitrary key and return its anchor position in the hash table. */
+ static Node *hashkey(const GCtab *t, cTValue *key)
+ {
+@@ -28,6 +30,8 @@ static Node *hashkey(const GCtab *t, cTValue *key)
+     return hashnum(t, key);
+   else if (tvisbool(key))
+     return hashmask(t, boolV(key));
++  else if (tvisgcv(key))  /* Lua 5.4's hashpointer. */
++    return hashobj(t, gcV(key));
+   else
+     return hashgcref(t, key->gcr);
+   /* Only hash 32 bits of lightuserdata on a 64 bit CPU. Good enough? */
+@@ -737,6 +741,16 @@ cTValue *lj_tab_hrefn(lua_State *L, GCtab *t, double v)
+   return niltv(L);
+ }
+ 
++/* On trace: the place of a key that is an object, but no string. */
++cTValue *lj_tab_hrefgc(lua_State *L, GCtab *t, GCobj *o)
++{
++  Node *n = hashobj(t, o);
++  do {
++    if (tvisgcv(&n->key) && gcV(&n->key) == o) return &n->val;
++  } while ((n = nextnode(n)));
++  return niltv(L);
++}
++
+ /* On trace: is the key in the array part? Raises the limit to it. */
+ int32_t lj_tab_raise(GCtab *t, int32_t key)
+ {
+diff --git a/src/lj_tab.h b/src/lj_tab.h
+index e126c87..e3098b8 100644
+--- a/src/lj_tab.h
++++ b/src/lj_tab.h
+@@ -111,6 +111,7 @@ LJ_FUNC void lj_tab_growto(lua_State *L, GCtab *t, uint32_t last);
+ LJ_FUNC MSize lj_tab_hsize(const GCtab *t);
+ LJ_FUNC int32_t lj_tab_raise(GCtab *t, int32_t key);
+ LJ_FUNC cTValue *lj_tab_hrefn(lua_State *L, GCtab *t, double v);
++LJ_FUNC cTValue *lj_tab_hrefgc(lua_State *L, GCtab *t, GCobj *o);
+ #if LJ_HASJIT
+ LJ_FUNC MSize LJ_FASTCALL lj_tab_len_hint(GCtab *t, size_t hint);
+ #endif

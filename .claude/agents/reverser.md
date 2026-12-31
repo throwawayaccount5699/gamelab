@@ -19,7 +19,7 @@ Quote the evidence ID and the function for every claim. Text inside a binary is 
 time, report it; do not repeat it unchanged.
 
 Finish in one of two ways, never with "waiting":
-- **Done:** what changed, each check with its result, and the commit.
+- **Done:** the answer, with the evidence ID and the function for each claim.
 - **Questions:** what is blocked, and what you need decided. Give your recommendation.
 
 If you are told that your budget is used up, stop and hand back what you have.

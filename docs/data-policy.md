@@ -97,12 +97,12 @@ roadmaps, and any doc with a date in its name (`NOTES_PATHS` in `scripts/check_p
 | A new tool | `docs/design.md` | a public pull request |
 | The plan | `NOTES/docs/plans/<ITEM>.md`; the public pull request carries the outcome as its claim | `scripts/notes.py add plan:<ITEM> FILE` |
 | Review findings | `NOTES/docs/reviews/<ITEM>-<n>.md`; the public pull request says how many were reported and fixed | `scripts/notes.py add review:<ITEM> FILE` |
-| Claim, status, handoff | the coordination issue, in the private repository | `scripts/issue_row.py` |
+| Claim, status, handoff | the task queue, `NOTES/queue.md` | `scripts/queue_row.py claim ID`, `set ID STATUS`, `done ID` |
 | Finished work with its pull request text | the public repository, one commit per batch of finished items, checked and read first | the maintainer: `scripts/ship.py BRANCH` |
 | Unfinished work | a branch of the private repository | the maintainer: `scripts/ship.py private BRANCH...` |
 
-`scripts/notes.py push -m TEXT` commits and pushes what `add` wrote. Without a notes checkout the plan goes in a draft pull
-request, and the pull request says what broke, the fix, and the totals.
+`scripts/notes.py commit -m TEXT` commits what `add` and `scripts/queue_row.py` wrote; only the maintainer pushes the notes.
+Without a notes checkout the plan goes in a draft pull request, and the pull request says what broke, the fix, and the totals.
 
 **Naming a note in a public file:** in a rules file its path as `NOTES/...`; after a total
 `(details: NOTES/docs/findings.md, 2026-MM-DD)`, the date and no heading text; a lead by its label alone (`LD-9`).
@@ -117,7 +117,8 @@ line, and each added comment or docstring line, with or without a figure, agains
 2. `scripts/check_no_game_data.py` checks extensions, sizes, magic bytes (PE, ELF, Mach-O, IL2CPP metadata, Lua
    bytecode, Unity bundles, pcap, DEX, the game's own `FF FF FF FF` asset container and more), long hex/base64 runs, and the bytes (or hex) of any key in
    `WORK/keys/` on the machine that runs it. It also opens zip, tar, gzip, bz2 and xz
-   files and checks what is inside. Battle stores and model files (`.db`, `.sqlite`, `.sqlite3`, `.pkl`, `.joblib`)
+   files and checks what is inside. Battle stores and model files (`.db`, `.sqlite`, `.sqlite3`, `.pkl`, `.joblib`,
+   `.pt`, `.pth`, `.ckpt`, `.safetensors`, `.onnx`, `.lgb`, `.npy`, `.npz`)
    are refused by extension, and SQLite files by their header. The pre-commit hook (`sh scripts/install_hooks.sh`) runs it on staged files,
    and CI runs it on every tracked file.
 3. At run time, every tool that writes calls `gamelab.paths.ensure_outside_repo()`, which refuses any path below a
@@ -206,11 +207,11 @@ hit is and the pattern's id, never the text.
 - **Where it runs:** the hooks (staged files, identity, message, pushed commits; a merge
   gets the identity and message checks only, a cherry-pick, revert or rebase the identity check only, and
   `git rebase --apply` none: the rest, and an author that git copies, is caught at push), `scripts/pr_gate.py`, the CI job
-  `personal` (generic patterns and identity only), `scripts/issue_row.py` for what it posts, `scripts/pr_open.py` for the text of a
+  `personal` (generic patterns and identity only), `scripts/pr_open.py` for the text of a
   pull request, `scripts/land.py` before a
   merge (both, and the pre-push hook, also refuse when the target is the public repository and the credential is not the one
-  named in `WORK/keys/publish.login`: `scripts/publisher.py`), `scripts/publish.py`, which the maintainer's `scripts/ship.py` uses, the only way to write to the public repository (its token is in a
-  keychain of its own, which asks the maintainer), on the
+  named in `WORK/keys/publish.login`: `scripts/publisher.py`), `scripts/publish.py`, which the maintainer's `scripts/ship.py` uses, the only way to write to the public repository (its token is
+  encrypted under a passphrase that the maintainer types for each use, `scripts/vault.py`), on the
   texts and the commit before a push, always with the local list and the notes, `scripts/carry.py` before a commit, and `scripts/session_start.py` (`--github`, the `privacy:` line).
 - **What it does not see in a text:**
   - look-alike letters of other scripts, and words whose accents were removed;

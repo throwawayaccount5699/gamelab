@@ -27,7 +27,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import flip_check  # noqa: E402
-from issue_row import Stop  # noqa: E402
+from github import Stop  # noqa: E402
 
 
 def drill(this):

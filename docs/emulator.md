@@ -1,17 +1,27 @@
-# Live testing on the Android emulator (MuMuPlayer)
+# Live testing on the Android emulator (LDPlayer)
 
-MuMuPlayer runs the Android build of the game, and it is driven over `adb` as root. This lets us
-run the real client against our offline server and check how far it gets (SRV). It also lets us capture
-the maintainer's own play passively, for the catalog (PROTO) and for recorded battles (SIM). This page holds the
-setup and the rules.
+LDPlayer 14 on the PC's Windows side runs the Android build of the game, and it is driven from Linux (WSL) over `adb` as root.
+It lets us capture the maintainer's own play passively, for the catalog (PROTO) and for recorded battles (SIM). This page
+holds the setup and the rules.
+
+**The emulator is the exception.** Recorded captures come first, then our own read-only client; the emulator is for what
+neither of them can answer.
+
+**Offline mode is not available on LDPlayer**: its `iptables` cannot tell the game's packets from the rest
+([below](#offline-mode-on-ldplayer)). Own-session mode is. No daily game login from the PC until the maintainer says so,
+and every other login needs their yes each time.
+
+LDPlayer replaced MuMuPlayer on a Mac, which is no longer used. `MEASURED` below is LDPlayer on the PC, 1 run each
+unless said; what was measured on the Mac says so. `MEASURED (removed instance)` is a second instance of the same LDPlayer
+version, with root on, that no longer exists.
 
 ## Rules for the emulator (on top of AGENTS.md, section 1)
 
 There are two modes. A tool or session always says which one it is in.
 
-| | **Offline mode** | **Own-session mode** |
+| | **Offline mode** (not on LDPlayer) | **Own-session mode** |
 |---|---|---|
-| What the client talks to | only the offline server on the Mac (`10.0.2.2` / `adb reverse`), with every other address dropped for the game's UID | the official servers, as in normal play by the maintainer |
+| What the client talks to | only the offline server on the emulator's host (`10.0.2.2` / `adb reverse`), with every other address dropped for the game's UID | the official servers, as in normal play by the maintainer |
 | What we do | anything: redirect, isolate, `adb shell input` taps, logcat, in-VM `tcpdump`, as many runs as needed | in-VM `tcpdump` and logcat, and adb input to the client (`tools.emu launch --online`, `tap`, `swipe`, `key`) to automate warm starts and test runs (maintainer decision 2026-12-01, SRV-8); AdbAutoPlayer commands, Arena included, inside a capture (`tools.capture_run`, maintainer decision 2026-12-02, SRV-15); adb taps that open a stage's records screen inside a capture (maintainer decision 2026-12-04, OPT-23); game routes on free attempts inside a capture (`tools.macro run`, maintainer decision 2026-12-22, ENV-4 part 3; see [Routes](#routes)) |
 | Never | let a single packet reach the official servers (check the isolation rule before the first launch) | change what the client itself sends. Requests sent by our own tools to the official servers are allowed since 2026-12-06, built with the client's own code path (AGENTS.md, section 1; OPT-30) |
 
@@ -27,26 +37,87 @@ There are two modes. A tool or session always says which one it is in.
 
 | What | Value | Evidence |
 |---|---|---|
-| Emulator | MuMuPlayer Pro for macOS, app version 1.4.11, at `~/Applications/MuMuPlayer.app` | MEASURED |
-| Accounts (ENV-2) | `tools.accounts set NAME --serial HOST:PORT` gives an account its emulator. With two or more registered serials and `GAMELAB_ADB_SERIAL` unset, every `tools.emu` command exits 2 asking for it; `status` prints `account: NAME` for the serial in use (`none registered for this serial` when it has none, and the serial is then used as given). With fewer than two, VM 0 as before. `tools.capture_run` and `tools.autoplay` take the serial from the same variable (`tools.emu.SERIAL`), and the `tools.emu` commands `capture_run` starts inherit the environment, so set `GAMELAB_ADB_SERIAL` once for the whole run. The offline server takes `--acct NAME` with `--replay`; two accounts in the replay folders and no `--acct` turns stage battles off, with the reason in the `stage battles: off (...)` line | READ IN CODE (tools/emu.py `serial_refusal`) |
-| VMs | each VM has its own adb port; `tools.accounts list` shows which accounts have a serial registered, not the port | MEASURED (`setting/vm.json`); READ IN CODE (tools/accounts.py `cmd_list`) |
-| adb | the copy bundled with the emulator: `MuMuPlayer.app/Contents/MacOS/MuMuEmulator.app/Contents/MacOS/tools/adb` (1.0.41). `tools.emu` takes `GAMELAB_ADB`, else this copy in `~/Applications` or `/Applications`, else `adb` on PATH. `adb connect 127.0.0.1:16384` once the emulator is up | MEASURED |
-| Android | 12, `arm64-v8a`, SELinux permissive, `adb shell` is already `uid=0`, `/system` mounted read-write | MEASURED |
-| On-device tools | `tcpdump` 4.9.2, `iptables` (with `-m owner --uid-owner`), `ip`, `nc`, `busybox`. No `frida-server` (and none is to be installed, see rules) | MEASURED |
-| Network | the VM is `10.0.2.15/24` and its gateway is `10.0.2.2`. **`10.0.2.2:<port>` reaches the Mac's `127.0.0.1:<port>`**, so the offline server needs no `--lan`. `adb reverse tcp:P tcp:P` also connects | MEASURED (1 run each, nc to a listener on the Mac) |
-| Game | `com.farlightgames.igame.gp` 1.8.22 (versionCode 10899), installed from an `.xapk` as base + 3 split APKs | MEASURED (`dumpsys package`) |
-| Game folder copy | `afk-game/AFKJourney-1.8.22-android.apks`: an uncompressed zip of `base.apk`, `split_BinaryAssets.apk`, `split_UnityDataAssetPack.apk`, `split_config.arm64_v8a.apk` and their `SHA256SUMS`, pulled with `adb pull`. `tools.inventory` reads it as is | MEASURED |
-| Hot update on the device | `files/data/igame.pkg` (145,094,928 bytes, sha256 `fe21c638974f`) + `igame.pkg.bin` (`836f7f48a3f0`), patch 1463096. The shipped pack is 143,583,384 bytes. Copied to `WORK/android/hotupdate-1463096/` | MEASURED (LD-12) |
+| Emulator | LDPlayer 14 on Windows, version v14.0.41.1. On v14.0.25.1 game 1.8.22 hung at its start in 8 of 8 starts; on v14.0.41.1 it started in 2 of 2, once to its main screen and once to its terms page | MEASURED (removed instance) |
+| Instance | one: instance 0, `emulator-5554`. It is the maintainer's own. Its settings are the maintainer's: change none without their word. Root is on: after `connect`, `adb shell` is uid 0 | maintainer decisions 2026-12-31; MEASURED |
+| Open and close | `ldplayer start\|stop 0`, a helper in the tools folder of the machine (`~/.local/gamelab-tools`, not in this repository). A Windows program started from WSL has no desktop, so it uses a one-time task on the Windows desktop. Do not close the emulator while the maintainer plays | MEASURED |
+| adb | `ldplayer-adb`, a second helper there, around LDPlayer's Windows adb: `connect SERIAL` waits for the emulator and makes adb root where the instance has root on, `pull` translates the target path. Linux's own adb does not reach the emulator. `tools.emu` calls `connect` first in each command | MEASURED; READ IN CODE (`tools/emu.py` `connect`) |
+| Which adb `tools.emu` takes | `GAMELAB_ADB`, else on Linux the adb of `scripts/setup_linux.sh`, else `adb` on PATH; an `adb.exe` of Windows only when `GAMELAB_ADB` names it. So on the PC both variables under [Start](#start) are needed | READ IN CODE (`tools/emu.py` `adb_path`) |
+| Android | 14, abilist `x86_64,arm64-v8a,x86,...`: the game's ARM code runs through a translator (libhoudini). SELinux permissive. `/` is read-only, so `/etc/hosts` cannot be written | MEASURED (removed instance) |
+| On-device tools | `tcpdump` 4.99.3, `iptables`/`ip6tables` 1.8.7 (legacy, without `-m owner`), `nc`. No `busybox`, no `monkey`. No `frida-server` (and none is to be installed, see rules) | MEASURED (removed instance) |
+| Network | `wlan0` is `172.16.1.4/24`, its gateway `172.16.1.1`; `10.0.2.2` does not answer | MEASURED (removed instance) |
+| Capture | `tcpdump -i wlan0` captured 5 packets on the one instance. On the removed one 12 seconds of `wlan0`, the copy to Linux and a screenshot worked. Captures use `-i wlan0` (link type 1), not `-i any`: that writes Linux SLL/SLL2 link types (113/276), which `tools.pcap_streams.ip_payload` does not read | MEASURED; the link types on the Mac |
+| The game's UID | `dumpsys package` on Android 14 prints it as `appId=`, Android 12 as `userId=`; `tools.emu` reads both, only in the game's own block, which starts with `  Package [com.farlightgames.igame.gp] (...)`. `game_uid()` returned the right number | MEASURED; READ IN CODE (`parse_uid`) |
+| Accounts (ENV-2) | `tools.accounts set NAME --serial SERIAL` gives an account its emulator, `HOST:PORT` or `emulator-N` (N even, 5554 to 5682); `tools.accounts list` shows which have one. With two or more registered serials and `GAMELAB_ADB_SERIAL` unset, every `tools.emu` command exits 2 asking for it; `status` prints `account: NAME` for the serial in use (`none registered for this serial` when it has none, and the serial is then used as given). `tools.capture_run` and `tools.autoplay` take the serial from the same variable (`tools.emu.SERIAL`), and the `tools.emu` commands `capture_run` starts inherit the environment, so set it once for the whole run. The offline server takes `--acct NAME` with `--replay`; two accounts in the replay folders and no `--acct` turns stage battles off, with the reason in the `stage battles: off (...)` line | READ IN CODE (`tools/emu.py` `serial_refusal`; `tools/accounts.py` `cmd_list`; `gamelab/accounts.py` `is_serial`) |
+| Game | `com.farlightgames.igame.gp` 1.8.22 (versionCode 10899), base + 3 split APKs | MEASURED (`dumpsys package`, on the Mac) |
+| Game folder copy | `afk-game/AFKJourney-1.8.22-android.apks`: an uncompressed zip of `base.apk`, `split_BinaryAssets.apk`, `split_UnityDataAssetPack.apk`, `split_config.arm64_v8a.apk` and their `SHA256SUMS`, pulled with `adb pull`. `tools.inventory` reads it as is | MEASURED (on the Mac) |
+| Hot update on the device | `files/data/igame.pkg` (145,094,928 bytes, sha256 `fe21c638974f`) + `igame.pkg.bin` (`836f7f48a3f0`), patch 1463096. The shipped pack is 143,583,384 bytes. Copied to `WORK/android/hotupdate-1463096/` | MEASURED (LD-12, on the Mac) |
 
-Start: `open -a ~/Applications/MuMuPlayer.app`, start VM 0 in the window if it does not autostart,
-then poll `adb connect 127.0.0.1:16384` and `adb -s 127.0.0.1:16384 shell getprop sys.boot_completed` until it
-prints `1` (about 10 s). In zsh, keep the adb path and `-s 127.0.0.1:16384` in a shell function, not a string
-variable: zsh does not split variables into words.
+**Register the emulator for its account**, `tools.accounts set NAME --serial emulator-5554`: a [route](#routes) refuses to
+start without it, and a tool that logs in by itself refuses while the game is open there: nothing logs in to an account while
+the maintainer plays (maintainer decision 2026-12-31). That check asks through `GAMELAB_ADB`, so set it for those tools too.
+It also refuses, with exit 14, when the emulator cannot be asked: `GAMELAB_ADB` unset or naming a program of Linux, no adb,
+an adb server that does not start, or a device that is offline or unauthorized. That adb says "not found" does not prove that
+the emulator is closed: adb says so too while the device's adbd restarts, and when it cannot reach LDPlayer at all. So the
+check starts adb's server and then waits 10 seconds for a missing device. Only when it stayed away all that time and adb
+still says "not found" does the tool print `client not checked` and go on (READ IN CODE, `tools/accounts.py` `client_state`,
+`live_guard`).
 
-The commands are listed at the top of `tools/emu.py` (`python -m tools.emu`). `su` cannot switch to the game's UID on
-this emulator, so isolation is checked on a launch instead: rejected-packet counters and `/proc/net/tcp` (both shown by
-`status`). Captures use `-i wlan0` (link type 1), not `-i any`: that writes Linux SLL/SLL2 link types (113/276), which
-`tools.pcap_streams.ip_payload` does not read.
+Register LDPlayer as `emulator-N`, not as `HOST:PORT`: on Linux a `HOST:PORT` that does not answer is always refused, also when
+the emulator is closed. The same holds for `emulator-5586` and above, because adb looks by itself only up to 5584.
+
+**A script around the wrong adb still gets through.** The check sees that `GAMELAB_ADB` is Linux's own adb, not that a script
+calls it: such a script says "not found" while the game is open, and the login goes on. Name only `ldplayer-adb`. A script of
+your own should start adb with `exec`: else the check still ends at its time limit, but the waiting adb stays behind.
+
+**Open:** whether AdbAutoPlayer, which talks to a local adb server, reaches LDPlayer is not known. Routes use it.
+
+### Start
+
+```sh
+export GAMELAB_ADB=~/.local/gamelab-tools/ldplayer-adb GAMELAB_ADB_SERIAL=emulator-5554
+~/.local/gamelab-tools/ldplayer start 0
+.venv/bin/python -m tools.emu status
+~/.local/gamelab-tools/ldplayer stop 0     # when done, and never while the maintainer plays
+```
+
+The other commands are listed at the top of `tools/emu.py`.
+
+- **LDPlayer's advert.** At the start LDPlayer shows an advert of its own shop over the game. Close it with its X, then "Got
+  it"; never "Top Up" (MEASURED).
+- **The terms page.** The first start of a fresh install shows the game's terms. The maintainer decides on that: stop there
+  and ask.
+- **`adb shell input` in a piped script** swallows the script lines after it: give each call its own `</dev/null` (MEASURED).
+
+### Root
+
+Root is on (maintainer decision 2026-12-31). `connect` has to make adb root after each start of the emulator; `tools.emu` calls
+it first in every command. Without root `capture start` exits 1 with tcpdump's reason, `status` calls the isolation
+`unknown`, and `pull-pack` exits 1 (READ IN CODE, `tools/emu.py` `cmd_capture`, `iptables_readable`, `_device_pack`).
+
+### Offline mode on LDPlayer
+
+`iptables -m owner --uid-owner N` fails there with "Couldn't find match `owner'", for IPv4 and IPv6 (MEASURED, removed
+instance, with root), so the rule that
+holds the game back cannot be made. `redirect` would also need a writable `/etc/hosts` and `10.0.2.2`, and has neither.
+
+The tools fail closed: nothing counts as isolated unless the rule for the game's UID is read back from the device in both
+families (READ IN CODE, `tools/emu.py` `isolated`, `is_isolated`, `output_ok`; tested with a made-up device,
+`tests/test_emu.py` `test_without_the_owner_match_offline_mode_refuses`).
+
+| Command | What it does without the rule | Where |
+|---|---|---|
+| `tools.emu isolate on` | prints `off` and exits 1 | `cmd_isolate` |
+| `tools.emu redirect on` | refuses before it changes anything | `cmd_redirect` |
+| `tools.emu launch` without `--online` | refuses before the client starts | `cmd_launch` |
+| `tools.autoplay` without `--online` | refuses | `tools/autoplay.py` `allowed` |
+
+Do not try `isolate on` there: the attempt still adds its DNS rejects, for every app, and `launch --online` does not notice
+them. `tools.emu isolate off` removes them (READ IN CODE, `isolate_commands`).
+
+**What offline mode needs from an emulator**, as measured on the Mac (1 run each): `iptables` with `-m owner`, a writable
+`/etc/hosts`, and a way to the host's loopback (there `10.0.2.2:<port>` reached the host's `127.0.0.1:<port>`, so the
+offline server needed no `--lan`; `adb reverse tcp:P tcp:P` also connected). `su` could not switch to the game's UID, so
+isolation is checked on a launch instead: rejected-packet counters and `/proc/net/tcp` (both shown by `status`).
 
 ## Routes
 

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { open, readKeys } from '../src/cipher.mjs'
 import { makeHandler } from '../src/index.mjs'
+import { TROUBLE } from '../src/signin.mjs'
 import { fileOf, KEY, keyFrom, PREFIX, seal, secretOf, Site, unseal, vectors } from './support.mjs'
 
 const OLD = keyFrom(2, Buffer.alloc(32, 9))
@@ -54,7 +55,7 @@ async function refusedBecause(change) {
       ['/lore', {}], ['/art/unit/1', {}]]) {
       const reply = await site.fetch('GET', a, more)
       const body = await reply.text()
-      assert.deepEqual([reply.status, reply.headers.get('Cache-Control'), body], [500, 'no-store', 'error\n'], a)
+      assert.deepEqual([reply.status, reply.headers.get('Cache-Control'), body], [500, 'no-store', TROUBLE], a)
       for (const secret of [PREFIX, KEY.enc.toString('hex'), fileOf(a, !more.token)]) {
         for (const text of [JSON.stringify([...reply.headers]), ...said]) assert.ok(!text.includes(secret))
       }
@@ -99,7 +100,7 @@ for (const [name, secret] of Object.entries({
     try {
       for (const a of ['/', '/lore', '/stage/1', '/auth/register']) {
         const reply = await site.fetch('GET', a)
-        assert.deepEqual([reply.status, reply.headers.get('Cache-Control'), await reply.text()], [500, 'no-store', 'error\n'])
+        assert.deepEqual([reply.status, reply.headers.get('Cache-Control'), await reply.text()], [500, 'no-store', TROUBLE])
       }
     } finally {
       console.error = real

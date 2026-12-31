@@ -1,0 +1,108 @@
+{
+  "page": "Lines",
+  "title": "Stage lines",
+  "shell": {
+    "audience": "site",
+    "hosted": false,
+    "current": "/lines",
+    "section": "/lines",
+    "banners": []
+  },
+  "props": {
+    "account": "Main account",
+    "hosted": false,
+    "fresh": {
+      "line": [
+        {
+          "text": "From your login "
+        },
+        {
+          "text": "yesterday"
+        },
+        {
+          "text": "."
+        }
+      ],
+      "amber": null,
+      "later": null,
+      "also": [],
+      "rows": [
+        {
+          "name": "Your newest login",
+          "when": [
+            {
+              "text": "yesterday"
+            }
+          ],
+          "renew": "A new one counts here as soon as it is read."
+        }
+      ]
+    },
+    "mine": [
+      {
+        "name": "AFK stages",
+        "season": "Test Season",
+        "href": "/line/2",
+        "next": {
+          "number": 12,
+          "href": "/stage/12"
+        },
+        "reach": 15,
+        "stages": "1,040",
+        "counts": [
+          "5",
+          "1",
+          "0",
+          "1,034"
+        ],
+        "passed": false,
+        "meter": {
+          "done": 11,
+          "cap": 1040,
+          "reach": 15
+        },
+        "team": [
+          {
+            "id": 1,
+            "name": "Alda",
+            "face": "/art/unit/1"
+          }
+        ]
+      },
+      {
+        "name": "Phantimal stages",
+        "season": "Test Season",
+        "href": "/line/3",
+        "next": null,
+        "reach": null,
+        "stages": "1,040",
+        "counts": [
+          "5",
+          "1",
+          "0",
+          "1,034"
+        ],
+        "passed": true,
+        "meter": null,
+        "team": []
+      }
+    ],
+    "others": [
+      {
+        "name": "Apex stages",
+        "season": null,
+        "href": "/line/2",
+        "stages": "1,040",
+        "counts": [
+          "5",
+          "1",
+          "0",
+          "1,034"
+        ]
+      }
+    ],
+    "details": [
+      "AFK stages: line 2"
+    ]
+  }
+}

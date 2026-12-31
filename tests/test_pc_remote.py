@@ -19,8 +19,9 @@ from pathlib import Path
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT / "scripts"))
+sys.path[:0] = [str(ROOT / "scripts"), str(ROOT)]
 import pc_remote  # noqa: E402
+from tests.test_history import _dead_pid  # noqa: E402
 
 SOURCE = ROOT / "scripts" / "pc_remote.py"
 
@@ -346,9 +347,10 @@ class InfoTest(unittest.TestCase):
         return folder
 
     def test_settle_of_a_run_that_ends_while_its_state_is_read(self):
-        folder = self.run_folder("smoke-1", {"pid": 1, "start": "1", "began": time.time()})
+        pid = _dead_pid()
+        folder = self.run_folder("smoke-1", {"pid": pid, "start": "1", "began": time.time()})
         (folder / "ticket.json").write_text('{"kind": "search"}', encoding="utf-8")
-        done = {"pid": 1, "start": "1", "began": time.time(), "exit": 0, "ended": time.time(), "seconds": 1}
+        done = {"pid": pid, "start": "1", "began": time.time(), "exit": 0, "ended": time.time(), "seconds": 1}
 
         def ends(pid):  # the runner writes its exit code and is gone
             self.run_folder("smoke-1", done, ticket=False)

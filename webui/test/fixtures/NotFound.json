@@ -1,0 +1,6 @@
+{
+  "page": "NotFound",
+  "title": "Not found",
+  "shell": {"audience": "public", "hosted": true, "current": "/nothing-here", "section": "", "banners": []},
+  "props": {"message": "No such page.", "links": [{"href": "/", "name": "Home"}]}
+}

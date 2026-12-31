@@ -3,6 +3,8 @@
 (function () {
   var box = document.getElementById("reset"), DAY = 86400;
   if (!box) return;
+  var only = box.getAttribute("data-only");  // the day of a hosted copy: later its page is old, and a countdown on it would look new
+  if (only && Math.floor(Date.now() / 1000 / DAY) !== only / DAY) return;
   var at = Number(box.getAttribute("data-at"));
   function show() {
     var left = (at - Math.floor(Date.now() / 1000) % DAY + DAY) % DAY || DAY;

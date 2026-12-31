@@ -779,6 +779,12 @@ class BeforeTheEngine(Base):
         self.world.state = "unexpected"
         self.assertIn("unexpected", self.stopped(24))
 
+    def test_an_emulator_that_cannot_be_asked_has_the_reason_of_the_live_guard(self):
+        self.world.state = "unasked"
+        err = self.stopped(24)
+        self.assertIn("could not be asked whether the game is open: set GAMELAB_ADB", err)
+        self.assertNotIn("unexpected", err)
+
     def test_isolation_is_on(self):
         self.world.isolated = True
         self.assertIn("isolation is on", self.stopped(24))

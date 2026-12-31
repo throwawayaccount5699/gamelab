@@ -1,0 +1,907 @@
+{
+ "page": "Today",
+ "title": "Today",
+ "shell": {
+  "audience": "site",
+  "hosted": false,
+  "current": "/today",
+  "section": "/today",
+  "banners": []
+ },
+ "props": {
+  "account": "Main account",
+  "command": "python -m tools.today sheet --acct acct1",
+  "refresh": {
+   "running": false,
+   "text": "Your heroes could not be updated from your latest login.",
+   "error": "no <roster> in it"
+  },
+  "seconds": 30,
+  "notes": [
+   "The pack <b> is another one."
+  ],
+  "sheet": {
+   "reset": 1728086400,
+   "freshness": {
+    "line": [{"text": "From your login today, the upgrade plan from the one 2 days ago."}],
+    "warn": "Some steps of the upgrade plan may already be done.",
+    "rows": [
+     {
+      "name": "Your newest login",
+      "text": "On 4 Oct. Renewed when the next login is read."
+     },
+     {
+      "name": "Your roster",
+      "text": "Checked."
+     }
+    ]
+   },
+   "reasons": [
+    {
+     "about": "reset",
+     "text": "The login behind these targets is from before the last daily reset."
+    }
+   ],
+   "runner": {
+    "state": "stopped",
+    "text": "The runs on the PC have stopped since 4 Oct: a <made-up> sentence.",
+    "fix": "scripts/daily.py run",
+    "login": "it failed"
+   },
+   "days": [
+    {
+     "day": "today",
+     "date": "2024-10-04",
+     "title": "Play",
+     "cards": [
+      {
+       "mode": "stage-line",
+       "title": "Test stages, stage 4",
+       "state": "unfinished",
+       "bare": false,
+       "why": null,
+       "attempts": null,
+       "read": null,
+       "closes": null,
+       "assumed": [],
+       "standing": null,
+       "progress": {
+        "what": "stage",
+        "done": 3,
+        "source": "login",
+        "at": 1728000000,
+        "command": "python -m tools.today at --acct acct1 x=STAGE"
+       },
+       "line": {
+        "href": "/line/2",
+        "passed": false,
+        "reach": "Your teams reach stage 6 without a gap. Stage 7: not tested yet.",
+        "team": {
+         "stage": 4,
+         "counts": true,
+         "href": "/stage/4",
+         "text": "won 3 of 3 test battles",
+         "heroes": [
+          {
+           "id": 100,
+           "name": "Tom",
+           "face": "/art/unit/100",
+           "href": "/hero/100"
+          },
+          {
+           "id": 101,
+           "name": "Florabelle",
+           "face": "/art/unit/101",
+           "href": "/hero/101"
+          },
+          {
+           "id": 102,
+           "name": "Ann & Bob",
+           "face": "/art/unit/102",
+           "href": "/hero/102"
+          },
+          {
+           "id": 103,
+           "name": "Maximiliana",
+           "face": "/art/unit/103",
+           "href": null
+          },
+          {
+           "id": 104,
+           "name": "Zed",
+           "face": null,
+           "href": "/hero/104"
+          }
+         ]
+        },
+        "next": [
+         {
+          "stages": "4 to 6",
+          "count": 3,
+          "text": "won 3 of 3 test battles"
+         },
+         {
+          "stages": "7",
+          "count": 1,
+          "text": "not tested yet"
+         }
+        ]
+       },
+       "tower": null,
+       "battles": [],
+       "meter": {
+        "done": 3,
+        "cap": 9,
+        "reach": 6
+       },
+       "foes": []
+      },
+      {
+       "mode": "stage-line",
+       "title": "Test stages",
+       "state": "done",
+       "bare": false,
+       "why": null,
+       "attempts": null,
+       "read": null,
+       "closes": null,
+       "assumed": [],
+       "standing": null,
+       "progress": {
+        "what": "stage",
+        "done": 3,
+        "source": "login",
+        "at": 1728000000,
+        "command": "python -m tools.today at --acct acct1 x=STAGE"
+       },
+       "line": {
+        "href": "/line/2",
+        "passed": true,
+        "reach": null,
+        "team": null,
+        "next": []
+       },
+       "tower": null,
+       "battles": [],
+       "meter": {
+        "done": 3,
+        "cap": 9,
+        "reach": null
+       },
+       "foes": []
+      },
+      {
+       "mode": "dura",
+       "title": "Tower of Tests, floors 4 to 9",
+       "state": "stale",
+       "bare": false,
+       "why": null,
+       "attempts": null,
+       "read": null,
+       "closes": null,
+       "assumed": [],
+       "standing": "The team for floor 4 is from your login of 6 Oct, not tested again since; it may still win.",
+       "progress": {
+        "what": "floor",
+        "done": 3,
+        "source": "panel",
+        "at": 1728000000,
+        "command": "python -m tools.today at --acct acct1 x=FLOOR"
+       },
+       "line": null,
+       "tower": {
+        "sweep": [
+         2,
+         3
+        ],
+        "open": true,
+        "next_unlock": null,
+        "starts": true,
+        "rows": [
+         {
+          "href": "/modes/acct1/b",
+          "title": "Test Tower, floors 4 to 5",
+          "label": "Floors 4 to 5",
+          "teams": [
+           [
+            {
+             "id": 100,
+             "name": "Tom",
+             "face": "/art/unit/100",
+             "href": "/hero/100"
+            },
+            {
+             "id": 101,
+             "name": "Florabelle",
+             "face": "/art/unit/101",
+             "href": "/hero/101"
+            },
+            {
+             "id": 102,
+             "name": "Ann & Bob",
+             "face": "/art/unit/102",
+             "href": "/hero/102"
+            },
+            {
+             "id": 103,
+             "name": "Maximiliana",
+             "face": "/art/unit/103",
+             "href": null
+            },
+            {
+             "id": 104,
+             "name": "Zed",
+             "face": null,
+             "href": "/hero/104"
+            }
+           ]
+          ],
+          "text": "won 3 of 3 test battles",
+          "note": "Made before your last level-up.",
+          "saved": 1727913600,
+          "floors": 2
+         },
+         {
+          "href": "/modes/acct1/b",
+          "title": "Test Tower, floor 6",
+          "label": "Floor 6",
+          "teams": [
+           [
+            {
+             "id": 100,
+             "name": "Tom",
+             "face": "/art/unit/100",
+             "href": "/hero/100"
+            },
+            {
+             "id": 101,
+             "name": "Florabelle",
+             "face": "/art/unit/101",
+             "href": "/hero/101"
+            },
+            {
+             "id": 102,
+             "name": "Ann & Bob",
+             "face": "/art/unit/102",
+             "href": "/hero/102"
+            },
+            {
+             "id": 103,
+             "name": "Maximiliana",
+             "face": "/art/unit/103",
+             "href": null
+            },
+            {
+             "id": 104,
+             "name": "Zed",
+             "face": null,
+             "href": "/hero/104"
+            }
+           ]
+          ],
+          "text": "won 3 of 3 test battles",
+          "note": "",
+          "saved": 1727913600,
+          "floors": 1
+         }
+        ],
+        "passed": [
+         {
+          "href": "/modes/acct1/b",
+          "title": "Test Tower, floor 1",
+          "label": "Floor 1",
+          "teams": [
+           [
+            {
+             "id": 100,
+             "name": "Tom",
+             "face": "/art/unit/100",
+             "href": "/hero/100"
+            },
+            {
+             "id": 101,
+             "name": "Florabelle",
+             "face": "/art/unit/101",
+             "href": "/hero/101"
+            },
+            {
+             "id": 102,
+             "name": "Ann & Bob",
+             "face": "/art/unit/102",
+             "href": "/hero/102"
+            },
+            {
+             "id": 103,
+             "name": "Maximiliana",
+             "face": "/art/unit/103",
+             "href": null
+            },
+            {
+             "id": 104,
+             "name": "Zed",
+             "face": null,
+             "href": "/hero/104"
+            }
+           ]
+          ],
+          "text": "won 3 of 3 test battles",
+          "note": "",
+          "saved": 1727913600,
+          "floors": 1
+         }
+        ],
+        "lacking": [
+         {
+          "floors": "Floor 7",
+          "text": "The saved team has a hero that is not on your roster.",
+          "unusable": [
+           {
+            "floor": 7,
+            "href": "/modes/acct1/c",
+            "text": "won 3 of 3 test battles"
+           }
+          ]
+         },
+         {
+          "floors": "Floors 8 to 9",
+          "text": "No saved team yet.",
+          "unusable": []
+         }
+        ],
+        "uncompared": true
+       },
+       "battles": [],
+       "meter": {
+        "done": 3,
+        "cap": 9,
+        "reach": 6
+       },
+       "foes": []
+      },
+      {
+       "mode": "legend-trial",
+       "title": "Tower of Dawn",
+       "state": "sweep",
+       "bare": false,
+       "why": null,
+       "attempts": null,
+       "read": null,
+       "closes": null,
+       "assumed": [],
+       "standing": null,
+       "progress": {
+        "what": "floor",
+        "done": null,
+        "source": null,
+        "at": null,
+        "command": "python -m tools.today at --acct acct1 x=FLOOR"
+       },
+       "line": null,
+       "tower": {
+        "sweep": [
+         4,
+         4
+        ],
+        "open": false,
+        "next_unlock": "2024-10-06",
+        "starts": false,
+        "rows": [],
+        "passed": [],
+        "lacking": [],
+        "uncompared": false
+       },
+       "battles": [],
+       "meter": null,
+       "foes": []
+      },
+      {
+       "mode": "dream-realm",
+       "title": "Test Realm: Harvester, level 5",
+       "state": "missing",
+       "bare": false,
+       "why": null,
+       "attempts": {
+        "left": 10,
+        "max": 10,
+        "said": "up to"
+       },
+       "read": {
+        "what": "This boss",
+        "at": 1727740800
+       },
+       "closes": null,
+       "assumed": [
+        "calendar"
+       ],
+       "standing": null,
+       "progress": null,
+       "line": null,
+       "tower": null,
+       "battles": [
+        {
+         "boss": null,
+         "state": "missing",
+         "bosses": [],
+         "none": "No saved team yet at this strength.",
+         "teams": [
+          {
+           "kind": "other-strength",
+           "href": "/modes/acct1/a",
+           "text": "300 billion damage",
+           "aged": null,
+           "limit": false,
+           "fields": [
+            {
+             "title": null,
+             "heroes": [
+              {
+               "id": 100,
+               "name": "Tom",
+               "face": "/art/unit/100",
+               "href": "/hero/100"
+              },
+              {
+               "id": 101,
+               "name": "Florabelle",
+               "face": "/art/unit/101",
+               "href": "/hero/101"
+              },
+              {
+               "id": 102,
+               "name": "Ann & Bob",
+               "face": "/art/unit/102",
+               "href": "/hero/102"
+              },
+              {
+               "id": 103,
+               "name": "Maximiliana",
+               "face": "/art/unit/103",
+               "href": null
+              },
+              {
+               "id": 104,
+               "name": "Zed",
+               "face": null,
+               "href": "/hero/104"
+              }
+             ]
+            }
+           ],
+           "figure": {
+            "value": "300",
+            "unit": "billion damage",
+            "note": null
+           }
+          }
+         ],
+         "start": "No shared team could be used for this boss."
+        },
+        {
+         "boss": "Harvester, Endless",
+         "state": "stale",
+         "bosses": [],
+         "none": null,
+         "teams": [
+          {
+           "kind": "best",
+           "href": "/modes/acct1/a",
+           "text": "300 billion damage",
+           "aged": "from your login of 6 Oct, not tested again since; it may still win",
+           "limit": true,
+           "fields": [
+            {
+             "title": null,
+             "heroes": [
+              {
+               "id": 100,
+               "name": "Tom",
+               "face": "/art/unit/100",
+               "href": "/hero/100"
+              },
+              {
+               "id": 101,
+               "name": "Florabelle",
+               "face": "/art/unit/101",
+               "href": "/hero/101"
+              },
+              {
+               "id": 102,
+               "name": "Ann & Bob",
+               "face": "/art/unit/102",
+               "href": "/hero/102"
+              },
+              {
+               "id": 103,
+               "name": "Maximiliana",
+               "face": "/art/unit/103",
+               "href": null
+              },
+              {
+               "id": 104,
+               "name": "Zed",
+               "face": null,
+               "href": "/hero/104"
+              }
+             ]
+            }
+           ],
+           "figure": {
+            "value": "300",
+            "unit": "billion damage",
+            "note": null
+           }
+          },
+          {
+           "kind": "newest-login",
+           "href": "/modes/acct1/a",
+           "text": "300 billion damage",
+           "aged": null,
+           "limit": false,
+           "fields": [
+            {
+             "title": null,
+             "heroes": [
+              {
+               "id": 100,
+               "name": "Tom",
+               "face": "/art/unit/100",
+               "href": "/hero/100"
+              },
+              {
+               "id": 101,
+               "name": "Florabelle",
+               "face": "/art/unit/101",
+               "href": "/hero/101"
+              },
+              {
+               "id": 102,
+               "name": "Ann & Bob",
+               "face": "/art/unit/102",
+               "href": "/hero/102"
+              },
+              {
+               "id": 103,
+               "name": "Maximiliana",
+               "face": "/art/unit/103",
+               "href": null
+              },
+              {
+               "id": 104,
+               "name": "Zed",
+               "face": null,
+               "href": "/hero/104"
+              }
+             ]
+            }
+           ],
+           "figure": {
+            "value": "300",
+            "unit": "billion damage",
+            "note": null
+           }
+          }
+         ],
+         "start": null
+        }
+       ],
+       "meter": null,
+       "foes": []
+      },
+      {
+       "mode": "dream-hunt",
+       "title": "Test Hunt: week 3 of 9",
+       "state": "missing",
+       "bare": true,
+       "why": null,
+       "attempts": null,
+       "read": null,
+       "closes": 1728432000,
+       "assumed": [],
+       "standing": null,
+       "progress": null,
+       "line": null,
+       "tower": null,
+       "battles": [
+        {
+         "boss": null,
+         "state": "missing",
+         "bosses": [
+          "Alpha Maw",
+          "Beta Veil"
+         ],
+         "none": "No saved team yet.",
+         "teams": [],
+         "start": null
+        }
+       ],
+       "meter": null,
+       "foes": [
+        {
+         "id": 900,
+         "name": "Alpha Maw",
+         "face": "/art/unit/900",
+         "href": null
+        },
+        {
+         "id": 901,
+         "name": "Beta Veil",
+         "face": null,
+         "href": null
+        }
+       ]
+      },
+      {
+       "mode": "primal-lord",
+       "title": "Test Lord: Gamma",
+       "state": "done",
+       "bare": false,
+       "why": null,
+       "attempts": {
+        "left": 0,
+        "max": 3,
+        "said": "exact"
+       },
+       "read": null,
+       "closes": 1728172800,
+       "assumed": [
+        "closes"
+       ],
+       "standing": null,
+       "progress": null,
+       "line": null,
+       "tower": null,
+       "battles": [
+        {
+         "boss": null,
+         "state": "ready",
+         "bosses": [],
+         "none": null,
+         "teams": [
+          {
+           "kind": "best",
+           "href": "/modes/acct1/a",
+           "text": "300 billion damage",
+           "aged": null,
+           "limit": false,
+           "fields": [
+            {
+             "title": null,
+             "heroes": [
+              {
+               "id": 100,
+               "name": "Tom",
+               "face": "/art/unit/100",
+               "href": "/hero/100"
+              },
+              {
+               "id": 101,
+               "name": "Florabelle",
+               "face": "/art/unit/101",
+               "href": "/hero/101"
+              },
+              {
+               "id": 102,
+               "name": "Ann & Bob",
+               "face": "/art/unit/102",
+               "href": "/hero/102"
+              },
+              {
+               "id": 103,
+               "name": "Maximiliana",
+               "face": "/art/unit/103",
+               "href": null
+              },
+              {
+               "id": 104,
+               "name": "Zed",
+               "face": null,
+               "href": "/hero/104"
+              }
+             ]
+            }
+           ],
+           "figure": {
+            "value": "300",
+            "unit": "billion damage",
+            "note": null
+           }
+          }
+         ],
+         "start": null
+        }
+       ],
+       "meter": null,
+       "foes": []
+      },
+      {
+       "mode": "stellar-ascent",
+       "title": "Test Ascent",
+       "state": "unresolved",
+       "bare": true,
+       "why": "The game's files do not say which floors are open on this day.",
+       "attempts": null,
+       "read": null,
+       "closes": null,
+       "assumed": [],
+       "standing": null,
+       "progress": null,
+       "line": null,
+       "tower": null,
+       "battles": [],
+       "meter": null,
+       "foes": []
+      }
+     ],
+     "said": null
+    },
+    {
+     "day": "tomorrow",
+     "date": "2024-10-05",
+     "title": "Tomorrow, 5 Oct",
+     "cards": [],
+     "said": "None of these modes is open."
+    }
+   ],
+   "counts": [
+    {
+     "day": "today",
+     "date": "2024-10-04",
+     "ready": 3,
+     "open": 8,
+     "rest": [
+      {
+       "state": "stale",
+       "targets": [
+        "Tower of Tests, floors 4 to 9"
+       ]
+      },
+      {
+       "state": "unfinished",
+       "targets": [
+        "Test stages, stage 4"
+       ]
+      },
+      {
+       "state": "missing",
+       "targets": [
+        "Test Realm",
+        "Test Hunt"
+       ]
+      },
+      {
+       "state": "unresolved",
+       "targets": [
+        "Test Ascent"
+       ]
+      }
+     ]
+    },
+    {
+     "day": "tomorrow",
+     "date": "2024-10-05",
+     "ready": 0,
+     "open": 0,
+     "rest": []
+    }
+   ],
+   "others": {
+    "rows": [
+     {
+      "name": "Test Maze",
+      "text": "No simulation yet.",
+      "opens": 1728003600,
+      "closes": 1728259200
+     },
+     {
+      "name": "An event",
+      "text": "No simulation yet.",
+      "opens": null,
+      "closes": null
+     }
+    ],
+    "quiet": 4
+   },
+   "ends": {
+    "days": 7,
+    "rows": [
+     {
+      "text": "Made-up Fair",
+      "time": 1728086400,
+      "days": 1
+     }
+    ]
+   },
+   "claims": [
+    {
+     "text": "Boxes",
+     "count": {
+      "left": 2,
+      "max": 5,
+      "said": "at most"
+     },
+     "unsure": true
+    },
+    {
+     "text": "Gifts",
+     "count": {
+      "left": 1,
+      "max": 1,
+      "said": "up to"
+     },
+     "unsure": false
+    },
+    {
+     "text": "Tickets",
+     "count": null,
+     "unsure": false
+    }
+   ],
+   "upgrade": {
+    "plan": true,
+    "login": 1727827200,
+    "reasons": [
+     {
+      "about": "login",
+      "text": "You have logged in since this plan was made."
+     }
+    ],
+    "follow": true,
+    "costs": false,
+    "command": "python -m tools.upgrades all --acct acct1",
+    "steps": [
+     {
+      "kind": "play",
+      "name": "floor 5",
+      "from": null,
+      "to": null,
+      "cost": null,
+      "pays": "100 Dust",
+      "why": ""
+     },
+     {
+      "kind": "buy",
+      "name": "Test Spell",
+      "from": 2,
+      "to": 4,
+      "cost": "300 Dust",
+      "pays": null,
+      "why": "5 of 9 teams use it"
+     },
+     {
+      "kind": "resonance",
+      "name": "Resonance",
+      "from": 1,
+      "to": 2,
+      "cost": "200 Dust",
+      "pays": "5 Gold",
+      "why": ""
+     }
+    ]
+   },
+   "details": {
+    "made": "2024-10-04 02:01 UTC",
+    "login": "2024-10-04 02:00 UTC",
+    "file": "today/acct1-sheet.json",
+    "stated": "the file of stated floors cannot be read (ValueError)",
+    "unread": [
+     "x.json"
+    ],
+    "events": {
+     "why": "not read (exit 3)",
+     "rows": [
+      "2024-10-05 00:00 UTC closes: Made-up Fair (id 1)"
+     ]
+    },
+    "rows": [
+     {
+      "date": "2024-10-04",
+      "mode": "dura",
+      "ids": "tower 4",
+      "team": "a.json",
+      "state": "stale"
+     }
+    ]
+   }
+  }
+ }
+}

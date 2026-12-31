@@ -1,0 +1,172 @@
+Compile the creation of closures (FNEW, UCLO).
+
+LuaJIT stops compiling where a function is created, and the game's code creates them in its hottest loops. The translator passes
+captured locals that nothing assigns afterwards by value, so such a closure needs no open upvalue: on trace it gets closed upvalues
+of its own. A closure over a local that is still assigned is left to the interpreter, as before.
+
+diff --git a/src/lj_func.c b/src/lj_func.c
+index e9dd36d..22b2050 100644
+--- a/src/lj_func.c
++++ b/src/lj_func.c
+@@ -14,6 +14,8 @@
+ #include "lj_func.h"
+ #include "lj_trace.h"
+ #include "lj_vm.h"
++#include "lj_frame.h"
++#include "lj_bc.h"
+ 
+ /* -- Prototypes ---------------------------------------------------------- */
+ 
+@@ -170,6 +172,12 @@ GCfunc *lj_func_newL_gc(lua_State *L, GCproto *pt, GCfuncL *parent)
+     uint32_t v = proto_uv(pt)[i];
+     GCupval *uv;
+     if ((v & PROTO_UV_LOCAL)) {
++      if ((v & PROTO_UV_IMMUTABLE)) {  /* Its value is final: a closed copy, and nothing to close later. */
++	uv = func_emptyuv(L);
++	/* `local function f` captures its own slot, which this instruction is about to fill. */
++	if ((v & 0xff) == bc_a(cframe_pc(cframe_raw(L->cframe))[-1])) setfuncV(L, &uv->tv, fn);
++	else copyTV(L, &uv->tv, base + (v & 0xff));
++      } else
+       uv = func_finduv(L, base + (v & 0xff));
+       uv->immutable = ((v / PROTO_UV_IMMUTABLE) & 1);
+       uv->dhash = (uint32_t)(uintptr_t)mref(parent->pc, char) ^ (v << 24);
+@@ -182,6 +190,40 @@ GCfunc *lj_func_newL_gc(lua_State *L, GCproto *pt, GCfuncL *parent)
+   return fn;
+ }
+ 
++/* On trace: a closure with own, closed upvalues for the immutable locals. */
++GCfunc *lj_func_newL_jit(lua_State *L, GCproto *pt, GCfuncL *parent)
++{
++  GCfunc *fn = func_newL(L, pt, tabref(parent->env));
++  MSize i, nuv = pt->sizeuv;
++  for (i = 0; i < nuv; i++) {
++    uint32_t v = proto_uv(pt)[i];
++    if ((v & PROTO_UV_LOCAL)) {
++      GCupval *uv = func_emptyuv(L);
++      uv->immutable = 1;
++      uv->dhash = (uint32_t)(uintptr_t)mref(parent->pc, char) ^ (v << 24);
++      setgcref(fn->l.uvptr[i], obj2gco(uv));
++    } else {
++      setgcref(fn->l.uvptr[i], gcref(parent->uvptr[v]));
++    }
++  }
++  fn->l.nupvalues = (uint8_t)nuv;
++  return fn;
++}
++
++/* No barrier: no GC step runs between lj_func_newL_jit and this. */
++void lj_func_inituv(GCfunc *fn, cTValue *tv, int32_t i)
++{
++  GCupval *uv = &gcref(fn->l.uvptr[i])->uv;
++  uv->tv = *tv;
++}
++
++/* Has the frame at jit_base an open upvalue at or above this slot? */
++int32_t lj_func_uvopen(lua_State *L, int32_t slot)
++{
++  TValue *level = tvref(G(L)->jit_base) + slot;
++  return gcref(L->openupval) != NULL && uvval(gco2uv(gcref(L->openupval))) >= level;
++}
++
+ void LJ_FASTCALL lj_func_free(global_State *g, GCfunc *fn)
+ {
+   MSize size = isluafunc(fn) ? sizeLfunc((MSize)fn->l.nupvalues) :
+diff --git a/src/lj_func.h b/src/lj_func.h
+index a146094..0b02d7f 100644
+--- a/src/lj_func.h
++++ b/src/lj_func.h
+@@ -18,6 +18,9 @@ LJ_FUNC void LJ_FASTCALL lj_func_freeuv(global_State *g, GCupval *uv);
+ /* Functions (closures). */
+ LJ_FUNC GCfunc *lj_func_newC(lua_State *L, MSize nelems, GCtab *env);
+ LJ_FUNC GCfunc *lj_func_newL_empty(lua_State *L, GCproto *pt, GCtab *env);
++LJ_FUNC GCfunc *lj_func_newL_jit(lua_State *L, GCproto *pt, GCfuncL *parent);
++LJ_FUNC void lj_func_inituv(GCfunc *fn, cTValue *tv, int32_t i);
++LJ_FUNC int32_t lj_func_uvopen(lua_State *L, int32_t slot);
+ LJ_FUNCA GCfunc *lj_func_newL_gc(lua_State *L, GCproto *pt, GCfuncL *parent);
+ LJ_FUNC void LJ_FASTCALL lj_func_free(global_State *g, GCfunc *c);
+ 
+diff --git a/src/lj_ir.c b/src/lj_ir.c
+index 02d6f16..f44dd09 100644
+--- a/src/lj_ir.c
++++ b/src/lj_ir.c
+@@ -18,6 +18,7 @@
+ #include "lj_buf.h"
+ #include "lj_str.h"
+ #include "lj_tab.h"
++#include "lj_func.h"
+ #include "lj_ir.h"
+ #include "lj_jit.h"
+ #include "lj_ircall.h"
+diff --git a/src/lj_ircall.h b/src/lj_ircall.h
+index a79c4b3..d43a665 100644
+--- a/src/lj_ircall.h
++++ b/src/lj_ircall.h
+@@ -186,6 +186,10 @@ typedef struct CCallInfo {
+   _(ANY,	lj_tab_new1,		2,  FA, TAB, CCI_L|CCI_T) \
+   _(ANY,	lj_tab_dup,		2,  FA, TAB, CCI_L|CCI_T) \
+   _(ANY,	lj_tab_clear,		1,  FS, NIL, 0) \
++  _(ANY,	lj_tab_bseek,		2,   S, INT, XA_FP) \
++  _(ANY,	lj_func_newL_jit,	3,   A, FUNC, CCI_L|CCI_T) \
++  _(ANY,	lj_func_inituv,		3,   S, NIL, 0) \
++  _(ANY,	lj_func_uvopen,		2,   S, INT, CCI_L) \
+   _(ANY,	lj_tab_newkey,		3,   S, PGC, CCI_L|CCI_T) \
+   _(ANY,	lj_tab_keyindex,	2,  FL, INT, 0) \
+   _(ANY,	lj_vm_next,		2,  FL, PTR, 0) \
+diff --git a/src/lj_record.c b/src/lj_record.c
+index 8a123a6..d510f1c 100644
+--- a/src/lj_record.c
++++ b/src/lj_record.c
+@@ -1863,6 +1863,41 @@ noconstify:
+   }
+ }
+ 
++/* Record closure creation: only immutable locals may be captured. */
++static TRef rec_fnew(jit_State *J, GCproto *pt, BCReg ra)
++{
++  MSize i, nuv = pt->sizeuv;
++  TRef fn;
++  for (i = 0; i < nuv; i++) {
++    uint32_t v = proto_uv(pt)[i];
++    if ((v & PROTO_UV_LOCAL) && !(v & PROTO_UV_IMMUTABLE)) return 0;
++  }
++  fn = lj_ir_call(J, IRCALL_lj_func_newL_jit, lj_ir_kgc(J, obj2gco(pt), IRT_PROTO), getcurrf(J));
++  for (i = 0; i < nuv; i++) {
++    uint32_t v = proto_uv(pt)[i];
++    if ((v & PROTO_UV_LOCAL)) {
++      TRef tr = (v & 0xff) == ra ? fn : getslot(J, (BCReg)(v & 0xff));
++      if (!LJ_DUALNUM && tref_isinteger(tr))
++	tr = emitir(IRTN(IR_CONV), tr, IRCONV_NUM_INT);
++      tr = emitir(IRT(IR_TMPREF, IRT_PGC), tr, IRTMPREF_IN1);
++      lj_ir_call(J, IRCALL_lj_func_inituv, fn, tr, lj_ir_kint(J, (int32_t)i));
++    }
++  }
++  return fn;
++}
++
++/* Record UCLO: frames entered on trace have no open upvalues, the lowest frame must not have one. */
++static int rec_uclo(jit_State *J, BCReg ra)
++{
++  lua_State *L = J->L;
++  if (gcref(L->openupval) != NULL && uvval(gco2uv(gcref(L->openupval))) >= L->base + ra) return 0;
++  if (J->framedepth == 0) {
++    TRef tr = lj_ir_call(J, IRCALL_lj_func_uvopen, lj_ir_kint(J, (int32_t)ra));
++    emitir(IRTGI(IR_EQ), tr, lj_ir_kint(J, 0));
++  }
++  return 1;
++}
++
+ /* -- Record calls to Lua functions --------------------------------------- */
+ 
+ /* Check unroll limits for calls. */
+@@ -2725,7 +2760,11 @@ void lj_record_ins(jit_State *J)
+     }
+     /* fallthrough */
+   case BC_UCLO:
++    if (op == BC_UCLO && rec_uclo(J, bc_a(ins))) { rc = 0; break; }
++    goto nyibc;
+   case BC_FNEW:
++    if (op == BC_FNEW && (rc = rec_fnew(J, gco2pt(proto_kgc(J->pt, ~(ptrdiff_t)rc)), bc_a(ins)))) break;
++  nyibc:
+     setintV(&J->errinfo, (int32_t)op);
+     lj_trace_err_info(J, LJ_TRERR_NYIBC);
+     break;

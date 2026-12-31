@@ -10,7 +10,8 @@ alone: it is never printed, written to a file or put on a command line.
 The token is in a keychain of its own, ~/Library/Keychains/gamelab-ship.keychain-db, under the service `gamelab-ship` and
 that login, spelled as in publish.login. That keychain has a password of its own, so macOS asks the maintainer while it is
 locked; docs/design.md ("External tools") says how to make it. A login of `gh` is not used: every script can read it while
-the maintainer is logged in. `gh` and git keep one of another account.
+the maintainer is logged in. `gh` and git keep one of another account. On Linux (WSL) the token is in an encrypted file
+instead, and the maintainer types its passphrase at the terminal each time: scripts/vault.py.
 
     .venv/bin/python scripts/publish.py item BRANCH --message FILE --body-file FILE [--draft]
     .venv/bin/python scripts/publish.py item BRANCH --message FILE --fix
@@ -36,16 +37,16 @@ replaced: `--fix` adds one commit on top of it, as `origin/BRANCH` was last seen
 published branch cannot be rebased: publish it under a new name.
 
 `land` waits for the checks as `scripts/land.py N` does and then merges. Use it for your own finished work once its
-checks are green, and for any other pull request only when the maintainer has allowed it. It posts nothing: a finished item leaves the open-items file
-of the private notes. Without a notes checkout nothing is pushed. It wants the report on the head's tree too, and
+checks are green, and for any other pull request only when the maintainer has allowed it. It posts nothing: a finished item leaves the task
+queue (`scripts/queue_row.py done ID`). Without a notes checkout nothing is pushed. It wants the report on the head's tree too, and
 every commit it merges must carry the identity that `item` gives: one that was added elsewhere, on the web page for
 example, was read by no one. `comment` is `scripts/pr_open.py comment`.
 
 Exit codes: 0 done; 1 a check found something, no report for this tree, or BRANCH is public with another commit; 2 bad
 use, a checkout that is shallow, not clean or not of the public repository, or a plain
 git or gh would use the credential of publish.login; 3 no WORK/keys/publish.login, or a check that had nothing to compare
-with; 5 the keychain gave no token for that login, or git or gh failed; 8 rebase needed. `land` leaves with the codes of
-scripts/land.py.
+with; 5 the keychain or the store gave no token for that login, or git or gh failed; 8 rebase needed; 130
+Ctrl-C at the passphrase, nothing sent. `land` leaves with the codes of scripts/land.py.
 """
 import argparse
 import base64
@@ -56,6 +57,7 @@ import subprocess
 import sys
 import tempfile
 import unicodedata
+from contextlib import contextmanager
 from pathlib import Path
 from time import sleep  # a name of its own: a test that replaces it leaves subprocess alone
 from typing import NamedTuple
@@ -63,18 +65,20 @@ from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import carry  # noqa: E402
-import issue_row  # noqa: E402
+import github  # noqa: E402
 import land  # noqa: E402
 import pr_open  # noqa: E402
 import publisher  # noqa: E402
-from gamelab import paths  # noqa: E402
-from issue_row import Stop  # noqa: E402
+from gamelab import paths, vault  # noqa: E402
+from github import Stop  # noqa: E402
 from notes import clean_env  # noqa: E402
 
 STRICT = ("--require-local", "--require-notes")
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"  # git knows it in every repository
 HELPER = ("-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential")  # it reads GH_TOKEN
+LOCAL = {"rev-parse", "merge-base", "update-ref"}  # the calls of land.py that talk to no one
 SHIP = "gamelab-ship"  # the keychain and the service in it
+PLATFORM = sys.platform  # "linux": the token is in the store of gamelab/vault.py, anywhere else in the keychain
 PERSON = 300  # seconds for typing the password of the keychain
 # git without what can stand in for a commit or its parents (`git replace`, grafts): neither goes along with a push. The
 # commands set it for themselves, so the checks they start see the same commits.
@@ -105,7 +109,7 @@ def hide(text, token):
 def run_git(*args, env=None, text=None):
     """The finished process, in this checkout."""
     try:
-        return subprocess.run(["git", *args], cwd=issue_row.ROOT, input=text, capture_output=True, encoding="utf-8",
+        return subprocess.run(["git", *args], cwd=github.ROOT, input=text, capture_output=True, encoding="utf-8",
                               errors="surrogateescape", env={**clean_env(), **NO_STAND_INS, **(env or {})})
     except FileNotFoundError:
         raise Stop(5, "git is not installed") from None
@@ -142,28 +146,42 @@ def held(commit, base):
     return p.returncode == 0 and p.stdout.strip() == must(run_git("rev-parse", base + "^{tree}"))
 
 
-def fetch_main():
-    """The finished fetch of the public `main`, which anyone may read: no token, and no question on the terminal. Its full
-    name: for `main` alone git takes a tag of that name first."""
-    return run_git("fetch", "--no-tags", "origin", "refs/heads/main", env={"GIT_TERMINAL_PROMPT": "0"})
+MAIN = land.MAIN
+
+
+def fetch_public(repo, *flags):
+    """The finished fetch of the public `main` of `repo` into MAIN, which anyone may read: no token, and no question on the
+    terminal. Everything is checked against what it brings, so it follows neither the settings of the user nor what `origin`
+    fetches: the address and both names are written out. The full name: for `main` alone git takes a tag of that name first."""
+    url, settings = push_address(repo)
+    with own_git():
+        return run_git("fetch", *flags, "--no-tags", "--refmap=", url, f"+refs/heads/main:{MAIN}",
+                       env={**settings, "GIT_TERMINAL_PROMPT": "0"})
+
+
+def fetch_main(repo):
+    """`fetch_public`; one that the settings of the checkout stop has failed, and its last line says why."""
+    try:
+        return fetch_public(repo)
+    except Stop as e:
+        return subprocess.CompletedProcess([], 128, "", str(e).removesuffix(": nothing pushed"))
 
 
 def addresses(remote):
-    """What `remote` fetches from and pushes to, each as git lists it: several lines when it has several."""
-    return {publisher.ask(["git", "remote", "get-url", "--all", *push, remote], clean_env()).strip()
-            for push in ((), ("--push",))}
+    """What `remote` fetches from and pushes to, each as git lists it: several lines when it has several. Asked as the calls
+    with the token are: a rewriting in the user's settings, which they do not follow, could hide a foreign address."""
+    with own_git():
+        return {publisher.ask(["git", "remote", "get-url", "--all", *push, remote], clean_env()).strip()
+                for push in ((), ("--push",))}
 
 
 def fetched_main():
     """The public `main` as the server gave it to this very fetch: neither refs/remotes/origin/main nor FETCH_HEAD is
-    believed, which others can move, and a tag of that name is not taken. Whether `origin` still names the public repository
-    is outside what this can know."""
-    ref = "refs/remotes/origin/main"
-    p = run_git("fetch", "--porcelain", "--verbose", "--no-tags", "--no-write-fetch-head", "origin",
-                f"+refs/heads/main:{ref}", env={"GIT_TERMINAL_PROMPT": "0"})
+    believed, which others can move. Stop unless `origin` is a repository of the login that publishes."""
+    p = fetch_public(target()[1], "--porcelain", "--verbose", "--no-write-fetch-head")
     if p.returncode == 129:  # git's exit code for an option that it does not know
         raise Stop(5, "git is too old: `git fetch --porcelain` needs git 2.41 or newer")
-    got = re.findall(rf" ([0-9a-f]+) {ref}$", must(p), re.M)  # flag, the id before, the id now, the ref
+    got = re.findall(rf" ([0-9a-f]+) {MAIN}$", must(p), re.M)  # flag, the id before, the id now, the ref
     if len(got) != 1:
         raise Stop(5, "git fetch did not say where the public main is")
     return got[0]
@@ -176,13 +194,56 @@ def push_address(repo):
     know the settings for a push). Asked before the question and again just before a push. The push must get the same
     settings: an `includeIf "hasconfig:remote.*.url:..."` can depend on the remote that is added here."""
     url = f"https://github.com/{repo}.git"
-    # The second one: NO_STAND_INS makes every git say that grafts are deprecated, which is no reason for a failed push.
-    settings = more_config({f"remote.{url}.url": url, "advice.graftFileDeprecated": "false"})
-    lines = publisher.ask(["git", "remote", "-v"], {**clean_env(), **settings}).splitlines()
-    if [line for line in lines if line.startswith(url + "\t")] != [f"{url}\t{url} ({way})" for way in ("fetch", "push")]:
-        raise Stop(2, "git's url settings turn the address of the repository into another one (git config --show-origin "
-                      "--get-regexp '^(url|remote)[.]'): nothing pushed")
+    with own_git():
+        # The second one: NO_STAND_INS makes every git say that grafts are deprecated, which is no reason for a failed push.
+        settings = more_config({f"remote.{url}.url": url, "advice.graftFileDeprecated": "false"})
+        lines = publisher.ask(["git", "remote", "-v"], {**clean_env(), **settings}).splitlines()
+        if [line for line in lines if line.startswith(url + "\t")] != [f"{url}\t{url} ({way})" for way in ("fetch", "push")]:
+            raise Stop(2, "git's url settings turn the address of the repository into another one (git config --show-origin "
+                          "--get-regexp '^(url|remote)[.]'): nothing pushed")
+        check_settings()
     return url, settings
+
+
+@contextmanager
+def own_git():
+    """For the calls of git that get the token: without the settings of the user and of the machine and without GIT_*, of
+    which a proxy, a hook, a trace or a helper is enough to lead the token elsewhere. GIT_ALLOW_PROTOCOL only takes ways
+    away. What git needs comes as settings of the command, which beat those of the checkout: the project's own hooks, and
+    that the checkout is safe, which the user's settings may have said: every git before this one has worked in it."""
+    given = {"core.hooksPath": str(github.ROOT / ".githooks"), "safe.directory": str(github.ROOT.resolve()),
+             # Never into a submodule: its settings are its own, and check_settings() does not see them.
+             "fetch.recurseSubmodules": "false", "push.recurseSubmodules": "no"}
+    with vault.own_gh(), vault.environment(lambda name: name.startswith("GIT_") and name != "GIT_ALLOW_PROTOCOL",
+                                           GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1"):
+        os.environ.update(more_config(given))
+        yield
+
+
+# The settings that a checkout may have when git gets the token: what `git clone`, `git worktree`, `git maintenance`,
+# scripts/install_hooks.sh, gh and an editor write there. git gives the first and the last part of a name in small letters.
+ALLOWED = re.compile(
+    r"core\.(repositoryformatversion|filemode|bare|logallrefupdates|ignorecase|precomposeunicode|symlinks|autocrlf|eol)"
+    r"|extensions\.(worktreeconfig|objectformat|refstorage|relativeworktrees)"
+    r"|remote\..+\.(url|pushurl|fetch|tagopt|prune|gh-resolved)|branch\..+\.[a-z0-9-]+|user\.(name|email)"
+    r"|init\.defaultbranch|gc\.auto|maintenance\.(auto|strategy)", re.DOTALL)
+
+
+def check_settings():
+    """Stop(2), inside own_git(), when the checkout itself or this worktree has a setting that is not ALLOWED, also from
+    a file that it includes. The message has the name alone: a value can be a secret."""
+    found = must(run_git("config", "--list", "--show-scope", "-z")).split("\0")
+    for scope, (key, _, value) in zip(found[::2], (entry.partition("\n") for entry in found[1::2])):
+        if scope not in ("local", "worktree") or ALLOWED.fullmatch(key) or key == "core.hookspath" and own_hooks(value):
+            continue
+        raise Stop(2, f"git's settings of this checkout hold {plain(re.sub(r'//[^/@]*@', '//', key))}, which git must not "
+                      "follow with the token (git config --show-origin --get-all NAME shows where): nothing pushed")
+
+
+def own_hooks(value):
+    """Whether `value` names the hooks of this checkout, or of the main one when this is a worktree of it."""
+    main = Path(must(run_git("rev-parse", "--path-format=absolute", "--git-common-dir"))).parent
+    return (github.ROOT / value).resolve() in [(top / ".githooks").resolve() for top in (github.ROOT, main)]
 
 
 def config_count():
@@ -226,7 +287,15 @@ def target(remote="origin", name="publish"):
 
 
 def ship_token(account):
-    """The token of `account` from the maintainer's own keychain, "" when it is missing, stays locked or is not allowed."""
+    """The token of `account` from the maintainer's own keychain, "" when it is missing, stays locked or is not allowed.
+    On Linux from the encrypted store, "" for a wrong passphrase; Stop(5) says what else is wrong there."""
+    if PLATFORM == "linux":
+        try:
+            return vault.token(account)
+        except KeyboardInterrupt:  # every command opens the door before it sends anything
+            raise Stop(130, "stopped: nothing sent") from None
+        except vault.Refused as e:
+            raise Stop(5, str(e)) from None
     chain = Path.home() / "Library" / "Keychains" / f"{SHIP}.keychain-db"
     return publisher.ask(["security", "find-generic-password", "-a", account, "-s", SHIP, "-w", str(chain)], clean_env(),
                          timeout=PERSON).strip()
@@ -240,17 +309,21 @@ class Door:
         self.repo = repo
         private = name == "private"
         if not private:
-            default = issue_row.code_gh("api", "user", "--jq", ".login").strip(), publisher.git_login(repo)
+            default = github.code_gh("api", "user", "--jq", ".login").strip(), publisher.git_login(repo)
             if account.casefold() in [login.casefold() for login in default]:
                 raise Stop(2, "a plain git or gh here uses the credential of WORK/keys/publish.login, so everything could "
                               "write to the public repository: only this script may")
         self._token = ship_token(account)
+        if not self._token and PLATFORM == "linux":
+            raise Stop(5, f"the {SHIP} store gave no token for the login in WORK/keys/{name}.login: wrong passphrase, or "
+                          "its file was changed")
         if not self._token:
             raise Stop(5, f"the {SHIP} keychain gave no token for the login in WORK/keys/{name}.login: it is missing, "
                           "stayed locked, was not allowed, or has the login in another spelling")
         self.login, self.mail = carry.noreply(self.gh)
         if self.login.casefold() != account.casefold():
-            raise Stop(5, f"the token of the keychain is not the one named in WORK/keys/{name}.login")
+            raise Stop(5, f"the token of the {'store' if PLATFORM == 'linux' else 'keychain'} is not the one named in "
+                          f"WORK/keys/{name}.login")
         if self.gh("api", "repos/{owner}/{repo}", "--jq", ".full_name").strip().casefold() != repo.casefold():
             raise Stop(2, f"GitHub answers for another repository than {'private' if private else 'origin'} names")
         if private and self.gh("api", "repos/{owner}/{repo}", "--jq", ".visibility").strip() != "private":
@@ -258,13 +331,22 @@ class Door:
 
     def gh(self, *args):
         try:
-            return issue_row.run_gh(issue_row.ROOT, args, env={"GH_TOKEN": self._token, "GH_REPO": self.repo})
+            with vault.own_gh():
+                return github.run_gh(github.ROOT, args, env={"GH_TOKEN": self._token, "GH_REPO": self.repo})
         except Stop as e:
             what, said = getattr(e, "uncut", (str(e), ""))
-            raise type(e)(e.code, self.safe(what) + self.safe(said)[:issue_row.SAID]) from None
+            raise type(e)(e.code, self.safe(what) + self.safe(said)[:github.SAID]) from None
 
     def git(self, *args, env=None):
-        p = run_git(*HELPER, *args, env={**(env or {}), "GH_TOKEN": self._token, "GIT_ASKPASS": ""})
+        """The finished git. One that is not LOCAL must name the address of `repo` itself: what a remote's name leads to is
+        up to the settings, and it can be a folder with a hook, a program or ssh."""
+        url = f"https://github.com/{self.repo}.git"
+        if args[0] not in LOCAL and next((arg for arg in args[1:] if not arg.startswith("-")), "") != url:
+            raise Stop(2, f"git gets the token only for {url}: nothing pushed")
+        settings = {} if args[0] in LOCAL else push_address(self.repo)[1]  # each time: they can change during a wait
+        with own_git():
+            check_settings()
+            p = run_git(*HELPER, *args, env={**(env or {}), **settings, "GH_TOKEN": self._token, "GIT_ASKPASS": ""})
         if p.returncode:  # what is shown of it: a hook or a helper can print the token
             p.stdout, p.stderr = self.safe(p.stdout), self.safe(p.stderr)
         return p
@@ -376,8 +458,8 @@ def ready(a, folder, again=False):
         raise Stop(2, f"{branch} changes nothing")
     counts = check_read(branch, tree, parent)
     files = pr_open.check_texts(folder, texts, *STRICT)
-    must(fetch_main())
-    if commit_id("refs/remotes/origin/main") != main:
+    must(fetch_main(repo))
+    if commit_id(MAIN) != main:
         raise Stop(8, f"rebase needed: main has moved, {branch} does not descend from it")
     who = identity(account)
     commit = build(tip, tree, parent, who, message)
@@ -387,7 +469,7 @@ def ready(a, folder, again=False):
 
 def identity(account):
     """(login, noreply mail) of the login that publishes, as anyone may read them."""
-    return carry.noreply(lambda *_: issue_row.code_gh("api", f"users/{account}"))
+    return carry.noreply(lambda *_: github.code_gh("api", f"users/{account}"))
 
 
 def build(tip, tree, parent, who, message):
@@ -404,12 +486,13 @@ def send(a, plan, door, find=True):
     branch, commit = plan.branch, plan.commit
     if (door.login, door.mail) != plan.who:
         raise Stop(5, "the token's login and mail are not the identity the commit was built with: nothing pushed")
-    there = must(door.git("ls-remote", "origin", f"refs/heads/{branch}")).split("\t")[0]
+    url, settings = push_address(plan.repo)
+    there = must(door.git("ls-remote", url, f"refs/heads/{branch}", env=settings)).split("\t")[0]
     if there not in (commit, plan.parent if a.fix else ""):
         raise Stop(1, f"{branch} is on the public repository with another commit, which is never replaced: nothing "
                       "pushed (a fix goes on top with --fix)")
-    must(fetch_main())  # once more: the question and the keychain may have taken minutes
-    if commit_id("refs/remotes/origin/main") != plan.main:
+    must(fetch_main(plan.repo))  # once more: the question and the keychain may have taken minutes
+    if commit_id(MAIN) != plan.main:
         raise Stop(8, f"main has moved past the published {branch}: publish it under a new name" if there == commit else
                    f"rebase needed: main has moved, {branch} does not descend from it: nothing pushed")
     if there != commit:
@@ -457,13 +540,21 @@ def merge(a, door=None):
         account, repo = target()
         whole_history()
         door = Door(account, repo)
+    try:
+        url, settings = push_address(door.repo)
+    except Stop as e:  # ship.py has published the branch by now, and says so
+        print(e, file=sys.stderr)
+        a.held = True
+        return 5
 
-    def gh(*args):  # land.py knows a gh that fails as SystemExit, also after the push
-        try:
-            return door.gh(*args)
-        except Stop as e:
-            print(e, file=sys.stderr)
-            raise SystemExit(5) from None
+    def known(call, **more):  # land.py knows a gh that fails as SystemExit, also after the push; so too a git not started
+        def run(*args):
+            try:
+                return call(*args, **more)
+            except Stop as e:
+                print(e, file=sys.stderr)
+                raise SystemExit(5) from None
+        return run
 
     checked = []  # the commits land.py is about to push, as it names them for its checks
 
@@ -478,14 +569,15 @@ def merge(a, door=None):
         except (ValueError, KeyError, TypeError):
             raise Stop(5, "gh did not name the branch of the pull request") from None
         check_head(door, branch, checked[-1])
-        try:  # the wait for CI lies between the first look at the addresses and this push, which goes to `origin`
+        try:  # the wait for CI lies between the first look at the addresses and this push
             now = target()
         except Stop as e:
             raise Stop(5, str(e).removesuffix(": nothing pushed")) from None  # land.py says that too
         if now[1] != door.repo:
             raise Stop(5, "origin is another repository than before")
         a.held = False
-    return land.land(a.number, merge=True, timeout=a.timeout, gh=gh, git=door.git, personal=personal, credential=last)
+    return land.land(a.number, merge=True, timeout=a.timeout, gh=known(door.gh), git=known(door.git, env=settings),
+                     personal=personal, credential=last, to=url)
 
 
 def comment(a):

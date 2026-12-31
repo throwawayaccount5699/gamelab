@@ -18,6 +18,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 import daily  # noqa: E402
 import pc  # noqa: E402
+import tests  # noqa: E402,F401  (its guard, also when this file is run by itself)
 
 DAY = 86400
 TODAY = 20000 * DAY

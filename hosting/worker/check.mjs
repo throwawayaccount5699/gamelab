@@ -17,7 +17,7 @@ import { fileURLToPath } from 'node:url'
 import { gunzipSync } from 'node:zlib'
 import { open as openFile, readKeys } from './src/cipher.mjs'
 import { makeHandler } from './src/index.mjs'
-import { SIGN_IN } from './src/signin.mjs'
+import { DEVICE, SIGN_IN } from './src/signin.mjs'
 import { fileOf, isFile, KEY, keyFrom, secretOf, sha256, Site, unseal, vectors } from './test/support.mjs'
 
 /** As gamelab.paths: GAMELAB_WORK_DIR, else afk-work/ beside the outermost checkout. */
@@ -140,9 +140,12 @@ for (const line of list) {
   }
 }
 // names of files, and addresses that are in no list
-for (const address of ['/nothing', '/lore/plot/999999999', '/search?q=x', '//stage/1', '/lore/../account', `/${prefix}/p/000.bin`, '/p/000.bin']) {
+for (const address of ['/nothing', '/auth/device', '/lore/plot/999999999', '/search?q=x', '//stage/1', '/lore/../account', `/${prefix}/p/000.bin`, '/p/000.bin']) {
   for (const method of ['GET', 'HEAD', 'POST']) await refused(method, address)
 }
+
+const device = await ask('GET', '/auth/device', { token })
+if (device.status !== 200 || await device.text() !== DEVICE) wrong.push('the page that signs out is not served with a session')
 
 // a stored reply that the list does not name was not checked
 let stored = 0

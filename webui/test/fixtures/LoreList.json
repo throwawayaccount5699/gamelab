@@ -1,0 +1,90 @@
+{
+  "page": "LoreList",
+  "title": "The long road",
+  "shell": {
+    "audience": "public",
+    "hosted": true,
+    "current": "/lore/chapter/7",
+    "section": "/lore",
+    "banners": []
+  },
+  "props": {
+    "heading": [
+      "The long road"
+    ],
+    "back": [
+      {
+        "href": "/lore/story?g=m#chapter-7",
+        "name": [
+          "Story"
+        ]
+      }
+    ],
+    "toggle": {
+      "path": "/lore/chapter/7",
+      "shown": "m"
+    },
+    "texts": [
+      [
+        "A cart and ",
+        {
+          "kind": "highlight",
+          "nodes": [
+            "two"
+          ]
+        },
+        " lamps."
+      ]
+    ],
+    "note": "4 story parts.",
+    "sections": [
+      {
+        "id": "type-1",
+        "heading": [
+          "Main story"
+        ],
+        "entries": [
+          {
+            "id": "line-70",
+            "href": "/lore/line/70?g=m",
+            "name": [
+              "The lost lamp"
+            ],
+            "note": "2 steps"
+          }
+        ]
+      },
+      {
+        "id": "type-2",
+        "heading": [
+          "Branch stories"
+        ],
+        "note": "Beside the road.",
+        "entries": [
+          {
+            "id": "line-71",
+            "href": "/lore/line/71?g=m",
+            "name": [
+              "Chapter 7, part 2"
+            ],
+            "note": "1 step"
+          }
+        ]
+      }
+    ],
+    "silent": [
+      {
+        "name": [
+          "Chapter 7, part 3"
+        ],
+        "note": "no text"
+      },
+      {
+        "name": [
+          "Chapter 7, part 4"
+        ],
+        "note": "not translated"
+      }
+    ]
+  }
+}

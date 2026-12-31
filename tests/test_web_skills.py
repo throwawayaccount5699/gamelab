@@ -305,22 +305,26 @@ class PureTest(unittest.TestCase):
         t = ['a <link=X1>b</link> <link=Y>', "<link=X1>", None, "<link=>"]
         self.assertEqual(skills.link_keys(t), ["", "X1", "Y"])
 
+    def test_link_words(self):
+        t = ["<link=A>the <u>rear</u></link> <link=A>rear</link> <link=A>rear</link>", "<link=N>150%</link> <link=E></link> <link=B>b</link><link=B>a</link>", None]
+        self.assertEqual(skills.link_words(t), {"A": "rear", "B": "a"})
+
     def test_markup_stats(self):
-        unknown, bad_link, bare_sprite = skills.to_html_stats(
+        unknown, bad_link, bare_sprite = skills.markup_stats(
             ['<style=highlight><link=A>x</link></style><zz>y</zz>', '<link=Z>q</link><sprite name="s">'], {"A": "a"})
         self.assertEqual((unknown, bad_link, bare_sprite), (1, 1, 1))
 
     def test_picture_links(self):
         labels = {"P": ""}  # a picture key: in the glossary, with an empty label
-        h, s = richtext.to_html("<link=P>shown</link>", labels)
-        self.assertEqual((h, s["unknown_link"]), ('<a class="kw" href="/glossary#k-P">shown</a>', 0))
+        h, s = richtext.to_nodes("<link=P>shown</link>", labels)
+        self.assertEqual((h, s["unknown_link"]), ([{"kind": "link", "key": "P", "nodes": ["shown"]}], 0))
         self.assertEqual(skills.empty_links(["<link=P>shown</link>"], labels), [])
         self.assertEqual(skills.empty_links(['<link=P><sprite name="s"></link>'], labels), ["P"])  # fails
         self.assertEqual(skills.empty_links(['<link=T><sprite name="s"></link>'], {"T": "Tip"}), [])  # label shown
 
     def test_pipe_key_is_unknown_link(self):
-        h, s = richtext.to_html("<link=A|1>x</link>", {"A|1": "a", "A": "a"})
-        self.assertEqual((h, s["unknown_link"]), ("x", 1))
+        h, s = richtext.to_nodes("<link=A|1>x</link>", {"A|1": "a", "A": "a"})
+        self.assertEqual((h, s["unknown_link"]), (["x"], 1))
 
 
 if __name__ == "__main__":

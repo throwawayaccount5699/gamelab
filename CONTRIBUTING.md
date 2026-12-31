@@ -56,8 +56,8 @@ A few rules keep the project safe to host:
 
 Read [AGENTS.md](AGENTS.md) before letting an agent edit the repository.
 
-- **Match the model and the effort to the work.** Opus does lookups at low effort, implements planned steps and
-  reviews at medium, and orchestrates: it sends out the steps and retries at high effort a step that failed twice.
+- **Match the model and the effort to the work.** Opus does lookups at low effort, implements planned steps at
+  medium, reviews at high, and orchestrates at medium: it sends out the steps and retries at high effort a step that failed twice.
   The top tier (Fable, high effort) only designs and plans: it writes the plan of a multi-step item before anything
   is built, and revises it when the evidence contradicts it.
   The agent definitions in `.claude/agents/` set this up for Claude Code.
@@ -70,9 +70,9 @@ Read [AGENTS.md](AGENTS.md) before letting an agent edit the repository.
 
 ## Pull requests
 
-- One topic per pull request, based on current `main`. The maintainer's own sessions publish a batch of finished items as one
-  pull request instead: the item IDs in the title, one short paragraph per item with its claim
-  ([AGENTS.md](AGENTS.md), section 3).
+- One topic per pull request, based on current `main`. The maintainer ships a batch of items that
+  sessions finished as one pull request instead: the item IDs in the title, one short paragraph per item with its claim.
+  Agents commit locally and never publish ([AGENTS.md](AGENTS.md#hard-limits)).
 - Fill in the [template](.github/pull_request_template.md): the claim, `Depends on:`, `Fixes:`, what you tested with
   before and after numbers, and whether it was AI-assisted.
 - `scripts/publish.py item BRANCH --message FILE --body-file FILE` publishes a finished branch as one commit and opens its
@@ -96,5 +96,5 @@ Read [AGENTS.md](AGENTS.md) before letting an agent edit the repository.
 **Then:** merge it with `scripts/publish.py land PR` (a fast-forward push, never GitHub's button) and a one-line comment saying what you ran. If it is not ready, list each blocker on its own
 line. Close a duplicate kindly, with a link to what landed.
 
-**Don't** merge your own pull request (except to fix a regression a merge just caused, or a session's own finished work as
-[AGENTS.md](AGENTS.md), section 3 allows), post game content, or forget to disclose AI use.
+**Don't** merge your own pull request (except to fix a regression a merge just caused, or when the maintainer ships
+work that a session finished), post game content, or forget to disclose AI use.

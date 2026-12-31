@@ -149,14 +149,14 @@ class PrOpenTest(unittest.TestCase):
         with mock.patch.object(pr_open, "CHECK", self.tmp / "absent.py"):
             self.assertEqual((self.open()[0], self.posted), (2, []))
         self.list.write_text("listedword\n", encoding="utf-8")
-        os.environ["GAMELAB_NOTES_DIR"] = str(pr_open.issue_row.ROOT / "docs")  # a refused notes folder
+        os.environ["GAMELAB_NOTES_DIR"] = str(pr_open.github.ROOT / "docs")  # a refused notes folder
         self.assertEqual((self.open()[0], self.posted), (2, []))
 
     def test_gh_failing_exits_5(self):
         bad = mock.Mock(returncode=1, stdout="", stderr="must first push the current branch")
-        with mock.patch.object(pr_open.issue_row.subprocess, "run", return_value=bad), \
+        with mock.patch.object(pr_open.github.subprocess, "run", return_value=bad), \
                 mock.patch.object(pr_open, "check", return_value=(0, [])):
-            code, _, err = self.open(gh=pr_open.issue_row.code_gh)
+            code, _, err = self.open(gh=pr_open.github.code_gh)
         self.assertEqual(code, 5)
         self.assertIn("must first push", err)
 

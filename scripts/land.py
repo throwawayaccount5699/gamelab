@@ -2,7 +2,7 @@
 
 Why: each pull request cost a 5-minute poll and a merge by hand. This command does the wait and prints one
 line. The merge, `land(merge=True)`, is for scripts/publish.py alone, which gives it the credential that may write
-(ENV-7). It posts nothing: a finished item leaves the open-items file of the private notes.
+(ENV-7). It posts nothing: a finished item leaves the task queue (`scripts/queue_row.py done ID`).
 
     .venv/bin/python scripts/land.py PR [--timeout 1800] [--interval 30]
 
@@ -14,7 +14,7 @@ check with the conclusion SUCCESS (SKIPPED and NEUTRAL alone never merge).
 The merge is a fast-forward push, never GitHub's merge button (ENV-7): the button writes a commit with the account's
 profile name as author and the login in its message. It fetches `main` and `pull/PR/head` (the same for a fork),
 checks that the fetched head is the one above and descends from `origin/main`, runs `scripts/check_personal.py
---commits origin/main..HEAD_SHA` and `scripts/check_no_game_data.py` on the same commits, pushes `HEAD_SHA:refs/heads/main` without force, and says `merged` only when GitHub
+--commits refs/remotes/origin/main..HEAD_SHA` and `scripts/check_no_game_data.py` on the same commits, pushes `HEAD_SHA:refs/heads/main` without force, and says `merged` only when GitHub
 shows the pull request as MERGED (read up to 5 times, 5 s apart: GitHub notices the push on its own time). The check
 runs with `--require-local`: without the local list nothing is pushed. Just before the push it asks whose credential git
 would use (scripts/publisher.py). The push takes no tag along.
@@ -39,9 +39,9 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import issue_row  # noqa: E402
+import github  # noqa: E402
 import publisher  # noqa: E402
-from issue_row import Stop  # noqa: E402
+from github import Stop  # noqa: E402
 from notes import clean_env  # noqa: E402
 
 FAILED = {"FAILURE", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE", "STALE", "ERROR"}
@@ -49,13 +49,14 @@ PASSED = {"SUCCESS", "SKIPPED", "NEUTRAL"}
 FIELDS = "state,isDraft,mergeable,headRefOid,baseRefName,statusCheckRollup"
 PERSONAL = Path(__file__).resolve().parent / "check_personal.py"
 GAME_DATA = Path(__file__).resolve().parent / "check_no_game_data.py"
+MAIN = "refs/remotes/origin/main"  # in full: for `origin/main` git takes a local tag or branch of that name first
 TIMEOUT = 1800  # seconds to wait for the checks
 MERGED_READS, MERGED_WAIT = 5, 5  # reads of the pull request after the push, and the seconds between them
 
 
 def gh(*args):
     try:
-        p = subprocess.run(["gh", *args], cwd=issue_row.ROOT, env=clean_env(), capture_output=True, text=True)
+        p = subprocess.run(["gh", *args], cwd=github.ROOT, env=clean_env(), capture_output=True, text=True)
     except FileNotFoundError:
         raise SystemExit("gh is not installed (exit 5)") from None
     if p.returncode:
@@ -68,7 +69,7 @@ def git(*args):
     """The finished process: the caller reads the exit code (`merge-base` answers with it). It runs in this checkout,
     the one whose push addresses scripts/publisher.py checks, wherever it was called from."""
     try:
-        return subprocess.run(["git", *args], cwd=issue_row.ROOT, env=clean_env(), capture_output=True, text=True)
+        return subprocess.run(["git", *args], cwd=github.ROOT, env=clean_env(), capture_output=True, text=True)
     except FileNotFoundError:
         raise SystemExit("git is not installed (exit 5)") from None
 
@@ -78,14 +79,14 @@ def personal_check(commits, *flags):
     if not PERSONAL.is_file():
         return subprocess.CompletedProcess([], 2, "", f"{PERSONAL.name} is missing")
     return subprocess.run([sys.executable, "-I", str(PERSONAL), "--require-local", *flags, "--commits", commits],
-                          cwd=issue_row.ROOT, env=clean_env(), capture_output=True, text=True)
+                          cwd=github.ROOT, env=clean_env(), capture_output=True, text=True)
 
 
 def data_check(commits):
     """scripts/check_no_game_data.py over every file of the commits, not of the checkout: 0 none, 1 found, else not run."""
     if not GAME_DATA.is_file():
         return subprocess.CompletedProcess([], 2, "", f"{GAME_DATA.name} is missing")
-    return subprocess.run([sys.executable, "-I", str(GAME_DATA), "--commits", commits], cwd=issue_row.ROOT,
+    return subprocess.run([sys.executable, "-I", str(GAME_DATA), "--commits", commits], cwd=github.ROOT,
                           env=clean_env(), capture_output=True, text=True)
 
 
@@ -123,12 +124,14 @@ def last_line(p):
     return " | ".join(dict.fromkeys([s for s in lines if s.startswith("! [")] + lines[-1:])) or f"exit {p.returncode}"
 
 
-def push_head(pr, head, git, personal, data, credential, out):
+def push_head(pr, head, git, personal, data, credential, out, to="origin"):
     """Put `head` on main as a fast-forward. None when it is there, now or before, else the exit code; nothing was pushed
-    then."""
+    then. `to` is `origin` or its address: for an address git does not keep origin/main itself, so it is told to."""
+    named = to == "origin"
     # The pull request's head goes first: `FETCH_HEAD` names the first ref fetched; `main` updates origin/main. Its full
     # name: for `main` alone git takes a tag of that name first.
-    p = git("fetch", "origin", f"pull/{pr}/head", "refs/heads/main")
+    main = "refs/heads/main" if named else f"+refs/heads/main:{MAIN}"
+    p = git("fetch", *([] if named else ["--no-tags"]), to, f"pull/{pr}/head", main)
     if p.returncode:
         print(f"#{pr}: git fetch failed: {last_line(p)}; nothing pushed", file=out)
         return 5
@@ -140,11 +143,11 @@ def push_head(pr, head, git, personal, data, credential, out):
     if fetched != head:
         print(f"#{pr} head changed: {head[:8]} -> {fetched[:8]} as fetched; nothing pushed", file=out)
         return 7
-    p = git("merge-base", "--is-ancestor", head, "origin/main")
+    p = git("merge-base", "--is-ancestor", head, MAIN)
     if not p.returncode:  # a run before this one pushed it, and main may have moved on: only GitHub's state is left to read
         return None
     if p.returncode == 1:
-        p = git("merge-base", "--is-ancestor", "origin/main", head)
+        p = git("merge-base", "--is-ancestor", MAIN, head)
     if p.returncode == 1:
         print(f"#{pr} rebase needed: {head[:8]} does not descend from origin/main; nothing pushed", file=out)
         return 8
@@ -152,7 +155,7 @@ def push_head(pr, head, git, personal, data, credential, out):
         print(f"#{pr}: git merge-base failed: {last_line(p)}; nothing pushed", file=out)
         return 5
     for name, check in (("game data", data), ("personal", personal)):
-        p = check(f"origin/main..{head}")
+        p = check(f"{MAIN}..{head}")
         if not p.returncode:
             continue
         print("\n".join(s for s in (p.stdout.strip(), p.stderr.strip()) if s), file=out)
@@ -168,15 +171,17 @@ def push_head(pr, head, git, personal, data, credential, out):
     except Stop as e:
         print(f"#{pr}: {e}; nothing pushed", file=out)
         return e.code
-    p = git("push", "--no-follow-tags", "origin", f"{head}:refs/heads/main")
+    p = git("push", "--no-follow-tags", to, f"{head}:refs/heads/main")
     if p.returncode:
         print(f"#{pr}: the push to main was refused: {last_line(p)}", file=out)
         return 5
+    if not named:  # the push is done: a failure here is made good by the next fetch
+        git("update-ref", MAIN, head)
     return None
 
 
 def land(pr, merge=False, timeout=TIMEOUT, interval=30, gh=gh, sleep=time.sleep, clock=time.monotonic, out=None,
-         git=git, personal=personal_check, data=data_check, credential=publisher.check_push):
+         git=git, personal=personal_check, data=data_check, credential=publisher.check_push, to="origin"):
     out = out or sys.stdout
     pr = str(pr).lstrip("#")
     if not pr.isdigit():
@@ -248,7 +253,7 @@ def land(pr, merge=False, timeout=TIMEOUT, interval=30, gh=gh, sleep=time.sleep,
             print(f"#{pr} timeout: {pending} checks pending, mergeable {v['mergeable']}", file=out)
             return 6
         sleep(interval)
-    code = push_head(pr, head0, git, personal, data, credential, out)
+    code = push_head(pr, head0, git, personal, data, credential, out, to)
     if code is not None:
         return code
     for n in range(MERGED_READS):

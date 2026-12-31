@@ -231,6 +231,21 @@ def build_card(app, account, team, units, title, note, boss=None, std=False, cel
     return card, got["source"]
 
 
+def looks(card):
+    """{hero: {`level`, `tier`, `charm`}} of a card: the words that its picture draws under each hero, for the page's own list. The charm line
+    is worded as `tools.card_parts.Parts.set_line` draws it."""
+    out = {}
+    for u in card.get("units", ()):
+        if u["kind"] != "hero":
+            continue
+        look = u.get("look") or {}
+        gems = look.get("set") or {}
+        kind, tier = gems.get("kind", "none"), gems.get("tier") or ""
+        charm = {"none": "", "partial": f"{len(gems.get('gems') or [])} of 3 charms", "set": f"{gems.get('name') or ''} {tier}", "mixed": f"Mixed {tier}"}.get(kind, f"Charm {tier}")
+        out[u["tid"]] = {"level": look.get("level"), "tier": look.get("tier") or None, "charm": charm.strip() or None}
+    return out
+
+
 def digest(card):
     blob = json.dumps({"v": DESIGN_VERSION, "card": card}, sort_keys=True, default=list)
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]

@@ -1,0 +1,12 @@
+{
+  "page": "Search",
+  "title": "Search: a <b>",
+  "shell": {"audience": "site", "hosted": false, "current": "/search?q=x", "section": "", "banners": []},
+  "props": {
+    "titles": true, "longest": 200, "q": "a <b>", "kind": "hero", "says": "2 results in Heroes for a <b>.", "notes": ["Only the first 8 words of the query were used."], "command": "tool search",
+    "kinds": [{"label": "All kinds", "on": false, "count": "9", "href": "/search?q=x"}, {"label": "Heroes", "on": true, "count": "2", "href": "/search?q=x&kind=hero"}],
+    "groups": [{"name": "Skills", "count": "7", "href": "/search?q=x&kind=skill", "rows": [{"href": "/hero/7#skills", "title": "Anna (skills)", "note": "(female text)", "text": [{"text": "hits ", "mark": false}, {"text": "a <b>", "mark": true}]}]}],
+    "rows": [{"href": "/hero/7", "title": "Anna", "note": null, "face": "/art/unit/7", "text": []}],
+    "pager": {"page": 1, "last": 2, "previous": null, "next": "/search?q=x&kind=hero&page=2", "jumps": [{"page": 1, "href": "/search?q=x&kind=hero"}, {"page": 2, "href": "/search?q=x&kind=hero&page=2"}]}
+  }
+}

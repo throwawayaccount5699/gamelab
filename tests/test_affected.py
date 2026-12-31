@@ -13,6 +13,7 @@ TREE = {
     "gamelab/__init__.py": "",
     "gamelab/wire.py": "def decode():\n    return 1\n",
     "gamelab/deep.py": "from gamelab import wire\n",
+    "gamelab/web/ui.py": "",
     "tools/__init__.py": "",
     "tools/one.py": "from gamelab import deep\n",
     "tools/two.py": "def main():\n    import tools.one\n",
@@ -36,6 +37,7 @@ TREE = {
     "tests/__init__.py": "",
     "tests/conftest.py": "",
     "tests/test_wire.py": "from gamelab import wire\n",
+    "tests/test_page.py": "from gamelab.web import ui\n",
     "tests/test_one.py": "from tools import one\n",
     "tests/test_two.py": "import tools.two\n",
     "tests/test_patch.py": "TARGET = 'tools.lonely.X'\n",
@@ -80,6 +82,7 @@ def chosen(graph, *changed):
     ("docs/rules.md", ["links", "reads"]),                          # data: named in code; folder and pattern in a test
     ("docs/other.md", ["links"]),
     ("hosting/worker/index.js", ["node"]),                          # folder
+    ("webui/src/pages/Today.jsx", ["page"]),                        # a React page: what draws with ui.py
 ])
 def test_each_rule_chooses_its_tests(graph, changed, tests):
     assert chosen(graph, changed) == (tests, None, [])
@@ -161,6 +164,11 @@ def test_with_a_map_a_test_is_chosen_by_what_it_used(graph):
     assert mapped(graph, "tests/test_patch.py")[0] == ["patch"]                 # a test file with no record is its own test
     assert mapped(graph, "pyproject.toml", "tools/one.py")[:2] == ([t[11:-3] for t in graph.tests], "pyproject.toml")
     assert mapped(graph, "LICENSE", "tools/one.py")[2] == ["LICENSE"]
+
+
+def test_a_react_page_counts_as_a_change_of_the_renderer_with_a_map_too(graph):
+    used = {**USED, "tests/test_page.py": {"tests/test_page.py", "gamelab/web/ui.py"}}  # the Node child left no record
+    assert graph.mapped(["webui/src/Shell.jsx"], used)[0] == ["tests/test_page.py"]
 
 
 def test_a_file_the_map_cannot_know_goes_by_the_rules(graph, tmp_path):

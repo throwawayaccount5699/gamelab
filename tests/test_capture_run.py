@@ -369,7 +369,6 @@ class EmuSerialPassesThrough(unittest.TestCase):
 
         class Proc:
             returncode = 0
-            pid = 1
 
             def wait(self, timeout=None):
                 return 0

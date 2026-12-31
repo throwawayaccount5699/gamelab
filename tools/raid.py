@@ -172,6 +172,7 @@ from pathlib import Path
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from gamelab import luajit  # noqa: E402
 from gamelab.server import codec  # noqa: E402
 from tools import accounts, lineup, modes  # noqa: E402
 
@@ -1100,11 +1101,13 @@ def _at(doc, *path):
 
 def saved_differences(doc, inputs, run, group, arts):
     """The names of what decides a floor's result and is missing in the result file `doc` or not this run's:
-    `DECIDING` against `inputs` and `run` (`floor_doc`'s), the artifacts tried against `arts` {(id, level)}, and
+    `DECIDING` against `inputs` and `run` (`floor_doc`'s), the engine (only LuaJIT is named), the artifacts tried against `arts` {(id, level)}, and
     `best` when the file has no wins to read. [] means the file is this run's own result."""
     want = {**inputs, "raid": run}
     pairs = [(name, _at(doc, "inputs", *path), _at(want, *path)) for name, path in DECIDING]
     off = [name for name, have, this in pairs if have is _MISSING or have != this]
+    if _at(doc, "inputs", "engine") != _at(inputs, "engine"):
+        off.append("engine")
     try:
         tried = {(a["artifact"], a["level"]) for a in doc["stages"][str(group)]["artifacts"][0]["ranking"]}
     except (KeyError, IndexError, TypeError):
@@ -1859,7 +1862,8 @@ def search(args, fail, out=print):
         f"{[a for a, _ in others]}")
     inputs = {"battle": {"kind": KIND, "std_level": std[0], "mode": RAID_MODE}, "account": prep["account"],
               "seed_list": list(seeds), "seeds": len(seeds), "size": SHAPE[1], "pets": False, "ults": prep["ults"],
-              "key": "time", "pack_hash": lineup.pack_hash(), "captures": [str(c) for c in args.captures]}
+              "key": "time", "pack_hash": lineup.pack_hash(), "captures": [str(c) for c in args.captures],
+              **luajit.stamp()}
     run = {"raid": pick["raid"], "schedule": pick["schedule"], "date": str(s["date"]), "day": pick["day"],
            "phase": pick["phase"], "baseline": std[1], "cap": std[2],
            "phase_floors": [[f[0], *s["cuts"][f[0]]] for f in pick["floors"]], "pool": pool, "funnel": FUNNEL,

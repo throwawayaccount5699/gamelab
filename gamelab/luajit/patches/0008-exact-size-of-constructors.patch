@@ -1,0 +1,324 @@
+A constructor makes a table of exactly the size that Lua 5.4 gives it.
+
+The size decides the order of `pairs` and the length of a table with holes. Six things changed it:
+- the results of a last call or of `...` got one slot too many (TSETM), and that call itself was counted, too;
+- a template table (TDUP) kept the size to which it had grown while its constants were stored;
+- the bytecode dump left out the nil slots at the end of a template, and the size of its hash part. The dump format is changed, so
+  it has its own version number.
+- a template also held the fields (`a = 1`): their keys were there from the start, in another order than that of the text, and even when the
+  value was nil. Now only list items go into templates, and fields are stored one by one, as Lua 5.4 does;
+- on a trace the results of a last call or of `...` were stored one by one, as new keys. Now a call makes the room first (lj_tab_growto). It moves
+  both parts, so all that is known about the table before it counts no more, as after table.clear;
+- the translator may know more entries than the constructor's text has: `[nil] = n` in it gives the size of the hash part, `[nil] = -n` that of
+  the array part (Lua 5.4 stores a long list in groups of 50, but makes room for all of them at once).
+Also table.grow(t, n), for the results of a last call behind more than 50 items: room for n items, and no more.
+
+diff --git a/src/lib_table.c b/src/lib_table.c
+index 167893c..4658aa1 100644
+--- a/src/lib_table.c
++++ b/src/lib_table.c
+@@ -149,6 +149,14 @@ LJLIB_LUA(table_move) /*
+   end
+ */
+ 
++LJLIB_CF(table_grow)
++{
++  GCtab *t = lj_lib_checktab(L, 1);
++  int32_t n = lj_lib_checkint(L, 2);
++  if (n > 0) lj_tab_growto(L, t, (uint32_t)n);
++  return 0;
++}
++
+ LJLIB_CF(table_bseek)		LJLIB_REC(.)
+ {
+   cTValue *o = L->base+1;
+diff --git a/src/lj_asm_x86.h b/src/lj_asm_x86.h
+index 3d68bae..eb89ace 100644
+--- a/src/lj_asm_x86.h
++++ b/src/lj_asm_x86.h
+@@ -152,9 +152,9 @@ static IRRef asm_fuseabase(ASMState *as, IRRef ref)
+   if (irb->o == IR_FLOAD) {
+     IRIns *ira = IR(irb->op1);
+     lj_assertA(irb->op2 == IRFL_TAB_ARRAY, "expected FLOAD TAB_ARRAY");
+-    /* We can avoid the FLOAD of t->array for colocated arrays. */
++    /* We can avoid the FLOAD of t->array for colocated arrays, unless lj_tab_growto moves them. */
+     if (ira->o == IR_TNEW && ira->op1 <= LJ_MAX_COLOSIZE &&
+-	!neverfuse(as) && noconflict(as, irb->op1, IR_NEWREF, 0)) {
++	!neverfuse(as) && noconflict(as, irb->op1, IR_NEWREF, 1)) {
+       as->mrm.ofs = (int32_t)sizeof(GCtab);  /* Ofs to colocated array. */
+       return irb->op1;  /* Table obj. */
+     }
+diff --git a/src/lj_bcdump.h b/src/lj_bcdump.h
+index 074ac0f..5761935 100644
+--- a/src/lj_bcdump.h
++++ b/src/lj_bcdump.h
+@@ -36,7 +36,7 @@
+ /* If you perform *any* kind of private modifications to the bytecode itself
+ ** or to the dump format, you *must* set BCDUMP_VERSION to 0x80 or higher.
+ */
+-#define BCDUMP_VERSION		2
++#define BCDUMP_VERSION		0x82
+ 
+ /* Compatibility flags. */
+ #define BCDUMP_F_BE		0x01
+diff --git a/src/lj_bcread.c b/src/lj_bcread.c
+index c8e884a..da1c0a0 100644
+--- a/src/lj_bcread.c
++++ b/src/lj_bcread.c
+@@ -203,8 +203,9 @@ static void bcread_ktabk(LexState *ls, TValue *o, GCtab *t)
+ static GCtab *bcread_ktab(LexState *ls)
+ {
+   MSize narray = bcread_uleb128(ls);
++  MSize hsize = bcread_uleb128(ls);
+   MSize nhash = bcread_uleb128(ls);
+-  GCtab *t = lj_tab_new(ls->L, narray, hsize2hbits(nhash));
++  GCtab *t = lj_tab_new(ls->L, narray, hsize2hbits(hsize));
+   if (narray) {  /* Read array entries. */
+     MSize i;
+     TValue *o = tvref(t->array);
+diff --git a/src/lj_bcwrite.c b/src/lj_bcwrite.c
+index a0230ef..68badde 100644
+--- a/src/lj_bcwrite.c
++++ b/src/lj_bcwrite.c
+@@ -9,6 +9,7 @@
+ #include "lj_obj.h"
+ #include "lj_gc.h"
+ #include "lj_buf.h"
++#include "lj_tab.h"
+ #include "lj_bc.h"
+ #if LJ_HASFFI
+ #include "lj_ctype.h"
+@@ -152,15 +153,7 @@ static void bcwrite_ktab_sorted_hash(BCWriteCtx *ctx, Node *node, MSize nhash)
+ /* Write a template table. */
+ static void bcwrite_ktab(BCWriteCtx *ctx, char *p, const GCtab *t)
+ {
+-  MSize narray = 0, nhash = 0;
+-  if (t->asize > 0) {  /* Determine max. length of array part. */
+-    ptrdiff_t i;
+-    TValue *array = tvref(t->array);
+-    for (i = (ptrdiff_t)t->asize-1; i >= 0; i--)
+-      if (!tvisnil(&array[i]))
+-	break;
+-    narray = (MSize)(i+1);
+-  }
++  MSize narray = t->asize, nhash = 0;  /* The array part keeps its nil slots. */
+   if (t->hmask > 0) {  /* Count number of used hash slots. */
+     MSize i, hmask = t->hmask;
+     Node *node = noderef(t->node);
+@@ -169,6 +162,7 @@ static void bcwrite_ktab(BCWriteCtx *ctx, char *p, const GCtab *t)
+   }
+   /* Write number of array slots and hash slots. */
+   p = lj_strfmt_wuleb128(p, narray);
++  p = lj_strfmt_wuleb128(p, lj_tab_hsize(t));
+   p = lj_strfmt_wuleb128(p, nhash);
+   ctx->sb.w = p;
+   if (narray) {  /* Write array entries (may contain nil). */
+@@ -229,7 +223,7 @@ static void bcwrite_kgc(BCWriteCtx *ctx, GCproto *pt)
+       lj_assertBCW(o->gch.gct == ~LJ_TTAB,
+ 		   "bad constant GC type %d", o->gch.gct);
+       tp = BCDUMP_KGC_TAB;
+-      need = 1+2*5;
++      need = 1+3*5;
+     }
+     /* Write constant type. */
+     p = lj_buf_more(&ctx->sb, need);
+diff --git a/src/lj_ircall.h b/src/lj_ircall.h
+index 7fdb2aa..708d3e9 100644
+--- a/src/lj_ircall.h
++++ b/src/lj_ircall.h
+@@ -191,6 +191,7 @@ typedef struct CCallInfo {
+   _(ANY,	lj_func_inituv,		3,   S, NIL, 0) \
+   _(ANY,	lj_func_uvopen,		2,   S, INT, CCI_L) \
+   _(ANY,	lj_tab_newkey,		3,   S, PGC, CCI_L|CCI_T) \
++  _(ANY,	lj_tab_growto,		3,   S, NIL, CCI_L|CCI_T) \
+   _(ANY,	lj_tab_keyindex,	2,  FL, INT, 0) \
+   _(ANY,	lj_vm_next,		2,  FL, PTR, 0) \
+   _(ANY,	lj_tab_len,		1,  FS, INT, 0) \
+diff --git a/src/lj_opt_mem.c b/src/lj_opt_mem.c
+index 4118eb0..f6e2ef9 100644
+--- a/src/lj_opt_mem.c
++++ b/src/lj_opt_mem.c
+@@ -72,15 +72,17 @@ static AliasRet aa_table(jit_State *J, IRRef ta, IRRef tb)
+   return aa_escape(J, taba, tabb);
+ }
+ 
+-/* Check whether there's no aliasing table.clear. */
++/* Check whether there's no aliasing table.clear, or lj_tab_growto, which moves both parts, too. */
+ static int fwd_aa_tab_clear(jit_State *J, IRRef lim, IRRef ta)
+ {
+   IRRef ref = J->chain[IR_CALLS];
+   while (ref > lim) {
+     IRIns *calls = IR(ref);
+-    if (calls->op2 == IRCALL_lj_tab_clear &&
+-	(ta == calls->op1 || aa_table(J, ta, calls->op1) != ALIAS_NO))
+-      return 0;  /* Conflict. */
++    if (calls->op2 == IRCALL_lj_tab_clear || calls->op2 == IRCALL_lj_tab_growto) {
++      IRRef tb = calls->op2 == IRCALL_lj_tab_clear ? calls->op1 : IR(calls->op1)->op1;
++      if (ta == tb || aa_table(J, ta, tb) != ALIAS_NO)
++	return 0;  /* Conflict. */
++    }
+     ref = calls->prev;
+   }
+   return 1;  /* No conflict. Can safely FOLD/CSE. */
+diff --git a/src/lj_parse.c b/src/lj_parse.c
+index cd59e71..f738660 100644
+--- a/src/lj_parse.c
++++ b/src/lj_parse.c
+@@ -1717,6 +1717,7 @@ static void expr_table(LexState *ls, ExpDesc *e)
+   int vcall = 0, needarr = 0;
+   uint32_t narr = 1;  /* First array index. */
+   uint32_t nhash = 0;  /* Number of hash entries. */
++  uint32_t hsize = 0, asize = 0;
+   BCReg freg = fs->freereg;
+   BCPos pc = bcemit_AD(fs, BC_TNEW, freg, 0);
+   expr_init(e, VNONRELOC, freg);
+@@ -1729,7 +1730,16 @@ static void expr_table(LexState *ls, ExpDesc *e)
+     vcall = 0;
+     if (ls->tok == '[') {
+       expr_bracket(ls, &key);  /* Already calls expr_toval. */
+-      brk = !(expr_isk(&key) && key.k == VKSTR);
++      if (key.k == VKNIL && ls->tok == '=') {  /* From the translator: '[nil]=n' is the size of the hash part, and '[nil]=-n' that of the array part. */
++	lua_Number size;
++	lj_lex_next(ls);
++	expr(ls, &val);
++	if (!expr_isnumk(&val)) err_syntax(ls, LJ_ERR_XSYNTAX);
++	size = numberVnum(expr_numtv(&val));
++	if (size < 0) asize = (uint32_t)-size; else hsize = (uint32_t)size;
++	goto next;
++      }
++      brk = 1;
+       if (!expr_isk(&key)) expr_index(fs, e, &key);
+       nhash++;
+       lex_check(ls, '=');
+@@ -1745,8 +1755,7 @@ static void expr_table(LexState *ls, ExpDesc *e)
+       needarr = vcall = 1;
+     }
+     expr(ls, &val);
+-    if (expr_isk(&key) && key.k != VKNIL &&
+-	(key.k == VKSTR || (!brk && expr_isk_nojump(&val)))) {
++    if (key.k == VKNUM && !brk && expr_isk_nojump(&val)) {
+       TValue k, *v;
+       if (!t) {  /* Create template table on demand. */
+ 	BCReg kidx;
+@@ -1758,20 +1767,13 @@ static void expr_table(LexState *ls, ExpDesc *e)
+       expr_kvalue(fs, &k, &key);
+       v = lj_tab_set(fs->L, t, &k);
+       lj_gc_anybarriert(fs->L, t);
+-      if (expr_isk_nojump(&val)) {  /* Add const key/value to template table. */
+-	expr_kvalue(fs, v, &val);
+-	/* Mark nil value with table value itself to preserve the key. */
+-	if (key.k == VKSTR && tvisnil(v)) settabV(fs->L, v, t);
+-      } else {  /* Preserve the key for the following non-const store.  */
+-	settabV(fs->L, v, t);
+-	goto nonconst;
+-      }
++      expr_kvalue(fs, v, &val);  /* Add const value to template table. */
+     } else {
+-    nonconst:
+       if (val.k != VCALL) { expr_toanyreg(fs, &val); vcall = 0; }
+       if (expr_isk(&key)) expr_index(fs, e, &key);
+       bcemit_store(fs, e, &val);
+     }
++  next:
+     fs->freereg = freg;
+     if (!lex_opt(ls, ',') && !lex_opt(ls, ';')) break;
+   }
+@@ -1788,6 +1790,7 @@ static void expr_table(LexState *ls, ExpDesc *e)
+     if (narr > 256) { fs->pc--; ilp--; }
+     ilp->ins = BCINS_AD(BC_TSETM, freg, const_num(fs, &en));
+     setbc_b(&ilp[-1].ins, 0);
++    if (--narr == 1) needarr = 0;  /* TSETM makes the room for the results. */
+   }
+   if (pc == fs->pc-1) {  /* Make expr relocable if possible. */
+     e->u.s.info = pc;
+@@ -1796,14 +1799,16 @@ static void expr_table(LexState *ls, ExpDesc *e)
+   } else {
+     e->k = VNONRELOC;  /* May have been changed by expr_index. */
+   }
++  if (hsize) nhash = hsize;
++  if (asize) { narr = asize+1; needarr = 1; }
+   if (!t) {  /* Construct TNEW RD: hhhhhaaaaaaaaaaa. */
+     BCIns *ip = &fs->bcbase[pc].ins;
+     if (!needarr) narr = 0;
+     else if (narr > 0x7ff) narr = 0x7ff;
+     setbc_d(ip, narr|(hsize2hbits(nhash)<<11));
+   } else {
+-    if (needarr && t->asize < narr)
+-      lj_tab_reasize(fs->L, t, narr-1);
++    /* The exact sizes, whatever the template grew to. */
++    lj_tab_resize(fs->L, t, needarr ? narr : 0, hsize2hbits(nhash));
+     lj_gc_check(fs->L);
+   }
+ }
+diff --git a/src/lj_record.c b/src/lj_record.c
+index 8819bc5..fbc02e3 100644
+--- a/src/lj_record.c
++++ b/src/lj_record.c
+@@ -1768,6 +1768,13 @@ static void rec_tsetm(jit_State *J, BCReg ra, BCReg rn, int32_t i)
+     rec_idx_bump(J, &ix);
+   }
+ #endif
++  if (ra < rn) {  /* As in the interpreter: the array part gets the exact size first. */
++    int32_t last = i + (int32_t)(rn-ra) - 1;
++    TRef asizeref = emitir(IRTI(IR_FLOAD), ix.tab, IRFL_TAB_ASIZE);
++    if (!(tref_isk(asizeref) && last < IR(tref_ref(asizeref))->i))
++      lj_ir_call(J, IRCALL_lj_tab_growto, ix.tab, lj_ir_kint(J, last));
++    lj_tab_growto(J->L, t, (uint32_t)last);
++  }
+   for (; ra < rn; i++, ra++) {
+     setintV(&ix.keyv, i);
+     ix.key = lj_ir_kint(J, i);
+diff --git a/src/lj_tab.c b/src/lj_tab.c
+index d479469..b334bfa 100644
+--- a/src/lj_tab.c
++++ b/src/lj_tab.c
+@@ -341,9 +341,22 @@ static void rehashtab(lua_State *L, GCtab *t, cTValue *ek)
+   lj_tab_resize(L, t, opt ? opt+1 : 0, hsize2hbits(total));
+ }
+ 
++/* Number of nodes in the hash part. */
++MSize lj_tab_hsize(const GCtab *t)
++{
++  if (isonenode(t)) return 1;
++  return t->hmask > 0 ? t->hmask+1 : 0;
++}
++
+ void lj_tab_reasize(lua_State *L, GCtab *t, uint32_t nasize)
+ {
+-  lj_tab_resize(L, t, nasize+1, isonenode(t) ? HBITS_ONE : t->hmask > 0 ? lj_fls(t->hmask)+1 : 0);
++  lj_tab_resize(L, t, nasize+1, hsize2hbits(lj_tab_hsize(t)));
++}
++
++/* Room for the last item of a constructor, and no more. */
++void lj_tab_growto(lua_State *L, GCtab *t, uint32_t last)
++{
++  if (last >= t->asize) lj_tab_reasize(L, t, last);
+ }
+ 
+ /* -- Table getters ------------------------------------------------------- */
+diff --git a/src/lj_tab.h b/src/lj_tab.h
+index d95f33b..e126c87 100644
+--- a/src/lj_tab.h
++++ b/src/lj_tab.h
+@@ -107,6 +107,8 @@ LJ_FUNC uint32_t LJ_FASTCALL lj_tab_keyindex(GCtab *t, cTValue *key);
+ LJ_FUNCA int lj_tab_next(GCtab *t, cTValue *key, TValue *o);
+ LJ_FUNCA MSize LJ_FASTCALL lj_tab_len(GCtab *t);
+ LJ_FUNC int32_t lj_tab_bseek(GCtab *t, double v);
++LJ_FUNC void lj_tab_growto(lua_State *L, GCtab *t, uint32_t last);
++LJ_FUNC MSize lj_tab_hsize(const GCtab *t);
+ LJ_FUNC int32_t lj_tab_raise(GCtab *t, int32_t key);
+ LJ_FUNC cTValue *lj_tab_hrefn(lua_State *L, GCtab *t, double v);
+ #if LJ_HASJIT
+diff --git a/src/vm_x64.dasc b/src/vm_x64.dasc
+index ccecf16..e3219d3 100644
+--- a/src/vm_x64.dasc
++++ b/src/vm_x64.dasc
+@@ -4088,7 +4088,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
+     |  mov L:CARG1, SAVE_L
+     |  mov L:CARG1->base, BASE		// Caveat: CARG2/CARG3 may be BASE.
+     |  mov CARG2, TAB:RB
+-    |  mov CARG3d, RDd
++    |  lea CARG3d, [RDd-1]		// The last index: Lua 5.4 makes no spare slot.
+     |  mov L:RB, L:CARG1
+     |  mov SAVE_PC, PC
+     |  call extern lj_tab_reasize	// (lua_State *L, GCtab *t, int nasize)

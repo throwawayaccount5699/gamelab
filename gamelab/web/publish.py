@@ -10,7 +10,8 @@ the domain, the account and the token. The rules:
   cloudflare/workers-sdk at wrangler@4.177.0: helpers/assets.ts, print-bindings.ts), and its own log file holds every message
   whatever the level (wrangler/src/logger.ts), so that one is off, pointed into the work folder and removed.
 - The keys reach wrangler on standard input (`--secrets-file /dev/stdin`, deploy-helpers/src/deploy/helpers/parse-bulk-input.ts):
-  never in an argument, in the environment or on disk. The token is in the environment, in the one variable wrangler reads.
+  never in an argument, in the environment or on disk. The token is in the environment, in the one variable wrangler reads. It
+  comes from the token store (gamelab/vault.py), whose passphrase the maintainer types once for each command.
 - Wrangler is the one of hosting/wrangler, installed by `npm ci` from the committed lockfile and started by its path: nothing is
   fetched at the moment the token is handed over.
 - Only our own Worker: a config with another name is refused. A token for Workers covers every Worker of the account.
@@ -19,6 +20,7 @@ the domain, the account and the token. The rules:
 import collections
 import contextlib
 import datetime
+import functools
 import hashlib
 import http.client
 import json
@@ -31,6 +33,7 @@ import subprocess
 import time
 from pathlib import Path
 
+from gamelab import vault
 from gamelab.paths import REPO_ROOT, ensure_outside_repo
 from gamelab.web import export
 
@@ -46,7 +49,6 @@ FILES = {
     "host": ("site.host", r"[a-z0-9-]+(?:\.[a-z0-9-]+)+"),
     "account": ("cloudflare.account", "[0-9a-f]{32}"),
     "database": ("cloudflare.database", "[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"),
-    "token": ("cloudflare.token", "[A-Za-z0-9_-]{20,}"),
 }
 CODE_LETTERS, CODE_SECS = "ABCDEFGHJKMNPQRSTUVWXYZ23456789", 600  # no I, L, O, 0 or 1
 
@@ -74,14 +76,40 @@ def setting(work, what):
     return text
 
 
+def has_token():
+    """PublishError when the store has no token of Cloudflare; asks nothing."""
+    try:
+        if vault.CLOUDFLARE not in vault.names():
+            raise PublishError("no token of Cloudflare is stored: the maintainer runs scripts/vault.py put cloudflare", 2)
+        vault.read(vault.CLOUDFLARE)
+    except vault.Refused as ex:
+        raise PublishError(str(ex), 5) from None
+
+
+@functools.cache
+def stored_token():
+    """The token of Cloudflare, for the passphrase typed now; the later calls of this process get the same one unasked."""
+    try:
+        token = vault.token(vault.CLOUDFLARE)
+    except vault.Refused as ex:
+        raise PublishError(str(ex), 5) from None
+    if not token:
+        raise PublishError("wrong passphrase, or the stored token of Cloudflare was changed", 5)
+    if not re.fullmatch("[A-Za-z0-9_-]{20,}", token):
+        raise PublishError("what is stored as cloudflare does not have the form of a token of Cloudflare", 2)
+    return token
+
+
 class Settings:
     """What a call of wrangler needs, and the removal of it from what wrangler says."""
 
     quotable = True  # every value that wrangler could repeat is known, so its scrubbed last line may be printed
+    token = property(lambda self: stored_token())
 
     def __init__(self, work, hosting=None):
         self.work, self.out = Path(work), ensure_outside_repo(Path(work) / "hosting")
-        self.host, self.account, self.database, self.token = (setting(work, w) for w in ("host", "account", "database", "token"))
+        self.host, self.account, self.database = (setting(work, w) for w in ("host", "account", "database"))
+        has_token()
         try:
             self.prefix = export.read_prefix(work)
             self.keys = export.read_cipher(work)
@@ -108,7 +136,8 @@ class Emergency(Settings):
 
     def __init__(self, work, hosting=None):  # not Settings.__init__, which refuses without all of them
         self.work, self.out = Path(work), ensure_outside_repo(Path(work) / "hosting")
-        self.account, self.token = setting(work, "account"), setting(work, "token")
+        self.account = setting(work, "account")
+        has_token()
         self.hosting = Path(hosting or HOSTING)
         self.wrangler = installed(self.hosting / "wrangler", locked=False)
         self.host = self.database = None
@@ -304,6 +333,7 @@ def takedown(work, database=False, hosting=None, runner=run, say=print):
     """Delete our Worker at Cloudflare, and with it every version, the uploaded files and the secret; `database`: the passkeys
     and sessions too. The Worker goes first: without it nothing is served, whatever happens to the rest."""
     s = Emergency(work, hosting)
+    stored_token()  # here, because the two steps below go on after an error and would ask twice
     s.config()
     failed = None
     try:
@@ -355,12 +385,14 @@ def gate(work, action, ident=None, hosting=None, runner=run, say=print, now=time
     if action == "remove" and not re.fullmatch("[0-9a-f]{4,64}", ident or ""):
         raise PublishError("a passkey is named by 4 or more characters of its id, as `gate list` prints it", 2)
     s = Settings(work, hosting)
+    stored_token()  # here, because the life of a new code begins below and the passphrase takes time
     write_config(s, library=False)
     if action == "invite":
         code = "".join(secrets.choice(CODE_LETTERS) for _ in range(10))
         execute(s, "INSERT OR REPLACE INTO invites (id, hash, expires, tries) VALUES "
                    f"(1, '{hashlib.sha256(code.encode('ascii')).hexdigest()}', {int(now()) + CODE_SECS}, 0)", runner)
-        say(f"code: {code[:5]}-{code[5:]}, for one device, 10 minutes; an older code is dead")
+        say(f"code: {code[:5]}-{code[5:]}, for one device, 10 minutes; type it on that device at /auth/register of the site "
+            '(sign-in page, "New device? Enter a code"); an older code is dead')
     elif action == "list":
         rows = passkeys(s, runner)
         say(f"passkeys: {len(rows)}")
@@ -382,10 +414,14 @@ def gate(work, action, ident=None, hosting=None, runner=run, say=print, now=time
 
 # ---- the probe -------------------------------------------------------------------------------------------------------
 
-CLOSED = ("/", "/account", "/today", "/modes", "/upgrades", "/stage/1", "/hero/1?q=1", "/search", "/search?q=a", "/search/titles.json",
-          "/lore/unlisted", "/no-such-page", "//account", "/%2e%2e/account", "/share/1/a.png")
+CLOSED = ("/", "/lines", "/account", "/today", "/modes", "/upgrades", "/stage/1", "/hero/1?q=1", "/search", "/search?q=a", "/search/titles.json",
+          "/lore/unlisted", "/no-such-page", "/auth/device", "//account", "/%2e%2e/account", "/share/1/a.png")
 OPEN = ("/glossary", "/lore")
 UNCACHED = (None, "DYNAMIC", "BYPASS")
+# The script that Cloudflare's bot protection adds to an HTML reply. It holds the request's own id, so no two replies are equal
+# with it (MEASURED at the first launch); the site's Content-Security-Policy keeps it from running.
+BOT_SCRIPT = re.compile(rb"<script>\(function\(\)\{function c\(\)\{(?:(?!</?script)[^<])*?window\.__CF\$cv\$params="
+                        rb"\{r:'[0-9a-f]+',t:'[A-Za-z0-9+/=]+'\};(?:(?!</?script)[^<])*\}\)\(\);</script>")
 
 
 def fetch(host, method, path):
@@ -416,6 +452,9 @@ def probe(work, say=print, note=print, get=fetch):
         except (OSError, http.client.HTTPException) as ex:
             note(f"  {method} {path}: no answer ({type(ex).__name__})")
             return None, b""
+        if "%2e" in path and (status, headers.get("server"), headers.get("cf-ray")) == (400, "cloudflare", "-"):
+            return "edge", b""  # Cloudflare refuses the address itself, before any Worker or cache: the reply has no request id
+        body = BOT_SCRIPT.sub(b"", body, count=1)
         if headers.get("cf-cache-status") not in UNCACHED or not re.search("no-store|private", headers.get("cache-control", "")):
             cached += 1
             note(f"  {method} {path}: could be cached")
@@ -427,6 +466,9 @@ def probe(work, say=print, note=print, get=fetch):
         shown = "/FOLDER/p/000.bin" if path in files[1:] else path
         before = cached
         status, body = ask(method, path)
+        if status == "edge":
+            refused += 1
+            continue
         shows = status is not None and status != 429 and status < 500
         if method == "GET":
             page = body if page is None and status == 401 else page

@@ -37,6 +37,7 @@ Rules, each with how it was confirmed (tests/test_affected.py has a hand-made tr
 | reach | a test is affected by every file its imports and mentions lead to, however far |
 | data | a changed file that is no module: every module with its path or its file name in such a string counts as changed |
 | folder | a test file that names a top folder (`"docs"`) or a pattern (`"*.md"`) is affected by every such file |
+| web ui | a changed file under `webui/` (the React pages, which Node reads) counts as a change of `gamelab/web/ui.py`, with a map too |
 | walks | a test that reads code as data (an audit of every tool, a link check) is in WALKS with the folders it reads. A run of every test under `scripts/flame.py run` records what each test opened, and `--verify` names each file that no rule here explains: that is how a row gets into WALKS |
 | everything | `pyproject.toml`, `uv.lock`, a `conftest.py`, a `tests/__init__.py`, or a module that is gone: every test |
 
@@ -63,6 +64,7 @@ FILE_NAME = re.compile(r"(?:[\w.-]+/)*(\w+\.py)")
 # Test files that read files as data, and the folders they read. MEASURED: `--verify` on a profiled run of every test
 # named these 12 of 267 test files; with these rows it explains 1,017 of 1,017 test processes. "" is the whole tree.
 CODE = ("gamelab/", "tools/", "scripts/")
+WEBUI, WEBUI_CODE = "webui/", "gamelab/web/ui.py"
 WALKS = {
     "tests/test_check_personal.py": ("",),              # the check reads every tracked file
     "tests/test_notes_names.py": ("",),                 # it looks for the notes folder's name in every tracked file
@@ -224,6 +226,8 @@ class Graph:
             return {changed}, {t for t, folders in self.walks.items() if changed.startswith(folders)}, None
         suffix = "*" + name[name.rindex("."):] if "." in name else None
         modules = {r for r in self.files if name in self.tokens[r] or changed in self.text[r]}
+        if changed.startswith(WEBUI) and WEBUI_CODE in self.files:
+            modules.add(WEBUI_CODE)
         direct = {t for t in self.tests if (top and top in self.tokens[t]) or (suffix and suffix in self.tokens[t])}
         direct |= {t for t, folders in self.walks.items() if changed.startswith(folders)}
         return modules, direct, None
@@ -256,7 +260,9 @@ class Graph:
         for file in sorted(changed):
             mods, tests, _ = self.carriers(file)
             direct |= tests  # WALKS and the folder rule hold with a map too: a child that left no record may do the reading
-            if file in added:  # what names a new file counts as changed; a new module is used only through a changed one
+            # What names a new file counts as changed; a new module is used only through a changed one. Node reads webui/ and
+            # leaves no record, so the map knows none of its files.
+            if file in added or file.startswith(WEBUI):
                 changed |= mods
         by_rules = set(self.affected(changed)[0])
         hit = [t for t in self.tests

@@ -12,8 +12,8 @@ get() { curl -s -o "$T/body" -D "$T/head" -w '%{http_code}\n' "https://$H$1"; }
 ```
 
 **Take it down** when a check says so: `.venv/bin/python -m tools.web takedown`, in the repository. It deletes our Worker
-only, and asks nothing. It needs `cloudflare.account` and `cloudflare.token` of `WORK/keys/` and the installed wrangler,
-nothing else. **When it fails**, by hand: Cloudflare's dashboard, Workers & Pages, `stage-browser`, Settings, Delete. Then
+only, and asks for the passphrase of the stored token, nothing else. It needs `cloudflare.account` of `WORK/keys/`, that token
+(`scripts/vault.py put cloudflare`) and the installed wrangler. **When it fails**, by hand: Cloudflare's dashboard, Workers & Pages, `stage-browser`, Settings, Delete. Then
 `get /account` must no longer answer from the Worker. With `--database` the passkeys go too, and every device registers again
 afterwards.
 
@@ -35,7 +35,7 @@ the repository.
 
 ```sh
 get /no-such-page; cp "$T/body" "$T/refusal"
-for a in / /account /stage/1 /search '/search?q=a' /search/titles.json /lore/unlisted /modes /p/000.bin \
+for a in / /account /auth/device /stage/1 /search '/search?q=a' /search/titles.json /lore/unlisted /modes /p/000.bin \
          /00000000000000000000000000000000/p/000.bin; do printf '%s ' "$a"; get "$a"; cmp "$T/body" "$T/refusal"; done
 ```
 
@@ -84,7 +84,7 @@ nothing else open, and note the minute (UTC):
 
 1. signed in, the largest stage or lore page of the list (reload);
 2. signed in, `/search/titles.json` (reload), the largest reply there is;
-3. sign out at `/auth/register`, sign in: 3 times a minute, for 7 minutes. More runs into our own limit of 10 requests.
+3. sign out at `/auth/device`, sign in: 3 times a minute, for 7 minutes. More runs into our own limit of 10 requests.
 
 Then read the figures: dashboard, our Worker, Metrics, CPU time P50 and P99, and Errors by outcome. Or, with a token that has
 the right to read the account's analytics (the deploy token does not):

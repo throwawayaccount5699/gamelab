@@ -15,7 +15,7 @@ labels of a private work list: read them as opaque names.
 | [design.md](design.md) | Builds and where things are in each, order of work, architecture, open blockers. |
 | [data-policy.md](data-policy.md) | Rule #1: what may and may not be in the repository, personal information included, and how it is enforced. |
 | [agent_collaboration.md](agent_collaboration.md) | How agents share results: message blocks, evidence tags, what an agent may do unattended. |
-| [emulator.md](emulator.md) | Live testing on the Android emulator (MuMuPlayer): setup, offline and own-session rules. |
+| [emulator.md](emulator.md) | Live testing on the Android emulator (LDPlayer): setup, offline and own-session rules. |
 | [accounts.md](accounts.md) | ENV-2: the game account as an explicit choice: the registry in `WORK/keys`, `--acct`, `tools.accounts` and the contract per tool. |
 | [agents/issue-tracker.md](agents/issue-tracker.md) | For the engineering skills: where issues live, how to read them, and the draft file an agent writes instead of posting. |
 | [agents/triage-labels.md](agents/triage-labels.md) | For the engineering skills: the five triage labels. |
@@ -43,10 +43,11 @@ labels of a private work list: read them as opaque names.
 |---|---|
 | [sim/rules.md](sim/rules.md) | Battle rules contract: each formula and how it was confirmed; each recorded battle is replayed on the pack of its battle-server version, and `tools.replay_all` prints how many reproduce. |
 | [sim/optimizer.md](sim/optimizer.md) | Formation optimizer (OPT): team search over the hosted engine, method and measured quality. |
-| [second-machine.md](second-machine.md) | Run-only second machine (Windows PC): searches and gates driven from the Mac by `scripts/pc.py` under WSL (ENV-8: verbs, allowed runs, refusals, equality checks, result paths, the gate); the native Windows root and the SMB share as the fallback (OPT-37). |
+| [second-machine.md](second-machine.md) | The PC (Ubuntu under WSL): where the project lives, and its run root for searches and gates by `scripts/pc.py`, on the PC itself or over SSH (ENV-8: verbs, allowed runs, refusals, equality checks, result paths, the gate); the native Windows root and the SMB share as the fallback (OPT-37). |
 
 ## Local browser (WEB)
 
 | Document | What it covers |
 |---|---|
+| [../DESIGN.md](../DESIGN.md) | The design of the website: who decided what, the screens and their one idea, navigation, Home, the look on `theme-neutral`, where React runs. A change of a screen follows it or changes it first. |
 | [web/README.md](web/README.md) | The local stage and hero browser (WEB-1, WEB-2): how to run `tools.web build`, `check` and `serve`; what each number is, which runtime owns it and how it was confirmed; the English text rules and their counts; replay and process safety. |

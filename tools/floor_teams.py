@@ -48,13 +48,14 @@ import sys
 from collections import Counter
 from pathlib import Path
 
+from gamelab import luajit
 from gamelab.paths import InsideRepoError, ensure_outside_repo, work_dir
 from gamelab.sim import search_key
 from tools import accounts, lineup, lineup_seeds, modes
 
 MODES = ("legend-trial", "dura")
 MIN_FRESH = 10   # fresh seeds a team must win, all of them, to be called sure
-SETUP = ("uid", "login_ms", "state", "pack_hash", "template_hash", "ults")
+SETUP = ("uid", "login_ms", "state", "pack_hash", "template_hash", "ults", "engine")
 
 
 class Refused(ValueError):
@@ -121,7 +122,7 @@ def setup_of(inputs):
 
 
 def same_setup(inputs, today):
-    """Whether a saved file was played with this run's account, login, pack, template and ults (`today`: `setup_of` of this run),
+    """Whether a saved file was played with this run's account, login, pack, template, ults and engine (`today`: `setup_of` of this run),
     and without a what-if."""
     return not inputs.get("what_if") and setup_of(inputs) == setup_of(today)
 
@@ -256,7 +257,8 @@ class Run:
         return {"tool": "floor_teams", "captures": [str(c) for c in args.captures], "ults": self.ults, "seeds": len(first),
                 "fresh": len(fresh), "seed_list": [*first, *fresh], "size": 5,
                 "battle": {"kind": args.mode, "std_level": 0, "mode": self.mode}, "stages": [group], "pets": pets,
-                "template_hash": self.template_hash, "pack_hash": lineup.pack_hash(), "account": self.account}
+                "template_hash": self.template_hash, "pack_hash": lineup.pack_hash(), "account": self.account,
+                **luajit.stamp()}
 
 
 def write(path, doc):

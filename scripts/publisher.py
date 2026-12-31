@@ -28,10 +28,10 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import issue_row  # noqa: E402
+import github  # noqa: E402
 from check_personal import data_machine  # noqa: E402
 from gamelab import paths  # noqa: E402
-from issue_row import Stop  # noqa: E402
+from github import Stop  # noqa: E402
 from notes import clean_env  # noqa: E402
 
 LOGIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*")
@@ -59,7 +59,7 @@ def asks():
 def guard(repo, used, how):
     """Stop(5) when `repo` is the public repository and `used()` is not the login that may write to it."""
     account = (login() or "").casefold()
-    visibility, _, owner = issue_row.code_gh("api", f"repos/{repo}", "--jq",
+    visibility, _, owner = github.code_gh("api", f"repos/{repo}", "--jq",
                                              '"\\(.visibility) \\(.owner.login)"').strip().partition(" ")
     if visibility in ("private", "internal") and owner.casefold() != account:
         return
@@ -72,14 +72,14 @@ def guard(repo, used, how):
 def check_gh():
     """Stop(5) when `gh` would write to the public repository with another credential than the named one."""
     if asks():
-        guard("{owner}/{repo}", lambda: issue_row.code_gh("api", "user", "--jq", ".login"), "gh")
+        guard("{owner}/{repo}", lambda: github.code_gh("api", "user", "--jq", ".login"), "gh")
 
 
 def ask(command, env, text=None, timeout=60):
     """The output of a command that handles a token, "" when it fails: its messages are never shown."""
     given = {"stdin": subprocess.DEVNULL} if text is None else {"input": text}
     try:
-        p = subprocess.run(command, cwd=issue_row.ROOT, env=env, capture_output=True, text=True, timeout=timeout,
+        p = subprocess.run(command, cwd=github.ROOT, env=env, capture_output=True, text=True, timeout=timeout,
                            **given)
     except (OSError, ValueError, subprocess.TimeoutExpired):  # ValueError: the output is not UTF-8
         return ""

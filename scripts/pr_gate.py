@@ -27,6 +27,9 @@ When the PC gives no count (not reachable, no config, no room, a refusal, its ti
 and the line says why. --here asks for that. When the change means every test, they run here too: `pc.py test` takes
 chosen tests only.
 
+On the PC itself (a config with `here`, scripts/pc.py) --changed runs every chosen test here, as with --here, and each call
+starts itself once more under the cap of `scripts/pc.py threads`, which holds it like any run.
+
 --after-pc runs the data check, the personal check and the tests whose ids are in FILE, one a line: the ones the PC
 skipped. A test that is skipped here too ran nowhere, so it fails the line.
 
@@ -44,6 +47,10 @@ list. The check is started there all the same, and it ends with exit 3 before an
 included. With --on-pc that line says `SKIPPED, left for the Mac` and does not fail the gate. A finding (exit 1) or an
 error (exit 2) fails with the option as without it.
 
+The `web ui` line (scripts/webui_build.py) says whether the React pages could be built. Without Node or the packages it fails,
+with the reason that the skipped tests give too: every page of the site is drawn with them, so about half of the web tests skip.
+On the PC it says SKIPPED instead, as those tests run on the Mac afterwards, where one skipped again fails.
+
 The `coverage` line (tools.capture_coverage, PROTO-8) runs after pytest, with or without --no-tests, and fails the gate
 when a capture frame has an unknown field; it says SKIPPED, and passes, when the captures or the request key are missing.
 
@@ -54,6 +61,7 @@ repo and runs the same command there with the same work folder. Battle lines are
 data). `deep D of E` in that line counts the battles equal in every number (SIM-19); it does not decide the gate.
 """
 import argparse
+import os
 import re
 import signal
 import subprocess
@@ -120,6 +128,18 @@ def pc_tests(tests):
     return (passed, skipped, failed, total, seconds), re.findall(r"^failed: (\S+::.*)$", p.stdout, re.M), left
 
 
+def on_the_pc():
+    """(scripts/pc.py, its config) when this machine is the PC itself (`here`), else (None, None)."""
+    if not (ROOT / "scripts" / "pc.py").is_file():
+        return None, None
+    try:
+        from scripts import pc
+        config = pc.here_config()
+    except Exception:  # code of the tree that cannot be loaded, or a bad work folder: the lines of the gate name it
+        return None, None
+    return (pc, config) if config else (None, None)
+
+
 def files_of(ids):
     return sorted({i.partition("::")[0] for i in ids})
 
@@ -180,10 +200,11 @@ def skips_itself(tests):
     return found
 
 
-def run_changed(base, jobs, here=False):
+def run_changed(base, jobs, here=False, is_pc=False):
     """The tests that the change since `base` can affect (scripts/affected.py). A step's check, never the gate of a tree:
     its line says `changed only` and `no gate`, so that it cannot pass for the line of every test. They run on the PC,
-    and here what the PC skipped; all of them here with `here`, or when the PC gives no count.
+    and here what the PC skipped; all of them here with `here`, when this machine is the PC (`is_pc`), or when the PC gives
+    no count.
     scripts/affected.py is loaded here and not at the top: the PC runs this file's compile lines in trees that have this
     file alone (scripts/pc_remote.py COMPILE)."""
     from scripts import affected
@@ -198,13 +219,14 @@ def run_changed(base, jobs, here=False):
         return True, (f"pytest (changed only): PASS 0 of {len(graph.tests)} test files: no test reads the "
                       f"{len(changed)} changed files, {source}; no gate")
     end = f"{len(tests)} of {len(graph.tests)} test files, {source}; no gate"
+    here = here or is_pc
     whole = [] if here else skips_itself(tests)
     counts, bad, left = (None, "--here", []) if here else \
         (None, f"a file may skip itself as a whole: {pytest_parts.named(whole, 3)}", []) if whole else pc_tests(tests)
     if counts is None:
         result = pytest_parts.run(args=tests, jobs=jobs, python=PY, cwd=ROOT, say=now)
         return result.ok, (f"pytest (changed only): {'PASS' if result.ok else 'FAIL'} {pytest_parts.line(result)}; "
-                           f"all here, not on the PC ({bad}); {end}")
+                           f"all here, {'this machine is the PC' if is_pc else f'not on the PC ({bad})'}; {end}")
     mine = pytest_parts.run(ids=left, jobs=jobs, python=PY, cwd=ROOT, say=now) if left else None
     again = None
     if mine is not None and mine.failed and not mine.error:  # alone they fail: with their files, as a run of every test has them
@@ -345,6 +367,22 @@ def personal_check(cwd=ROOT, on_pc=False):
                 skipped={3: "left for the Mac"} if on_pc else None)
 
 
+def web_ui(cwd=ROOT, on_pc=False):
+    """The React bundle, built when a source changed, before the tests that draw pages with it start side by side. Without Node
+    or its packages those tests skip (tests/conftest.py), so the line fails: a run without them is no pass.
+    `on_pc`: they are left for the Mac (`--after-pc`), which fails for one it cannot run either."""
+    if not (Path(cwd) / "scripts" / "webui_build.py").is_file():
+        return True, "web ui: SKIPPED, no scripts/webui_build.py in this tree"
+    now("web ui started")
+    p = subprocess.run([PY, "scripts/webui_build.py"], cwd=cwd, capture_output=True, text=True)
+    detail = (p.stdout + p.stderr).strip().removeprefix("webui: ")
+    if p.returncode == 3 and on_pc:
+        return True, f"web ui: SKIPPED, the tests that draw a page are left for the Mac: {detail}"
+    if p.returncode == 3:
+        return False, f"web ui: FAIL, every test that draws a page skips: {detail}"
+    return p.returncode == 0, f"web ui: {'PASS' if p.returncode == 0 else 'FAIL'} {detail}"
+
+
 def coverage_line(out):
     """'gate 5,603 of 5,603, aoi 1,220 of 1,220, rows seen ..., catalog: ...' from the command's output lines."""
     parts = []
@@ -414,6 +452,13 @@ def main(argv=None):
             ap.error(f"--after-pc: cannot read the file: {e}")
         left = list(dict.fromkeys(x for x in text.splitlines() if x.strip()))
 
+    pc, config = on_the_pc()
+    if pc and pc.ROOT_OPTION not in sys._xoptions:  # else this is the second start
+        try:
+            line = pc.capped(config, [PY, str(Path(__file__).resolve()), *(sys.argv[1:] if argv is None else argv)])
+        except pc.PcError as e:
+            ap.error(pc.Here(config).scrub(str(e)))
+        os.execv(line[0], line)
     oks = []
 
     def done(result):
@@ -430,8 +475,9 @@ def main(argv=None):
     if left is not None:
         done(run_left(left, a.jobs))
     else:
+        done(web_ui(on_pc=a.on_pc))
         if a.changed is not None:
-            done(run_changed(a.changed, a.jobs, a.here))
+            done(run_changed(a.changed, a.jobs, a.here, bool(pc)))
         elif not a.no_tests:
             done(run_tests(a.jobs))
         done(coverage())

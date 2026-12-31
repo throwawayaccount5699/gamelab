@@ -57,6 +57,8 @@ BLOCKED_EXT = {
     ".jsone", ".luae", ".pkg", ".lpak", ".codee", ".kv",
     # battle stores and model files (OPT-21): derived from game data, live in the work folder
     ".db", ".sqlite", ".sqlite3", ".pkl", ".joblib",
+    # neural nets, boosted trees and their arrays (OPT-80): trained on battles, live in the work folder
+    ".pt", ".pth", ".ckpt", ".safetensors", ".onnx", ".lgb", ".npy", ".npz",
 }
 
 # (magic bytes, offset, label). Extend with your game's own container magics.

@@ -13,6 +13,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 import q  # noqa: E402
+import tests  # noqa: E402,F401  (its guard, also when this file is run by itself)
 
 PY = sys.executable
 

@@ -3,7 +3,6 @@ import contextlib
 import copy
 import io
 import json
-import re
 import sqlite3
 import tempfile
 import types
@@ -55,6 +54,34 @@ class Checked(_ws.Matched):
             "camp_pet": {"1": [9001, 0]}, "pets_num": {"4": 3}}), encoding="utf-8")
         self.set_squares({i: (i % 5 - 2, 3 + i // 5) for i in range(1, 14)})  # invented slot cells, odd and even rows
         self.db.commit()
+
+    @contextlib.contextmanager
+    def changed(self, fn, stage=None):
+        """The documents of `stage` (of every stage when None) as `fn` edits them; the case fails when it changed none."""
+        real, did = pages.stage_doc, []
+
+        def made(app, s, q=None):
+            doc = real(app, s, q)
+            if doc is None or stage not in (None, s):
+                return doc
+            new = copy.deepcopy(doc)
+            fn(new["props"])
+            did.append(new != doc)
+            return new
+        with mock.patch.object(pages, "stage_doc", made):
+            yield
+        self.assertTrue(any(did), "the break changed no page")
+
+    def broken_page(self, fn, label, stage=None):
+        """The check exits 1 with `label` when `fn` edits the documents, and its last line is still the board's."""
+        self.start()
+        lines = []
+        with self.changed(fn, stage):
+            code = check.run_check(self.app, PACK_STAGES, 0, None, out=lines.append)
+        self.assertEqual(code, 1, lines)
+        self.assertTrue(lines[-1].startswith("board:"), lines)
+        self.assertTrue(any(label in t for t in lines), lines)
+        return lines
 
     def build_search(self):
         try:
@@ -160,13 +187,14 @@ class Formation(Checked):
         return check.formation_lines(self.app, st, pack or self.pack())
 
     def picture_file(self, st):
-        name = check.PICTURE.findall(st["cards"][1][0])[0]
-        return self.web / "share-modes" / "_stage" / f"{name}.webp"
+        return self.web / "share-modes" / "_stage" / f"{check._digest(st['cards'][1][0]['props']['cards'][0])}.webp"
 
     def edited(self, fn):
         st = self.rendered()
         default, board_ = st["cards"][1]
-        st["cards"][1] = (fn(default), board_)
+        default = copy.deepcopy(default)
+        fn(default["props"]["cards"])
+        st["cards"][1] = (default, board_)
         return st
 
     def fails(self, out, *wants):
@@ -188,16 +216,16 @@ class Formation(Checked):
         self.assertEqual(self.lines(), ([FORMATION.format(1, 0, 1, 1, 4)], True))
 
     def test_a_page_still_drawing_is_rendered_again(self):
-        st = self.edited(lambda p: '<p data-drawing="1">')
+        st = self.edited(lambda cards: cards[0].update(picture={"state": "drawing", "url": None}))
         self.assertEqual(self.lines(st), ([FORMATION.format(1, 0, 1, 1, 4)], True))
 
     def test_the_image_removed_fails(self):
-        self.fails(self.lines(self.edited(lambda p: re.sub(r'<img class="formation"[^>]*>', "", p))), "neither a picture nor")
+        self.fails(self.lines(self.edited(lambda cards: cards[0].update(picture=None))), "neither a picture nor")
 
     def test_the_digest_changed_by_one_digit_fails(self):
-        def other(p):
-            name = check.PICTURE.findall(p)[0]
-            return p.replace(name, name[:-1] + ("0" if name[-1] != "0" else "1"))
+        def other(cards):
+            name = check._digest(cards[0])
+            cards[0]["picture"]["url"] = f"/stage-card/{name[:-1]}{'0' if name[-1] != '0' else '1'}.webp"
         self.fails(self.lines(self.edited(other)), "no file", "digest")
 
     def test_a_file_missing_empty_png_or_narrow_fails(self):
@@ -255,9 +283,7 @@ class Formation(Checked):
         self.fails(self.lines(pack=self.pack(tables=dict(self.tables, pets_num={"4": 0}))), "(1, 'pets')")
 
     def test_a_page_without_the_live_area_fails(self):
-        real = pages.stage_page
-        with mock.patch.object(pages, "stage_page", lambda app, s, q=None: real(app, s, q).replace('id="live"', 'id="x"')
-                               if s == 100 else real(app, s, q)):
+        with self.changed(lambda p: p.update(refresh=None), 100):
             self.fails(self.lines(), "1 stage pages without the live area", "live area on 3 of 4")
 
     def test_a_what_if_result_is_listed_and_passes(self):
@@ -327,14 +353,14 @@ class Formation(Checked):
         self.start()
         played = board_line()
         self.assertIn("team row on 1 of 1", played)
-        self.assertIn('data-tid="9001"', pages.stage_page(self.app, 1, dict(check.BOARD_VIEW)))
+        card = lambda: pages.stage_doc(self.app, 1, dict(check.BOARD_VIEW))["props"]["cards"][0]  # noqa: E731
+        self.assertIn(9001, [u["id"] for u in card()["units"]])
         logged = lambda app, cand, match: (match["units"], None)  # noqa: E731
         for camp_pet, need, known in (({"1": [9001, 0]}, 7, True), ({"1": [6, 0]}, 3, False)):  # removed; not known
             self.write("card_tables.json", dict(self.tables, camp_pet=camp_pet, pets_num={"4": need}))
             self.app.mode_cards = None
-            page = pages.stage_page(self.app, 1, dict(check.BOARD_VIEW))
-            self.assertNotIn('data-tid="9001"', page)
-            self.assertEqual(stage_cards.NO_PET in page, not known)
+            self.assertNotIn(9001, [u["id"] for u in card()["units"]])
+            self.assertEqual(card()["no_pet"], not known)
             self.assertIn("team row on 1 of 1", board_line())
             with mock.patch.object(stage_cards, "board_units", logged):  # the board as it was: what the battle logged
                 self.assertIn("team row on 0 of 1", board_line())
@@ -391,20 +417,20 @@ class Formation(Checked):
         self.start()
         self.app.modes_root = self.web / "modes"
         (self.app.modes_root).mkdir()
-        team = '<section class="stagecard modes-team" id="team-1">{}</section>'
-        page = (team.format('<img class="modecard" src="x">') + team.format('<p class="muted">Squares not saved: x.</p>')
-                + team.format("board") + team.format("board")
-                + '<ol class="slots"></ol><ol class="slots"></ol>'
-                + "<ol class=\"slots\"></ol><p>No picture: the site cache&#x27;s hero records are not this account&#x27;s</p>"
-                + '<ol class="slots"></ol><p>No picture: unit 12 is not in the card tables</p>')
+        ready, notes = {"state": "ready", "url": "/modes-card/a/x.webp"}, lambda *said: {"title": "t", "notes": list(said)}
+        doc = {"props": {"teams": [{"picture": p} for p in (ready, None, None, None, {"state": "drawing", "url": None}, None)],
+                         "details": {"teams": [notes("No picture: old"), notes("x", "No picture: the squares are not known."),
+                                               notes("No picture: the site cache's hero records are not this account's"),
+                                               notes("No picture: unit 12 is not in the card tables"), notes(), notes()]}}}
         (self.web / "share-modes" / "a").mkdir(parents=True)
         (self.web / "share-modes" / "a" / "x.webp").write_bytes(b"0" * 2_000_000)
         with mock.patch.object(modes, "accounts", return_value=["a"]), \
                 mock.patch.object(modes, "read_all", return_value=[{"error": None, "name": "r"}]), \
-                mock.patch.object(modes_pages, "result_page", return_value=page):
+                mock.patch.object(modes_pages, "result_doc", return_value=doc):
             self.assertEqual(check.mode_team_lines(self.app), [
-                "mode teams: 1 of 4 teams on the mode pages are design A pictures; 3 are the page's own board or row: "
-                "1 x another account's hero records, 1 x no saved squares, 1 x unit N is not in the card tables",
+                "mode teams: 1 of 6 teams on the mode pages are design A pictures; 5 are the page's own board or row: "
+                "1 x another account's hero records, 1 x no reason given, 1 x still being drawn, 1 x the squares are not known, "
+                "1 x unit N is not in the card tables",
                 "picture files: 1 files, 2 MB in the site's picture folder"])
         self.app.modes_root = None
         self.assertEqual(check.mode_team_lines(self.app), [])
@@ -507,43 +533,27 @@ class SecondLine(Formation):
 
     def test_a_second_card_removed_fails(self):
         self.second()
-        st = self.edited(lambda p: re.sub(r'<section class="stagecard pic other".*?</section>', "", p, flags=re.S))
+        st = self.edited(lambda cards: cards.pop())
         self.fails(self.seconds(st), "(1, '0 second cards')", second_line(0, 1, 1, 0, 0))
 
     def test_a_second_card_on_a_one_search_stage_fails(self):
-        extra = '<section class="stagecard pic other" data-rel="earlier" data-team="000000000000"></section>'
-        st = self.edited(lambda p: p.replace("</section>", "</section>" + extra, 1))
+        st = self.edited(lambda cards: cards.append(dict(cards[0], tag="earlier", token="000000000000")))
         self.fails(self.seconds(st), "(1, 'a second card that is not expected')", second_line(0, 0, 0, 0, 0))
 
     def test_the_relation_swapped_the_link_or_the_team_of_another_view_fails(self):
         self.second()
-        mine, other = pages.team_token("c.json", 1), pages.team_token("a.json", 1)
-        for old, new, want in (('data-rel="earlier"', 'data-rel="later"', "relation"),
-                               (f'?team={mine}">details', f'?team={other}">details', "link"),
-                               (f'data-team="{mine}"><p class="cardtag">', f'data-team="{other}"><p class="cardtag">', "team")):
-            st = self.edited(lambda p: p.replace(old, new))
-            self.fails(self.seconds(st), f"(1, '{want}')")
+        other = pages.team_token("a.json", 1)
+        for new, want in (({"tag": "later"}, "relation"), ({"href": f"/stage/1?team={other}"}, "link"), ({"token": other}, "team")):
+            self.fails(self.seconds(self.edited(lambda cards: cards[1].update(new))), f"(1, '{want}')")
 
     def test_another_picture_in_the_second_card_fails(self):
         self.second()
-
-        def swap(p):
-            top, mine = check.PICTURE.findall(p)
-            return p.replace(mine, top)
-        self.fails(self.seconds(self.edited(swap)), "(1, 'picture')")
+        self.fails(self.seconds(self.edited(lambda cards: cards[1].update(picture=cards[0]["picture"]))), "(1, 'picture')")
 
     def test_a_second_picture_does_not_stand_in_for_a_missing_top_one(self):
         self.second()
-        st = self.edited(lambda p: re.sub(r'<img class="formation"[^>]*>', "", p, count=1))
-        self.assertEqual(len(check.PICTURE.findall(st["cards"][1][0])), 1)
-        self.fails(self.lines(st), "neither a picture nor", "0 of 1 best teams show")
-
-    def test_loading_may_stand_anywhere(self):
-        self.second()
-        move = lambda p: p.replace('class="formation" loading="lazy" src=', 'class="formation" src=')  # noqa: E731
-        self.assertEqual(self.seconds(self.edited(move)), ([second_line(1, 1, 1, 0, 0)], True))
-        self.assertEqual(self.lines(self.edited(lambda p: p.replace(
-            'class="formation" src=', 'class="formation" loading="eager" src='))), ([FORMATION.format(1, 0, 1, 1, 4)], True))
+        for edit in (lambda cards: cards[0].update(picture=None), lambda cards: cards.pop(0)):
+            self.fails(self.lines(self.edited(edit)), "neither a picture nor", "0 of 1 best teams show")
 
     def test_no_history_store_passes_with_none(self):
         self.second()
@@ -614,13 +624,13 @@ class Lines(Checked):
         self.assertIn("  failed: 101: no enemy lineup", lines)
 
     def test_a_page_that_raises_is_counted_with_its_stage(self):
-        real = pages.stage_page
+        real = pages.stage_doc
 
         def boom(app, stage, query=None):
             if stage == 102:
                 raise ValueError("x")
             return real(app, stage, query)
-        with mock.patch.object(pages, "stage_page", boom):
+        with mock.patch.object(pages, "stage_doc", boom):
             code, lines = self.run_check()
         self.assertEqual(code, 1)
         self.assertIn("  failed: 102: ValueError", lines)
@@ -635,12 +645,9 @@ class Lines(Checked):
         self.assertTrue(all(ord(c) < 128 for t in lines for c in t), "stdout holds CJK text")
 
     def test_best_not_shown_fails(self):
-        real = pages.stage_page
-        with mock.patch.object(pages, "stage_page", lambda app, s, q=None: real(app, s, q).replace(check.MARKER, "x") if s == 1 else real(app, s, q)):
+        with self.changed(lambda p: p.update(cards=[]), 1):
             code, lines = self.run_check()
         self.assertEqual((code, lines[2]), (1, "saved winners: best shown on 0 of 1 stages that have one"))
-
-
 SKILLS_LINE = ("skills: 4 of 5 hero skill rows have English text (not translated 1); names 5 of 5; season skills 1 of 1 "
                "(1 heroes, season 101); fallback text 0 of 2 heroes; markup: 0 unknown tags; links: 3 of 3 keys resolve "
                "as the client's popup does (tip text 2, picture only 1, tip not translated 0)")
@@ -677,7 +684,7 @@ class BoardLine(Checked):
 
     def check_with_a_late_winner(self):
         """`run_check` while stage 100 gets its first winner: the file is saved as the first page (stage 1) renders."""
-        real, late = pages.stage_page, []
+        real, late = pages.stage_doc, []
 
         def save_then_render(*a, **k):
             if not late:
@@ -685,7 +692,7 @@ class BoardLine(Checked):
                 rank, placed = self.win()
                 self.result("late.json", [rank], [placed], stage="100")
             return real(*a, **k)
-        with mock.patch.object(pages, "stage_page", save_then_render):
+        with mock.patch.object(pages, "stage_doc", save_then_render):
             code, lines = self.run_check()
         self.assertEqual(late, [1])
         return code, lines
@@ -715,27 +722,14 @@ class BoardLine(Checked):
         self.assertEqual((code, last.startswith("board: not built (no portrait map): run ")), (1, True))
 
     def test_every_page_without_a_board_fails(self):
-        with mock.patch.object(pages, "stage_card", lambda *a, **k: ""):
-            code, last, lines = self.board()
-        self.assertEqual(code, 1)
-        self.assertTrue(last.startswith("board: 0 of 4 stage pages"), last)
+        lines = self.broken_page(lambda p: p.update(foes=None, squares=[]), "enemy tokens, hexes or squares differ from the cache")
+        self.assertTrue(lines[-1].startswith("board: 0 of 4 stage pages"), lines[-1])
 
     def test_one_enemy_token_missing_fails(self):
-        real = pages.board.field_svg
-
-        def drop(foes, squares, team):
-            return real(foes[1:] if foes and len(foes) > 1 and foes[0]["tid"] == 55 else foes, squares, team)
-        with mock.patch.object(pages.board, "field_svg", drop):
-            code, _, lines = self.board()
-        self.assertEqual(code, 1)
-        self.assertTrue(any("enemy tokens, hexes or squares differ from the cache" in t for t in lines), lines)
+        self.broken_page(lambda p: p["foes"].pop(), "enemy tokens, hexes or squares differ from the cache")
 
     def test_a_portrait_on_disk_but_not_on_the_page_fails(self):
-        real = pages.board.field_svg
-        with mock.patch.object(pages.board, "field_svg", lambda *a: real(*a).replace('<image class="face"', '<image class="x"')):
-            code, _, lines = self.board()
-        self.assertEqual(code, 1)
-        self.assertTrue(any("image, faction or name is not the unit" in t for t in lines), lines)
+        self.broken_page(lambda p: p["foes"][0].update(face=None), "image, faction or name is not the unit")
 
     def test_an_image_for_a_file_that_is_not_there_fails_and_so_does_a_missing_file(self):
         (self.art_dir / "u" / "56.png").unlink()  # missing from the art folder: counted and failed
@@ -743,79 +737,34 @@ class BoardLine(Checked):
         self.assertEqual(code, 1, lines)
         self.assertTrue(any("shown units with no portrait or faction file" in t for t in lines), lines)
         self.assertIn("portraits 4 of 8 enemy tiles (not in the art folder 4)", last)
-        real = pages.board.field_svg  # the page draws an image for a unit whose file is gone
-        with mock.patch.object(pages.board, "field_svg", lambda f, sq, t: real([dict(u, face="/art/unit/56") for u in f], sq, t)):
-            code, _, lines = self.board()
-        self.assertEqual(code, 1)
-        self.assertTrue(any("image, faction or name is not the unit" in t for t in lines), lines)
+        # the page draws an image for a unit whose file is gone
+        self.broken_page(lambda p: [f.update(face="/art/unit/56") for f in p["foes"]], "image, faction or name is not the unit")
 
     def test_a_winner_page_without_the_team_row_fails(self):
-        with mock.patch.object(pages.board, "team_html", lambda *a, **k: ""):
-            code, _, lines = self.board()
-        self.assertEqual(code, 1)
-        self.assertTrue(any("team row is not the winner's units" in t for t in lines), lines)
+        self.broken_page(lambda p: p["cards"][0].update(units=[]), "team row is not the winner's units", 1)
 
     def test_a_twin_tile_must_show_the_twins_own_name(self):
         twins = {55: {"name": "Elle"}, 1: {"name": "Ell"}}  # the fixture's enemy 55 and hero 1 stand in for the twins
         self.db.execute("DELETE FROM names WHERE kind='unit' AND id IN (1, 55)")
         self.db.executemany("INSERT INTO names VALUES ('unit', ?, 'Pair', 'en', 'c')", [(1,), (55,)])
         self.db.commit()
-        real = pages.board.field_svg
         with mock.patch.dict(extra_units.TWINS, twins):
             code, last, lines = self.board()
             self.assertEqual((code, last), (0, BOARD_LINE), lines)
-            for tid, side, want in ((55, 0, "image, faction or name is not the unit"), (1, 1, "tokens differ from the units")):
-                def pair(foes, squares, team):
-                    drawn = [foes, team]
-                    drawn[side] = [dict(u, name="Pair") if u["tid"] == tid else u for u in drawn[side]]
-                    return real(drawn[0], squares, drawn[1])
-                with mock.patch.object(pages.board, "field_svg", pair):
-                    code, _, lines = self.board()
-                self.assertEqual(code, 1, tid)
-                self.assertTrue(any(want in t for t in lines), lines)
+            for tid, units, want in ((55, lambda p: p["foes"], "image, faction or name is not the unit"),
+                                     (1, lambda p: p["cards"][0]["units"], "tokens differ from the units")):
+                self.broken_page(lambda p: [u.update(name="Pair") for u in units(p) if u["id"] == tid], want, 1)
 
     def test_a_team_with_known_squares_drawn_with_fewer_tokens_fails(self):
-        real = pages.board.field_svg
-        ok_code, _, _ = self.board()
-        self.assertEqual(ok_code, 0)  # every square known: all units are drawn
-        with mock.patch.object(pages.board, "field_svg", lambda f, sq, t: real(f, sq, t[1:])):
-            code, last, lines = self.board()
-        self.assertEqual(code, 1)
-        self.assertTrue(any("tokens differ from the units on saved squares" in t for t in lines), lines)
-        self.assertIn("team on the board 1 of 1", last)
-        self.assertIn("own tokens on their cells 0 of 6", last)
-
-
+        self.assertEqual(self.board()[0], 0)  # every square known: all units are drawn
+        lines = self.broken_page(lambda p: p["cards"][0]["units"][0].update(cell=None), "tokens differ from the units on saved squares", 1)
+        self.assertIn("team on the board 1 of 1", lines[-1])
+        self.assertIn("own tokens on their cells 0 of 6", lines[-1])
 class BoardBreaks(Checked):
-    """WEB-9 step 1: the board is anchored on its hexagons and squares and framed by its viewBox; each break below passes the
-    id and token counts and must still fail the line."""
+    """Each break below passes the id and token counts and must still fail the line. That webui/src/parts/Board.jsx draws a cell where it
+    stands is held by webui/test/render.test.mjs."""
 
     LABEL = "enemy tokens, hexes or squares"
-
-    def field(self, fn):
-        real = pages.board.field_svg
-        with mock.patch.object(pages.board, "field_svg", lambda *a: fn(real(*a))):
-            self.start()
-            lines = []
-            code = check.run_check(self.app, PACK_STAGES, 0, None, out=lines.append)
-        self.assertTrue(lines[-1].startswith("board:"), lines)
-        return code, lines
-
-    def broken(self, fn):
-        code, lines = self.field(fn)
-        self.assertEqual(code, 1, lines)
-        self.assertTrue(any(self.LABEL in t for t in lines), lines)
-
-    def page_broken(self, fn, label, stage=None):
-        """`fn` rewrites the page of `stage` (every page when None); the check exits 1 with `label`."""
-        real = pages.stage_page
-        with mock.patch.object(pages, "stage_page", lambda app, s, q=None: fn(real(app, s, q)) if stage in (None, s) else real(app, s, q)):
-            self.start()
-            lines = []
-            code = check.run_check(self.app, PACK_STAGES, 0, None, out=lines.append)
-        self.assertEqual(code, 1, lines)
-        self.assertTrue(lines[-1].startswith("board:"), lines)
-        self.assertTrue(any(label in t for t in lines), lines)
 
     PACK_ART = "art map is not the pack's"
     PACK_SQ = "squares are not the pack's"
@@ -945,62 +894,14 @@ class BoardBreaks(Checked):
         self.db.commit()
         self.no_file()
 
-    def test_4a_own_token_names_blank_fail(self):
-        self.page_broken(lambda h: re.sub(r'(<g class="tok own.*?<text class="nm"[^>]*>)[^<]*', r"\1", h, flags=re.S),
-                         "tokens differ from the units on saved squares")
-
-    def test_4b_own_token_names_all_bob_fail(self):
-        self.page_broken(lambda h: re.sub(r'(<g class="tok own.*?<text class="nm"[^>]*>)[^<]*', r"\1Bob", h, flags=re.S),
-                         "tokens differ from the units on saved squares")
-
-    def test_4c_card_names_blank_or_bob_fail(self):
+    def test_4a_own_names_blank_or_all_bob_fail(self):
         for name in ("", "Bob"):
-            self.page_broken(lambda h, n=name: re.sub(r'(<div class="hcard[^>]*>.*?<span class="nm">)[^<]*', rf"\g<1>{n}", h, flags=re.S),
-                             "team row is not the winner's units")
+            for label in ("tokens differ from the units on saved squares", "team row is not the winner's units"):
+                self.broken_page(lambda p: [u.update(name=name) for c in p["cards"] for u in c["units"]], label, 1)
 
-    def test_4d_a_fake_own_token_on_a_page_with_no_winner_fails(self):
-        self.page_broken(lambda h: h + '<g class="tok own" data-tid="1" font-size="11"></g>', "no saved winner that show a team", stage=100)
-
-    def test_4e_a_fake_team_row_on_a_page_with_no_winner_fails(self):
-        self.page_broken(lambda h: h + '<div class="team" data-heroes="0"></div>', "no saved winner that show a team", stage=100)
-
-    def token_break(self, kind, sub, label):
-        """`sub` rewrites the first token of `kind` of every page that has one; the page must really change."""
-        changed = []
-
-        def fn(h):
-            out = re.sub(rf'<g class="tok {kind}\b.*?</g>', lambda m: sub(m.group(0)), h, count=1, flags=re.S)
-            changed.append(out != h)
-            return out
-        code, lines = self.field(fn)
-        self.assertTrue(any(changed), "the break changed no page")
-        self.assertEqual(code, 1, lines)
-        self.assertTrue(any(label in t for t in lines), lines)
-
-    NM_XY = r'(<text class="nm") x="[^"]*" y="[^"]*"'
-    FACE_BOX = r'(<image class="face"[^>]*?) x="[^"]*" y="[^"]*" width="[^"]*" height="[^"]*"'
-    OWN = "tokens differ from the units on saved squares"
-
-    def test_5a_names_with_no_x_and_y_fail(self):
-        self.token_break("foe", lambda b: re.sub(self.NM_XY, r"\1", b), self.LABEL)
-
-    def test_5b_a_name_x_nan_fails(self):
-        self.token_break("foe", lambda b: re.sub(r'(<text class="nm") x="[^"]*"', r'\1 x="nan"', b, count=1), self.LABEL)
-
-    def test_5c_a_name_with_no_y_fails(self):
-        self.token_break("foe", lambda b: re.sub(r'(<text class="nm"[^>]*?) y="[^"]*"', r"\1", b, count=1), self.LABEL)
-
-    def test_5d_a_face_with_no_box_fails(self):
-        self.token_break("foe", lambda b: re.sub(self.FACE_BOX, r"\1", b), self.LABEL)
-
-    def test_5e_a_face_with_no_width_fails(self):
-        self.token_break("foe", lambda b: re.sub(r'(<image class="face"[^>]*?) width="[^"]*"', r"\1", b), self.LABEL)
-
-    def test_5f_own_names_with_no_x_and_y_fail(self):
-        self.token_break("own", lambda b: re.sub(self.NM_XY, r"\1", b), self.OWN)
-
-    def test_5g_an_own_face_with_no_width_fails(self):
-        self.token_break("own", lambda b: re.sub(r'(<image class="face"[^>]*?) width="[^"]*"', r"\1", b), self.OWN)
+    def test_4d_a_team_on_a_page_with_no_winner_fails(self):
+        card = pages.stage_doc(self.start().app, 1, dict(check.BOARD_VIEW))["props"]["cards"][0]
+        self.broken_page(lambda p: p["cards"].append(card), "no saved winner that show a team", 100)
 
     def test_6_a_no_run_team_with_two_hero_squares_swapped_in_the_read_model_fails(self):
         self.unsaved(slots=[1, 2, 3, 4, 5, 6])
@@ -1012,62 +913,27 @@ class BoardBreaks(Checked):
             return d
         self.read_model(swap, self.MODEL)
 
-    def test_2a_hex_polygons_removed_fail(self):
-        self.broken(lambda h: re.sub(r"<polygon[^>]*/>", "", h))
+    def test_2c_the_squares_not_drawn_or_one_too_few_fail(self):
+        for keep in (0, -1):
+            self.broken_page(lambda p: p.update(squares=p["squares"][:keep]), self.LABEL)
 
-    def test_2b_hex_polygons_collapsed_to_a_point_fail(self):
-        self.broken(lambda h: re.sub(r'(<polygon class="hex [a-z]+" points=")[^"]*"', r'\g<1>5,5 5,5 5,5 5,5 5,5 5,5"', h))
+    def test_2d_two_enemies_with_one_mark_or_none_fail(self):
+        for mark in ("A", ""):
+            self.broken_page(lambda p: [f.update(mark=mark) for f in p["foes"]], self.LABEL)
 
-    def test_2c_the_squares_not_drawn_fail(self):
-        self.broken(lambda h: re.sub(r'<polygon class="hex sq"[^>]*/>', "", h))
-
-    def test_2d_tokens_shifted_against_their_hexes_fail(self):
-        def shift(h):
-            def one(m):
-                return re.sub(r'(<(?:rect|image) class="(?:tb|face)" x=")(-?[0-9.]+)"',
-                              lambda r: f'{r.group(1)}{float(r.group(2)) + 150:.1f}"', m.group(0))
-            return re.sub(r'<g class="tok foe.*?</g>', one, h, flags=re.S)
-        self.broken(shift)
-
-    def test_2e_enemy_tokens_and_hexes_moved_two_rows_with_no_own_tokens_fail(self):
-        real = pages.board.field_svg
-        with mock.patch.object(pages.board, "field_svg",
-                               lambda foes, sq, team: real([dict(u, cell=(u["cell"][0], u["cell"][1] + 2)) for u in foes], sq, [])):
-            self.start()
-            lines = []
-            code = check.run_check(self.app, PACK_STAGES, 0, None, out=lines.append)
-        self.assertEqual(code, 1, lines)
-        self.assertTrue(any(self.LABEL in t for t in lines), lines)
-
-    def test_2f_a_face_at_minus_9999_fails(self):
-        self.broken(lambda h: h.replace('<image class="face" href="/art/unit/55" x="', '<image class="face" href="/art/unit/55" x="-9999', 1))
-
-    def test_2g_a_face_of_width_0_fails(self):
-        self.broken(lambda h: re.sub(r'(<image class="face"[^>]* width=")[0-9.]+"', r'\g<1>0"', h, count=1))
-
-    def test_2h_a_name_at_minus_9999_fails(self):
-        self.broken(lambda h: re.sub(r'(<text class="nm" x=")(-?[0-9.]+)"', r'\g<1>-9999"', h, count=1))
-
-    def test_2i_a_one_by_one_viewbox_fails(self):
-        self.broken(lambda h: re.sub(r'viewBox="0 0 [0-9.]+ [0-9.]+"', 'viewBox="0 0 1 1"', h, count=1))
-
-    def test_2j_the_svg_inside_an_html_comment_fails(self):
-        self.broken(lambda h: "<!--" + h + "-->")
-
-
+    def test_2e_enemies_moved_two_rows_fail(self):
+        self.broken_page(lambda p: [f.update(cell=[f["cell"][0], f["cell"][1] + 2]) for f in p["foes"]], self.LABEL)
 class BoardStillPasses(Checked):
     """What the anchored board must keep accepting (WEB-9 step 1)."""
 
-    field = BoardBreaks.field
-
     def test_the_unmutated_fixture_passes_with_the_same_line(self):
-        code, lines = self.field(lambda h: h)
+        code, lines = self.run_check()
         self.assertEqual((code, lines[-1]), (0, BOARD_LINE))
 
     def test_a_hero_and_a_pet_on_one_cell_pass(self):
         self.set_squares({**{i: (i % 5 - 2, 3 + i // 5) for i in range(1, 14)}, 7: (1, 3 + 8 // 5)})  # the pet's slot 7 on slot 8's cell
         self.db.commit()
-        code, lines = self.field(lambda h: h)
+        code, lines = self.run_check()
         self.assertEqual(code, 0, lines)
         self.assertIn("own tokens on their cells 6 of 6", lines[-1])
 
@@ -1101,7 +967,7 @@ class BoardStillPasses(Checked):
     def passes(self, sql, *args):
         self.db.execute(sql, args)
         self.db.commit()
-        code, lines = self.field(lambda h: h)
+        code, lines = self.run_check()
         self.assertEqual(code, 0, lines)
 
     def test_a_name_whose_status_is_not_en_shows_the_codename(self):
@@ -1115,19 +981,19 @@ class BoardStillPasses(Checked):
 
     def test_a_team_with_no_slots_and_no_run_counts_as_squares_not_saved(self):
         self.unsaved()
-        code, lines = self.field(lambda h: h)
+        code, lines = self.run_check()
         self.assertEqual(code, 0, lines)
         self.assertIn("team on the board 0 of 1 (squares not saved 1); own tokens on their cells 0 of 0", lines[-1])
 
     def test_a_no_run_team_with_five_heroes_and_six_slots_passes_and_is_full(self):
         self.unsaved(slots=[1, 2, 3, 4, 5, 6])  # the sixth slot is a pet's or a subordinate's: the read model lists heroes only
-        code, lines = self.field(lambda h: h)
+        code, lines = self.run_check()
         self.assertEqual(code, 0, lines)
         self.assertIn("team on the board 1 of 1 (squares not saved 0); own tokens on their cells 5 of 5", lines[-1])
 
     def test_a_team_with_saved_slots_and_no_run_is_full(self):
         self.unsaved(slots=[1, 2, 3, 4, 5])
-        code, lines = self.field(lambda h: h)
+        code, lines = self.run_check()
         self.assertEqual(code, 0, lines)
         self.assertIn("team on the board 1 of 1 (squares not saved 0); own tokens on their cells 5 of 5", lines[-1])
 
@@ -1135,7 +1001,7 @@ class BoardStillPasses(Checked):
         self.unsaved()
         store.set_meta(self.db, squares="")
         self.db.commit()
-        code, lines = self.field(lambda h: h)
+        code, lines = self.run_check()
         self.assertEqual(code, 0, lines)
         self.assertIn("(squares not saved 1)", lines[-1])
 
@@ -1151,86 +1017,41 @@ class BoardMutations(Checked):
         self.assertEqual(code, 1, lines)
         self.assertTrue(any(expect in t for t in lines), lines)
 
-    def page_mutation(self, fn, expect):
-        real = pages.stage_page
-        with mock.patch.object(pages, "stage_page", lambda app, s, q=None: fn(real(app, s, q))):
-            self.broken(expect)
-
-    def world_mutation(self, fn, expect):
-        with mock.patch.object(pages.board, "world", fn):
-            self.broken(expect)
-
     def test_the_unmutated_page_passes(self):
         self.start()
         lines = []
         self.assertEqual(check.run_check(self.app, PACK_STAGES, 0, None, out=lines.append), 0, lines)
 
     def test_swapped_col_and_row_fail(self):
-        real = pages.board.world
-        self.world_mutation(lambda c: real((c[1], c[0])), "enemy tokens, hexes or squares")
-
-    def test_the_odd_row_offset_ignored_fails(self):
-        real = pages.board.world
-        self.world_mutation(lambda c: (real((c[0], 0))[0], real((0, c[1]))[1]), "differ from the units on saved squares")
-
-    def test_placed_alone_catches_an_odd_row_offset_on_enemies(self):
-        tw = 100.0
-        px, py = tw / 1.905 * 3 ** 0.5 * 1.1, tw / 1.905 * 1.5 * 1.1 * 0.65
-        cells = [("foe", 7, 0, 0), ("foe", 8, 0, 1), ("foe", 9, 3, 2)]
-
-        def seen(offset):
-            return [(k, t, 300 + px * (c + offset * 0.5 * (r % 2)), 900 - py * r, tw) for k, t, c, r in cells]
-        self.assertTrue(check._placed(seen(1), cells))
-        self.assertFalse(check._placed(seen(0), cells))
-        self.assertFalse(check._placed([(k, t, x, y + 15, w) for k, t, x, y, w in seen(1)][:2] + seen(1)[2:], cells))
+        self.broken_page(lambda p: [f.update(cell=f["cell"][::-1]) for f in p["foes"]], "enemy tokens, hexes or squares")
 
     def test_enemies_rotated_fail(self):
-        real = pages.board.field_svg
-        with mock.patch.object(pages.board, "field_svg",
-                               lambda foes, sq, team: real([dict(u, cell=(-u["cell"][1], u["cell"][0])) for u in foes], sq, team)):
-            self.broken("enemy tokens, hexes or squares")
+        self.broken_page(lambda p: [f.update(cell=[-f["cell"][1], f["cell"][0]]) for f in p["foes"]], "enemy tokens, hexes or squares")
 
     def test_enemies_stacked_on_one_cell_fail(self):
-        real = pages.board.field_svg
-        with mock.patch.object(pages.board, "field_svg",
-                               lambda foes, sq, team: real([dict(u, cell=(0, 0)) for u in foes], sq, team)):
-            self.broken("enemy tokens, hexes or squares")
+        self.broken_page(lambda p: [f.update(cell=[0, 0]) for f in p["foes"]], "enemy tokens, hexes or squares")
 
     def test_every_own_token_replaced_by_one_hero_fails(self):
-        real = pages.board.field_svg
-        with mock.patch.object(pages.board, "field_svg",
-                               lambda foes, sq, team: real(foes, sq, [dict(team[0], cell=u["cell"]) for u in team])):
-            self.broken("tokens differ from the units on saved squares")
+        self.broken_page(lambda p: [u.update({**c["units"][0], "cell": u["cell"]}) for c in p["cards"] for u in c["units"]], "tokens differ from the units on saved squares")
 
     def test_own_tokens_on_the_wrong_cells_fail(self):
-        real = pages.board.field_svg
-        with mock.patch.object(pages.board, "field_svg",
-                               lambda foes, sq, team: real(foes, sq, [dict(u, cell=(u["cell"][0] + 1, u["cell"][1])) for u in team])):
-            self.broken("tokens differ from the units on saved squares")
-
-    def test_an_empty_team_row_fails(self):
-        real = pages.board.team_html
-        with mock.patch.object(pages.board, "team_html", lambda cards, artifact=None: real([], artifact)):
-            self.broken("team row is not the winner's units")
+        self.broken_page(lambda p: [u.update(cell=[u["cell"][0] + 1, u["cell"][1]]) for c in p["cards"] for u in c["units"]], "tokens differ from the units on saved squares")
 
     def test_team_cards_in_another_order_fail(self):
-        real = pages.board.team_html
-        with mock.patch.object(pages.board, "team_html", lambda cards, artifact=None: real(list(reversed(cards)), artifact)):
-            self.broken("team row is not the winner's units")
+        self.broken_page(lambda p: [c["units"].reverse() for c in p["cards"]], "team row is not the winner's units")
 
     def test_every_portrait_pointing_at_another_unit_or_nowhere_fails(self):
-        self.page_mutation(lambda h: h.replace('href="/art/unit/55"', 'href="/art/unit/56"'), "image, faction or name")
-        self.page_mutation(lambda h: h.replace('class="face" href="/art/unit/55"', 'class="face" href=""'), "image, faction or name")
+        for face in ("/art/unit/56", None):
+            self.broken_page(lambda p: [f.update(face=face) for f in p["foes"] if f["id"] == 55], "image, faction or name")
 
     def test_blank_names_fail(self):
-        self.page_mutation(lambda h: re.sub(r'(<text class="nm"[^>]*>)[^<]*', r"\1", h), "image, faction or name")
+        self.broken_page(lambda p: [f.update(name="") for f in p["foes"]], "image, faction or name")
 
     def test_no_faction_icons_fail(self):
-        self.page_mutation(lambda h: re.sub(r'<image class="fac"[^>]*/>', "", h), "image, faction or name")
+        self.broken_page(lambda p: [f.update(faction=None) for f in p["foes"]], "image, faction or name")
 
     def test_no_saved_teams_table_fails(self):
-        self.page_mutation(lambda h: re.sub(r'<table class="teams">.*?</table>', "", h, flags=re.S),
-                           "saved teams table is not the candidates")
+        self.broken_page(lambda p: p.update(teams=[]), "saved teams table is not the candidates")
 
     def test_the_last_team_drawn_instead_of_the_best_fails(self):
         self.simple("c.json")  # a second candidate of stage 1; a.json is the best
@@ -1294,9 +1115,8 @@ class HeroLines(Checked):
         return [t for t in lines if t.startswith("stage head:")]
 
     def head_with(self, fn, only=None):
-        """The head line and the exit code with `fn(stage, html)` applied to the rendered page of `only` (every page if None)."""
-        real = pages.stage_page
-        with mock.patch.object(pages, "stage_page", lambda app, s, q=None: fn(s, real(app, s, q)) if only in (None, s) else real(app, s, q)):
+        """The head line and the exit code with `fn(props)` applied to the document of `only` (every page if None)."""
+        with self.changed(fn, only):
             code, lines = self.run_heroes()
         return code, self.head(lines), lines
 
@@ -1305,28 +1125,27 @@ class HeroLines(Checked):
         self.assertEqual((code, self.head(lines)), (0, [HEAD_LINE]))
 
     def test_a_next_link_to_another_stage_fails(self):
-        code, got, _ = self.head_with(lambda s, h: h.replace('rel="next" href="/stage/102"', 'rel="next" href="/stage/1"'), only=101)
+        code, got, _ = self.head_with(lambda p: p["nav"]["next"].update(href="/stage/1"), only=101)
         self.assertEqual((code, got[0].split(" stage pages")[0]), (1, "stage head: 3 of 4"))
 
     def test_a_back_link_on_the_first_stage_fails(self):
-        code, got, _ = self.head_with(lambda s, h: h.replace('<span class="prev off" aria-disabled="true">&lsaquo; Back</span>',
-                                                             '<a class="prev" rel="prev" href="/stage/100">x</a>'), only=1)
+        code, got, _ = self.head_with(lambda p: p["nav"].update(prev={"href": "/stage/100", "title": "x"}), only=1)
         self.assertEqual((code, got[0].split(" stage pages")[0]), (1, "stage head: 3 of 4"))
 
     def test_a_missing_season_line_fails(self):
-        code, got, _ = self.head_with(lambda s, h: re.sub(r'<p class="season".*?</p>', "", h, flags=re.S), only=100)
+        code, got, _ = self.head_with(lambda p: p["season"].update(name=None), only=100)
         self.assertEqual((code, got[0].split(" stage pages")[0]), (1, "stage head: 3 of 4"))
 
     def test_a_data_season_of_another_season_fails(self):
-        code, got, _ = self.head_with(lambda s, h: h.replace('data-season="7"', 'data-season="8"'), only=100)
+        code, got, _ = self.head_with(lambda p: p["season"].update(id=8), only=100)
         self.assertEqual((code, got[0].split(" stage pages")[0]), (1, "stage head: 3 of 4"))
 
     def test_a_heading_with_another_number_fails(self):
-        code, got, _ = self.head_with(lambda s, h: h.replace("<h1>Season AFK Stage 2</h1>", "<h1>Season AFK Stage 3</h1>"), only=101)
+        code, got, _ = self.head_with(lambda p: p.update(heading="Season AFK Stage 3"), only=101)
         self.assertEqual((code, got[0].split(" stage pages")[0]), (1, "stage head: 3 of 4"))
 
     def test_a_date_that_is_not_the_stored_one_fails(self):
-        code, got, _ = self.head_with(lambda s, h: h.replace("2001-09-09T01:46:40Z", "2001-09-10T01:46:40Z"), only=100)
+        code, got, _ = self.head_with(lambda p: p["season"]["opens"].update(iso="2001-09-10T01:46:40Z"), only=100)
         self.assertEqual((code, got[0].split(" stage pages")[0]), (1, "stage head: 3 of 4"))
 
     def test_a_page_with_dates_where_the_row_has_none_fails(self):
@@ -1334,27 +1153,27 @@ class HeroLines(Checked):
         self.db.commit()
         code, lines = self.run_heroes()
         self.assertEqual((code, self.head(lines)[0].split(" stage pages")[0]), (0, "stage head: 4 of 4"))  # no dates drawn: right
-        code, got, _ = self.head_with(lambda s, h: h.replace('</p><h1>', '<time datetime="2001-09-09T01:46:40Z">x</time></p><h1>', 1), only=100)
+        code, got, _ = self.head_with(lambda p: p["season"].update(opens={"text": "9 Sep 2001", "iso": "2001-09-09T01:46:40Z"}), only=100)
         self.assertEqual((code, got[0].split(" stage pages")[0]), (1, "stage head: 3 of 4"))
 
     def test_months_shifted_by_one_fail(self):
-        code, got, _ = self.head_with(lambda s, h: h.replace("9 Sep 2001", "9 Oct 2001"), only=100)
+        code, got, _ = self.head_with(lambda p: p["season"]["opens"].update(text="9 Oct 2001"), only=100)
         self.assertEqual((code, got[0].split(" stage pages")[0]), (1, "stage head: 3 of 4"))
 
     def test_dates_removed_fail(self):
-        code, got, _ = self.head_with(lambda s, h: re.sub(r'<span class="dates">.*?</span>', "", h, flags=re.S), only=100)
+        code, got, _ = self.head_with(lambda p: p["season"].update(opens=None, closes=None), only=100)
         self.assertEqual((code, got[0].split(" stage pages")[0]), (1, "stage head: 3 of 4"))
 
     def test_an_extra_digit_in_the_season_number_fails(self):
-        code, got, _ = self.head_with(lambda s, h: h.replace("(Mossy Vale 7)", "(Mossy Vale 77)"), only=100)
+        code, got, _ = self.head_with(lambda p: p["season"].update(name=p["season"]["name"] + "7"), only=100)
         self.assertEqual((code, got[0].split(" stage pages")[0]), (1, "stage head: 3 of 4"))
 
     def test_a_wrong_line_position_text_fails(self):
-        code, got, _ = self.head_with(lambda s, h: re.sub(r"Stage \d+ of \d+", "Stage 1 of 1", h), only=101)
+        code, got, _ = self.head_with(lambda p: p["nav"]["up"].update(number=1, of=1), only=101)
         self.assertEqual((code, got[0].split(" stage pages")[0]), (1, "stage head: 3 of 4"))
 
     def test_a_wrong_line_link_fails(self):
-        code, got, _ = self.head_with(lambda s, h: h.replace('<a class="up" href="/line/3">', '<a class="up" href="/line/4">'), only=101)
+        code, got, _ = self.head_with(lambda p: p["nav"]["up"].update(href="/line/4?page=1"), only=101)
         self.assertEqual((code, got[0].split(" stage pages")[0]), (1, "stage head: 3 of 4"))
 
     def test_a_cache_without_the_key_fails_and_names_the_build(self):
@@ -1381,8 +1200,7 @@ class HeroLines(Checked):
                          (1, ["regions: not built: run `.venv/bin/python -m tools.web build --part stages`"]))
 
     def test_a_stage_with_a_zone_chapter_that_renders_without_data_zone_fails(self):
-        real = pages.stage_page
-        with mock.patch.object(pages, "stage_page", lambda app, s, q=None: real(app, s, q).replace("data-zone=", "data-z=") if s == 100 else real(app, s, q)):
+        with self.changed(lambda p: p["about"].update(zone=None), 100):
             code, lines = self.run_heroes()
         self.assertEqual(code, 1)
         self.assertIn("regions: 3 of 4 stage pages name a zone group", self.regions(lines)[0])
@@ -1409,10 +1227,18 @@ class HeroLines(Checked):
         self.assertEqual((code, self.unlisted(lines)),
                          (1, ["unlisted: not built: run `.venv/bin/python -m tools.web build --part lore`"]))
 
+    def without_rows(self, real, *rows):
+        """`real` with documents that lack these dialogue rows."""
+        def make(app, *args):
+            doc = copy.deepcopy(real(app, *args))
+            for c in doc["props"]["conversations"]:
+                c["rows"] = [r for r in c["rows"] if r["row"] not in rows]
+            return doc
+        return make
+
     def test_a_stored_unlisted_row_that_is_on_no_page_fails(self):
         from gamelab.web import lore_pages
-        real = lore_pages.unlisted_page
-        with mock.patch.object(lore_pages, "unlisted_page", lambda app, q: real(app, q).replace('data-row="80001"', 'data-r="80001"')):
+        with mock.patch.object(lore_pages, "unlisted_doc", self.without_rows(lore_pages.unlisted_doc, 800 * 100 + 1)):
             code, lines = self.run_heroes()
         self.assertEqual(code, 1)
         self.assertIn("unlisted: 3 of 4 rows outside the index on a page", self.unlisted(lines)[0])
@@ -1420,9 +1246,13 @@ class HeroLines(Checked):
 
     def test_a_page_without_the_marking_fails(self):
         from gamelab.web import lore_pages
-        real = lore_pages.unlisted_plot_page
-        with mock.patch.object(lore_pages, "unlisted_plot_page",
-                               lambda app, pid, q: real(app, pid, q).replace(lore_pages.UNLISTED_NOTE, "") if pid == 800 else real(app, pid, q)):
+        real = lore_pages.unlisted_doc
+
+        def bare(app, q):
+            doc = copy.deepcopy(real(app, q))
+            doc["props"]["conversations"][1]["name"] = "Conversation 800"
+            return doc
+        with mock.patch.object(lore_pages, "unlisted_doc", bare):
             code, lines = self.run_heroes()
         self.assertEqual(code, 1)
         self.assertTrue(self.unlisted(lines)[0].endswith("marked on 6 of 8 pages"), lines)
@@ -1443,26 +1273,26 @@ class HeroLines(Checked):
         self.assertIn("  failed: none of the stored zone groups has a name shown", lines)
 
     def test_a_page_naming_another_zone_group_than_the_stored_chapter_fails(self):
-        real = pages.stage_page
-        with mock.patch.object(pages, "stage_page", lambda app, s, q=None: real(app, s, q).replace('data-zone="55"', 'data-zone="56"') if s == 100 else real(app, s, q)):
+        with self.changed(lambda p: p["about"]["zone"].update(id=56), 100):
             code, lines = self.run_heroes()
         self.assertEqual(code, 1)
         self.assertIn("  failed: stage 100: the page names a zone group other than the stage's stored chapter", lines)
 
     def test_a_plot_page_with_a_heading_and_no_rows_fails(self):
         from gamelab.web import lore_pages
-        real = lore_pages.unlisted_plot_page
-        with mock.patch.object(lore_pages, "unlisted_plot_page",
-                               lambda app, pid, q: real(app, pid, q).replace('data-row=', 'data-r=') if pid == 800 else real(app, pid, q)):
+        with mock.patch.object(lore_pages, "unlisted_plot_doc", self.without_rows(lore_pages.unlisted_plot_doc, 800 * 100 + 1, 800 * 100 + 2)):
             code, lines = self.run_heroes()
         self.assertEqual(code, 1)
         self.assertTrue(any(t.startswith("  failed: unlisted plot 800") for t in lines), lines)
 
     def test_an_empty_female_list_page_fails(self):
         from gamelab.web import lore_pages
-        real = lore_pages.unlisted_page
-        empty = lambda app, q: lore_pages.layout(lore_pages.UNLISTED_TITLE, "<p>nothing</p>", app.banners)
-        with mock.patch.object(lore_pages, "unlisted_page", lambda app, q: empty(app, q) if q.get("g") == ["f"] else real(app, q)):
+        real = lore_pages.unlisted_doc
+
+        def empty(app, q):
+            doc = real(app, q)
+            return {**doc, "props": {**doc["props"], "conversations": []}} if q.get("g") == ["f"] else doc
+        with mock.patch.object(lore_pages, "unlisted_doc", empty):
             code, lines = self.run_heroes()
         self.assertEqual(code, 1)
         self.assertTrue(any(t.startswith("  failed: unlisted page 1 (g=f)") for t in lines), lines)
@@ -1662,7 +1492,7 @@ class PictureLine(Checked):
         self.assertIn("1 of 2 keys with a picture show it (not in the art folder 0)", got[0])
 
     def test_a_present_file_that_the_page_does_not_show_fails(self):
-        with mock.patch.object(hero_pages_mod, "picture_html", lambda app, key, entry: ""):
+        with mock.patch.object(hero_pages_mod, "picture", lambda app, key, entry: None):
             code, got = self.run_with("p/q.png", "a/b.png")
         self.assertEqual(code, 1)
         self.assertIn("0 of 2 keys with a picture show it (not in the art folder 0)", got[0])
@@ -1728,15 +1558,20 @@ class SynergyLine(Checked):
 
     def test_a_searched_hero_page_without_the_section_fails(self):
         from gamelab.web import synergy_pages
-        with mock.patch.object(synergy_pages, "works_with", lambda app, hid: ""):
+        with mock.patch.object(synergy_pages, "works_with", lambda app, hid: {"state": "none", "least": 20, "command": "x", "group": None}):
             code, lines = self.run_heroes()
         self.assertEqual(code, 1)
         self.assertIn("partners on 0 of 2 searched hero pages", self.line(lines)[0])
 
     def test_a_missing_guide_section_fails(self):
         from gamelab.web import synergy_pages
-        real = synergy_pages.guide_page
-        with mock.patch.object(synergy_pages, "guide_page", lambda app, q: real(app, q).replace('id="s3"', 'id="x"')):
+        real = synergy_pages.guide_doc
+
+        def without(app, q):
+            doc = real(app, q)
+            doc["props"]["sections"][2]["id"] = "x"
+            return doc
+        with mock.patch.object(synergy_pages, "guide_doc", without):
             code, lines = self.run_heroes()
         self.assertEqual(code, 1)
         self.assertIn("guide sections 6 of 7", self.line(lines)[0])
@@ -1792,8 +1627,8 @@ class SynergyLine(Checked):
         self.db.commit()
         code, lines = self.run_heroes()
         self.assertIn("  The history store changed since this was measured", " ".join(lines))
-        self.assertIn("history store changed since this was measured", self.get("/synergy")[2])
-        self.assertIn("history store changed since this was measured", self.get("/guide")[2])
+        self.assertIn("Newer searches are not counted here yet.", self.get("/synergy")[2])
+        self.assertIn("Newer searches are not counted here yet.", self.get("/guide")[2])
 
 
 class SearchLine(Checked):
@@ -1907,7 +1742,7 @@ class SearchLine(Checked):
             store.set_meta(self.db, search_version=99)
         code, lines = self.run_heroes_no_build()
         self.assertEqual(code, 1)
-        self.assertEqual(self.line(lines), "search: the index was made by another version of the indexer (stored 99, now 1): "
+        self.assertEqual(self.line(lines), "search: the index was made by another version of the indexer (stored 99, now 3): "
                          "run `.venv/bin/python -m tools.web build --part search`")
 
     def test_the_english_line_does_not_count_the_search_pages(self):
@@ -2093,27 +1928,27 @@ class RosterLine(Checked):
             self.db.execute("UPDATE account SET json=? WHERE hero=?", (json.dumps(row), tid))
 
     def edit_page(self, fn):
-        """Make /account return `fn(page)`; fails the test when `fn` left the page as it was."""
+        """Make the document of /account hold what `fn(roster)` makes of it; fails the test when `fn` left it as it was."""
         self.unpatch()
-        real = check.account_pages.account_page
+        real = check.account_pages.account_doc
 
-        def page(app, query):
-            old = real(app, query)
-            new = fn(old)
-            self.assertNotEqual(new, old, "the break changed nothing on the page")
-            return new
-        self._patcher = mock.patch.object(check.account_pages, "account_page", page)
+        def doc(app, query):
+            got = real(app, query)
+            before = copy.deepcopy(got)
+            got["props"]["roster"] = fn(got["props"]["roster"]) or got["props"]["roster"]
+            self.assertNotEqual(got, before, "the break changed nothing on the page")
+            return got
+        self._patcher = mock.patch.object(check.account_pages, "account_doc", doc)
         self._patcher.start()
         self.addCleanup(self.unpatch)
+
+    def edit_hero(self, tid, **kw):
+        self.edit_page(lambda r: next(h for h in r["heroes"] if h["id"] == tid).update(kw))
 
     def unpatch(self):
         patcher, self._patcher = getattr(self, "_patcher", None), None
         if patcher:
             patcher.stop()
-
-    def row_html(self, tid):
-        page = check.account_pages.account_page(self.app, {})
-        return re.search(rf'<tr data-hero="{tid}">.*?</tr>', page, re.S).group(0)
 
     def fails(self, *wants):
         lines, ok = check.roster_lines(self.app)
@@ -2140,8 +1975,12 @@ class RosterLine(Checked):
         self.assertEqual(check.roster_lines(self.start().app), ([NO_ROSTER_LINE], True))
 
     def test_no_rows_but_a_row_on_the_page_fails(self):
+        self.seed()
+        roster = check.account_pages.account_doc(self.app, {})["props"]["roster"]
+        with self.db:
+            self.db.execute("DELETE FROM account")
         self.start()
-        self.edit_page(lambda p: p + '<tr data-hero="5"><td>x</td></tr>')
+        self.edit_page(lambda r: roster)
         self.fails("with no account rows")
 
     def test_rows_of_another_version_fail_with_the_command(self):
@@ -2174,8 +2013,7 @@ class RosterLine(Checked):
 
     def test_a_row_missing_from_the_page_fails(self):
         self.seed()
-        row = self.row_html(12)
-        self.edit_page(lambda p: p.replace(row, ""))
+        self.edit_page(lambda r: r.update(heroes=[h for h in r["heroes"] if h["id"] != 12]))
         self.fails("the page does not list")
 
     def test_a_row_missing_from_the_data_fails(self):
@@ -2196,72 +2034,35 @@ class RosterLine(Checked):
             store.set_meta(self.db, **{levels.KEY: json.dumps(doc)})
         self.fails("differ from the newest roster")
 
-    def test_a_cell_that_is_not_a_number_fails(self):
-        self.seed()
-        row = self.row_html(12)
-        bad = row.replace('<td class="n">112</td>', '<td class="n">n/a</td>')
-        self.assertNotEqual(bad, row)
-        self.edit_page(lambda p: p.replace(row, bad))
-        self.fails("cannot be read")
+    def test_a_value_that_is_not_a_whole_number_fails(self):
+        for bad in ("n/a", 112.5, None, True):
+            self.seed()
+            self.edit_hero(12, level=bad)
+            with mock.patch.object(check.ui, "render"):  # React refuses most of them before the count does
+                self.fails("cannot be read", "the page does not list")
 
-    def test_a_missing_cell_fails(self):
+    def test_a_missing_value_fails(self):
         self.seed()
-        row = self.row_html(12)
-        bad = row.replace('<td class="n">112</td>', "")
-        self.assertNotEqual(bad, row)
-        self.edit_page(lambda p: p.replace(row, bad))
-        self.fails("cannot be read")
-
-    def test_an_attribute_the_pattern_does_not_match_fails(self):
-        self.seed()
-        for variant in ("<tr data-hero='12'>", "<tr data-hero=12>", '<tr data-hero="x12">', '<tr class="r" data-hero="12">'):
-            self.unpatch()
-            row = self.row_html(12)
-            bad = row.replace('<tr data-hero="12">', variant)
-            self.assertNotEqual(bad, row)
-            self.edit_page(lambda p, row=row, bad=bad: p.replace(row, bad))
-            self.fails()
+        self.edit_page(lambda r: next(h for h in r["heroes"] if h["id"] == 12).pop("level") and None)
+        lines, ok = check.roster_lines(self.app)
+        self.assertEqual((ok, lines[0]), (False, "  failed: /account does not render (RenderError)"))
+        with mock.patch.object(check.ui, "render"):
+            self.fails("cannot be read")
 
     def test_a_duplicate_row_fails(self):
         self.seed()
-        row = self.row_html(12)
-        self.edit_page(lambda p: p.replace(row, row + row))
+        self.edit_page(lambda r: r["heroes"].append(r["heroes"][0]))
         self.fails("twice")
-
-    def test_a_row_of_the_table_without_the_attribute_fails(self):
-        self.seed()
-        self.edit_page(lambda p: p.replace("</table>", "<tr><td>stray</td></tr></table>"))
-        self.fails("no readable data-hero")
-
-    def test_html_comments_are_dropped_before_reading(self):
-        self.seed()
-        row = self.row_html(12)
-        extra = row.replace('data-hero="12"', 'data-hero="99"')
-        self.edit_page(lambda p: p.replace(row, row + f"<!-- {extra} -->"))
-        self.assertTrue(check.roster_lines(self.app)[1])  # a commented-out row is not a row
-        self.edit_page(lambda p: p.replace(row, f"<!-- {row} -->"))  # a real row hidden in a comment is missing
-        self.fails("the page does not list")
-
-    def test_a_commented_copy_of_a_row_is_not_a_duplicate(self):
-        self.seed()
-        row = self.row_html(12)
-        self.edit_page(lambda p: p.replace(row, row + f"<!-- {row} -->"))
-        self.assertTrue(check.roster_lines(self.app)[1])
 
     def test_an_empty_match_is_never_all_equal(self):
         self.seed()
-        self.edit_page(lambda p: re.sub(r'<tr data-hero="[0-9]+">.*?</tr>', "", p, flags=re.S))
+        self.edit_page(lambda r: r.update(heroes=[]))
         lines = self.fails("the page does not list")
         self.assertIn("/account lists 0 of 3 with", lines[-1])
 
-    def test_a_page_with_no_table_fails(self):
-        self.seed()
-        self.edit_page(lambda p: "<p>nothing</p>")
-        self.fails()
-
     def test_a_page_that_raises_fails_the_line_and_not_the_run(self):
         self.seed()
-        with mock.patch.object(check.account_pages, "account_page", side_effect=RuntimeError("x")):
+        with mock.patch.object(check.account_pages, "account_doc", side_effect=RuntimeError("x")):
             lines, ok = check.roster_lines(self.app)
         self.assertEqual(ok, False)
         self.assertTrue(lines[-1].startswith("roster: not shown"), lines)
@@ -2278,32 +2079,34 @@ class RosterLine(Checked):
         self.seed()
         self.put_heroes()
         self.assertEqual(check.roster_lines(self.app), ([self.OK_LINE], True))
-        names = [f'<td><a href="/hero/{t}">Name{t}</a></td>' for t in ROSTER_TIDS]
 
-        def shift(page):
-            for old, new in zip(names, names[1:] + names[:1]):
-                self.assertIn(old, page)
-            marked = {old: f"@{i}@" for i, old in enumerate(names)}
-            for old, mark in marked.items():
-                page = page.replace(old, mark)
-            for i, new in enumerate(names[1:] + names[:1]):
-                page = page.replace(f"@{i}@", new)
-            return page
+        def shift(roster):
+            names = [h["name"] for h in roster["heroes"]]
+            for h, name in zip(roster["heroes"], names[1:] + names[:1]):
+                h["name"] = name
         self.edit_page(shift)
         self.fails("hero name or link")
 
-    def test_a_link_text_that_is_not_the_hero_s_label_or_a_link_to_another_hero_fails(self):
+    def test_a_name_that_is_not_the_hero_s_label_or_a_link_to_no_page_fails(self):
         self.seed()
         self.put_heroes()
-        self.edit_page(lambda p: p.replace(">Name12</a>", ">Name99</a>"))
+        self.edit_hero(12, name="Name99")
         self.fails("hero name or link")
-        self.edit_page(lambda p: p.replace('<a href="/hero/12">', '<a href="/hero/13">'))
+        self.unpatch()
+        with self.db:
+            self.db.execute("DELETE FROM heroes WHERE id=12")
+        self.assertTrue(check.roster_lines(self.app)[1])  # without a page there is no link
+        self.edit_hero(12, page=True)
         self.fails("hero name or link")
 
     def test_swapped_level_headings_fail(self):
         self.seed()
         self.assertTrue(check.roster_lines(self.app)[1])
-        self.edit_page(lambda p: p.replace(">Level</a>", ">@</a>").replace(">Season level</a>", ">Level</a>").replace(">@</a>", ">Season level</a>"))
+
+        def swap(roster):
+            level, season = (next(c for c in roster["columns"] if c["key"] == k) for k in ("level", "season"))
+            level["label"], season["label"] = season["label"], level["label"]
+        self.edit_page(swap)
         self.fails("table headers")
 
     def test_a_newest_login_time_that_is_not_the_caches_login_time_fails(self):
@@ -2408,19 +2211,19 @@ class LevelsLine(Checked):
         return check.levels_lines(self.app, {"board": check.board_state(self.app, [])}, decode, use_ep)
 
     def mutated(self, fn, **kw):
-        """The line with every stage page passed through `fn`; the test fails when `fn` changed no page."""
-        real, changed = pages.stage_page, []
-
-        def page(app, s, q=None):
-            old = real(app, s, q)
-            new = fn(old) if old is not None else old
-            changed.append(new != old)
-            return new
+        """The line with every stage document edited by `fn`, which gets the units of its team."""
         self.start()
-        with mock.patch.object(pages, "stage_page", page):
-            out = self.line(**kw)
-        self.assertTrue(any(changed), "the break changed no page")
-        return out
+        with self.changed(lambda p: fn(p["cards"][0]["units"])):
+            return self.line(**kw)
+
+    def about(self, **levels_):
+        self.start()
+        with self.changed(lambda p: p["about"]["levels"].update(levels_)):
+            return self.line()
+
+    @staticmethod
+    def of(units, tid):
+        return next(u for u in units if u["id"] == tid)
 
     def fails(self, out, *wants):
         lines, ok = out
@@ -2430,14 +2233,6 @@ class LevelsLine(Checked):
             self.assertTrue(any(w in t for t in lines), (w, lines))
         return lines
 
-    @staticmethod
-    def hcard(page, tid):
-        return re.search(rf'<div class="hcard( pet)?" data-tid="{tid}"[^>]*>.*?</div>', page, re.S).group(0)
-
-    @staticmethod
-    def token(page, tid):
-        return re.search(rf'<g class="tok own( pet)?" data-tid="{tid}"[^>]*>.*?</g>', page, re.S).group(0)
-
     # ---- passing
     def test_every_source_is_counted_and_the_line_passes_and_comes_before_the_board_line(self):
         self.assertEqual(self.line(), ([self.FULL], True))
@@ -2446,10 +2241,9 @@ class LevelsLine(Checked):
 
     def test_the_page_shows_what_the_line_expects(self):
         self.start()
-        page = pages.stage_page(self.app, 1)
-        self.assertIn('<span class="lv">Lvl. 21</span>', self.hcard(page, 1))
-        self.assertIn("Lvl. 245<", self.hcard(page, 4))  # base 240 plus season level 5
-        self.assertIn('src="/art/frame/4"', self.hcard(page, 3))
+        units = pages.stage_doc(self.app, 1)["props"]["cards"][0]["units"]
+        self.assertEqual((self.of(units, 1)["level"], self.of(units, 4)["level"]), (21, 245))  # base 240 plus season level 5
+        self.assertEqual(self.of(units, 3)["frame"], "/art/frame/4")
 
     def test_a_what_if_team_with_a_stored_battle_passes_and_is_left_out_of_the_named_login_count(self):
         self.edit_inputs("a.json", what_if={"x": 1})
@@ -2475,22 +2269,22 @@ class LevelsLine(Checked):
         self.db.commit()
         lines, ok = self.line()
         self.assertTrue(ok, lines)
-        self.assertNotIn("Lvl.", pages.stage_page(self.app, 1))
+        self.assertEqual({u["level"] for u in pages.stage_doc(self.app, 1)["props"]["cards"][0]["units"]}, {None})
 
     def test_a_cache_with_no_art_map_passes_when_no_tile_shows_a_level_or_a_frame(self):
         self.db.execute("DELETE FROM meta WHERE key='art'")
         self.db.commit()
         lines, ok = self.line()
         self.assertEqual((lines, ok), ([f"levels: no portrait map in the cache: {check.BUILD_STAGES}"], True))
-        self.assertNotIn("Lvl.", pages.stage_page(self.app, 1))
-        self.assertEqual(self.mutated(lambda p: p.replace('<span class="nm">Heroa', '<span class="lv">Lvl. 3</span><span class="nm">Heroa'))[1], False)
+        self.assertEqual({u["level"] for u in pages.stage_doc(self.app, 1)["props"]["cards"][0]["units"]}, {None})
+        self.assertEqual(self.mutated(lambda units: units[0].update(level=3))[1], False)
 
     def test_no_login_list_passes_when_no_tile_shows_a_level_and_fails_when_one_does(self):
         self.db.execute("DELETE FROM meta WHERE key=?", (levels.KEY,))
         self.db.commit()
         self.assertEqual(self.line(), ([NO_LEVELS_LINE], True))
-        self.fails(self.mutated(lambda p: p.replace('<span class="nm">Heroa', '<span class="lv">Lvl. 3</span><span class="nm">Heroa')))
-        self.fails(self.mutated(lambda p: p.replace('<img class="face" src="/art/unit/1"', '<img class="frame" src="/art/frame/3"><img class="face" src="/art/unit/1"')))
+        self.fails(self.mutated(lambda units: units[0].update(level=3)))
+        self.fails(self.mutated(lambda units: units[0].update(frame="/art/frame/3")))
 
     def test_a_login_list_that_cannot_be_read_fails(self):
         store.set_meta(self.db, **{levels.KEY: "{nope"})
@@ -2500,41 +2294,28 @@ class LevelsLine(Checked):
     def test_a_decoder_that_is_missing_fails(self):
         self.fails(self.line(decode=None), "no decoder")
 
-    def test_comments_are_dropped_before_reading(self):
-        def add(page):
-            return page.replace('<div class="team"', '<!-- <div class="hcard" data-tid="1"><span class="lv">Lvl. 999</span></div> --><div class="team"')
-        self.assertEqual(self.mutated(add)[1], True)
-        card = self.hcard(pages.stage_page(self.app, 1), 1)
-        self.fails(self.mutated(lambda p: p.replace(card, f"<!-- {card} -->")), "team row differs")
-
     # ---- the page is wrong
     def test_a_card_s_level_one_higher_fails(self):
-        self.fails(self.mutated(lambda p: p.replace('<span class="lv">Lvl. 21</span>', '<span class="lv">Lvl. 22</span>')), "team row differs")
+        self.fails(self.mutated(lambda units: self.of(units, 1).update(level=22)), "team row differs")
 
     def test_two_heroes_levels_swapped_fail(self):
-        def swap(p):
-            return p.replace("Lvl. 21<", "Lvl. @<").replace("Lvl. 22<", "Lvl. 21<").replace("Lvl. @<", "Lvl. 22<")
+        def swap(units):
+            a, b = self.of(units, 1), self.of(units, 2)
+            a["level"], b["level"] = b["level"], a["level"]
         self.fails(self.mutated(swap), "team row differs")
 
     def test_a_card_whose_level_is_removed_fails(self):
-        self.fails(self.mutated(lambda p: p.replace('<span class="lv">Lvl. 21</span>', "")), "team row differs")
-
-    def test_a_token_whose_level_differs_from_its_card_fails(self):
-        lines = self.fails(self.mutated(lambda p: p.replace(">Lvl. 25<", ">Lvl. 26<", 1) if "tok own" in p and 'text class="lv"' in p else p),
-                           "own tokens differ")
-        self.assertFalse(any("team row differs" in t for t in lines), lines)
+        self.fails(self.mutated(lambda units: self.of(units, 1).update(level=None)), "team row differs")
 
     def test_a_level_on_a_pet_fails(self):
-        self.fails(self.mutated(lambda p: p.replace('<span class="nm">an unnamed unit', '<span class="lv">Lvl. 5</span><span class="nm">an unnamed unit')),
-                   "team row differs")
-        pet = self.token(pages.stage_page(self.app, 1), 9001) if 'class="tok own pet"' in pages.stage_page(self.app, 1) else None
-        self.assertIsNotNone(pet)
-        self.fails(self.mutated(lambda p: p.replace(pet, pet.replace("</g>", '<text class="lv" x="1" y="1">Lvl. 5</text></g>'))),
-                   "own tokens differ")
+        def pet(units):
+            for u in units:
+                if u["kind"] == "pet":
+                    u["level"] = 5
+        self.fails(self.mutated(pet), "team row differs", "own tokens differ")
 
     def test_a_frame_of_another_quality_fails(self):
-        self.fails(self.mutated(lambda p: p.replace('<img class="frame" src="/art/frame/3"', '<img class="frame" src="/art/frame/4"', 1)),
-                   "team row differs")
+        self.fails(self.mutated(lambda units: self.of(units, 1).update(frame="/art/frame/4")), "team row differs")
 
     def test_a_frame_drawn_where_the_file_is_missing_fails(self):
         (self.art_dir / "q" / "4.png").unlink()
@@ -2574,41 +2355,33 @@ class LevelsLine(Checked):
         self.fails(out, "team row differs", "data-levels")
 
     def test_data_levels_saying_battle_on_a_team_resolved_by_login_fails(self):
-        self.fails(self.mutated(lambda p: p.replace('data-levels="login"', 'data-levels="battle"')), "data-levels")
+        self.fails(self.about(source="battle"), "data-levels")
 
     def test_a_missing_or_doubled_data_levels_fails(self):
-        self.fails(self.mutated(lambda p: p.replace(' data-levels="battle"', "")), "data-levels")
-        self.fails(self.mutated(lambda p: p.replace("</section>", '<p data-levels="battle">x</p></section>')), "data-levels")
+        self.start()
+        with self.changed(lambda p: p["about"].update(levels=None)):
+            self.fails(self.line(), "data-levels")
 
     def test_a_level_that_cannot_be_read_fails(self):
-        self.fails(self.mutated(lambda p: p.replace('<span class="lv">Lvl. 21</span>', '<span class="lv">Lvl. nan</span>')), "team row differs")
-        self.fails(self.mutated(lambda p: p.replace('<span class="lv">Lvl. 21</span>', '<span class="lv">Lvl. 21</span><span class="lv">Lvl. 21</span>')),
-                   "team row differs")
-        self.fails(self.mutated(lambda p: p.replace('<span class="lv">Lvl. 21</span>', '<span class="lv">Lvl. 21</span><img class="frame" src="/art/frame/3">', 1)),
-                   "team row differs")
+        self.fails(self.mutated(lambda units: units[0].update(level="nan")), "does not render")
 
     def test_an_empty_match_is_never_all_equal(self):
-        lines = self.fails(self.mutated(lambda p: re.sub(r'<div class="hcard.*?</div>', "", p, flags=re.S)), "team row differs")
+        lines = self.fails(self.mutated(lambda units: units.clear()), "team row differs", "own tokens differ")
         self.assertNotIn("20 of 20", lines[-1])
-        self.fails(self.mutated(lambda p: re.sub(r'<g class="tok own.*?</g>', "", p, flags=re.S)), "own tokens differ")
-
-    def test_a_card_in_a_comment_does_not_count_as_a_card(self):
-        self.start()
-        card = self.hcard(pages.stage_page(self.app, 1), 2)
-        self.fails(self.mutated(lambda p: p.replace(card, f"<!-- {card} -->")), "team row differs")
+        self.fails(self.mutated(lambda units: [u.update(cell=None) for u in units]), "own tokens differ")
 
     def test_a_page_that_raises_is_a_failed_line_and_not_a_crash(self):
         self.start()
-        real = pages.stage_page
+        real = pages.stage_doc
 
         def boom(app, s, q=None):
             if q:
                 raise RuntimeError("x")
             return real(app, s, q)
-        with mock.patch.object(pages, "stage_page", boom):
+        with mock.patch.object(pages, "stage_doc", boom):
             lines, ok = self.line()
         self.fails((lines, ok), "does not render")
-        with mock.patch.object(pages, "stage_page", side_effect=RuntimeError("x")):
+        with mock.patch.object(pages, "stage_doc", side_effect=RuntimeError("x")):
             code, out = self.run_check()
         self.assertEqual(code, 1, out)
         self.assertTrue(out[-1].startswith("board:") and any(t.startswith("levels:") or "levels" in t for t in out), out)
@@ -2697,21 +2470,6 @@ class LevelsLine(Checked):
         with mock.patch.object(pages.levels, "team", partial):
             out = self.line()
         self.fails(out, "data-levels")
-
-    def test_an_own_token_s_frame_or_level_drawn_elsewhere_fails(self):
-        self.assertEqual(self.line(), ([self.FULL], True))
-        frm = r'(<g class="tok own[^>]*>(?:(?!</g>).)*?<image class="frm" href="[^"]*" '
-        lv = r'(<g class="tok own[^>]*>(?:(?!</g>).)*?<text class="lv" '
-        cases = {"frame x": (frm + r'x=")[^"]*', "-9999"), "frame y": (frm + r'x="[^"]*" y=")[^"]*', "-9999"),
-                 "frame width": (frm + r'x="[^"]*" y="[^"]*" width=")[^"]*', "1.0"),
-                 "frame height": (frm + r'x="[^"]*" y="[^"]*" width="[^"]*" height=")[^"]*', "1.0"),
-                 "level x": (lv + r'x=")[^"]*', "-9999"), "level y": (lv + r'x="[^"]*" y=")[^"]*', "-9999"),
-                 "level x unreadable": (lv + r'x=")[^"]*', "nan"), "level y unreadable": (lv + r'x="[^"]*" y=")[^"]*', "")}
-        for name, (pattern, value) in cases.items():
-            with self.subTest(name):
-                lines = self.fails(self.mutated(lambda p, pattern=pattern, value=value: re.sub(pattern, lambda m: m.group(1) + value, p, flags=re.S)),
-                                   "own tokens differ")
-                self.assertFalse(any("team row differs" in t for t in lines), (name, lines))
 
     def test_a_rule_missing_from_the_flags_fails(self):
         self.put_key(use_ep={9: True})

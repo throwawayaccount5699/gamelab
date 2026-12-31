@@ -1,0 +1,6 @@
+{
+  "page": "NotBuilt",
+  "title": "Heroes",
+  "shell": {"audience": "site", "hosted": false, "current": "/heroes", "section": "/heroes", "banners": []},
+  "props": {"name": "Heroes", "says": "The heroes have not been read from the game yet.", "command": "tool build"}
+}

@@ -27,8 +27,8 @@ merge, 9 and 130 that line names the command that looks again, or says that this
 
 This sends unfinished branches, as they are, to the private repository: the git remote `private`, of the login in
 WORK/keys/private.login, whose token is in the same keychain. Nothing public changes. Both checks run over what BRANCH has
-beyond the public main, which is fetched first from `origin`, and on the name; that `origin` still names the public
-repository is outside what this command can know. Then it prints every new commit's title and asks for the repository's
+beyond the public main, which is fetched first from `origin`, and on the name; `origin` must be a repository of the
+login in WORK/keys/publish.login. Then it prints every new commit's title and asks for the repository's
 name, OWNER/NAME as the first line shows it; only after that does macOS ask for the keychain. What is there is shown as last
 seen (refs/remotes/private/), and asked for after the answer. All branches go in one push or none does. `--replace` gives
 up commits there that the branch here does not have, but only those that were shown. `main` is never sent and nothing is
@@ -40,9 +40,9 @@ or `ship.py -- private`, which merges it too.
 Exit codes of `private`: 0 sent, or nothing to send; 1 a check found something, or a branch needs --replace; 2 bad use,
 not at a terminal, a shallow checkout, no such branch, `main`, a name twice, a branch without a commit of its own, a
 remote `private` that is missing, has two addresses, is not a plain https GitHub one, is not that login's or is the
-repository of `origin`, git settings that turn the address into another one (so for a public branch too), or GitHub
-names another repository or does not call it private; 3 no WORK/keys/private.login, or a check had nothing to compare
-with; 4 not confirmed: nothing sent; 5 no token, a token of another login, git or gh failed; 8 the private side moved
+repository of `origin`, an `origin` that is not the publishing login's, git settings that turn the address into another
+one (so for a public branch too), or GitHub names another repository or does not call it private; 3 no
+WORK/keys/private.login or publish.login, or a check had nothing to compare with; 4 not confirmed: nothing sent; 5 no token, a token of another login, git or gh failed; 8 the private side moved
 since it was last seen: it is fetched, run the same command again; 130 stopped with Ctrl-C: the last line says whether
 anything was sent.
 """
@@ -60,7 +60,7 @@ import carry  # noqa: E402
 import land  # noqa: E402
 import publish  # noqa: E402
 from gamelab import paths  # noqa: E402
-from issue_row import Stop  # noqa: E402
+from github import Stop  # noqa: E402
 from publish import plain  # noqa: E402
 
 
@@ -164,7 +164,7 @@ def go(a, plan):
         more = {1: ". When its files need a change, publish that with --fix", 6: ". Run the same command again"}
         print(f"not merged: {a.branch} is published{more.get(code, '')}")
     else:
-        fetched = publish.fetch_main()
+        fetched = publish.fetch_main(plan.repo)
         if not publish.descends("refs/remotes/origin/main", plan.commit):
             if fetched.returncode:
                 raise Stop(5, f"pull request {a.number} is merged, but it is NOT KNOWN whether main holds "
