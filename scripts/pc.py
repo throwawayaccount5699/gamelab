@@ -304,7 +304,8 @@ HUNT_OPTIONS = (*ACCOUNT, *(f"--{o}" for o in (
     "bench-heroes")))  # all that tools.modes dream-hunt takes
 # What tools.modes dura and legend-trial may pass on to tools.lineup, behind the `--`: how much is searched, never what is played or for whom.
 SIZE_OPTIONS = ("--workers", "--seeds", "--phase1-seeds", "--top", "--effort", "--fit", "--place-when", "--place",
-                "--place-search", "--place-top", "--place-moves", "--pet-search", "--pet-top")
+                "--place-search", "--place-top", "--place-moves", "--pet-search", "--pet-top",
+                "--search-order", "--search-budget", "--search-further")
 DREAM_OPTIONS = (*ACCOUNT, *(f"--{o}" for o in (
     "state", "account-from", "date", "boss-group", "level", "std-level", "extra", "show", "search", "teams", "examples",
     "examples-file", "bench", "artifacts", "seeds", "seed", "fresh", "budget", "moves", "order", "validate", "out",

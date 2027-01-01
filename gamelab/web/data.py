@@ -114,6 +114,20 @@ def saved_entries(folder):
     return entries, files, unreadable
 
 
+def partial_entries(folder):
+    """[{stage, inputs, searched}] of the stages the files hold under `partial`: played in part, and no team wins every seed
+    (`tools.lineup`). For the stage page alone: such a stage is no result, so `saved_entries` leaves it out."""
+    out = []
+    for path in sorted(Path(folder).glob("*.json")):
+        try:
+            top = json.loads(path.read_bytes())
+            out += [{"stage": int(k), "inputs": top.get("inputs"), "searched": {n: int(doc["searched"][n]) for n in ("played", "of")}}
+                    for k, doc in top.get("partial", {}).items()]
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError):
+            continue
+    return out
+
+
 def runs_by_file(db):
     """Copy of tools.recheck.runs_by_file: file name -> (run_id, engine_digest) of the newest finished lineup run."""
     out = {}
@@ -338,13 +352,16 @@ class Site:
             sig = _sig(self.lineup_dir, "*.json")
             if self._saved is None or sig != self._saved_sig:
                 entries, files, unreadable = saved_entries(self.lineup_dir) if self.lineup_dir.is_dir() else ([], 0, 0)
+                parts = partial_entries(self.lineup_dir)
                 if self.uid is not None:  # the saved results of the account the cache holds (ENV-2)
-                    entries = [e for e in entries if result_is_of(
-                        (e["inputs"] if isinstance(e["inputs"], dict) else {}).get("account"), self.uid, self.unlabelled)]
-                by = {}
+                    entries, parts = ([e for e in es if result_is_of(
+                        (e["inputs"] if isinstance(e["inputs"], dict) else {}).get("account"), self.uid, self.unlabelled)] for es in (entries, parts))
+                by, partial = {}, {}
+                for e in sorted(parts, key=lambda e: e["searched"]["played"]):  # of several the one that played the most teams
+                    partial[e["stage"]] = e["searched"]
                 for e in entries:
                     by.setdefault(e["stage"], []).append(e)
-                self._saved = {"by_stage": by, "files": files, "unreadable": unreadable}
+                self._saved = {"by_stage": by, "partial": partial, "files": files, "unreadable": unreadable}
                 self._saved_sig = sig
                 self._reset_layers(True)
         return self._saved
@@ -572,14 +589,16 @@ class Site:
         return self._cands[stage]
 
     def stage(self, stage):
-        """Page data of one stage: {stage, status, entries, candidates, best, searched, other, replay_off}. status: `none` (no saved
+        """Page data of one stage: {stage, status, entries, partial, candidates, best, searched, other, replay_off}. status: `none` (no saved
         file), `no winner`, `some seeds` (best saved wins below its seeds) or `every seed`. `entries` lists each file
         with its seed count, `phase1` ({battles, wins, host_errors}), whether its document was unusable and its winner
         count. `best` carries `match` (see `match`) and `card_order`. `searched` is {file: `searched_at`} for the files
-        of `entries`; `other` is `other_search` against the best, None without one."""
+        of `entries`; `other` is `other_search` against the best, None without one. `partial` is
+        the {played, of} of a search in part without a winner (`partial_entries`), None when there is none or any of `entries` counts."""
         with self._lock:
             entries, cands = self._candidates(stage)
             out = {"stage": stage, "entries": entries, "candidates": cands, "best": None,
+                   "partial": None if entries else self._saved["partial"].get(stage),
                    "replay_off": self._open_store()[1], "other": None,
                    "searched": {x["file"]: self.searched_at(x["file"]) for x in entries}}
             out["status"] = self._status(entries, cands)

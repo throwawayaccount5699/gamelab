@@ -4,12 +4,15 @@ Why: a run that stopped is gone on from, and must not ask again what it already 
 only store of the replies; this index says which reply answers which request: the session folder and the `cliSeq` in it.
 
 - `asks`: one row per answer, written before the next request is sent: the request, the sha of its body, the source and its
-  label (no player's id), the result (`fetched`, `refused` with its code, or `changed` when the reply,
-  or a push after the request, changed the account), when, and the sha and the length of the reply's own message without the
-  envelope. An answer that ended the run is not written, unless it changed the account. `changed` holds for every account.
+  label (no player's id), the result (`fetched`, `refused` with its code, `stopped` with a code that nobody has read,
+  `ended` with another code that ended the run, or `changed` when
+  the reply, or a push after the request, changed the account), when, the sha and the length of the reply's own message
+  without the envelope, and in `digest` what a hold waits for a change of (`scrape.basis_of`). A run that ended without a code (a
+  dropped connection, no answer) leaves no row. `changed` holds for every account. Code from before the results
+  `stopped` and `ended` must not run on this file: it takes such a row for an answer, and the request for read.
 - A block that the index does not take (locked, full disk) is kept as an empty file in `unrecorded/`; it blocks from there, and
   no run starts before `settle` has moved it into the index.
-- `lifts`: one row per block lifted by hand (`tools.scrape lift`) with its reason. It covers the entries up to `upto`.
+- `lifts`: one row per block or hold lifted by hand (`tools.scrape lift`) with its reason. It covers the entries up to `upto`.
 - `runs`: one row per login, written before the login with the stop `unfinished`, so a run that was killed counts as
   stopped. `chain` is the first session of the runs that go on from one another.
 - Live runs and `--to` runs are kept apart by `live`: a local server never hides anything from a live run.
@@ -30,7 +33,7 @@ CREATE TABLE IF NOT EXISTS runs (session TEXT PRIMARY KEY, chain TEXT, since INT
     pack TEXT, svr INTEGER, stop TEXT, detail TEXT, requests INTEGER);
 CREATE TABLE IF NOT EXISTS asks (n INTEGER PRIMARY KEY, session TEXT, live INTEGER, module TEXT, action TEXT, sha TEXT,
     source TEXT, label TEXT, at INTEGER, result TEXT, code INTEGER, cli_seq INTEGER, svr_ms INTEGER, reply_sha TEXT,
-    reply_len INTEGER);
+    reply_len INTEGER, digest TEXT);
 CREATE TABLE IF NOT EXISTS lifts (live INTEGER, module TEXT, action TEXT, at INTEGER, reason TEXT, upto INTEGER);
 CREATE INDEX IF NOT EXISTS asks_by_request ON asks (module, action, sha, n);
 """
@@ -56,6 +59,8 @@ class Ask(NamedTuple):
     code: int | None
     cli_seq: int | None
     reply_sha: str | None
+    digest: str | None = None
+    n: int = 0
 
 
 def _kept(folder, live):
@@ -112,6 +117,9 @@ class Index:
         self.db, self.live = sqlite3.connect(path), int(bool(live))
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
+        if "digest" not in {r["name"] for r in self.db.execute("PRAGMA table_info(asks)")}:   # a file of an earlier version
+            self.db.execute("ALTER TABLE asks ADD COLUMN digest TEXT")
+            self.db.commit()
 
     def close(self):
         self.db.close()
@@ -131,12 +139,12 @@ class Index:
         sessions = tuple(r["session"] for r in runs)
         return Chain(last["chain"], last["since"], sessions, next((r["svr"] for r in runs if r["svr"]), 0))
 
-    def refused(self, since):
+    def refused(self, since, but=()):
         """{(module, action, sha)} whose newest answer is a refusal, not older than `since`, in runs of every scope: the account has
-        one allowance."""
+        one allowance. Without the codes `but`."""
         return frozenset((r[0], r[1], r[2]) for r in self.db.execute(
-            "SELECT module, action, sha, result, at, MAX(n) FROM asks WHERE live = ? GROUP BY module, action, sha", (self.live,))
-            if r["result"] == "refused" and r["at"] >= since)
+            "SELECT module, action, sha, result, at, code, MAX(n) FROM asks WHERE live = ? GROUP BY module, action, sha", (self.live,))
+            if r["result"] == "refused" and r["at"] >= since and r["code"] not in but)
 
     def begin(self, session, chain, scope, pack, now):
         self.db.execute("INSERT INTO runs VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, 0)",
@@ -155,9 +163,9 @@ class Index:
         """One answer, on disk when this returns. `reply`: the bytes of the reply's own message."""
         self.db.execute(
             "INSERT INTO asks (session, live, module, action, sha, source, label, at, result, code, cli_seq, svr_ms, reply_sha,"
-            " reply_len) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " reply_len, digest) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (session, self.live, job.module, job.action, job.sha, job.source, job.label, now, result, code, cli_seq, svr_ms,
-             None if reply is None else hashlib.sha256(reply).hexdigest(), None if reply is None else len(reply)))
+             None if reply is None else hashlib.sha256(reply).hexdigest(), None if reply is None else len(reply), job.basis))
         self.db.commit()
 
     def block(self, module, action, now):
@@ -167,16 +175,31 @@ class Index:
         self.db.commit()
 
     def lift(self, module, action, reason, now):
-        """Let a request that changed the account be sent again; the entries that blocked it stay, and a new one blocks again."""
+        """Let a request that changed the account, or that is held, be sent again; the entries that say so stay, and a new one
+        counts again."""
         self.db.execute("INSERT INTO lifts SELECT ?, ?, ?, ?, ?, MAX(n) FROM asks", (self.live, module, action, now, reason))
         self.db.commit()
 
+    def answers(self, module, action, sha):
+        """The two newest `Ask`s of this very request, the newest first."""
+        rows = self.db.execute("SELECT session, at, result, code, cli_seq, reply_sha, digest, n FROM asks WHERE live = ? AND "
+                               "module = ? AND action = ? AND sha = ? ORDER BY n DESC LIMIT 2",
+                               (self.live, module, action, sha)).fetchall()
+        return [Ask(*r) for r in rows]
+
     def last(self, job):
         """The newest `Ask` of this very request, or None."""
-        r = self.db.execute("SELECT session, at, result, code, cli_seq, reply_sha FROM asks WHERE live = ? AND module = ? AND "
-                            "action = ? AND sha = ? ORDER BY n DESC LIMIT 1",
-                            (self.live, job.module, job.action, job.sha)).fetchone()
-        return None if r is None else Ask(*r)
+        return next(iter(self.answers(*job.key)), None)
+
+    def lifted(self, module, action):
+        """The number of the last entry that a lift of the request covers, or 0."""
+        return self.db.execute("SELECT COALESCE(MAX(upto), 0) FROM lifts WHERE live = ? AND module = ? AND action = ?",
+                               (self.live, module, action)).fetchone()[0]
+
+    def bodies(self, module, action):
+        """The shas of the bodies the request was asked with."""
+        return [r[0] for r in self.db.execute("SELECT DISTINCT sha FROM asks WHERE live = ? AND module = ? AND action = ?",
+                                              (self.live, module, action))]
 
     def newest(self, module, action):
         """The newest answered row of a request, with any argument, or None."""

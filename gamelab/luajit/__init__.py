@@ -28,7 +28,8 @@ What differs from the stock engine. The use in battles was counted once, on a st
     gets an int (equal, but JSON text shows it).
   - Integers above 2^53 are rounded, do not wrap at 64 bits (but in the game's generator), and `math.maxinteger` is 2^63.
   - The integer 0 can be -0 when it is made from a negative number (`0 * -1`, `math.ceil(-0.5)`, `math.fmod(-6, 3)`): `1 / x` is then
-    -inf, and `math.atan(0, x)` can be pi. Battles make many such zeros; none reached a place where it shows.
+    -inf, and `math.atan(0, x)` can be pi. Battles make many such zeros. Known and not fixed: `math.atan2` gets
+    some of them, then gives -pi for pi, and a battle can end with another damage. The 360 battles did not show it; a search did.
 - For the same reason a whole number by the float 0.0 is an error, too (`//` and `%`), as by the integer 0. No battle.
 - Where Lua 5.4 raises an error, these go on. Not counted: bit operations on fractions (but `&`, `|`, `~` with two operands raise it), on strings,
   and on numbers from 2^63 on; `math.fmod(x, 0)` (nan); `string.format('%d', 2.5)`; `utf8.len` with places outside the string.

@@ -416,7 +416,7 @@ def run(stages, a, lines, share_dir, call, tail, env, out=print):
 
     def summary():
         rungs = ", ".join(f"rung {m} won {n[m]}" for m in sizes)
-        out(f"skipped {n['skipped']}, {rungs}, full search won {n['full']}, no winner {n['none']}, "
+        out(f"skipped {n['skipped']}, {rungs}, short or full search won {n['full']}, no winner {n['none']}, "
             f"not searched in full {n['nofull']}, failed {n['failed']}; calls failed {n['calls_failed']}")
     try:
         for stage in sorted(stages):

@@ -289,7 +289,7 @@ class Extend(tpr.Base):
                 self.assertEqual(rc, 0)
                 self.assertEqual(self.lead(), sorted((POS + i, h) for i in (1, 2, 3) for h in (A[0], B[0])))
                 self.assertEqual(self.segments()[1], (status, 6, 6, []))
-                self.assertIn("carried lineups won 4 of 6 lead-seed battles; every one lost on stage 6\n  full search of "
+                self.assertIn("carried lineups won 4 of 6 lead-seed battles; every one lost on stage 6\n  search of "
                               "the first without a lineup, not started: .venv/bin/python -m tools.stage_pngs STAGE --acct "
                               "acct1 (STAGE: the Stage ID of stage 6 of line 1", out)
                 self.rerun_is_the_same(4)
@@ -310,8 +310,8 @@ class Extend(tpr.Base):
         self.rule = lambda stage, hero, seed: 2 if stage == POS else 1
         out = self.extend()[1]
         self.assertNotIn("every one lost", out)
-        self.assertIn("full search of an open stage, not started:", out)
-        self.assertIn("full search of an open stage, not started:", self.run_()[1])
+        self.assertIn("  search of an open stage, not started:", out)
+        self.assertIn("  search of an open stage, not started:", self.run_()[1])
 
     def test_a_stage_of_several_fields_is_no_target_and_is_not_crossed(self):
         self.store(tpr.won(1))

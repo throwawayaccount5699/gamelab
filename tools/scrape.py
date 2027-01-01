@@ -42,18 +42,30 @@ newest login and replies on disk and prints how many requests that is.
   after the first request stops the run (exit 16) and names the request sent last (for a push only the likely cause; one that
   came while a request was open may be late, so the request before it is written down too), with every option. It is
   written down first, also when something else ends the run, and that request is not sent again, in no later run
-  of any account: its row must be read again. `lift` takes the block away after that, on all accounts, with the written reason
+  of any account: its row must be read again. `lift` takes the block (or a hold, below) away after that, on all accounts, with the written reason
   kept beside the old entries (`lifts` in `scrape.db`); a new change blocks again. It refuses a request that is no read-only
-  row, one whose own stored reply changed the account, and one that only `--with-marks` or `--with-unseen` sends: there nothing
-  speaks for it. The stop comes after the change: it prevents the next one, not the first. A block that cannot be written down
+  row, one whose own stored reply changed the account, and a blocked one that only `--with-marks` or `--with-unseen` sends: there
+  nothing speaks for it. The stop comes after the change: it prevents the next one, not the first. A block that cannot be written down
   is named, kept as a file in `WORK/snapshot/NAME/unrecorded/`, and no run starts before it is in the index.
 - `evidence` holds the stored replies against those lists, and prints for each request how many replies there are and before how
   many a mark was set. It is what was seen, not a proof: `tools.scrape_evidence` has the limits.
-- **Stops** are those of `tools.snapshot run` with the same exit codes, limits and defaults (its module docstring, Refusals).
+- **Stops** are those of `tools.snapshot run` with the same exit codes, limits and defaults (its module docstring, Refusals). One
+  class more: a code that says that what we named does not exist (`session.ARGUMENT_CODES`) skips the job and counts in neither
+  limit, but the third in a run ends it (exit 3), or an earlier one where a limit allows fewer.
   There is no second login after any stop: a dropped connection may be the player's own client taking the session.
 - **After a stop** the same command goes on, for 6 hours from the first of these runs and on the same pack: nothing that is on
-  disk is asked again, the job that ended the run is, and the job refused is not. `--max-refused` is
-  one allowance for the account: every job refused in the last 6 hours counts, whatever `--tier`, `--only` or option its run had. When nothing is
+  disk is asked again, and the job refused is not. The job that ended the run is asked again and named in the last line, when its
+  answer had a code (`ended by`).
+- **Held** jobs are left out, so that a run goes on behind them, and are named by `plan` and the last line (`held: code N`): one whose
+  answer had a code that nobody has read (on none of the lists of `session`), until the code is on a list; one with a wrong argument;
+  and one whose last two answers were a fault of the server (`session.SERVER_CODES`) or `ParamInvalid`, which each ended a run and which
+  the request itself may cause. A run between them that ended without an answer to it is not counted. A code about a kick, a ban, a
+  second login, the session, the sign or the rate never holds: it ends every run.
+  A hold after a fault of the server ends 24 hours after the second one: in an outage the job may be innocent, and then it is asked
+  again. Two times `ParamInvalid`, a wrong argument and an unread code have no such end. Each hold ends when the client's code of
+  the row, a gate of the row or of the argument set, or what its source was read from is another
+  (`gamelab.client.scrape.basis_of`), or by `lift` once its row was read again. `--retry-refused` ends none.
+- `--max-refused` is one allowance for the account: every job refused in the last 6 hours counts, whatever `--tier`, `--only` or option its run had. When nothing is
   left to ask there is no login, and the last line still says what was read and what was not.
 - **Fresh**: beside that, an answer is not asked for again within its source's `ttl_h` (a board 20 hours, a record by its id
   never). A job refused with a code of a closed feature waits for `--retry-refused`, one with another listed code 24 hours.
@@ -210,18 +222,42 @@ class Stored:
         return dn
 
 
-def holder(index, chain, stored, uni, now, retry_refused=False, changed=()):
-    """`hold` of a `Walk`: what the index says about a job, or None when it must be asked. `changed`: `ledger.changed`'s."""
-    from gamelab.client.scrape import CHANGED
-    from gamelab.client.session import FEATURE_CODES
+def waits(asks, lifted, codes, now):
+    """Whether the newest answers of a request (`Index.answers`) hold it back: a code nobody has read, a wrong argument, or two answers
+    in a row that each ended a run and that the request may have caused. With a fault of the server among those two the hold ends
+    after `REFUSED_AGE`: the next run after an outage begins with the job that the outage hit. An entry up to `lifted` counts no more."""
+    from gamelab.client.scrape import ENDED, STOPPED
     from tools.snapshot import REFUSED_AGE
+    asks = [a for a in asks if a.n > lifted]
+    if not asks:
+        return False
+    if asks[0].result == STOPPED:
+        return asks[0].code not in codes.read
+    if asks[0].result == ENDED:
+        return (len(asks) == 2 and all(a.result == ENDED and a.code in codes.fault | codes.request for a in asks)
+                and (now - asks[0].at < REFUSED_AGE or all(a.code in codes.request for a in asks)))
+    return asks[0].result == "refused" and asks[0].code in codes.argument
+
+
+def holder(index, chain, stored, uni, now, retry_refused=False, changed=(), codes=None):
+    """`hold` of a `Walk`: what the index says about a job, or None when it must be asked. `changed`: `ledger.changed`'s; `codes`:
+    `session.read_codes`'s."""
+    from gamelab.client.scrape import CHANGED, ENDED, HELD, STOPPED
+    from gamelab.client.session import FEATURE_CODES, Codes
+    from tools.snapshot import REFUSED_AGE
+
+    codes = codes or Codes()
 
     def hold(job, ttl_h, needed):
         if (job.module, job.action) in changed:
             return CHANGED, None, None
-        ask = index.last(job)
+        asks = index.answers(*job.key)
+        ask = asks[0] if asks else None
         if ask is None or ask.result == "changed":   # `changed`: the block was lifted
             return None
+        if ask.result in (STOPPED, ENDED) or ask.result == "refused" and ask.code in codes.argument:
+            held = ask.digest == job.basis and waits(asks, index.lifted(job.module, job.action), codes, now)
+            return (HELD, None, ask.code) if held else None
         if ask.result == "refused":
             left_out = not retry_refused and (ask.code in FEATURE_CODES or now - ask.at < REFUSED_AGE)
             return ("refused earlier", None, ask.code) if left_out else None
@@ -321,14 +357,14 @@ def print_names(out, done):
         out(f"{what}: " + ", ".join(".".join(k) for k in sorted(done) if done[k] == what))
 
 
-def print_ledger(out, stop, detail, done, gaps, names=False):
+def print_ledger(out, stop, detail, done, gaps, names=False, held=(), ended_by=None):
     from gamelab.client import scrape
     if names:
         print_names(out, done)
     if stop:
         n = Counter("read" if w in scrape.READ else w for w in done.values())
         out("so far: " + ", ".join(f"{w} {n[w]}" for w in sorted(n)))
-    out(scrape.last_line(stop, detail, done, gaps))
+    out(scrape.last_line(stop, detail, done, gaps, held, ended_by))
 
 
 def plan(args, setup, index, chain, stored, sessions, out=print):
@@ -350,9 +386,12 @@ def plan(args, setup, index, chain, stored, sessions, out=print):
             if module and not m.HasField("error"):
                 replies[module, getattr(m, module).WhichOneof("body")] = dn
 
+    to_ask = {}
+
     def ask(job):
+        to_ask.setdefault(f"{job.module}.{job.action}", []).append(job.label)
         return "planned", replies.get((job.module, job.action)), None
-    hold = holder(index, chain, stored, setup.uni, int(time.time()), args.retry_refused, setup.changed)
+    hold = holder(index, chain, stored, setup.uni, int(time.time()), args.retry_refused, setup.changed, setup.codes)
     walk = offline(setup, hold, login, chain.svr or 1, ask)
     n, by_tier = Counter(), Counter()
     tiers = {k: scrape.tier(r, [u.source for u in setup.units if u.row.key == k and u.source])
@@ -374,8 +413,12 @@ def plan(args, setup, index, chain, stored, sessions, out=print):
         f"{args.pace:g} s and the server's answers; budget {args.max_requests}")
     if walk.failures:
         out(f"builder failed: {len(walk.failures)}: " + ", ".join(sorted({".".join(f[:3]) for f in walk.failures})))
+    if walk.held:
+        out(scrape.held_words(walk.held))
     done = scrape.results(setup.classes, walk)
     if args.names:
+        for name, labels in to_ask.items():   # in the order of the first of each
+            out(f"to ask: {name} {len(labels)}" + (f": {', '.join(labels)}" if any(labels) else ""))
         print_names(out, done)
     left = Counter(w for w in done.values() if w not in scrape.READ)
     out(f"requests of the client {len(done)}: to read {len(done) - sum(left.values())}; left out: "
@@ -383,7 +426,7 @@ def plan(args, setup, index, chain, stored, sessions, out=print):
     return 0
 
 
-def run(args, setup, index, chain, stored, rk, sk, cfg, roots, folder, *, uid, skip, out=print):
+def run(args, setup, index, chain, stored, rk, sk, cfg, roots, folder, *, uid, out=print):
     """The `run` command after its arguments and inputs are read; returns the exit code."""
     from gamelab.client import scrape, session as sess
     from gamelab.client.ledger import keep
@@ -392,7 +435,7 @@ def run(args, setup, index, chain, stored, rk, sk, cfg, roots, folder, *, uid, s
     now, base = int(time.time()), stored.base
     out(f"pack {setup.pack.number}")
     setup.print_added(out)
-    hold = holder(index, chain, stored, setup.uni, now, args.retry_refused, setup.changed)
+    hold = holder(index, chain, stored, setup.uni, now, args.retry_refused, setup.changed, setup.codes)
     if chain.sessions:
         out(f"goes on from {len(chain.sessions)} stopped run{'s' * (len(chain.sessions) > 1)}")
         found = stored_login(stored, chain.sessions, setup)
@@ -403,7 +446,7 @@ def run(args, setup, index, chain, stored, rk, sk, cfg, roots, folder, *, uid, s
                 pass
             else:
                 out("nothing to send: no login")
-                print_ledger(out, None, None, scrape.results(setup.classes, walk), walk.gaps(), args.names)
+                print_ledger(out, None, None, scrape.results(setup.classes, walk), walk.gaps(), args.names, walk.held)
                 return 0
     if not setup.units:
         out("nothing to send: no login")
@@ -428,9 +471,10 @@ def run(args, setup, index, chain, stored, rk, sk, cfg, roots, folder, *, uid, s
                      reply=scrape.reply_bytes(dn, module_id(setup.uni, job)))
     session = scrape.ScrapeSession(
         transport, rk, sk, cfg, tpl, walk, record=record, on_login=lambda svr: index.logged_in(streams.name, svr),
-        gates_of=setup.gates_of, max_refusals=args.max_refusals, max_refused=args.max_refused, refused_before=index.refused(now - GO_ON_AGE),
+        gates_of=setup.gates_of, max_refusals=args.max_refusals, max_refused=args.max_refused,
+        refused_before=index.refused(now - GO_ON_AGE, setup.codes.argument), arguments=setup.codes.argument, ending=setup.codes.ending,
         on_unwritten=lambda job: keep(folder, args.live, job.module, job.action),
-        skip=skip, pool=setup.pack.pool, pace=args.pace, max_requests=args.max_requests, expect_uid=uid if args.live else None)
+        skip=setup.codes.skip, pool=setup.pack.pool, pace=args.pace, max_requests=args.max_requests, expect_uid=uid if args.live else None)
     index.begin(streams.name, chain, scope(args), setup.pack.number, now)
     outcome = session.run()
     if outcome.unwritten:   # said first: what comes below needs the same disk
@@ -454,7 +498,7 @@ def run(args, setup, index, chain, stored, rk, sk, cfg, roots, folder, *, uid, s
     n = Counter(what for _, _, what, _ in walk.notes)
     out(f"requests sent: {outcome.requests} of {args.max_requests}; answered {n['fetched']}, refused {len(outcome.refused)}, "
         f"on disk already {n['fetched earlier'] + n['fresh']}")
-    print_ledger(out, outcome.stop, outcome.detail, done, gaps, args.names)
+    print_ledger(out, outcome.stop, outcome.detail, done, gaps, args.names, walk.held, walk.ended_by)
     return code
 
 
@@ -525,8 +569,9 @@ def fetch_command(ap, args):
         got = fetch_records.inputs(need_keys=True) if args.cmd == "run" else (codec.request_key(),)
         mode_smoke.use_hotupdate_pack()
         pack = snapshot.open_pack()
-        skip = sess.skip_codes(pack.probe.lua, pack.pool)
+        codes = sess.read_codes(pack.probe.lua, pack.pool)
         setup = Setup(args, pack)
+        setup.codes = codes
         if args.cmd == "run":
             settle(folder, live, int(time.time()))
         setup.changed = changed(sorted(folder.parent.glob("*/scrape.db")), live)   # of every account
@@ -544,7 +589,7 @@ def fetch_command(ap, args):
         with Index(folder / "scrape.db", live) as index:
             chain = index.chain(scope(args), pack.number, int(time.time()), snapshot.GO_ON_AGE)
             if args.cmd == "run":
-                return run(args, setup, index, chain, stored, *got, folder, uid=uid, skip=skip)
+                return run(args, setup, index, chain, stored, *got, folder, uid=uid)
             sessions = sorted({p.stem.removeprefix("scrape-") for p in folder.glob("*fetch-*.json")
                                if json.loads(p.read_text(encoding="utf-8"))["live"]}, reverse=True)
             return plan(args, setup, index, chain, stored, [s for s in sessions if (base / s).is_dir()])
@@ -583,19 +628,21 @@ def evidence_command(args):
 
 
 LIFT_FIRST = ("Look at the detail of the stop first: 'a push:' there means that a push told the change, anything else was the "
-              "reply itself, and then the block is right. An error reply that changed the account is not found by this command.")
+              "reply itself, and then the block is right. An error reply that changed the account is not found by this command. "
+              "A held request ('held: code N') is released the same way, with every argument it is held for.")
 
 
 def lift_command(ap, args):
-    """Take the block away from one request on every account, after its row was read again. Not when a stored reply to it changes
+    """Take the block, or the holds, away from one request on every account, after its row was read again. Not when a stored reply to it changes
     the account: that is no false alarm. A push leaves no such reply."""
     from gamelab.client.ledger import Index, changed, settle
     from gamelab.client.readings import replies
+    from gamelab.client.session import read_codes
     from gamelab.server import codec
     from tools import mode_smoke, scrape_evidence, snapshot
     key, reason = tuple(args.request.split(".")), args.reason.strip()
     if not reason:
-        ap.error("--reason: say what was read, and why the request did not change the account")
+        ap.error("--reason: say what was read, and why the request may be sent again")
     if key not in {r.key for r in readings.rows()[0] if r.kind == "read-only"}:
         ap.error(f"{args.request} is no read-only request")
     paths = sorted(work_dir("snapshot").glob("*/scrape.db"))   # before the pack is chosen: in the main work folder only
@@ -608,18 +655,24 @@ def lift_command(ap, args):
         ensure_outside_repo(work_dir("snapshot"))
         pack = snapshot.open_pack()
         group = replies.groups([key], pack.probe.lua, pack.pool, {m for m, _ in screens.universe(pack.pool)})[key]
+        codes, held = read_codes(pack.probe.lua, pack.pool), []
         blocked = [p for p in paths if key in changed([p], True)]
         for path in blocked:
             settle(path.parent, True, int(time.time()))
+        for path in paths:
+            with Index(path, True) as index:
+                if any(waits(index.answers(*key, sha), index.lifted(*key), codes, int(time.time()))
+                       for sha in index.bodies(*key)):
+                    held.append(path)
         found = stored_evidence(pack, folders, request_key, ())[0]
     except (InsideRepoError, snapshot.PackError, ValueError, OSError, sqlite3.Error) as e:
         print(f"cannot lift: {e}", file=sys.stderr)
         return 1
-    if group in (replies.MARK, replies.NO_REPLY):
+    if blocked and group in (replies.MARK, replies.NO_REPLY):
         print(f"not lifted: {args.request} is '{group}'", file=sys.stderr)
         return 1
-    if not blocked:
-        print(f"not lifted: {args.request} is not blocked", file=sys.stderr)
+    if not blocked and not held:
+        print(f"not lifted: {args.request} is not blocked and not held", file=sys.stderr)
         return 1
     if found.changed[key]:
         print(f"not lifted: a stored reply to {args.request} changes the account itself: {', '.join(found.changed[key])}",
@@ -630,10 +683,11 @@ def lift_command(ap, args):
         print(f"not lifted: a reply that may be of {args.request} does not parse, in session {', '.join(damaged)}",
               file=sys.stderr)
         return 1
-    for path in blocked:
+    lift = sorted({*blocked, *held})
+    for path in lift:
         with Index(path, True) as index:
             index.lift(*key, reason, int(time.time()))
-    print(f"lifted: {args.request}, on {len(blocked)} account{'s' * (len(blocked) > 1)}; the old entries stay")
+    print(f"lifted: {args.request}, on {len(lift)} account{'s' * (len(lift) > 1)}; the old entries stay")
     return 0
 
 
@@ -665,7 +719,8 @@ def fetch_arguments(p):
     p.add_argument("--retry-refused", action="store_true", help="ask again what was refused before")
     p.add_argument("--pace", type=float, default=2.0, help="seconds between requests (default and least 2)")
     p.add_argument("--max-requests", type=int, default=SCRAPE_DEFAULT, help=f"budget of the login (default {SCRAPE_DEFAULT})")
-    p.add_argument("--names", action="store_true", help="also name the requests that were left out, by reason")
+    p.add_argument("--names", action="store_true", help="also name the requests that were left out, by reason; `plan`: and what it "
+                   "would ask, in order")
 
 
 def main(argv=None):
@@ -686,10 +741,11 @@ def main(argv=None):
     wp = sub.add_parser("where", help="the folder of the newest answer to a request")
     wp.add_argument("--acct", required=True)
     wp.add_argument("request", metavar="MODULE.ACTION")
-    bp = sub.add_parser("lift", help="let a request that changed the account be sent again, once its row was read again",
+    bp = sub.add_parser("lift", help="let a request that changed the account, or is held, be sent again, once its row "
+                        "was read again",
                         epilog=LIFT_FIRST)
     bp.add_argument("request", metavar="MODULE.ACTION")
-    bp.add_argument("--reason", required=True, help="what was read, and why the request did not change the account")
+    bp.add_argument("--reason", required=True, help="what was read, and why the request may be sent again")
     args = ap.parse_args(argv)
     if args.cmd == "lift":
         return lift_command(ap, args)

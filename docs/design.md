@@ -126,6 +126,11 @@ mention "the other group" mean earlier work by this project's own author; it is 
      MODULE.ACTION` (OPT-77): one login that sends every request whose row is read-only by the client's code, with each argument
      the config, the login or an earlier reply gives (`gamelab/client/scrape.py`), what is open today first. It stops as
      `tools.snapshot run` does and never logs in again by itself; the same command goes on where a stopped run ended.
+     An answer with an error does not stop later runs at the same request. A wrong argument costs only that request (the third in
+     a row ends the run), and later runs leave it out. A code that nobody has read ends the run, and later runs leave that request
+     out. A fault of the server ends the run too; that request is asked once more, and is left out after the second time. A code
+     about the session, a ban or the rate ends every run and holds nothing. `plan` and the last line name what is left out (`held`);
+     the docstring of `tools/scrape.py` says when a hold ends.
      `WORK/snapshot/NAME/scrape.db` (`gamelab/client/ledger.py`) says what is on disk already. A reply that changes the account,
      or a push that does while a request is open or that removes a mark, ends the run (exit 16), and that request is sent no more,
      on any account, until `tools.scrape lift MODULE.ACTION --reason TEXT` after its row was read again.
@@ -384,7 +389,11 @@ resumable), and imports nothing from `gamelab/sim/` beyond the hosted runtime's 
 
 Learning helpers for the optimizer (OPT-53, [sim/optimizer.md](sim/optimizer.md#learned-move-order-opt-53)):
 `gamelab/learn/` (pure Python: the learned move order, the stored damage tables, the example rows and the picture
-reader), `tools/learn.py` (the move-order back-test; `export` and `rank`: how many battles an order of teams needs to find the best one, OPT-80; `order`: that order as a file; `audit`), `tools/learn_net.py` (learned orders of teams: `train` saves boosted trees, `order` writes the file of `tools.lineup --search-order`, `scores` is the back-test, also of a set net; in a separate environment of the work folder) and `tools/examples.py` (lineup pictures to example rows).
+reader; `card.py` runs torch on a graphics card without its faulty cores), `tools/learn.py` (the move-order back-test; `export` and `rank`: how many battles an order of teams needs to find the best one, OPT-80; `order`: that order as a file; `audit`), `tools/learn_net.py` (learned orders of teams: `train` saves boosted trees, `order` writes the file of `tools.lineup --search-order`, `scores` is the back-test, also of a set net; in a separate environment of the work folder) and `tools/examples.py` (lineup pictures to example rows).
+
+The climb (OPT-81, [sim/optimizer.md](sim/optimizer.md#push-plan-opt-68)) is a subcommand of `tools/push.py`, not a tool of its own: it uses the
+same plan file, battles and seeds as `run`. `gamelab/push.py` `accept` is the one rule of when a stage is passed, and the file's key
+`accept` says on how many battles; the website reads that key. A search is a process of `tools.stage_pngs`, so the climb holds no search code.
 
 Primal Lord (OPT-59, [sim/optimizer.md](sim/optimizer.md#primal-lord-opt-59)): `tools/primal.py` rebuilds the recorded
 battles of the mode (`back-test`), prints the open boss, its pool and the starts (`show`) and searches a team from a shared
@@ -472,8 +481,8 @@ is built and counts as missing until its file exists.
 | The week's Dream Hunt search, on until nothing helps (from every start and every team library of the week) | `python -m tools.modes dream-hunt <captures> --acct NAME --date DAY --converge --teams FILE --starts FILE... --library FILE... --budget B --validate 10 --workers N --out FILE` |
 | Dream Hunt starts with one to three allies between the twins, and without the twins (each week, before the climb) | `python -m tools.hunt_starts twins --teams FILE --group G --out-dir DIR --carry-hero H [--without A] [--keep H:SQUARE]` |
 | Record ladder (after a new login) | `python -m tools.ladder run --acct NAME` |
-| The stages ahead with the fewest lineup changes, from our own stored battles: `plan` plays nothing, `run` plays the plan (after a new login), `report` prints it, `extend` carries the lineups into stages without a winner of today's inputs, `played FOLDER` counts what a capture holds of it | `python -m tools.push plan\|run\|report\|extend\|played --acct NAME` |
-| The part of the history store that the push plan and the climbs read, as files that travel to the PC: `sync` writes them, `build` makes a store from them there, `check --acct NAME` compares the readers on both. `history/slice` is in no scope of `scripts/pc.py`, because nothing there runs `build` | `python -m tools.store_slice sync\|build\|check` |
+| The stages ahead with the fewest lineup changes, from our own stored battles: `plan` plays nothing, `run` plays the plan (after a new login), `report` prints it, `extend` carries the lineups into stages without a winner of today's inputs, `climb` goes up each line with the last winner to the first wall, `played FOLDER` counts what a capture holds of it | `python -m tools.push plan\|run\|report\|extend\|climb\|played --acct NAME` |
+| The part of the history store that the push plan and the climbs of `tools.primal` and `tools.modes` read (not all that `tools.push climb` reads), as files that travel to the PC: `sync` writes them, `build` makes a store from them there, `check --acct NAME` compares the readers on both. `history/slice` is in no scope of `scripts/pc.py`, because nothing there runs `build` | `python -m tools.store_slice sync\|build\|check` |
 | The stored record formations as one file, which a stage search on the PC reads instead of the store: `write` brings it in line with the store (`scripts/pc.py inputs --push` does so by itself), `check` counts the saved results that used an older state | `python -m tools.record_file write`, `python -m tools.record_file check --since DAY` |
 | Which charms add the most damage to one Dream Realm team, and which the account can equip or craft now (every full set per hero, on all heroes, and none). It plays about a thousand battles, depending on the team, so it belongs on the PC (`scripts/pc.py start`, [second-machine.md](second-machine.md#allowed-runs)), with a new `--out` file below `studies/` | `python -m tools.modes dream-realm CAPTURES --acct NAME --date D --search charms [--teams FILE] [--out FILE]` |
 | Stellar Ascent, the day's search (then `python -m tools.raid report FOLDER --date D`) | `python -m tools.raid search CAPTURES --acct NAME --date D` |

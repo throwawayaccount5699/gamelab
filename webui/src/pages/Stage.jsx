@@ -39,11 +39,11 @@ const errors = { n: 'number', of: 'number' }
 export const shape = {
   hosted: 'bool', account: 'text', 'refresh?': 'number', stage: 'number', heading: 'text', season: { id: 'number', 'name?': 'code', 'opens?': date, 'closes?': date },
   nav: { 'prev?': side, 'next?': side, up: { name: 'text', 'number?': 'number', of: 'number', href: 'text' } }, fresh,
-  state: oneOf('every', 'some', 'nowinner', 'none'), squares: [cell], 'foes?': [foe], cards: [card],
+  state: oneOf('every', 'some', 'nowinner', 'none'), 'part?': 'text', squares: [cell], 'foes?': [foe], cards: [card],
   battles: [{ won: 'bool', damage: 'text', secs: 'text' }], 'again?': oneOf('ready', ...Object.keys(AGAIN)), 'best_href?': 'text',
   teams: [{ token: 'text', drawn: 'bool', href: 'text', heroes, ...result }],
   'plan?': { ...about, state: oneOf('covered', 'open', 'unknown'), href: 'text', 'team?': {
-    ...played, run, others: [run], carried: 'bool', 'errors?': errors, 'held?': held, lost: [{ number: 'number', href: 'text' }] } },
+    ...played, run, others: [run], 'one?': 'text', carried: 'bool', 'errors?': errors, 'held?': held, lost: [{ number: 'number', href: 'text' }] } },
   'copied?': { ...about, state: oneOf('won', 'none', 'unplayed', 'errors'), stored: 'number', 'pick?': played, why: [{ text: 'text', count: 'number' }], 'errors?': errors,
     rows: [{ heroes, won: 'number', of: 'number', 'secs?': 'text', 'others_won?': 'number', 'others_of?': 'number', exact: 'bool', 'hire?': oneOf('hired', 'ended'), errors: 'number' }] },
   results: [{ battles: 'number', teams: 'number', 'searched?': 'text' }],
@@ -152,8 +152,8 @@ function Plan({ plan, squares, foes }) {
     <p>The fewest of your own teams that win the stages ahead. <Played {...age} /> <a className="go" href={href}>Show the whole plan</a></p>
     {!team ? <p>{BARE[state]}</p> : <>
       <p>This team is for <Runs runs={[team.run]} />.{team.others.length > 0 && <> The plan also has it for <Runs runs={team.others} />.</>}</p>
-      <p>{team.of > 0 ? said(team, 'On this stage') : 'Not played on this stage yet.'}
-        {team.carried && ' Taken over from other stages; no search was made here with your own heroes.'}{team.errors && ` ${team.errors.n} of ${team.errors.of} battles did not finish.`}</p>
+      <p>{team.one ?? (team.of > 0 ? said(team, 'On this stage') : 'Not played on this stage yet.')}
+        {team.carried && !team.one && ' Taken over from other stages; no search was made here with your own heroes.'}{team.errors && ` ${team.errors.n} of ${team.errors.of} battles did not finish.`}</p>
       {team.held && <p><Held {...team.held} />{team.lost.length > 0 && <> <Lost stages={team.lost} /></>} An extra battle is one that no search used.</p>}
       <Placed units={team.units} artifact={team.artifact} squares={squares} foes={foes} />
     </>}
@@ -173,9 +173,9 @@ function Enemies({ foes }) {
   </Fold>
 }
 
-const Results = ({ results }) => <Fold className="sheet" id="results" data-key="results" summary={`Saved results (${results.length})`}>
+const Results = ({ results, part }) => <Fold className="sheet" id="results" data-key="results" summary={`Saved results (${results.length})`}>
   {results.length ? <DataTable head={[{ label: 'Searched' }, { label: 'Test battles a team', number: true }, { label: 'Winning teams', number: true }]}
-    rows={results.map(r => [r.searched ?? 'Before searches had a date', r.battles, r.teams])} /> : <p>No search of this stage is saved.</p>}
+    rows={results.map(r => [r.searched ?? 'Before searches had a date', r.battles, r.teams])} /> : <p>{part ? 'No complete search of this stage is saved.' : 'No search of this stage is saved.'}</p>}
 </Fold>
 
 const Tech = ({ zone, lines, levels, picture, other_picture, files }) => <Fold className="sheet about" id="about" data-key="about" summary="Details">
@@ -188,7 +188,7 @@ const Tech = ({ zone, lines, levels, picture, other_picture, files }) => <Fold c
 
 const Dates = ({ opens, closes }) => <span className="dates">{!closes && 'from '}<time dateTime={opens.iso}>{opens.text}</time>{closes && <> to <time dateTime={closes.iso}>{closes.text}</time></>}</span>
 
-export default function Stage({ hosted, account, refresh, stage, heading, season, nav, fresh, state, squares, foes, cards, battles, again, best_href, teams, plan, copied, results, about }) {
+export default function Stage({ hosted, account, refresh, stage, heading, season, nav, fresh, state, part, squares, foes, cards, battles, again, best_href, teams, plan, copied, results, about }) {
   const [top, other] = cards, { prev, next, up } = nav
   return <><Live seconds={refresh}>
     <PageHead back={[{ href: up.href, name: [up.name] }]} title={heading} account={account}>
@@ -202,7 +202,7 @@ export default function Stage({ hosted, account, refresh, stage, heading, season
     </div>
     {top ? <Card card={top} squares={squares} foes={foes} best_href={best_href} first /> : <section className="stagecard formation">
       <Heading level={2}>{state === 'none' ? 'No team yet' : 'No winning team yet'}</Heading>
-      <div className="said"><p className="sub">{NOTHING[state]}</p></div>
+      <div className="said"><p className="sub">{part ? `Searched in part: ${part}. No team that wins every test battle was found among them.` : NOTHING[state]}</p></div>
       <div><div className="field"><Board squares={squares} units={[]} foes={foes ?? []} /></div></div>
       <Side units={[]} foes={foes} numbered />
     </section>}
@@ -218,7 +218,7 @@ export default function Stage({ hosted, account, refresh, stage, heading, season
     {copied && <Copied copied={copied} squares={squares} foes={foes} />}
     {plan && <Plan plan={plan} squares={squares} foes={foes} />}
     <Enemies foes={foes} />
-    <Results results={results} />
+    <Results results={results} part={part} />
     <Tech {...about} />
   </Live>
   <script src="/static/stage.js" defer />

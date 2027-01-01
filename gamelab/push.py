@@ -24,11 +24,14 @@ One plan file per account (version 1; `plan_doc` builds it, `check_doc` checks i
                               "unverified": [Stage IDs]}]}],
      "lineups": [{"id": "push:<16 hex>", "units", "artifact"}] by id,
      "played": [{"lineup", "stage", "battles": [battle], "held_out": [battle],
-                 "stored": None or {"result", "damage", "secs"}}] by stage, then lineup}
+                 "stored": None or {"result", "damage", "secs"},
+                 "accept" (optional): {"level", "chance", "battles", "by": "seconds" | "seeds"}}] by stage, then lineup}
 
 - A battle is the ladder's: {"seed", "result", "damage", "ms", "secs"}; a win is `result == 1`, a host error None.
 - `played` keeps the lost pairs too, so a later run plays no pair twice. `stored` is the store's battle of the pair
   on the line's first seed, to be compared with the one played.
+- `accept` says that the lineup has passed the stage by the rule of `accept` (`push climb`): `chance` is that of winning
+  another seed, `battles` how many it rests on. A pair with a lost search seed or a host error there has none.
 - The segments of a line hold each of its stages exactly once, in order, and no segment holds a stage its lineup has
   a battle on `seeds` it did not win. A held-out loss does not end a segment.
 - Every number is finite and fits 64 bits (`change_cost`: fits a float), and a battle's time is at most `MAX_SECS`.
@@ -53,6 +56,9 @@ LIMIT_SECS = 90  # a campaign battle's time limit: what a missing time counts as
 OPEN, UNKNOWN = "open", "unknown"  # a segment's `lineup` where no lineup is given; no lineup id is one of them
 MAX_SECS = 3600  # far above any battle: a time beyond it is no time
 SOURCES = ("stored", "carried")
+# (first win in less than these seconds, the chance that the same lineup wins another seed): counted over stored searches
+BANDS = ((10, 0.999), (20, 0.992), (30, 0.965), (50, 0.91), (80, 0.83), (math.inf, 0.68))
+LEVEL = 0.95  # the chance at which one battle is enough
 ID_PREFIX = "push:"
 
 DOC_KEYS = ("version", "change_cost", "inputs", "lines", "lineups", "played")
@@ -63,6 +69,7 @@ SEGMENT_KEYS = ("status", "lineup", "source", "first", "last", "unverified")
 LINEUP_KEYS = ("id", "units", "artifact")
 PAIR_KEYS = ("lineup", "stage", "battles", "held_out", "stored")
 STORED_KEYS = ("result", "damage", "secs")
+ACCEPT_KEYS = ("level", "chance", "battles", "by")
 
 
 class Segment(NamedTuple):
@@ -185,6 +192,50 @@ def cover(stages, wins, secs, change_cost=None, played=None):
     return out
 
 
+# ---- when a lineup has passed a stage ---------------------------------------------------------------------------
+
+def chance(secs):
+    """The chance that a lineup wins another seed of a stage it won in `secs`; no time counts as the slowest band."""
+    return next(p for most, p in BANDS if most == math.inf or (secs is not None and secs < most))
+
+
+class Verdict(NamedTuple):
+    """`status`: "accepted", "lost", "error" (a host error, never a win) or "more" (other seeds are to be played first);
+    `accept` is the file's key for an accepted pair, else None."""
+    status: str
+    accept: dict | None
+
+
+def accept(pair, seeds, held_out, level=LEVEL, reserve=False):
+    """The `Verdict` on a played pair of a line with these `seeds` and `held_out` seeds. One battle, on the first seed, is
+    enough when its time gives a chance of `level` or more, but never for a `reserve`: a lineup that is tried because
+    another one lost is picked for this seed. Else it must win every search seed and the first held-out one; the chance
+    is then that of its first win, which may be below `level`. The other held-out battles decide nothing."""
+    results = {b["seed"]: b["result"] for b in pair["battles"]}
+    fresh = [b["result"] for b in pair["held_out"] if b["seed"] in held_out[:1]]
+    first = next((b for b in pair["battles"] if b["seed"] == seeds[0]), None)
+    p = chance(first["secs"]) if first else 0
+    alone = first is not None and p >= level and not reserve
+    decide = [*results.values(), *([] if alone else fresh)]
+    if any(r not in (1, None) for r in decide):
+        return Verdict("lost", None)
+    if None in decide:
+        return Verdict("error", None)
+    if alone:
+        return Verdict("accepted", {"level": level, "chance": p, "battles": 1, "by": "seconds"})
+    if len(results) < len(seeds) or len(fresh) < len(held_out[:1]):
+        return Verdict("more", None)
+    return Verdict("accepted", {"level": level, "chance": p, "battles": len(decide), "by": "seeds"})
+
+
+def holds(pair, seeds, held_out):
+    """Whether the battles of a pair still support its key `accept`."""
+    by_seconds = pair["accept"]["by"] == "seconds"
+    won = {b["seed"] for b in pair["battles"] if b["result"] == 1}
+    return (len(won) == len(pair["battles"]) and won.issuperset(seeds[:1] if by_seconds else seeds) and bool(won)
+            and (by_seconds or all(b["result"] == 1 for b in pair["held_out"] if b["seed"] in held_out[:1])))
+
+
 # ---- what the command and the site both read a plan with -------------------------------------------------------
 
 def runs(segment, stages):
@@ -203,14 +254,15 @@ def runs(segment, stages):
 
 def covered_by(doc):
     """{Stage ID: lineup id} of the stages of a checked plan file that count as covered: the segment has a lineup, and
-    that lineup has a battle on every seed of the line (`check_doc`: it won each)."""
-    played = {(p["lineup"], p["stage"]): len(p["battles"]) for p in doc["played"]}
+    that lineup has a battle on every seed of the line (`check_doc`: it won each) or the key `accept`."""
+    played = {(p["lineup"], p["stage"]): p for p in doc["played"]}
     out = {}
     for ln in doc["lines"]:
         ids = [s["stage"] for s in ln["stages"]]
         for s in ln["segments"]:
             for stage in ids[ids.index(s["first"]):ids.index(s["last"]) + 1]:
-                if s["lineup"] and played.get((s["lineup"], stage)) == len(ln["seeds"]):
+                p = played.get((s["lineup"], stage))
+                if p and ("accept" in p or len(p["battles"]) == len(ln["seeds"])):
                     out[stage] = s["lineup"]
     return out
 
@@ -234,7 +286,7 @@ def plan_doc(inputs, lines, lineups, played, change_cost=None):
                     "stages": [dict(zip(STAGE_KEYS, s, strict=True)) for s in ln["stages"]]})
     doc = {"version": VERSION, "change_cost": change_cost, "inputs": {k: inputs[k] for k in INPUT_KEYS}, "lines": out,
            "lineups": sorted(({k: r[k] for k in LINEUP_KEYS} for r in lineups), key=lambda r: r["id"]),
-           "played": sorted(({k: p[k] for k in PAIR_KEYS} for p in played), key=lambda p: (p["stage"], p["lineup"]))}
+           "played": sorted(({k: p[k] for k in (*PAIR_KEYS, *(["accept"] if "accept" in p else []))} for p in played), key=lambda p: (p["stage"], p["lineup"]))}
     return check_doc(json.loads(json.dumps(doc)))
 
 
@@ -256,6 +308,19 @@ def _check_battles(pair, key, seeds, what):
         if b["seed"] not in seeds or b["seed"] in seen:
             raise ValueError(f"{what}: `{key}` has a seed twice or one that is not the line's")
         seen.append(b["seed"])
+
+
+def _check_accept(pair, ln, what):
+    a, what = pair["accept"], f"{what}, `accept`"
+    ladder._need(a, ACCEPT_KEYS, what)
+    ladder._ints(a, ("battles",), what)
+    if not (_number(a["level"]) and 0 < a["level"] <= 1 and _number(a["chance"]) and 0 <= a["chance"] <= 1):
+        raise ValueError(f"{what}: `level` or `chance` is not a chance")
+    if not (a["by"] == "seeds" and a["battles"] >= len(ln["seeds"])
+            or a["by"] == "seconds" and a["battles"] == 1 and a["chance"] >= a["level"]):
+        raise ValueError(f"{what}: not by the seconds of one battle that reach the level, nor by every seed")
+    if not holds(pair, ln["seeds"], ln["held_out"]):
+        raise ValueError(f"{what}: a battle it rests on is missing or was not won")
 
 
 def _check_line(ln, ids, what):
@@ -361,6 +426,8 @@ def check_doc(doc):
             if (not all(p["stored"][k] is None or _number(p["stored"][k]) for k in STORED_KEYS)
                     or not _time(p["stored"]["secs"], MAX_SECS)):
                 raise ValueError(f"{what}, `stored`: not numbers")
+        if "accept" in p:
+            _check_accept(p, line_of[p["stage"]], what)
         if any(b["result"] != 1 for b in p["battles"]):
             lost.setdefault(p["lineup"], []).append(p["stage"])
     for i, ln in enumerate(doc["lines"], 1):

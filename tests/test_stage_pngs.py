@@ -242,19 +242,19 @@ class TimedWinners(unittest.TestCase):
 class DrawTable(unittest.TestCase):
     """The table `_draw` prints, with every PNG already on disk under the file's key (nothing is played or drawn)."""
 
-    def table(self, doc, key="k1", section="stages", saved_key=None):
+    def table(self, doc, key="k1", section="stages", saved_key=None, no_pictures=False):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         work = Path(tmp.name)
         path = work / "result.json"
         path.write_text(json.dumps({"stages": {}, section: {"7": doc}}), encoding="utf-8")
-        out_dir = work / "share" / "7"
+        out_dir = self.out_dir = work / "share" / "7"
         out_dir.mkdir(parents=True)
         names = [sp.png_name(w) for w in sp.winners(doc)]
         for n in names:
             (out_dir / n).write_bytes(b"png")
         sp.sync_folder(out_dir, saved_key or key, set(names))
-        args = mock.Mock(min_wins=1, seeds=3, rerun=False)
+        args = mock.Mock(min_wins=1, seeds=3, rerun=False, no_pictures=no_pictures)
         ctx = {"caps": [], "account": None, "data": None, "tpl_hash": "t", "digest": "d", "name": None}
         info = {"stage": 7, "key": key, "path": path, "played": None, "line": None}
         out = io.StringIO()
@@ -284,6 +284,16 @@ class DrawTable(unittest.TestCase):
             lines = self.table({"ranking": [trow([1, 2], 3, 6e9)]}, saved_key="stock")
         self.assertIn(luajit.UNCONFIRMED, lines[0])
         self.assertTrue(lines[-1].endswith("[not drawn]"), lines)
+
+    def test_without_pictures_the_teams_are_listed_and_the_next_run_still_draws_them(self):
+        """The folder holds the pictures of an older key: they and their index stay, so that the same command draws later."""
+        doc = {"ranking": [trow([1, 2], 3, 6e9)]}
+        lines = self.table(doc, saved_key="older", no_pictures=True)
+        self.assertTrue(lines[-1].endswith("[not drawn]"), lines)
+        self.assertEqual(json.loads((self.out_dir / "index.json").read_text(encoding="utf-8"))["key"], "older")
+        with self.assertRaisesRegex(AssertionError, "nothing is drawn"), \
+                mock.patch.object(lineup, "history_run", return_value=None):
+            self.table(doc, saved_key="older")
 
     def test_a_stage_played_in_part_is_never_said_to_have_no_winner(self):
         part = {"searched": {"played": 20, "of": 56, "order": "speed ab", "budget": 20, "audit": False}}
@@ -394,6 +404,133 @@ class StageSet(unittest.TestCase):
     def test_what_if_still_refused(self):
         with self.assertRaises(SystemExit):
             sp.main(["8200901", "--what-if", "71:epLevel=+10", "--plan"])
+
+
+class EarlyStop(unittest.TestCase):
+    """OPT-80: the first 200 teams in the order `speed` are the default; `--search-order speed` alone plays every team.
+    `stage_infos` and the keys are real; the game, the account and `lineup.main` are replaced."""
+    SHORT = ["--search-order", "speed", "--search-budget", "200"]
+    FULL = ["--search-order", "speed"]
+
+    def setUp(self):
+        t = tempfile.TemporaryDirectory()
+        self.addCleanup(t.cleanup)
+        self.dir = Path(t.name)
+        (self.dir / "history").mkdir()
+        (self.dir / "lineup").mkdir()
+        self.store = self.dir / "history" / "battles.db"
+        self.store.touch()
+        self.searched = []
+        ctx = {"caps": [], "data": None, "account": None, "tpl_hash": "", "digest": "", "pack": "p", "code": "", "tpl_daily": None}
+        env = {"GAMELAB_WORK_DIR": str(self.dir), "GAMELAB_HISTORY_DIR": str(self.store.parent), "GAMELAB_KEEP_AWAKE": "0",
+               "GAMELAB_PROGRESS_SECS": "0"}
+        for p in (mock.patch.dict(os.environ, env), mock.patch("gamelab.sim.host.new_runtime"), mock.patch("gamelab.sim.host.load"),
+                  mock.patch.object(phase_buff, "resolve", return_value=("none", None, "none", None)),
+                  mock.patch.object(phase_buff, "played", return_value=(None, None, "none")),
+                  mock.patch.object(lineup, "stage_rows", side_effect=lambda ids, lua: {s: (1, 2, 1, "t") for s in ids}),
+                  mock.patch.object(lineup, "use_camp_pet", return_value=True),
+                  mock.patch.object(sp, "_context", lambda args: {**ctx, "opts": sp._opts(args)}),
+                  mock.patch.object(lineup, "main", self.lineup_main)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def lineup_main(self, argv, on_plan=None):
+        """Saves what it was asked for, so that a later run has a file to find."""
+        given = [x for o in ("--search-order", "--search-budget", "--search-further") if o in argv for x in (o, argv[argv.index(o) + 1])]
+        self.searched.append(given)
+        Path(argv[argv.index("--json") + 1]).write_text(json.dumps({"stages": {"1": {"ranking": [], "asked": given}}}), encoding="utf-8")
+
+    def go(self, *argv):
+        """(the order and budget options of the searches that were started, the output)."""
+        self.searched.clear()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(sp.main(["1", *argv]), 0)
+        return list(self.searched), out.getvalue()
+
+    def old_full(self):
+        """A full result as a run without options saved it before the early stop was the default."""
+        self.store.unlink()
+        self.assertEqual(self.go()[0], [[]])
+        self.store.touch()
+
+    def test_without_options_the_search_stops_early(self):
+        self.assertEqual(self.go()[0], [self.SHORT])
+        self.assertEqual(self.go(*self.SHORT)[0], [])  # the same search
+
+    def test_an_order_alone_is_the_full_search_and_the_help_says_so(self):
+        self.assertEqual(self.go(*self.FULL)[0], [self.FULL])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit):
+            sp.main(["--help"])
+        self.assertIn("--search-order speed without --search-budget plays every team", " ".join(out.getvalue().split()))
+
+    def test_without_a_history_store_the_search_is_the_full_one_and_one_line_says_so(self):
+        for change in (self.store.unlink, lambda: (self.store.touch(), (self.store.parent / "SPOOL_ONLY").touch())):  # the PC's old copy
+            change()
+            searched, out = self.go("--rerun")
+            self.assertEqual(searched, [[]])
+            self.assertEqual(out.count("every team is played"), 1)
+
+    def test_a_saved_full_result_is_not_searched_again(self):
+        self.old_full()
+        for argv in ([], self.SHORT, self.FULL):
+            searched, out = self.go(*argv)
+            self.assertEqual(searched, [], argv)
+            self.assertIn("1 stages: 1 saved, 0 to search", out)
+        old = {p: p.read_bytes() for p in (self.dir / "lineup").iterdir()}
+        self.assertEqual(self.go("--rerun")[0], [self.SHORT])
+        self.assertEqual({p: p.read_bytes() for p in old}, old)  # a part never replaces a full result
+        self.assertEqual(self.go("--seeds", "4")[0], [self.SHORT])  # other inputs
+
+    def test_a_full_result_goes_before_a_part_unless_the_part_is_asked_for(self):
+        part = f"{self.SHORT[3]}"
+        for full in (lambda: self.go(*self.FULL), self.old_full):
+            with self.subTest(old=full == self.old_full):
+                for f in (self.dir / "lineup").iterdir():
+                    f.unlink()
+                full()
+                old, = (self.dir / "lineup").iterdir()
+                self.go("--rerun")
+                new, = set((self.dir / "lineup").iterdir()) - {old}
+                self.assertIn(part, new.read_text(encoding="utf-8"))
+                for argv, path in (([], old), (self.FULL, old), (self.SHORT, new)):
+                    searched, out = self.go(*argv)
+                    self.assertEqual(searched, [])
+                    self.assertIn(f"results reused from {path}", out)
+
+    def test_a_named_pool_is_searched_in_full(self):
+        self.assertEqual(self.go("--pool", "1,2,3,4,5,6,7")[0], [[]])
+        self.assertEqual(self.go("--pool", "1,2,3,4,5,6,7", "--rerun", *self.SHORT)[0], [self.SHORT])
+
+    def test_the_full_search_of_today_is_used_by_the_default_too(self):
+        self.go(*self.FULL)
+        self.assertEqual(self.go()[0], [])
+
+    def test_a_saved_part_is_no_full_search(self):
+        self.go()
+        self.assertEqual(self.go(*self.FULL)[0], [self.FULL])
+        self.store.unlink()
+        self.assertEqual(self.go()[0], [[]])
+
+    def test_a_climb_starts_no_search_over_a_saved_full_result_and_the_full_one_after_a_part(self):
+        from tools import push
+        args = push.build_parser().parse_args(["climb", "--acct", "acct1"])
+        args.workers = 1
+        self.assertIs(push.Searches(args, None).next(1), False)
+        self.go()
+        self.assertIs(push.Searches(args, None).next(1), True)
+        for file in (self.dir / "lineup").iterdir():
+            file.unlink()
+        self.old_full()
+        self.assertIsNone(push.Searches(args, None).next(1))
+
+    def test_what_is_refused_or_given_stays_as_it_was(self):
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()) as err:
+            sp.main(["1", "--score", "damage"])
+        self.assertIn("--score damage is for tools.lineup", err.getvalue())
+        for given in (["--search-budget", "9"], ["--search-further", "off"], ["--search-order", "simple", "--search-budget", "9"]):
+            self.assertEqual(self.go(*given)[0], [given])  # tools.lineup judges them, and refuses the first two
 
 
 class English(unittest.TestCase):

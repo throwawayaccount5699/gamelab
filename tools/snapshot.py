@@ -64,7 +64,8 @@ login's `unlockedModules` has it, or when its `Module` row is absent or unlocked
 **Refusals.** A row is skipped only for an error code on a list: those that say one feature is closed
 (`session.FEATURE_CODES`) and those that say that what the row asks for is not there (`session.SKIP_CODES`, each with its
 reason). Any other code stops the run at once (exit 15), is named, and writes no row down: rate limits, server, login and
-account faults, and every code nobody has read. A pack in which a code of the list has changed makes no login (exit 1). A
+account faults, and every code nobody has read. A pack in which a code of the list has changed makes no login (exit 1), nor does one
+that lacks a code of the other lists of `session`, which only `tools.scrape` uses: they are read together. A
 skipped row is written to `WORK/snapshot/NAME/refused.json`. Later runs leave a row of a closed feature out until
 `--retry-refused`, and ask one with another code again once the refusal is 24 hours old (a row that then answers is taken
 off the list). Live runs and `--to` runs keep separate lists, so a local server hides nothing from a live run. Two limits

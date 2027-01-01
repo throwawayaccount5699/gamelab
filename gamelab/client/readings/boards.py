@@ -6,7 +6,8 @@ Read in WORK/decompiled (hot-update 1463096). "Sent alone" is used as in batch `
 (BaseRankBoardView.InitaRankData, GetRankboardParams, hu_game_module5.lua 97326-97673). The sender puts the server's id or
 the war zone in front for six types (RankBoardModel.GetSendParams, 88488-88590), out of the client's own models, so their
 `prime` sets those two fields. `BOARDS` has every type whose parameters the login, the config or a panel of this run gives;
-`NOT_ASKED` has the other types of `RankBoardView`, each with the reason.
+`NOT_ASKED` has the other types of `RankBoardView`, each with the reason. A view that opens a board is not enough for `BOARDS`:
+its class must also send the request, which the base view's `RequestRankDatas` does and one that overrides it may not.
 
 **A shared list's arguments.** A type and the id its mode's rule gives (ShareRankModel.GetShareIdByBattleGroupId and the
 six ShareRank...Rule classes, hu_game_common1.lua 223293-225058).
@@ -197,13 +198,14 @@ BOARDS = (
           _scheduled("Tournament", "Tournament", "WzTournament", lambda param: [0])),
     Board(("Mine", "WzMine"), ("ScheduleType_Mine",), "MineRankBoardView.GetRankData; the schedule's own id",
           lambda ctx: [("WzMine" if _in_zone(ctx, r) else "Mine", [r["ID"]]) for r, _ in _params("Mine")(ctx)[:1]]),
-    Board(("MagicTalentTower",), ("Module_MagicTalentTower",), "MagicTalentTowerController.OpenRankView; none",
-          _plain("MagicTalentTower")),
     Board(("WzIdleArena",), ("ScheduleType_IdleArena",), "IdleArenaController.OpenRankBoard; spanID of idleArena.openPanel",
           _idle_arena),
 )
 _GUILD, _OLD = "a guild's board: its ids are in the panels of batch guild", "no view of the client opens it"
 NOT_ASKED = {
+    "MagicTalentTower": "the client builds it itself and asks the server for nothing (MagicTalentTowerRankView.RequestRankDatas, "
+                        "hu_game_module11.lua 183598-183655, from MagicTalentTowerModel.CreateRankBoardSnapshot, "
+                        "hu_game_common3.lua 339989): its content is in magicTalentTower.openPanel. The server refuses it",
     "LocalArenaTopScore": "RankBoardModel.GetRankProxy sends it through localArena.queryTopScore, of batch pvp",
     **dict.fromkeys(("GRaidGuildProgress", "WzGRaidGuildProgress", "GuildBoss", "GuildBossMember", "GuildBossMemberDamage",
                      "WzGuildBoss", "WzGuildBossMember", "GuildWar", "GuildWarMember", "GuildWarMemberSkirmish", "GuildOrder",

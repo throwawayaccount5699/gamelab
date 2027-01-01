@@ -15,6 +15,9 @@ board. Nothing else of either page changes, and no saved result or status does.
   `seeds`, and the held-out battles, on seeds no search used, with the lower end of their exact 95% interval. The
   report of `tools.push` prints the same count and bound. Its bound is `tools.winprob.estimate`; this module, like
   `gamelab/web/ladder.py`, loads no `tools`, so `lower_bound` computes that end itself, and a test holds the two equal.
+- **One battle.** A stage that `tools.push climb` accepted on one battle (the pair's key `accept`, by `seconds`) is not said to
+  have won its test battles: `one` is its sentence, with the seconds and the chance to win again, and a line's row leaves
+  it out of `won`, `of` and `secs`, until it has won every search seed: then its numbers say more. The file does not name a wall or a stage that only a search passed, so neither do the pages.
 - **An earlier login.** As in `gamelab/web/ladder.py` `_stale`: a file whose `inputs.login_ms` is below the cache's
   `account_login_ms`, or of another pack than the site's, has a `stale` state and the rows stay. No state is not
   "up to date": the site holds no digest of the hero records, and `tools.push run` judges what it plays again.
@@ -83,6 +86,24 @@ def _count(pairs):
             "errors": sum(b["result"] is None for p in pairs for b in p["battles"] + p["held_out"]),
             "all": sum(len(p["battles"]) + len(p["held_out"]) for p in pairs),
             "secs": sum(secs) / len(secs) if secs else None, "held_won": sum(r == 1 for r in held), "held": len(held)}
+
+
+def _by_one(pair, seeds):
+    """Whether the stage was accepted on one battle, and has not won each of the line's `seeds` since (an audit, `tools.push run`)."""
+    return pair.get("accept", {}).get("by") == "seconds" and sum(b["result"] == 1 for b in pair["battles"]) < len(seeds)
+
+
+def _one(pairs, seeds, stages=1):
+    """The sentence on those of `pairs` that were accepted on one battle, on the first of the line's `seeds`; None without one."""
+    mine = [p for p in pairs if _by_one(p, seeds)]
+    if not mine:
+        return None
+    secs = [b["secs"] for p in mine for b in p["battles"] if b["seed"] == seeds[0] and b["secs"] is not None]
+    time, chance = f" in {max(secs):.1f} s" if secs else "", f"{min(p['accept']['chance'] for p in mine):.1%}"
+    if stages == 1:
+        return f"Carried here from another stage and accepted on one battle: won{time}, with a chance of {chance} to win again."
+    return (f"A carried team, accepted on one battle a stage, on {len(mine)} of {stages} stages: won{time}{' at the most' if secs else ''}, "
+            f"with a chance of {chance} or more to win again.")
 
 
 def _pairs(doc, lineup):
@@ -177,9 +198,11 @@ def _line_facts(app, line):
         row = {"state": s["status"] if s["lineup"] is None else "covered", "runs": [_run(r) for r in runs], "stages": len(stages)}
         if s["lineup"] is not None:
             pairs = _pairs(doc, s["lineup"])
-            c = _count([pairs[x] for x, _ in stages if x in pairs])
+            here = [pairs[x] for x, _ in stages if x in pairs]
+            c, full = _count(here), _count([p for p in here if not _by_one(p, ln["seeds"])])
             row["team"] = {
-                "heroes": [heroes[t] for t in by_id[s["lineup"]]], "won": c["won"], "of": c["battles"], "secs": None if c["secs"] is None else f"{c['secs']:.1f}",
+                "heroes": [heroes[t] for t in by_id[s["lineup"]]], "one": _one(here, ln["seeds"], len(stages)),
+                "won": full["won"], "of": full["battles"], "secs": None if full["secs"] is None else f"{full['secs']:.1f}",
                 "held": _held_facts(c), "lost": _lost(stages, pairs), "carried": s["source"] == "carried",
                 "unplayed": sum(x not in covered for x, _ in stages), "errors": {"n": c["errors"], "of": c["all"]} if c["errors"] else None}
         rows.append(row)
@@ -209,7 +232,7 @@ def _stage_facts(app, stage):
     # a pet's own extra unit is ["sub", id, square, None] in a formation row
     units = [("pet" if u[0] == "sub" and len(u) == 4 and u[3] is None else u[0], u[1], u[2]) for u in row["units"]]
     return {**out, "team": {
-        "run": _run(run), "others": [_run(r) for r in runs if r is not run], "won": here["won"], "of": here["battles"],
+        "run": _run(run), "others": [_run(r) for r in runs if r is not run], "one": _one([pairs[stage]] if stage in pairs else [], ln["seeds"]), "won": here["won"], "of": here["battles"],
         "secs": None if here["secs"] is None else f"{here['secs']:.1f}", "carried": s["source"] == "carried", "errors": {"n": here["errors"], "of": here["all"]} if here["errors"] else None,
         "held": _held_facts(_count([pairs[x] for x, _ in stages if x in pairs])), "lost": _lost(stages, pairs),
         "units": pages.unit_facts(app, units), "artifact": ladder.artifact(app, row["artifact"], None)}}

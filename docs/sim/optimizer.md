@@ -927,6 +927,7 @@ stored search battle again: result, damage and seconds equal in 400 of 400 (MEAS
 | `python -m tools.push plan --acct NAME [scope]` | The plan from the stored battles. Plays and writes nothing | 0; 1 no store, login or line in progress; 2 usage |
 | `python -m tools.push run --acct NAME [scope] [--held-out N] [--max-battles N]` | Plays the plan on every search seed and on `N` held-out seeds (default 1), and writes the plan file. The same command again plays only what is missing | 0; 1 as `plan`, a login older than the plan file's (nothing is played, the file stays), or stopped at the battle limit (default 1,000, the battles of a failed stage included; what was played is kept, and a limit below one stage's battles names the least that works); 2 usage; 3 a host error or a failed stage; 130 interrupted, what was played is kept |
 | `python -m tools.push extend --acct NAME [scope] [--follow K] [--plan]` | Carries the lineups below into the stages without a winner of today's inputs, then does what `run` does. `--plan` prints the counts and plays nothing | As `run`; 0 also when there is no such stage; 1 also when there is no lineup to carry |
+| `python -m tools.push climb --acct NAME [scope] [--accept P] [--searches N] [--max-battles N]` | Goes up each line with the last winner and plays as little as it can; see "The climb" below | As `run`, but the default limit is 10,000 battles; a failing search ends it with the search's own code |
 | `python -m tools.push report --acct NAME [--show]` | The plan file, without loading the game; `--show` names the lineups and their squares | 0; 1 no valid plan file, a site cache that cannot be read (also without `--show`: it holds the newest login), or none with `--show`; 2 usage |
 | `python -m tools.push played --acct NAME FOLDER` | How many stages of the plan a capture of the account's own play holds with the plan's lineup, and how many of them were won on the first try | 0, also when none was; 1 no valid plan file, pack, key or streams; 2 usage; 13 the capture holds another account |
 | `python -m tools.push backtest --engine DIGEST [--follow K]` | The cover of every line the store holds for one engine, from the newest finished search of each stage; with `--follow`, how many stages would still have been searched | 0; 1 no such run; 2 usage |
@@ -960,8 +961,40 @@ their hint to `extend`; `plan` does not read the plan file, so it still counts s
 carries the lineup the cover ends with below the first target and the `K` fastest winners (default 5) of the last stage in
 scope below it that has a winner of today's inputs, in the store or in the plan file. So it goes on from the file's lineups
 once play has passed the last searched stage. Each plays one seed on every target, also past a stage it lost; what wins is
-then played on every seed. A stage where every carried lineup lost is named, with the command of its full search. No search
+then played on every seed. A stage where every carried lineup lost is named, with the command of its search. No search
 is started. "This team lost the stage below" is no reason to skip it on the next stage.
+
+**The climb** (OPT-81) is `climb`. It goes up each line with one lineup, the last winner, and stops where nothing wins.
+
+- **When a stage is passed.** The last winner plays one battle. A fast win is enough: the chance to win another seed
+  falls with the seconds of the first win (`BANDS` in `gamelab/push.py`, counted over stored searches), and at `--accept 0.95`, the default,
+  one battle is enough below 30 seconds. A slower win also plays the other search seeds and one fresh seed, and passes only when it wins them
+  all. A lost battle loses the stage; a host error decides nothing.
+- **Where the last winner loses**, up to 20 lineups that won before are tried: first those that won this stage, then those of the nearest stage below, and so on
+  down. Such a lineup always plays every seed, because it was picked for winning the first one.
+- **Record teams.** In the same pass up to 15 teams of the stage's own server records play, those that the account can field, each on
+  its record's squares. They pass by the same rule as the other lineups.
+- **Winning squares of lower stages.** Where all of these lose, one more pass plays the formations that won every search seed on a stage
+  below, each on the squares where it won, also those of a square search. It takes at most 1,000, the nearest stages first. Each alone rarely
+  wins, so many are tried. Those that win the first seed play the other search seeds, and the fastest winner then plays 10 fresh
+  battles. One that wins fewer than 5 of the 10 is "weak", and the next one is tried. When all are weak, the best one is kept and the
+  output names it as weak. A climb that was cut first plays what is left of this pass. A task that fails leaves its formations undecided; the
+  output says so, the climb goes on, and the stage is not called a wall.
+- **The battle limit** (`--max-battles`) is 10,000 by default for `climb`, because that one pass can take 1,000, and 1,000 for `run` and `extend`.
+- **`--searches N`** (default 0) lets the climb search up to N stages where all of these lose, with `tools.stage_pngs`: first the short search, then,
+  when that decides nothing, the full one. It goes on with what the search found. A stage that is won only on searched squares,
+  with another artifact or by a record's team is passed and counted, but that lineup is not carried on. Without searches the line stops and
+  names the stage.
+- **A wall** is a stage where a search played or ruled out every team, without a host error, and placed the best ones, and no team wins every seed. A
+  search that was interrupted, failed or played in part is never a wall. At a wall the line stops, and the output gives the best team and the
+  commands that can still be tried. The other lines go on.
+- **Audit.** One stage in ten that passed on one battle plays the other seeds and ten fresh ones. A lost search seed loses the stage; lost fresh
+  ones are counted in the output.
+- **The same command again** plays nothing that is decided. LuaJIT is refused, because one battle decides.
+- **On the website** a stage passed on one battle says so, with its seconds and its chance to win again, until it has won every search seed
+  (in an audit or in `run`). The plan file does not name
+  the walls or the stages that only a search passed, so the website does not say which they are.
+- **Towers** have no climb; they use `--carry` ([Floor ladder](#floor-ladder-opt-73)).
 
 **The file** is `WORK/push/<acct>/plan.json`; its shape is the docstring of `gamelab/push.py`. `run` keeps nothing of it when the
 uid, the account state, the pack, the engine, the code or `--ults` changed, nor of a line whose daily buff or search seeds
@@ -1571,6 +1604,9 @@ The steps are those of the table above. READ IN CODE (`tools/modes.py` `legend_c
 - **Dura.** Without `--tower` the day of `--date` decides which towers are played. A floor without a winner does not end a
   Dura tower's run: the next floors are tried. In Legend Trial it does. On towers 1 and 6 (battle mode 75, pattern Defend) the square of the
   protected unit stays free (`lineup.defend_squares`).
+- **Order and budget.** `--search-order`, `--search-budget` and `--search-further` may follow `--`. They go to the search of a floor, never to the carried
+  team or the record heroes. They bring nothing yet: `tools.lineup` refuses `--search-order` for a battle that is no stage, so the search ends with
+  exit 2, and the order `speed` has no history for tower floors (READ IN CODE, `tools/lineup.py`, `tools/learn.py` `stage_orders`).
 - A floor that stays open is not shown to be lost: "no winner with N of M owned heroes tried".
 
 ## Union Campaign (OPT-47 step 6)
@@ -1825,8 +1861,19 @@ for campaign stages: the bar is the won-most list.
 
 ## Order of teams and budget (SIM-23, OPT-80)
 
-Phase 1 of `tools.lineup` plays every team of the pool. Options, off by default, let it play the likely teams first and
+Phase 1 of `tools.lineup` plays every team of the pool. Options, off by default there, let it play the likely teams first and
 stop early (`gamelab/learn/budget.py`, `gamelab/learn/rank.py`).
+
+**`tools.stage_pngs` stops early by default** (the maintainer's decision, 2027-01-01), and so do `tools.rerun`, `tools.nearby` and the first
+search of `tools.push climb`, which start it. Without options it searches with `--search-order speed --search-budget 200`
+(`stage_pngs.default_search`).
+
+- **The full search** is `--search-order speed` without `--search-budget`: every team, in that order. `climb` starts it after a
+  first search that decided nothing.
+- **No store, no early stop.** On a machine without the history store, or whose history folder is spool-only, the default is the
+  full search without an order, and one line says so. So a job of `scripts/pc.py` needs no option and runs as before.
+- **Saved results.** A saved full result of the same inputs, with or without an order, is used in place of a new search, also by
+  the default. A saved part never serves the full search. `--rerun` without an order writes a file of its own beside a full one.
 
 - **`--search-order speed|simple|FILE`** plays the teams in an order and changes no result: equal scores still rank by the order of the
   pool. `speed` is the mean speed of a team on the previous 50 stages, `simple` its wins on the nearby ones. Both read the complete
@@ -1871,7 +1918,8 @@ it was played in full. With `--search-further off`, a stage played in part where
 "not found in N of M teams". So the site, the frontier, the ladder and the reruns see a stage without a result, never one without a
 winner. A saved result also names its engine (`inputs.engine`; none is the stock engine).
 Where a team of a stage played in part is shown (the end of a search, `tools.stage_pngs` also for a result used again, the stage page and
-the lists of today on the site), "N of M teams played" stands beside it.
+the lists of today on the site), "N of M teams played" stands beside it. The stage page alone also reads `partial`: while the stage has no
+other saved search it says how many teams were played and that no team that wins every test battle was found among them.
 
 **On LuaJIT** (`GAMELAB_SIM_ENGINE=luajit`) the stock engine plays again, in processes of its own, every battle behind a row that the result
 reports (all seeds of the ranked teams, of the placed ones on their final squares, of their artifacts, and of the flips that are printed) and

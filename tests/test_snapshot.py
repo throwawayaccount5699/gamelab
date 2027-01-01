@@ -1421,7 +1421,7 @@ def snapshot_server():
     from tests import test_client_session as tc
 
     class SnapshotServer(tc.FakeServer):
-        """Answers the logins and the rows. Options: `refuse` (IDs) with `error` (the code), `drop` / `control` /
+        """Answers the logins and the rows. Options: `refuse` (IDs) with `error` (the code, or {ID: code}), `drop` / `control` /
         `silent` (one ID each), `yidun`; `modules` (gate names in the login) and `schedule` (IdolTower's); `uid`;
         `flags` [(type name, id)]: the login's marks;
         `second` {ID: heroID}: that request's second reply holds one hero (field 1 of the body, its field 1)."""
@@ -1435,7 +1435,8 @@ def snapshot_server():
                 super().answer(req)
             elif id_ in o.get("refuse", ()):
                 self.svr += 1
-                self.queue.append(codec.encode_error(req["cliSeq"], self.svr, 1000, o.get("error", 1009)))
+                code = o.get("error", 1009)
+                self.queue.append(codec.encode_error(req["cliSeq"], self.svr, 1000, code[id_] if isinstance(code, dict) else code))
             elif id_ == o.get("drop"):
                 self.queue.append("close")
             elif id_ == o.get("control"):

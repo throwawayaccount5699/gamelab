@@ -42,6 +42,7 @@ disconnect. Heartbeats are not counted in `max_requests`.
 ASSUMED: a list reply without a `btrecord` body counts as an empty list (the error field is what says refusal).
 """
 import time
+from typing import NamedTuple
 
 from gamelab import wire
 from gamelab.client.hosted import HostedRpc
@@ -87,23 +88,82 @@ SKIP_CODES = {
     "CsvNotFound": "config row not found", "TycoonRecordNotFound": "no such record",
     "HomesteadSocialVisitRecordNotFound": "no visit record", "GridArenaRecordNotFound": "no record of that round",
 }
+# The codes that say that what we named does not exist: a fault of ours. The job is refused and the run goes on, the same
+# request is held until its row is read again (`tools.scrape.holder`), and `ARGUMENT_LIMIT` of them end the run. A name joins as one of
+# `SKIP_CODES` does. ASSUMED: that the session stays usable after one, as the client goes on after Tips.
+ARGUMENT_CODES = {"RankTypeInvalid": "no such board: one that the client builds itself was asked for"}
+ARGUMENT_LIMIT = 3
+# The codes about the session, the account or the server that the table marks Tips or Alert, as it does a closed event. With every row
+# of another alert type (Quit, Banned) they end the run and are never on a list above. The job is not at fault: a later run asks it again.
+ENDING_CODES = frozenset({
+    "MessageRateLimit", "FreqLimitExceed", "SignCheckFailed", "SessionTimeout", "SessionAlreadyVerified", "SessionNotVerified",
+    "SessionClosed", "ClientSeqNotContinuous", "CliVersionCheckFailed", "ParamInvalid", "ServerRollingUpdate", "ClusterRestarting"})
+# The codes of a fault of the server's own parts, with what the table notes for each ("no note": its name alone says it). They end the
+# run as `ENDING_CODES` do and say nothing about the request. READ IN CODE (the `ErrorCode` table of hot-update 1463096: 2,340 rows,
+# every key, all in errorx.Code; the shipped pack has 2,307). A list, for an outage only: a code that can be about one key or one argument (`RedisKeyNotFound`,
+# `DBCGetValueFailed`) is not here, because its job could end every run at the same place.
+SERVER_CODES = {
+    "ServerInternal": "internal error of the server", "RedisError": "a redis operation failed", "DBError": "a store operation failed",
+    "SvrConfigNotFound": "config of the server is missing", "EnvNotFound": "a setting is missing, mostly at the server's start",
+    "ValueNotInjected": "a dependency was not injected", "PushChanFull": "the push channel is full",
+    "RedisFnFileLoadError": "a redis function file did not load", "RedisFnHotfixError": "a hotfix of a redis function failed",
+    "MongoError": "no note", "OSSError": "a redis operation failed", "BpPanic": "exception of the server",
+    "HttpTimeout": "no note", "KVFlushDelayDBFailed": "a player could not be written to the database",
+    "RpcxDNSNotFound": "the name of a service was not found", "RpcxAuthCheckFail": "the check of a service connection failed",
+    "RpcxAuthCheckTimeout": "the check of a service connection timed out", "RpcxTimeoutRequest": "a service got a request too late",
+    "RpcxDialFail": "a service could not be reached", "RpcxServerShutdown": "a service shuts down",
+    "RpcxClientCallFail": "a call to a service failed", "ServerUnknown": "no note", "ContextDeadlineExceeded": "no note",
+    "MsgBoardTimeout": "access timed out; the client says that the server's data is wrong and to try again",
+    "RankBoardWithRetryAllFail": "every try of the server to read a board failed",
+}
+# A job that ends two runs in a row with one of these is held like one with a wrong argument, since the request itself may cause it;
+# with a code of `SERVER_CODES`, for a day (`tools.scrape.waits`). No other code that ends a run ever leads to a hold: a kick, a ban,
+# a second login, a session, a rate.
+CAN_BE_THE_REQUEST = frozenset({"ParamInvalid"})
 SKIP_ALERTS = frozenset({"Tips", "Alert", "Hide"})   # never `Quit` or `Banned`, on which the client ends the session
 CONTROL = 0x08             # flag bit of a control (close) frame (docs/protocol/transport.md)
 
 
-def skip_codes(lua, pool):
-    """The error codes of `SKIP_CODES`, as numbers of the pack in use. `lua`: a runtime with the client's Lua
-    (`Probe.lua`); `pool`: the pack's schemas. Raises ValueError when the pack does not hold a code of the list any more, or
-    its `ErrorCode` table cannot be read or makes one of them end the session: then the list must be read again."""
+class Codes(NamedTuple):
+    """The error codes somebody has read, as numbers of a pack. Any other one ends the run, and its job is held."""
+    skip: frozenset = frozenset()       # `SKIP_CODES`
+    argument: frozenset = frozenset()   # `ARGUMENT_CODES`
+    ending: frozenset = frozenset()     # `ENDING_CODES`, `SERVER_CODES`, and the rows on which the client ends the session
+    fault: frozenset = frozenset()      # those of `ending` in `SERVER_CODES`
+    request: frozenset = frozenset()    # those of `ending` in `CAN_BE_THE_REQUEST`
+
+    @property
+    def read(self):
+        return self.skip | self.argument | self.ending | frozenset(FEATURE_CODES)
+
+
+def read_codes(lua, pool):
+    """The `Codes` of the pack in use. `lua`: a runtime with the client's Lua
+    (`Probe.lua`); `pool`: the pack's schemas. Raises ValueError when the pack does not hold a code of the lists any more, or
+    its `ErrorCode` table cannot be read, or a code that a run goes on after ends the session (by the table, or as one of
+    `ENDING_CODES` or `SERVER_CODES`), or when a number of `FEATURE_CODES` has another name: then the list must be read again.
+    `tools.snapshot` checks all lists too, though it passes over the codes of `SKIP_CODES` and `FEATURE_CODES` alone: a pack in which one
+    of the others is gone makes no snapshot either."""
+    goes_on, ends = {*FEATURE_CODES.values(), *SKIP_CODES, *ARGUMENT_CODES}, {*ENDING_CODES, *SERVER_CODES}
     try:
         numbers = {v.name: v.number for v in pool.FindEnumTypeByName("errorx.Code").values}
-        alert = lua.eval("function(c) return ed.getDataTable('ErrorCode')[c].AlertType end")
-        bad = sorted(n for n in SKIP_CODES if n not in numbers or alert(numbers[n]) not in SKIP_ALERTS)
+        alerts = {int(r[1]): r[2] for r in lua.execute(
+            "local o = {} for c, r in pairs(ed.getDataTable('ErrorCode')) do o[#o + 1] = {c, r.AlertType} end return o").values()}
+        moved = {n for c, n in FEATURE_CODES.items() if numbers.get(n) != c}
+        bad = sorted(n for n in goes_on | ends if n not in numbers or n in moved
+                     or n in goes_on and (n in ends or alerts.get(numbers[n]) not in SKIP_ALERTS))
     except Exception as e:   # a Lua error, or a table of another shape
         raise ValueError(f"the pack's ErrorCode table cannot be read ({type(e).__name__})") from None
     if bad:
         raise ValueError(f"the pack's ErrorCode table has changed for {', '.join(bad)}")
-    return frozenset(numbers[n] for n in SKIP_CODES)
+    return Codes(frozenset(numbers[n] for n in SKIP_CODES), frozenset(numbers[n] for n in ARGUMENT_CODES),
+                 frozenset(numbers[n] for n in ends) | {c for c, a in alerts.items() if a not in SKIP_ALERTS},
+                 frozenset(numbers[n] for n in SERVER_CODES), frozenset(numbers[n] for n in CAN_BE_THE_REQUEST))
+
+
+def skip_codes(lua, pool):
+    """The error codes of `SKIP_CODES`; raises as `read_codes`."""
+    return read_codes(lua, pool).skip
 
 
 RECORD_GONE = 11009   # errorx.Code.BattleRecordNotFound: the server no longer holds the record of a `queryBtRecord` (MEASURED,
@@ -534,6 +594,8 @@ class SnapshotSession(RecordsSession):
     counted or queued. A row answered with one of `FEATURE_CODES` or of `skip` (numbers, from `skip_codes`; default
     none) is skipped, and not asked again in the second pass. One more than `max_refusals` in a row (a row that answers
     sets that count back to 0), or one more than `max_refused` in all, stops it with `refusal`;
+    one answered with a code of `arguments` (`Codes.argument`; default none) is skipped too and counts in neither, but the
+    `ARGUMENT_LIMIT`th of them ends the run with `refusal`, and an earlier one when a limit above allows fewer;
     `refused_before` are the keys of the rows refused in the stopped runs this one goes on from, which count too. Every other error
     code (rate limit, duplicate login, maintenance, a server, account or role fault, a code nobody has read) stops the run
     at once with `server`, the code in `Outcome.detail`, and the row is not among the refused. A refused login, and every other stop rule, ends the run at
@@ -551,7 +613,7 @@ class SnapshotSession(RecordsSession):
     reply was read)."""
 
     def __init__(self, transport, request_key, sign_key, game_config, template, rows, *, gates_of, twice=False,
-                 max_refusals=10, max_refused=20, refused_before=(), skip=(), on_change=lambda row, code: None,
+                 max_refusals=10, max_refused=20, refused_before=(), skip=(), arguments=(), on_change=lambda row, code: None,
                  on_unwritten=lambda row: "", **kw):
         rows = list(rows)
         for r in rows:
@@ -560,6 +622,7 @@ class SnapshotSession(RecordsSession):
         super().__init__(transport, request_key, sign_key, game_config, template, rows * (2 if twice else 1), **kw)
         self.rows, self.gates_of, self.max_refusals, self.max_refused = rows, gates_of, max_refusals, max_refused
         self.skip = frozenset(skip) | frozenset(FEATURE_CODES)
+        self.arguments, self._wrong = frozenset(arguments), 0   # the codes of a wrong argument, and how many came
         self._in_a_row = 0   # refusals since the last row that answered
         self._refused = set(refused_before)   # the rows that count for `max_refused`
         self._bodies = {r.module: [] for r in rows}
@@ -658,6 +721,12 @@ class SnapshotSession(RecordsSession):
         except Stop as s:
             if s.reason != "refusal":
                 raise
+            if self.refusal_code in self.arguments:
+                out.refused[row.key] = self.refusal_code
+                self._wrong += 1
+                if self._wrong >= min(ARGUMENT_LIMIT, self.max_refusals + 1, self.max_refused + 1):
+                    raise Stop("refusal", f"wrong arguments: {self._wrong}") from None
+                return
             if self.refusal_code not in self.skip:
                 raise Stop("server", f"code {self.refusal_code}") from None
             out.refused[row.key] = self.refusal_code

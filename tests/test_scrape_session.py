@@ -97,6 +97,45 @@ class Walks(unittest.TestCase):
                           "rank.openPanel", "share_lineup.openPanel", "friend.openPanel", "mail.queryMails"])
         self.assertEqual(len(self.asked), len(set(self.asked)))   # each once
 
+    BOARDS, REST, LISTS = ("rank", "openPanel"), ("rank", "scroll"), ("share_lineup", "queryLineup")
+
+    def boards(self):
+        """(rows, sources) of the boards tier and what comes behind it, in no order."""
+        rows = [row(*k) for k in (("chat", "queryEmojis"), ("msgBoard", "queryTopic"), ("social", "queryUSummaryList"),
+                                  ("rank", "getTopUSummaries"), ("btrecord", "queryBtRecord"), self.REST, self.BOARDS, ("share_lineup", "queryByUIDs"),
+                                  ("share_lineup", "topX"), self.LISTS)]
+        fair = {"gate": ("ScheduleType_Fair",)}
+        rest = lambda ctx: [a._replace(args=(*a.args, 2)) for a, _ in ctx.asked(self.BOARDS)]   # noqa: E731
+        return rows, [source(self.BOARDS, [*ids(1), *ids(2, **fair), *ids(3), *ids(4, **fair)], "boards"),
+                      source(self.REST, rest, "rest", "reply", needs=(self.BOARDS,)),
+                      source(("social", "queryUSummaryList"), ids(9)), source(("msgBoard", "queryTopic"), ids(9)),
+                      source(("share_lineup", "queryByUIDs"), ids(9), needs=(self.LISTS,))]
+
+    def test_the_boards_come_by_what_the_days_work_uses(self):
+        rows, src = self.boards()
+        gates, scrolled = ("G", "ScheduleType_Fair"), "rank.scroll"
+        want = [("share_lineup.queryLineup",), ("share_lineup.topX",), ("share_lineup.queryByUIDs", 9), ("rank.openPanel", 2),
+                ("rank.openPanel", 4), (scrolled, 2, 2), (scrolled, 4, 2), ("btrecord.queryBtRecord",), ("rank.openPanel", 1),
+                ("rank.openPanel", 3), (scrolled, 1, 2), (scrolled, 3, 2), ("rank.getTopUSummaries",), ("social.queryUSummaryList", 9),
+                ("chat.queryEmojis",), ("msgBoard.queryTopic", 9)]
+        for _ in range(2):   # the same order each time
+            self.walk(rows, src, gates=gates)
+            asked = self.asked
+            self.assertEqual(sorted(asked), sorted(want))
+            groups = want[:3], want[3:5], want[5:7], want[7:8], want[8:10], want[10:12], want[12:14], want[14:]
+            place = [next(i for i, group in enumerate(groups) if a in group) for a in asked]
+            self.assertEqual(place, sorted(place), asked)
+        self.walk(rows, src, gates=gates, only={self.REST})   # a part, and what it needs: all boards and all of their ranks
+        self.assertEqual(self.asked, [a for a in want if a[0] in ("rank.openPanel", scrolled)])
+        self.walk(rows, src, gates=gates, tiers=("boards",))
+        self.assertEqual(self.asked, [a for a in asked if a[0].split(".")[0] in ("share_lineup", "rank", "btrecord")])
+
+    def test_a_row_that_another_needs_goes_first_across_the_places_too(self):
+        rows, _ = self.boards()
+        src = [source(("share_lineup", "topX"), ids(1), needs=(("msgBoard", "queryTopic"),))]
+        self.walk(rows, src)
+        self.assertEqual([a[0] for a in self.asked[:3]], ["share_lineup.queryLineup", "msgBoard.queryTopic", "share_lineup.topX"])
+
     def test_a_row_moves_in_front_of_the_one_that_reads_its_reply_and_stays_in_with_only(self):
         rows = [row("tower"), row("friend")]
         rows.append(row("abyss", gate=()))
@@ -200,6 +239,44 @@ class Walks(unittest.TestCase):
         w = self.walk(rows, src, answer, hold=lambda job, *_: ("refused earlier", None, 7) if job.key[:2] == self.ITEM else None)
         self.assertEqual((self.asked, w.became(self.ITEM)), ([("tower.openPanel",)], "refused earlier"))
 
+    def test_held_jobs_do_not_cut_the_rest_of_their_source_short(self):
+        rows, src, answer = self.listed(4, 5, 6, 7)
+        w = self.walk(rows, src, answer, hold=lambda job, *_: ("held", None, 9) if job.body.get("queryTower", {}).get("id", [7])[0] < 7
+                      else None)
+        self.assertEqual((self.asked[1:], w.became(self.ITEM), w.gaps()), ([("tower.queryTower", 7)], "fetched", {"held": 3}))
+        self.assertEqual(scrape.held_words(w.held), "held: code 9: tower.queryTower id 4, tower.queryTower id 5, tower.queryTower id 6")
+
+    def test_a_corrected_gate_releases_a_wrong_argument_and_nothing_else_does(self):
+        from gamelab.client.session import Codes
+        uni, asked = {self.ITEM: SimpleNamespace(id="1137/2")}, []
+        rows, gates = [row(*self.ITEM)], ("G", "ScheduleType_Fair")
+        with ledger.Index(":memory:", True) as index:
+            def ask(rows, src):
+                hold = tool.holder(index, ledger.Chain(), None, uni, 1001, codes=Codes(argument=frozenset({15})))
+                w = self.walk(rows, src, gates=gates, hold=lambda job, *a: asked.append(job) or hold(job, *a))
+                return len(self.asked), w.became(self.ITEM)
+            ask(rows, [source(self.ITEM, ids(3))])
+            index.record("a", asked[-1], 1000, "refused", code=15)
+            self.assertEqual(ask(rows, [source(self.ITEM, ids(3))]), (0, "held"))
+            self.assertEqual(ask(rows, [source(self.ITEM, ids(3, gate=("ScheduleType_Fair",)))]), (1, "fetched"))   # of the set
+            self.assertEqual(ask([rows[0]._replace(gate=gates)], [source(self.ITEM, ids(3))]), (1, "fetched"))   # of the row
+            self.assertEqual(ask([rows[0]._replace(digest="1" * 16)], [source(self.ITEM, ids(3))]), (1, "fetched"))
+            self.assertEqual(ask(rows, [source(self.ITEM, ids(3))._replace(evidence="read again")]), (1, "fetched"))
+            self.assertEqual(ask(rows, [source(self.ITEM, ids(3))]), (0, "held"))
+
+    def test_a_run_in_which_no_board_of_a_mode_is_open_is_finished(self):
+        rows, src = self.boards()
+        rows = [r for r in rows if r.key in (self.BOARDS, self.REST)]
+        classes = {r.key: ("read-only", "READ IN CODE") for r in rows}
+        for name, boards in (("closed", src[0]), ("none", source(self.BOARDS, ids(1, 3), "boards"))):
+            with self.subTest(name):
+                w = self.walk(rows, [boards, src[1]])
+                self.assertEqual(self.asked, [("rank.openPanel", 1), ("rank.openPanel", 3), ("rank.scroll", 1, 2), ("rank.scroll", 3, 2)])
+                self.assertEqual(scrape.last_line(None, None, scrape.results(classes, w), w.gaps()),
+                                 "stopped: no; finished: read 2 of 2 requests")
+        w = self.walk(rows, src[:2], lambda job: 7 if job.action == "openPanel" else "ok")   # refused: that is a gap
+        self.assertEqual(w.became(self.REST), "refused")
+
     # ---- the last line
     CLASSES = {("a", "x"): ("changes", "schema"), ("a", "y"): ("changes", "ASSUMED"), ("a", "z"): ("never", "typed"),
                ("a", "n"): ("no data", "schema"), LIST: ("read-only", "READ IN CODE"), ITEM: ("read-only", "READ IN CODE"),
@@ -230,6 +307,125 @@ class Walks(unittest.TestCase):
                 self.assertRegex(self.last(self.walk(rows, src, answer), {("maze", "openPanel"): why}), f"not finished: .*{why} 1")
         self.assertEqual(self.last(self.walk(rows, src, answer), stop="refusal", detail="11 in a row"),
                          "stopped: refusal (11 in a row)")
+
+
+class EndingCodes(unittest.TestCase):
+    """What a code that ends a run does to its job, without the pack: made-up numbers, and a table that marks every row Tips but one.
+    The answer goes through the session's own rules (`_ask`, `_group`, `_ask_row`); only the request itself is made up."""
+
+    def setUp(self):
+        from lupa import LuaRuntime
+        from gamelab.client import session as sess
+        self.number = {n: c for c, n in sess.FEATURE_CODES.items()}
+        names = [*sess.SKIP_CODES, *sess.ARGUMENT_CODES, *sess.ENDING_CODES, *sess.SERVER_CODES, "UserIsKicked", "Unread"]
+        self.number |= {n: i for i, n in enumerate(names, 1)}
+        self.assertEqual(len(self.number), len(names) + len(sess.FEATURE_CODES))   # no name is on two lists
+        self.lua = LuaRuntime()
+        self.lua.execute("rows = {} ed = {getDataTable = function() return rows end}")
+        for n, i in self.number.items():
+            self.lua.globals().rows[i] = self.lua.table(AlertType="Quit" if n == "UserIsKicked" else "Tips")
+        self.sess, self.codes = sess, sess.read_codes(self.lua, self.pool())
+
+    def pool(self, **moved):
+        values = [SimpleNamespace(name=n, number=i) for n, i in {**self.number, **moved}.items()]
+        return SimpleNamespace(FindEnumTypeByName=lambda name: SimpleNamespace(values=values))
+
+    JOB = scrape.Job("tower", "queryTower", "sha1", {}, "s", "floor 3", "b")
+
+    def ends(self, index, name, run, reply=True):
+        """The run `run` ends at the job with the code `name`; its last line. `reply` False: the client's own check ends it."""
+        s = object.__new__(scrape.ScrapeSession)
+        s.walk, s._bodies, s._unit_of = SimpleNamespace(held=[], ended_by=None), {"tower": []}, {}
+        s.out, s._changes, s.refusal_code = SimpleNamespace(refused={}, closed=[], opened={}), [], 82002   # of an earlier job
+        s.skip, s.arguments, s.ending = self.codes.skip | set(self.sess.FEATURE_CODES), self.codes.argument, self.codes.ending
+        s.record = lambda job, what, code, dn: index.record(run, job, 1000, what, code=code)
+
+        def request(*a, **kw):
+            if reply:
+                s.refusal_code = self.number[name]
+            raise scrape.Stop("signature" if name == "SignCheckFailed" else "refusal")
+        s._request = request
+        with self.assertRaises(scrape.Stop) as stop:
+            s._ask(None, self.JOB)
+        return scrape.last_line(stop.exception.reason, stop.exception.detail, {}, {}, s.walk.held, s.walk.ended_by)
+
+    def hold(self, index, now=1001, **kw):
+        uni = {self.JOB.key[:2]: SimpleNamespace(id="1137/2")}
+        stored = SimpleNamespace(reply=lambda ask, module_id: b"reply")
+        got = tool.holder(index, ledger.Chain("a", 1, ("a", "b", "c")), stored, uni, now, codes=self.codes, **kw)(self.JOB, 20, False)
+        return got and got[0]
+
+    def test_a_fault_of_the_server_names_its_job_and_holds_it_after_two_runs_in_a_row(self):
+        for name in (*self.sess.SERVER_CODES, "ParamInvalid"):
+            with self.subTest(name=name), ledger.Index(":memory:", True) as index:
+                code = self.number[name]
+                self.assertEqual(self.ends(index, name, "a"), f"stopped: server (code {code}); ended by tower.queryTower floor 3: code {code}")
+                self.assertIsNone(self.hold(index))   # the next run asks it again
+                self.ends(index, name, "b")
+                self.assertEqual((self.hold(index), self.hold(index, retry_refused=True)), ("held", "held"))
+                index.lift("tower", "queryTower", "read again", 1001)
+                self.assertIsNone(self.hold(index))
+                self.ends(index, name, "c")   # one entry since the lift
+                self.assertIsNone(self.hold(index))
+        with ledger.Index(":memory:", True) as index:   # another answer between them: not in a row; two different faults are
+            for what, run in (("RedisError", "a"), (None, "b"), ("RedisError", "c")):
+                self.ends(index, what, run) if what else index.record(run, self.JOB, 1000, "fetched", cli_seq=1, reply=b"x")
+            self.assertIsNone(self.hold(index))
+            self.ends(index, "DBError", "d")
+            self.assertEqual(self.hold(index), "held")
+
+    def test_a_hold_after_faults_of_the_server_ends_after_a_day_and_one_after_param_invalid_does_not(self):
+        for first, second, ends in (("ServerInternal", "RpcxServerShutdown", True), ("ParamInvalid", "RedisError", True),
+                                    ("RedisError", "ParamInvalid", True), ("ParamInvalid", "ParamInvalid", False)):
+            with self.subTest(first=first, second=second), ledger.Index(":memory:", True) as index:
+                self.ends(index, first, "a")
+                self.ends(index, second, "b")   # both at 1000
+                self.assertEqual(self.hold(index, 1000 + 24 * 3600 - 1), "held")
+                self.assertEqual(self.hold(index, 1000 + 24 * 3600), None if ends else "held")
+        for name in ("Unread", "RankTypeInvalid"):
+            with self.subTest(name=name), ledger.Index(":memory:", True) as index:
+                index.record("a", self.JOB, 1000, "stopped" if name == "Unread" else "refused", code=self.number[name])
+                self.assertEqual(self.hold(index, 1000 + 365 * 86400), "held")
+
+    def test_a_stop_by_the_clients_own_check_names_no_code_and_no_job(self):
+        with ledger.Index(":memory:", True) as index:
+            self.assertEqual(self.ends(index, "SignCheckFailed", "a", reply=False), "stopped: signature")
+            self.assertEqual(index.answers(*self.JOB.key), [])
+
+    def test_code_0_is_a_code_nobody_has_read(self):
+        with ledger.Index(":memory:", True) as index, mock.patch.dict(self.number, {"Zero": 0}):
+            self.assertEqual(self.ends(index, "Zero", "a"), "stopped: server (code 0); held: code 0: tower.queryTower floor 3")
+            self.assertEqual(self.hold(index), "held")
+
+    def test_a_kick_a_session_a_sign_or_a_rate_never_holds_however_often_it_ends_a_run(self):
+        for name in (*sorted(self.sess.ENDING_CODES - {"ParamInvalid"}), "UserIsKicked"):
+            with self.subTest(name=name), ledger.Index(":memory:", True) as index:
+                for run in ("a", "b", "c"):
+                    line = self.ends(index, name, run)
+                    self.assertRegex(line, rf"^stopped: (server|signature)\b.*; ended by tower.queryTower floor 3: code {self.number[name]}$")
+                    self.assertIsNone(self.hold(index))
+            with ledger.Index(":memory:", True) as index:   # nor one of them and a fault of the server
+                self.ends(index, "RedisError", "a")
+                self.ends(index, name, "b")
+                self.assertIsNone(self.hold(index))
+
+    def test_an_unread_code_holds_at_once_until_it_is_on_a_list_or_lifted(self):
+        with ledger.Index(":memory:", True) as index:
+            code = self.number["Unread"]
+            self.assertEqual(self.ends(index, "Unread", "a"), f"stopped: server (code {code}); held: code {code}: tower.queryTower floor 3")
+            self.assertEqual(self.hold(index), "held")
+            index.lift("tower", "queryTower", "read again", 1001)
+            self.assertIsNone(self.hold(index))
+
+    def test_a_list_that_goes_on_after_an_ending_code_or_a_moved_number_is_refused(self):
+        self.assertNotIn(self.number["Unread"], self.codes.read)
+        self.assertLess(self.codes.fault, self.codes.ending)
+        for name in ("RedisError", "CliVersionCheckFailed"):
+            with mock.patch.dict(self.sess.SKIP_CODES, {name: "made up"}), self.assertRaisesRegex(ValueError, f"changed for {name}$"):
+                self.sess.read_codes(self.lua, self.pool())
+        self.lua.globals().rows[99999] = self.lua.table(AlertType="Tips")
+        with self.assertRaisesRegex(ValueError, "changed for ScheduleClosed$"):   # its old number would mean something else
+            self.sess.read_codes(self.lua, self.pool(ScheduleClosed=99999))
 
 
 class IndexAndFreshness(unittest.TestCase):
@@ -301,6 +497,35 @@ class IndexAndFreshness(unittest.TestCase):
                 self.index.record("a", self.job(), self.NOW - hours * HOUR, "refused", code=code)
                 self.assertEqual(self.hold(None), "refused earlier" if held else None)
                 self.assertIsNone(self.hold(None, retry_refused=True))
+
+    def test_a_held_job_waits_for_its_row_or_its_code_to_be_read_and_for_nothing_else(self):
+        from gamelab.client.session import Codes
+        codes = Codes(argument=frozenset({15}))
+        kw = {"codes": codes}
+        for what, code in (("refused", 15), ("stopped", 4242)):
+            for hours in (1, 7, 25, 2500):
+                with self.subTest(what=what, hours=hours):
+                    self.index.record("a", self.job(), self.NOW - hours * HOUR, what, code=code)
+                    self.assertEqual((self.hold(20, **kw), self.hold(0, retry_refused=True, **kw)), ("held",) * 2)
+        self.index.db.execute("UPDATE asks SET digest = 'of another gate'")
+        self.assertIsNone(self.hold(20, **kw))
+        self.index.record("a", self.job(), self.NOW, "stopped", code=4242)
+        for name in ("skip", "argument", "ending"):   # the newest entry is the stopped one: asked once its code is on any list
+            self.assertIsNone(self.hold(20, **{**kw, "codes": codes._replace(**{name: frozenset({4242})})}))
+        self.index.record("a", self.job(3), self.NOW, "refused", code=7)
+        self.index.record("a", self.job(4), self.NOW, "refused", code=15)
+        self.assertEqual({sha for *_, sha in self.index.refused(self.NOW - HOUR, codes.argument)}, {"sha3"})   # no allowance used
+
+    def test_an_index_of_an_earlier_version_gets_the_new_column_and_keeps_its_rows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "a.db"
+            with ledger.Index(path, True) as index:
+                index.record("a", self.job(), self.NOW, "refused", code=7)
+                index.db.execute("ALTER TABLE asks DROP COLUMN digest")
+                index.db.commit()
+            for _ in range(2):
+                with ledger.Index(path, True) as index:
+                    self.assertEqual(index.last(self.job())[2:4] + (index.last(self.job()).digest,), ("refused", 7, None))
 
     def test_a_request_whose_answer_changed_an_account_is_never_asked_again_on_any(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -620,7 +845,7 @@ class OnThePack(unittest.TestCase):
         from gamelab.client import session as sess
         from tests import test_client_session as tc
         now, kw = [0.0], {k: opts.pop(k) for k in ("max_refusals", "max_requests", "max_refused", "refused_before", "skip",
-                                                   "expect_uid") if k in opts}
+                                                   "expect_uid", "arguments", "ending") if k in opts}
 
         def clock():
             now[0] += 0.05
@@ -630,6 +855,7 @@ class OnThePack(unittest.TestCase):
         kw = {"expect_uid": None, "pool": self.pool, "pace": 2.0, "clock": clock, "gates_of": lambda login: gates, **kw}
         args = t, tc.KEY, tc.SIGN_KEY, tc.CFG, tc.TEMPLATE
         if cls is sess.SnapshotSession:
+            kw.pop("ending", None)
             return cls(*args, rows, **kw), t, written
         walk = scrape.Walk(scrape.units(rows, sources), scrape.Builder(self.probe),
                            lambda login, svr: scrape.Ctx(self.probe, self.pool, {}, login, svr), screens.gates(self.pool), self.parse)
@@ -696,6 +922,31 @@ class OnThePack(unittest.TestCase):
                 self.assertEqual([c for _, what, c, _ in written if what == "refused"], list(y.refused.values()))
                 self.assertEqual(sum(what == "fetched" for _, what, *_ in written), len(x.opened))
 
+    WRONG = 15005
+
+    def test_a_wrong_argument_costs_one_job_and_the_third_ends_the_run(self):
+        """w: a wrong argument, x: a refusal of class A."""
+        rows = self.fixed(23)
+        for answers, kw, want in ((".w.", {}, (None, None, 3)), ("w.w.", {}, (None, None, 4)),
+                                  ("w.w.w.", {}, ("refusal", "wrong arguments: 3", 5)),
+                                  ("xwx.", {"max_refusals": 1}, ("refusal", "2 in a row", 3)),   # w does not start the count again
+                                  ("xw.", {"max_refusals": 1}, (None, None, 3)),   # and is not one of them
+                                  ("wxwx.", {"max_refused": 2}, (None, None, 5)),
+                                  ("x" * 10 + "ww.", {}, (None, None, 13)),
+                                  (".w.", {"max_refusals": 0}, ("refusal", "wrong arguments: 1", 2)),
+                                  (".w.", {"max_refused": 0}, ("refusal", "wrong arguments: 1", 2)),
+                                  ("w.w.", {"max_refusals": 1}, ("refusal", "wrong arguments: 2", 3))):
+            with self.subTest(answers=answers, **kw):
+                mine = rows[:len(answers)]
+                codes = {r.id: {"w": self.WRONG, "x": 82002}[c] for r, c in zip(mine, answers) if c != "."}
+                s, t, written = self.session(mine, refuse=tuple(codes), error=codes, arguments={self.WRONG}, **kw)
+                out = s.run()
+                self.assertEqual((out.stop, out.detail, len(self.sent(t))), want)
+                self.assertEqual(out.code, 3 if out.stop else 0)
+                self.assertEqual([(w, c) for _, w, c, _ in written], [("refused", codes[r.id]) if r.id in codes else ("fetched", None)
+                                                                      for r in mine[:want[2]]])
+                self.assertEqual([c for _, c in s.walk.held], [self.WRONG] * answers[:want[2]].count("w"))
+
     def test_the_jobs_refused_before_a_stop_count_for_the_limit(self):
         rows = self.fixed(4)
         before = {("other", "q", str(i)) for i in range(3)}
@@ -719,22 +970,29 @@ class OnThePack(unittest.TestCase):
                     self.assertEqual(got[rows[1].id], 1)
         self.assertEqual(set(order), {r.id for r in rows})
 
-    def test_a_code_on_no_list_stops_at_once_and_writes_nothing_down(self):
-        from gamelab.client.session import SKIP_ALERTS, skip_codes
-        skip = skip_codes(self.probe.lua, self.pool)
+    def test_a_code_on_no_list_stops_at_once_and_one_nobody_has_read_holds_its_job(self):
+        from gamelab.client.session import ENDING_CODES, SKIP_ALERTS, read_codes
+        codes = read_codes(self.probe.lua, self.pool)
+        skip = codes.skip
         code_of = {v.name: v.number for v in self.pool.FindEnumTypeByName("errorx.Code").values}
         alert = self.probe.lua.eval("function(c) local r = ed.getDataTable('ErrorCode')[c] return r and r.AlertType end")
-        tips = next(c for c in sorted(code_of.values()) if c >= 5000 and c not in skip and alert(c) == "Tips"
-                    and c not in (62033, 82002, 82010))
+        tips = next(c for c in sorted(code_of.values()) if c >= 5000 and c not in codes.read and alert(c) == "Tips")
         quits = next(c for c in sorted(code_of.values()) if alert(c) not in SKIP_ALERTS and alert(c) and c != 1018)
         self.assertNotIn(999999, code_of.values())
         rows = self.fixed(3)
-        for code in (code_of["MessageRateLimit"], code_of["FreqLimitExceed"], tips, quits, 999999):
+        signed = code_of["SignCheckFailed"]   # has a stop of its own, before this one
+        for code in (*sorted(code_of[n] for n in ENDING_CODES), tips, quits, 999999):
             with self.subTest(code=code):
-                s, t, written = self.session(rows, refuse=(rows[1].id,), error=code, skip=skip)
+                s, t, written = self.session(rows, refuse=(rows[1].id,), error=code, skip=skip, arguments=codes.argument,
+                                             ending=codes.ending)
                 out = s.run()
-                self.assertEqual((out.stop, out.code, out.detail, len(self.sent(t))), ("server", 15, f"code {code}", 2))
-                self.assertEqual([job.module for job, *_ in written], [rows[0].module])
+                self.assertEqual((out.stop, out.code, out.detail, len(self.sent(t))),
+                                 ("signature", 4, None, 2) if code == signed else ("server", 15, f"code {code}", 2))
+                unread = code in (tips, 999999)
+                self.assertEqual([(job.key[:2], what, c) for job, what, c, _ in written],
+                                 [(rows[0].key, "fetched", None), (rows[1].key, "stopped" if unread else "ended", code)])
+                self.assertEqual(([c for _, c in s.walk.held], s.walk.ended_by and s.walk.ended_by[1]),
+                                 ([code], None) if unread else ([], code))
 
     def test_every_other_stop_ends_the_run_and_nothing_logs_in_again(self):
         rows = self.fixed(3)
@@ -742,7 +1000,8 @@ class OnThePack(unittest.TestCase):
                            ({"yidun_push": rows[1].id}, 7), ({"refuse": (rows[1].id,), "error": 1018}, 4), ({"max_requests": 3}, 9)):
             with self.subTest(**opts):
                 s, t, written = self.session(rows, **opts)
-                self.assertEqual((s.run().code, len(written)), (code, 1))
+                # an answer with an error is written down too, as what ended the run
+                self.assertEqual((s.run().code, len(written)), (code, 2 if "refuse" in opts else 1))
                 self.assertEqual(sum(i == "11/1" for i, _ in t.seen), 1)
         for opts, code in (({"expect_uid": 1}, 13), ({"yidun": True}, 7)):
             s, t, written = self.session(rows, **opts)
@@ -885,6 +1144,14 @@ class OnThePack(unittest.TestCase):
                                  [(*clean, "the push was a gift", 3)])
                 self.assertEqual(index.db.execute("SELECT COUNT(*) FROM asks WHERE result = 'changed'").fetchone()[0], 3)
         self.assertEqual(lift(clean)[0], 1)   # nothing to lift
+        job = scrape.Job("maze", "openPanel", "sha", {}, "", "", "b")   # held, on one account; no list of replies speaks for it
+        with ledger.Index(paths[1], True) as index:
+            index.record("a", job, 1, "refused", code=self.WRONG)
+        code, text = lift(job.key[:2], "its gate was read again")
+        self.assertEqual((code, text), (0, "lifted: maze.openPanel, on 1 account; the old entries stay\n"))
+        self.assertEqual(lift(job.key[:2])[0], 1)
+        with ledger.Index(paths[1], True) as index:
+            self.assertIsNone(tool.holder(index, ledger.Chain(), None, {}, 2, codes=SimpleNamespace(argument={self.WRONG}, read=()))(job, 0, False))
 
     def test_a_block_that_the_index_does_not_take_is_named_kept_and_recorded_before_the_next_run(self):
         work, rows = self.work(), self.fixed(4)
@@ -949,13 +1216,66 @@ class OnThePack(unittest.TestCase):
         self.assertEqual((code, got), (3, order[1:2]))
         self.assertIn("stopped: refusal (2 in all)", out)
 
-    def test_a_code_on_no_list_is_exit_15_and_the_next_run_asks_that_job_again(self):
+    def test_a_wrong_argument_is_named_and_held_in_the_next_run_and_after_a_day(self):
+        work, rows = self.work(), self.fixed(3)
+        order, name = [r.id for r in rows], ".".join(rows[1].key)
+        code, out, _, got = self.command("run", work=work, rows=rows, refuse=order[1:2], error=self.WRONG)
+        self.assertEqual((code, got), (0, order))
+        self.assertRegex(out.splitlines()[-1], rf"^stopped: no; not finished: .*refused 1.*; held: code {self.WRONG}: {name}$")
+        code, out, _, got = self.command("run", work=work, rows=rows)
+        self.assertEqual((code, got), (0, [order[0], order[2]]))
+        with contextlib.closing(sqlite3.connect(work / "snapshot" / "acct1" / "scrape.db")) as db:
+            db.execute("UPDATE asks SET at = at - 90000")
+            db.commit()
+        code, out, _, got = self.command("run", "--retry-refused", work=work, rows=rows)
+        self.assertEqual((code, got), (0, [order[0], order[2]]))
+        self.assertRegex(out.splitlines()[-1], rf"left out: .*held 1.*; held: code {self.WRONG}: {name}$")
+        with contextlib.closing(sqlite3.connect(work / "snapshot" / "acct1" / "scrape.db")) as db:
+            db.execute("UPDATE asks SET digest = 'an earlier one'")   # the client's code, or a gate, is another now
+            db.commit()
+        self.assertEqual(self.command("run", work=work, rows=rows)[3], order)
+
+    def test_a_code_nobody_has_read_holds_its_job_and_the_next_run_goes_on_behind_it(self):
+        from gamelab.client import session as sess
+        work, rows, unread = self.work(), self.fixed(4), 15004   # RankParamInvalid
+        order, name = [r.id for r in rows], ".".join(rows[1].key)
+        code, out, _, got = self.command("run", work=work, rows=rows, refuse=order[1:2], error=unread)
+        self.assertEqual((code, got), (15, order[:2]))
+        self.assertRegex(out.splitlines()[-1], rf"^stopped: server \(code {unread} RankParamInvalid\); held: code {unread}: {name}$")
+        code, out, _, got = self.command("run", work=work, rows=rows)
+        self.assertEqual((code, got), (0, order[2:]))
+        self.assertIn(f"held: code {unread}: {name}", out.splitlines()[-1])
+        with contextlib.closing(sqlite3.connect(work / "snapshot" / "acct1" / "scrape.db")) as db:
+            db.execute("UPDATE asks SET at = at - 25200")   # 7 hours
+            db.commit()
+        self.assertEqual(self.command("run", work=work, rows=rows)[3], [order[0], *order[2:]])
+        with mock.patch.dict(sess.SKIP_CODES, {"RankParamInvalid": "made up"}):
+            self.assertEqual(self.command("run", work=work, rows=rows)[3], order)
+
+    def test_an_entry_of_a_request_that_is_no_job_any_more_holds_nothing_back(self):
+        """A request that no source gives any more."""
+        for what in ("refused", "stopped"):
+            with self.subTest(what=what):
+                work, rows = self.work(), self.fixed(2)
+                self.assertEqual(self.command("run", "--max-requests", "3", work=work, rows=rows)[0], 9)   # a stopped run to go on from
+                with ledger.Index(work / "snapshot" / "acct1" / "scrape.db", False) as index:
+                    session = index.db.execute("SELECT session FROM runs").fetchone()[0]
+                    index.record(session, scrape.Job("rank", "openPanel", "gone", {}, "boards", "Gone 0"), int(time.time()), what,
+                                 code=self.WRONG)
+                code, out, _, got = self.command("run", "--max-refused", "0", work=work, rows=rows)
+                self.assertEqual((code, got), (0, [rows[1].id]))
+                self.assertNotIn("held", out)
+
+    def test_a_code_that_ends_the_session_is_exit_15_and_the_job_is_asked_again_until_two_faults_in_a_row(self):
         work, rows = self.work(), self.fixed(3)
         order = [r.id for r in rows]
-        code, out, _, got = self.command("run", work=work, rows=rows, refuse=order[1:2], error=1005)
-        self.assertEqual((code, got), (15, order[:2]))
-        self.assertIn("stopped: server (code 1005 MessageRateLimit)", out)
-        self.assertEqual(self.command("run", work=work, rows=rows)[3], order[1:])
+        for error, name in ((1005, "MessageRateLimit"), (1001, "ServerInternal"), (1003, "RedisError")):
+            code, out, _, got = self.command("run", work=work, rows=rows, refuse=order[1:2], error=error)
+            self.assertEqual((code, got[-1]), (15, order[1]))   # also the second and third time: it goes on from the stopped run
+            self.assertEqual(out.splitlines()[-1], f"stopped: server (code {error} {name}); ended by {'.'.join(rows[1].key)}: code {error}")
+        code, out, _, got = self.command("run", work=work, rows=rows)   # the last two were faults of the server: held, and it goes on
+        self.assertEqual((code, got), (0, order[2:]))
+        self.assertIn(f"; held: code 1003: {'.'.join(rows[1].key)}", out.splitlines()[-1])
 
     def test_replies_of_a_stopped_run_still_give_the_arguments_of_the_next(self):
         """tower.openPanel names what tower.queryTower asks; the run stops in between."""
@@ -975,10 +1295,35 @@ class OnThePack(unittest.TestCase):
         self.assertEqual((code, Counter(got)[rows[0].id], Counter(got)[rows[1].id]), (0, 1, 0))
 
     def test_a_pack_whose_error_table_has_changed_is_exit_1_before_a_socket(self):
-        with mock.patch("gamelab.client.session.skip_codes", side_effect=ValueError("the pack's ErrorCode table has changed")):
+        with mock.patch("gamelab.client.session.read_codes", side_effect=ValueError("the pack's ErrorCode table has changed")):
             code, _, err, got = self.command("run", work=self.work())
         self.assertEqual((code, got), (1, []))
         self.assertIn("ErrorCode table", err)
+
+    def test_the_lists_of_codes_are_checked_against_the_pack_and_against_each_other(self):
+        from gamelab.client import session as sess
+        from lupa import LuaRuntime
+        names = {v.name: v.number for v in self.pool.FindEnumTypeByName("errorx.Code").values}
+        read = sess.read_codes(self.probe.lua, self.pool)
+        self.assertEqual((read.argument, len(read.skip)), ({self.WRONG}, len(sess.SKIP_CODES)))
+        self.assertLessEqual({names[n] for n in ("UserIsKicked", "UserIsBanned", *sess.ENDING_CODES, *sess.SERVER_CODES)}, read.ending)
+        self.assertFalse((read.skip | read.argument | set(sess.FEATURE_CODES)) & read.ending)
+
+        def fails(name, lua=self.probe.lua):
+            with self.assertRaisesRegex(ValueError, f"changed for {name}$"):
+                sess.skip_codes(lua, self.pool)
+        for name in ("CsvNotFound", "RankTypeInvalid", "ScheduleClosed"):   # one of each list a run goes on after
+            with self.subTest(name=name):
+                with mock.patch.object(sess, "ENDING_CODES", sess.ENDING_CODES | {name}):
+                    fails(name)
+                lua = LuaRuntime()
+                lua.execute("ed = {getDataTable = function() return rows end}; rows = {}")
+                for number in names.values():
+                    lua.globals().rows[number] = lua.table(AlertType="Quit" if number == names[name] else "Tips")
+                fails(name, lua)
+        for table in ("ARGUMENT_CODES", "SKIP_CODES"):   # a pack without a name of the list
+            with self.subTest(table=table), mock.patch.dict(getattr(sess, table), {"NoSuchCode": "made up"}):
+                fails("NoSuchCode")
 
     def test_the_guard_of_the_account_stands_before_a_live_run(self):
         from tools import accounts, fetch_records
@@ -989,6 +1334,20 @@ class OnThePack(unittest.TestCase):
                 mock.patch.object(accounts, "live_guard", side_effect=accounts.GuardError("held")), \
                 contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(tool.main(["run", "--live", "--acct", "acct1"]), 14)
+
+    def test_the_reviewed_boards_come_by_what_the_days_work_uses_and_the_same_each_time(self):
+        units = [u.id for u in scrape.units(self.rows.values(), readings.sources())]
+        self.assertEqual(units, [u.id for u in scrape.units(self.rows.values(), readings.sources())])
+        self.assertEqual(len(units), len(set(units)))
+        at = {name: i for i, name in enumerate(units)}
+        want = [(("share_lineup", "queryLineup"), "lists"), (("rank", "openPanel"), "boards"), (("rank", "scroll"), "rest"),
+                (("btrecord", "recommendBtRecord"), "groups"), (("rank", "openPanel"), "boards, others"),
+                (("rank", "scroll"), "rest, others"), (("rank", "getTopUSummaries"), "phase"),
+                (("social", "queryUSummaryList"), "friends"), (("msgBoard", "queryTopic"), "boards"),
+                (("homesteadSocial", "queryHSSummaryList"), "own")]
+        self.assertEqual([at[w] for w in want], sorted(at[w] for w in want))
+        self.assertLess(max(at[("share_lineup", "topX"), "lists"], at[("share_lineup", "queryByUIDs"), "players"]), at[want[1]])
+        self.assertLess(at[("chat", "queryEmojis"), ""], at[want[-1]])
 
     def test_every_reviewed_row_and_source_makes_units_and_none_is_of_another_kind(self):
         units = scrape.units(self.rows.values(), readings.sources())

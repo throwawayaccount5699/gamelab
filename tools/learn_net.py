@@ -32,7 +32,8 @@ stages, to measure what an old file costs (`tools.learn rank --search-order FILE
 
 `scores` is the back-test of all parts: FILE gets the scores of the test searches of each part, with the digest of the
 split. `--mean` writes the mean of files of scores, each on the same scale within a search. The command needs numpy
-with lightgbm or torch: a separate environment in the work folder, not the project's.
+with lightgbm or torch: a separate environment in the work folder, not the project's. On a graphics card `net` leaves out
+the faulty cores (`gamelab/learn/card.py`, which needs `cuda-bindings`) and gives no result after an error of the others.
 
 Every feature of a team that comes from other searches is a weighted mean of their results for that same team, so it is
 one matrix of weights (search by search). Two kinds, and the difference is what a test search may know:
@@ -60,7 +61,7 @@ from pathlib import Path
 import numpy as np
 
 from gamelab import paths
-from gamelab.learn import rank, split
+from gamelab.learn import card, rank, split
 
 NEAR_BLOCK = 10
 STATS = ("HP", "ATK", "ARM", "MR", "CRIT", "RES", "PRFC", "HAST", "ATKHAST", "BLOCK", "HEAL", "PVEDebuffD")
@@ -417,8 +418,6 @@ def fit_net(d, train, test, variant, seed, log, far=False, epochs=EPOCHS, width=
     import torch
     from torch.nn import functional as F
     torch.use_deterministic_algorithms(True)
-    torch.set_num_threads(1 if torch.cuda.is_available() else THREADS)
-    dev = "cuda" if torch.cuda.is_available() else "cpu"
 
     def run(train, n_epochs, check=None):
         torch.manual_seed(seed)
@@ -480,12 +479,14 @@ def fit_net(d, train, test, variant, seed, log, far=False, epochs=EPOCHS, width=
                 if best is None or q < best[0]:
                     best = (q, epoch)
         return predict, best
-    fit, check = inner(d, train)
-    _, best = run(fit, epochs, check)
-    log(f"inner {best[0]:.3f}: epoch {best[1]} of {epochs} on {dev}")
-    # shortcut: the final fit runs the chosen number of epochs with its own schedule, not a stopped one
-    predict, _ = run(train, best[1])
-    return predict(test)
+    with card.sound(log) as dev:
+        torch.set_num_threads(1 if dev == "cuda" else THREADS)
+        fit, check = inner(d, train)
+        _, best = run(fit, epochs, check)
+        log(f"inner {best[0]:.3f}: epoch {best[1]} of {epochs} on {dev}")
+        # shortcut: the final fit runs the chosen number of epochs with its own schedule, not a stopped one
+        predict, _ = run(train, best[1])
+        return predict(test)
 
 
 def seen_features(d, i, weights, score, played):

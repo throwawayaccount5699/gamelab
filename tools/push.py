@@ -4,6 +4,7 @@
                                         [--change-cost SECONDS]
     .venv/bin/python -m tools.push run --acct NAME [the same scope and cost] [--held-out N] [--history off]
     .venv/bin/python -m tools.push extend --acct NAME [the options of run, without --stage] [--follow K] [--plan]
+    .venv/bin/python -m tools.push climb --acct NAME [the scope, cost and limit of run] [--accept P] [--searches N]
     .venv/bin/python -m tools.push report --acct NAME [--show]
     .venv/bin/python -m tools.push played --acct NAME FOLDER
     .venv/bin/python -m tools.push backtest --engine DIGEST [--buff none] [--follow K]
@@ -56,8 +57,9 @@ the stage without a battle. A held-out loss ends no segment; the report names it
 pass, beside and moved into place. `run` starts no search: for an `open` stage it prints the command. `--max-battles N`
 (default 1,000) bounds one run, the battles of a stage that failed included: it plays what fits, keeps it and stops with
 exit 1; the same command goes on from there. A limit below the battles of one stage plays nothing, and the least that
-works is printed. A run whose login is older than the plan file's (an older `--captures` folder) plays nothing, leaves
-the file as it is and says so (exit 1).
+works is printed. `--when DATE` is the clock of the plan and the hires and, with `--buff-date auto`, the day whose daily
+buff `run`, `extend` and `climb` play. A run whose login is older than the plan file's (an older `--captures` folder)
+plays nothing, leaves the file as it is and says so (exit 1).
 
 A smaller scope drops nothing from the file that is still of today's inputs (`FILE_KEYS`) and of the same change cost: a
 line outside the scope stays as it is when the digest of each of its stages is unchanged, and a line in scope keeps its
@@ -67,7 +69,8 @@ last line of `run` are about its own scope, those of `report` about the whole fi
 What a new run keeps from the file: nothing when the uid, account state, pack, engine, code or ults differ, nor of a
 line whose buff or search seeds differ; else every stage whose `played` digest is the one its stored pairs give today
 (`ladder.played_digest`: the battle data, the squares, the hero records), but not a pair with a host error. A new login
-that changes none of that plays nothing. Another `--held-out` plays the missing held-out seeds only.
+that changes none of that plays nothing. Another `--held-out` plays the missing held-out seeds only. The fresh battles
+of a climb stay in the file.
 
 The battles go to the history store as one run of the tool `push` with source `transfer` and site `push`, unless
 `--history off`. The last line of `run` and `report`,
@@ -96,6 +99,41 @@ store, line in progress, (`report`) valid plan file or readable site cache or (`
 than the plan file's, or the battle limit was reached;
 2 usage;
 3 a battle had a host error or a stage failed (the rest is written); 130 interrupted (what was played is kept).
+
+`climb` goes up each line with the last winner (OPT-81). A pass plays it on the line's first seed on the next W stages (W =
+the worker count) and accepts by `gamelab.push.accept`: a win whose time gives `--accept P` (default 0.95) or more needs no
+other battle, a slower one plays the other search seeds and one fresh seed. On the first stage it loses, the `RESERVES` of
+`Climber.reserves` play the first seed, and the fastest winner of them all its seeds, until one wins every one. They
+are the stage's own stored winners, then those of the nearest stage below and so on down the line: every lineup that won the
+first seed there, in the plan file, in a search or in a stored run of this tool, also of the stages passed and of
+older states of this account. In the same pass play the stage's own record teams (`Climber.record_teams`), `RECORDS` at the most, each on
+its record's squares; one passes by the same rule. The stage is one pool task for every `PART` of all these lineups (`parts`), W at the most.
+Where all of these lose, one more pass plays the formations that won every search seed on a stage below, `LOWER` at the most, each on
+the squares where it won (`Climber.lower`): also those of a square search, which the lists of winners leave out. Each alone rarely wins, the
+many do. As many are tried, those that win the first seed play the other search seeds and then, one at a time, all `AUDIT_SEEDS` fresh ones; one with
+fewer than `WEAK` of them gives way to the next, and the best of them is kept and named as weak. The winner goes on as the last winner.
+A climb that was cut plays what is left of a pass first, so a weak one is kept only when none is left to try. The
+pass has begun only where the last winner and every reserve and record team have played. What a task of this pass that
+raised did not play stays undecided in that run and is named; the stage goes on without it, but is no wall.
+Where none wins, the line stops, and the output names the stage and says that it needs a search. The battle limit of a climb is
+`CLIMB_BATTLES` by default.
+
+`climb --searches N` starts that search itself, `tools.stage_pngs`, on N stages at the most, and goes on with its winners: first
+a short one (the default of `tools.stage_pngs`, which goes on to every team by itself while none wins), then, when that one
+decided nothing, the full one (`--search-order speed` alone). The line stops at a wall: a search that played or ruled out every
+team, without a host error, and placed the best ones, has no team that wins every seed. One that was interrupted, failed or played in part is no wall. A
+stage that only a search wins, on searched squares, with another artifact or with a record's team, is passed and counted; its lineup is not
+carried. A team with a hero whose hire has ended passes nothing, and there is no wall while more teams won the first seed than were tried.
+Such a search draws no pictures (`--no-pictures`); the same `tools.stage_pngs` command without it draws them from the saved file.
+The saved files say what was searched (`Searches.path`), so the same command again starts none; without `--searches` they count too,
+but not with `--when`, as their key is of today's clock. A failing search ends the climb
+with its exit code. The limit of `--max-battles` is for the climb's own battles.
+
+A stage that
+`gamelab.learn.budget.audited` names plays the other search seeds and `AUDIT_SEEDS` fresh ones after an acceptance on one
+battle: a lost search seed loses the stage, a lost fresh one is only counted. What was accepted is in the plan file (the
+pair's key `accept`) and is not played again; `run` and `extend` go on from the file by their own rule, every seed. A stage of
+several fields is left out and named. LuaJIT is refused (exit 2). The other exit codes are those of `run`.
 
 `played` reads one capture folder of the account's own play against the plan file, plays nothing and asks for no
 capture. A start (`winprob.read_rows`) counts for the stage its request names; it was played with the plan's lineup when
@@ -149,11 +187,15 @@ battle had a host error or a stage failed. Printed output holds counts only: no 
 """
 import argparse
 import contextlib
+import copy
 import hashlib
+import io
 import json
 import math
 import os
+import signal
 import sqlite3
+import subprocess
 import sys
 import time
 from collections import Counter
@@ -163,15 +205,24 @@ from typing import NamedTuple
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from gamelab import paths, push as gp  # noqa: E402
-from gamelab.paths import InsideRepoError, ensure_outside_repo, work_dir  # noqa: E402
+from gamelab import ladder as gl, luajit, paths, push as gp  # noqa: E402
+from gamelab.learn import budget  # noqa: E402
+from gamelab.paths import REPO_ROOT, InsideRepoError, ensure_outside_repo, work_dir  # noqa: E402
 from tools import accounts, frontier, history, ladder, lineup, nearby, records, run_cost, winprob  # noqa: E402
 
 SAMPLE = 20  # the stored battles `check` plays when --sample names no number
 MAX_BATTLES = 1000  # what one `run` plays at the most when `--max-battles` names no number
 EXIT_OTHER = 13  # `played`: the capture holds another account (as tools.played)
 FOLLOW = 5  # the fastest winners `extend` carries when --follow names no number
+RESERVES = 20  # the lineups `climb` tries at the most on a stage its last winner lost
+RECORDS = 15  # the record teams of the stage itself that `climb` tries beside them
+LOWER, LOWER_STAGES = 1000, 10  # the formations of lower stages that `climb` tries where all of these lost, and of how many stages
+WEAK = 5  # of the `AUDIT_SEEDS`: a winner among these many that wins fewer gives way to the next one
+CLIMB_BATTLES = 10_000  # `MAX_BATTLES` of a `climb`: one such stage takes `LOWER` of them
+PART = 4  # where `climb` splits the lineups of a stage over several tasks, each has so many at the least
+AUDIT_SEEDS = 10  # the fresh seeds of an audited stage in `climb`, or one won by a lower stage's formation; the first is also the rule's
 SEARCH_TOOLS = ("lineup", "stage_pngs")  # the tools whose runs enumerate a stage's teams at site `team`
+TEAM, PUSH = ("optimizer", "team"), ("transfer", "push")  # the (source, site) of a search's teams, and of this tool's own battles
 
 
 # ---- a stored battle as a formation ----------------------------------------------------------------------------
@@ -284,13 +335,13 @@ class Run(NamedTuple):
     finished: bool
 
 
-def search_runs(db):
-    """[Run] of the store's search runs, the newest first."""
-    marks = ",".join("?" * len(SEARCH_TOOLS))
+def search_runs(db, tools=SEARCH_TOOLS):
+    """[Run] of the store's search runs (or of the runs of other `tools`), the newest first."""
+    marks = ",".join("?" * len(tools))
     out = []
     for run_id, uid, pack, eng, buff, ults, seeds, stages, options, finished in db.execute(
             "SELECT run_id, uid, pack_hash, engine_digest, buff, ults, seed_list, stages, options, finished_at FROM runs "
-            f"WHERE tool IN ({marks}) ORDER BY started_at DESC, run_id", SEARCH_TOOLS):
+            f"WHERE tool IN ({marks}) ORDER BY started_at DESC, run_id", tools):
         seeds, lines = json.loads(seeds or "[]"), json.loads(stages or "{}")
         if seeds and lines:
             out.append(Run(run_id, uid, pack, eng, tuple((json.loads(buff or "null") or (None, None))[:2]),
@@ -299,15 +350,27 @@ def search_runs(db):
     return out
 
 
-def lead_rows(db, stage, runs):
-    """Yields (run, [Stored]) for each of `runs` that holds battles of `stage` at site `team` on its first seed."""
+def lead_rows(db, stage, runs, played=TEAM):
+    """Yields (run, [Stored]) for each of `runs` that holds battles of `stage` on its first seed, `played` as (source, site)."""
     for run in runs:
         if stage in run.lines:
-            rows = _battles(db, "SELECT battle_key FROM sightings WHERE stage = ? AND source = 'optimizer' "
-                                "AND site = 'team' AND run_id = ?", (str(stage), run.run_id))
+            rows = _battles(db, "SELECT battle_key FROM sightings WHERE stage = ? AND source = ? "
+                                "AND site = ? AND run_id = ?", (str(stage), *played, run.run_id))
             rows = [b for b in rows if b.seed == run.seed]
             if rows:
                 yield run, rows
+
+
+def seed_winners(db, uid, stage, seeds):
+    """[(units, artifact, mean seconds)] of the formations that won every search seed, `seeds` at the least, of one run of this uid
+    on a stage, whatever the state, pack or buff and wherever in the run: also in a square search. Not with a single upgrade
+    (site `flip`)."""
+    return [(json.loads(units), artifact, secs) for units, artifact, secs in db.execute(
+        "SELECT b.units, b.artifact_id, avg(b.battle_secs) FROM sightings s JOIN runs r USING (run_id) JOIN battles b USING (battle_key) "
+        "WHERE s.stage = ? AND s.site != 'flip' AND r.uid = ? AND b.uid = r.uid AND json_array_length(r.seed_list) >= ? "
+        "AND json_extract(r.options, '$.what_if') IS NULL AND b.seed IN (SELECT value FROM json_each(r.seed_list)) "
+        "GROUP BY s.run_id, b.units, b.artifact_id "
+        "HAVING min(b.result IS 1) AND count(DISTINCT b.seed) = json_array_length(r.seed_list)", (str(stage), uid, seeds))]
 
 
 class Rows(NamedTuple):
@@ -559,6 +622,17 @@ def candidates(db, runs, ctx, smap, scope, ults, buff_of):
                       Counter(x for reasons in why.values() for x in reasons), partial, disagree)
 
 
+def replace_stage(c, stage, new):
+    """Put what `new`, the `Candidates` of this stage alone, says of it into `c`. The counts of the runs stay those of the first read."""
+    for mine, its in ((c.table.wins, new.table.wins), (c.table.secs, new.table.secs), (c.stored, new.stored), (c.partial, new.partial)):
+        mine.pop(stage, None)
+        mine.update(its)
+    c.table.lineups.update(new.table.lineups)
+    c.fresh.discard(stage)
+    c.fresh.update(new.fresh)
+    c.not_owned.update(new.not_owned)
+
+
 def carry_plan(stages, c, change_cost, k, lost_today, asked=None, played=None, won=None, lost=None):
     """(the stages of a line that `extend` targets, the lineups it carries to them), by the module docstring's table: a
     stage without a winner of today, until every lineup carried has lost there. The one rule of `extend` and of the hint
@@ -729,6 +803,7 @@ class Runner:
         self.acc, self.scope, self.c, self.args = acc, scope, c, args
         self.inputs, self.asked, self.other, self.kept = dict(inputs), asked, other, {}
         held = {ln["line"]: len(ln["held_out"]) for ln in old["lines"]} if old else {}
+        climbed = {p["stage"] for p in old["played"] if "accept" in p} if old else set()
         self.where = {r[0]: (group, r) for group, rows in acc.world.smap.items() for r in rows}
         self.line_of = {s: ln.row["line"] for ln in [*scope, *other] for s in ln.stages}
         self.lines, self.meta = {}, None
@@ -740,6 +815,8 @@ class Runner:
                 self.meta = self.meta or prep["meta"]
                 buff, seeds = list(prep["meta"]()["buff"]), list(prep["seeds"])
             n = held.get(ln.row["line"], 0) if ln in other else args.held_out
+            if climbed.intersection(ln.stages):  # what a climb played stays: its audits, and which winners are weak
+                n = max(n, min(AUDIT_SEEDS, held.get(ln.row["line"], 0)))
             if ln not in other and not asked.issuperset(ln.stages):  # its other stages keep their held-out battles
                 n = max(n, held.get(ln.row["line"], 0))
             self.lines[ln.row["line"]] = (buff, seeds, winprob.fresh_seeds(n, seeds) if seeds else [])
@@ -747,7 +824,7 @@ class Runner:
         self.tried, self.digests = set(), {}  # `tried`: (lineup id, stage, seed)
         self.carry, self.broken = {}, set()  # {line: (`extend`'s targets, the lineups carried)}; the stages that failed
         self.unfit = self.stages_played = self.battles_played = self.host_errors = self.failed = 0
-        self.battles_lost = 0  # sent to a stage that then failed
+        self.battles_lost = 0  # sent, and not come back: their task failed
 
     # -- one stage --
 
@@ -790,11 +867,13 @@ class Runner:
             return
         self.inputs["played_at"] = doc["inputs"]["played_at"]
         forms = {r["id"]: formation_row(r["id"], None, r["units"], r["artifact"]) for r in doc["lineups"]}
-        by_stage = {}
+        by_stage, other_day = {}, 0
         for p in doc["played"]:
             by_stage.setdefault(p["stage"], []).append(p)
         for ln in doc["lines"]:
             buff, seeds, held_out = self.lines.get(ln["line"], (None, None, None))
+            if buff is not None and ln["buff"] != buff:
+                other_day += sum(len(by_stage.get(s["stage"], ())) for s in ln["stages"])
             if [ln["buff"], ln["seeds"]] != [buff, seeds]:
                 continue
             for s in ln["stages"]:
@@ -809,7 +888,8 @@ class Runner:
                     if s["stage"] not in self.asked or all(b["result"] is not None for b in p["battles"] + p["held_out"]):
                         self.pairs[p["lineup"], s["stage"]] = {
                             **p, "held_out": [b for b in p["held_out"] if b["seed"] in held_out]}
-
+        if other_day:
+            print(f"played for another day's buff and left out of this plan: {other_day:,} pairs of the plan file")
         self.keep(doc)
 
     def keep(self, doc):
@@ -898,14 +978,18 @@ class Runner:
         row = self.c.stored.get(stage, {}).get((lineup_, self.lines[self.line_of[stage]][1][0]))
         return row is not None and row[0] != 1
 
+    def losses(self):
+        """{stage: {lineup id: False}} of the pairs that lost a search seed."""
+        out = {}
+        for (i, stage), p in self.pairs.items():
+            if any(b["result"] not in (1, None) for b in p["battles"]):
+                out.setdefault(stage, {})[i] = False
+        return out
+
     def aim(self, k):
         """{line: (`extend`'s targets, the lineups it would carry)} (`carry_plan`) of the scope, from the store and the
         file."""
-        lost = {}
-        for (i, stage), p in self.pairs.items():
-            if any(b["result"] not in (1, None) for b in p["battles"]):
-                lost.setdefault(stage, {})[i] = False
-        played, won = self.results(), self.winners()
+        lost, played, won = self.losses(), self.results(), self.winners()
         return {ln.row["line"]: carry_plan(ln.stages, self.c, self.args.change_cost, k, self.lost_today, self.asked, played,
                                            won, lost) for ln in self.scope}
 
@@ -919,17 +1003,22 @@ class Runner:
             for stage in targets:
                 todo = [i for i in ids if (i, stage) not in self.pairs and i not in self.lost.get(stage, ())
                         and not self.lost_today(i, stage)]
-                made = [i for i in todo if self.form(i, stage)]
-                task, facts = self.task(stage, made) if made else (None, [])
-                fit = {f["id"] for f in facts if f["case"] == "ok" and f["exact"]}
-                for i in todo:
-                    if i not in fit:
-                        self.lost.setdefault(stage, {})[i] = False
-                        self.unfit += 1
-                if fit:
-                    tasks.append({**task, "formations": [f for f in task["formations"] if f["id"] in fit],
-                                  "seeds": self.lines[ln.row["line"]][1][:1], "site": "push"})
+                task = self.fitted(stage, todo, self.lines[ln.row["line"]][1][:1])
+                if task:
+                    tasks.append(task)
         return tasks
+
+    def fitted(self, stage, ids, seeds):
+        """The task that plays the lineups `ids` on `seeds`, or None; one that cannot stand there as stored is lost there."""
+        made = [i for i in ids if self.form(i, stage)]
+        task, facts = self.task(stage, made) if made else (None, [])
+        fit = {f["id"] for f in facts if f["case"] == "ok" and f["exact"]}
+        for i in ids:
+            if i not in fit:
+                self.lost.setdefault(stage, {})[i] = False
+                self.unfit += 1
+        return {**task, "formations": [f for f in task["formations"] if f["id"] in fit], "seeds": seeds,
+                "site": "push"} if fit else None
 
     def next_pass(self):
         """(the segments of each line, the tasks of what they hold and was not played). Pairs that do not fit are
@@ -944,10 +1033,13 @@ class Runner:
                 for s in covered(segments):
                     for stage in ln.stages[ln.stages.index(s.first):ln.stages.index(s.last) + 1]:
                         if stage not in self.asked:
+                            if not self.form(s.lineup, stage):  # not played, but the file holds the lineup of every segment
+                                self.lost.setdefault(stage, {})[s.lineup] = False
+                                again = True
                             continue
                         pair = self.pairs.get((s.lineup, stage)) or {"battles": [], "held_out": []}
                         have = {b["seed"] for b in pair["battles"] + pair["held_out"]}
-                        todo = [x for x in seeds + held_out if x not in have and (s.lineup, stage, x) not in self.tried]
+                        todo = [x for x in seeds + held_out[:self.args.held_out] if x not in have and (s.lineup, stage, x) not in self.tried]
                         if not todo:
                             continue
                         task = facts = None
@@ -975,29 +1067,581 @@ class Runner:
             for key, order in (("battles", seeds), ("held_out", held_out)):
                 pair[key] = sorted(pair[key] + [b for b in rows if b["seed"] in order],
                                    key=lambda b: order.index(b["seed"]))
+            if "accept" in pair and not gp.holds(pair, seeds, held_out):
+                del pair["accept"]
             self.battles_played += len(rows)
             self.host_errors += sum(b["result"] is None for b in rows)
-        self.stages_played += 1
         self.inputs["played_at"] = int(time.time())
 
+    def fail(self, stage, ids):
+        """A task of the stage, one of those that play the lineups `ids` there, raised."""
+        self.broken.add(stage)
+        # never a win, not in the file; the result of a task that comes back, in `pairs`, counts before this
+        self.lost.setdefault(stage, {}).update(dict.fromkeys(ids, False))
+
     def play(self, tasks, log):
+        """Play the tasks, a stage in one or in several of them. Where one fails, its stage has failed; what the others of the
+        stage played is kept."""
         world = self.acc.world
         pool = ladder.play_stages(tasks, self.args.workers, (str(work_dir()), world.roster, world.ults, log))
-        ids = {t["stage"]: [f["id"] for f in t["formations"]] for t in tasks}
-        sent = {t["stage"]: count_battles([t]) for t in tasks}
-        self.tried |= {(i, t["stage"], x) for t in tasks for i in ids[t["stage"]] for x in t["seeds"]}
+        ids, done, failed = {}, set(), set()
+        for t in tasks:
+            ids.setdefault(t["stage"], []).extend(f["id"] for f in t["formations"])
+            self.tried |= {(f["id"], t["stage"], x) for f in t["formations"] for x in t["seeds"]}
+        self.battles_lost += count_battles(tasks)
         try:
             for stage, battles, err in pool:
                 if err is None:
+                    self.battles_lost -= sum(map(len, battles.values()))
+                    self.stages_played += stage not in done
+                    done.add(stage)
                     self.add(stage, battles)
                     continue
+                if stage in failed:
+                    continue
+                failed.add(stage)
                 self.failed += 1
-                self.battles_lost += sent[stage]
-                self.broken.add(stage)
-                self.lost.setdefault(stage, {}).update(dict.fromkeys(ids[stage], False))  # never a win, not in the file
+                self.fail(stage, ids[stage])
                 print(f"push: a stage failed: {err.split(':')[0]}", file=sys.stderr)  # the text may quote an id
         finally:
             pool.close()  # the workers stop and close their spools before the run is merged
+
+
+def read_search(path, stage, tried, expired=()):
+    """(what a file that `tools.stage_pngs` saved says of its stage, its best team as `stage_pngs.winners` gives it or None, why
+    it is "open"). `tried` {hero set of a lineup that lost there: whether it won the first seed}. A team with a hero of `expired`
+    is no winner.
+    "passed": a team wins every seed that no stored lineup stands for: on searched squares, with another artifact, or a record's
+    team. "wall": no team does, every team was played or ruled out, none with a host error, and the best ones were placed. Else
+    "open"."""
+    from tools import stage_pngs
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        found = doc.get("partial", {}).get(str(stage)) or doc["stages"][str(stage)]
+        every, ranking, first = stage_pngs.winners(found, 0), found["ranking"], found["phase1"]
+        from_record = found.get("records") or {}
+        records = {frozenset(x) for x in from_record.get("orders", ())}
+        plain = {frozenset(r["team"]) for r in ranking if r["wins"] >= r["seeds"]}
+        # shortcut: a host error on the other seeds, in a placement or of a record's team is saved as a loss, so it can still make
+        # a wall; count them here when `tools.lineup` saves them
+        errors = first["host_errors"] or any(r.get("host_errors") for a in found["artifacts"] for r in a["ranking"])
+        ranked = {frozenset(r["team"]) for r in ranking}
+        # the ranked teams of the search itself played every seed, and so did what the climb tried beside them
+        ruled_out = len(ranking) - from_record.get("ranking_rows", 0) + sum(led and t not in ranked for t, led in tried.items())
+        teams = [w for w in every if not set(w["team"]) & set(expired)]
+        won = {frozenset(w["team"]) for w in teams if w["wins"] >= w["seeds"]}
+        gone = any(w["wins"] >= w["seeds"] for w in every if w not in teams)
+        part, placed, led = budget.played(found.get("searched")), found["placed"], first["wins"]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return "open", None, "the file of its search cannot be read"
+    best = teams[0] if teams else None
+    if any(t not in plain or (t in records and t not in tried) for t in won):
+        return "passed", best, None
+    why = ("a team won every seed there that the climb did not play (its battles are not in the history store, or too many others "
+           "were faster)" if won - tried.keys() else
+           "what won there lost another seed, or cannot stand there as stored" if won else
+           "only a team with a hero whose hire has ended won every seed there" if gone else
+           "its search played only a part of the teams" if part else
+           "its search had a host error" if errors else
+           "its search placed no team on other squares" if not (placed and teams) else
+           f"more teams won the first seed there ({led:,}) than were tried on the others ({ruled_out:,})" if led > ruled_out else None)
+    return "open" if why else "wall", best, why
+
+
+AT_A_WALL = (
+    ("tools.ladder run --acct {} --stage STAGE", "the lineups of the server's records"),
+    ("tools.stage_pngs STAGE --acct {} --place 10 --seed-max 10", "more teams and records on searched squares"),
+    ("tools.stage_pngs STAGE --acct {} --extra 3", "heroes outside the pool"),
+    ("tools.lineup CAPTURE --stage STAGE --acct {} --flip", "which single upgrade helps the most"))
+
+
+class Searches:
+    """The searches of one `climb`, each a process of `tools.stage_pngs`. A stage gets a short one (its default), then, unless
+    that one decides it, the full one. What was searched is known from the saved files, so a new run starts none twice. `captures`
+    are those of the command line, `expired` the heroes whose hire has ended, `best` {stage: the best team of the file that decided
+    it} and `why` {stage: why its files decide nothing}."""
+
+    def __init__(self, args, captures, expired=()):
+        self.args, self.captures, self.expired = args, captures, expired
+        self.started, self.paths, self.best, self.why, self.ctx = set(), {}, {}, {}, None
+
+    def argv(self, stage, full):
+        from tools import stage_pngs
+        a = self.args
+        return [sys.executable, "-m", "tools.stage_pngs", str(stage), "--no-pictures", "--acct", a.acct,
+                *(["--search-order", stage_pngs.ORDER] if full else []),
+                "--seeds", str(a.seeds), "--ults", a.ults, "--buff-date", a.buff_date, "--workers", str(a.workers),
+                *(x for d in a.account_from or () for x in ("--account-from", str(d))),
+                *(["--captures", *map(str, self.captures)] if self.captures else [])]
+
+    def path(self, stage, full):
+        """Where that search saves its result: the key is `tools.stage_pngs`'s own, so a file of other inputs is not found."""
+        if (stage, full) not in self.paths:
+            from tools import rerun, stage_pngs
+            with contextlib.redirect_stdout(io.StringIO()):  # the child prints the same
+                if self.ctx is None:
+                    ap = argparse.ArgumentParser(prog="tools.push climb")
+                    ns = rerun.check_tail(ap, self.argv(stage, False)[7:], "run")
+                    ns.acct, ns.stages = self.args.acct, [stage]
+                    lineup.resolve_effort(ns)
+                    lineup.check_seed_options(ap, ns)
+                    self.ctx = ns, stage_pngs._context(ns)
+                ns, ctx = copy.copy(self.ctx[0]), self.ctx[1]
+                ns.search_order = stage_pngs.ORDER if full else None
+                stage_pngs.default_search(ns)
+                info, = stage_pngs.stage_infos([stage], ns, {**ctx, "opts": stage_pngs._opts(ns)})
+            self.paths[stage, full] = info["path"]
+        return self.paths[stage, full]
+
+    def next(self, stage):
+        """Whether the next search of the stage is the full one; None when that was done."""
+        done = [(stage, full) in self.started or self.path(stage, full).is_file() for full in (False, True)]
+        return None if done[1] else done[0]
+
+    def verdict(self, stage, tried):
+        """`read_search` of the file that decides the stage, else "search" when one can still be started, else "open"."""
+        whys = []
+        for full in (True, False):
+            if self.path(stage, full).is_file():
+                what, self.best[stage], why = read_search(self.path(stage, full), stage, tried, self.expired)
+                if what != "open":
+                    return what
+                whys.append(why)
+        self.why[stage] = whys[0] if whys else "its search saved no result"
+        return "open" if self.next(stage) is None else "search"
+
+    def due(self, ends):
+        """The first stage of `Climber.ends` to search, of `--searches N` stages at the most, or None."""
+        mine = {stage for stage, _ in self.started}
+        return next((stage for stage, why, _ in ends.values()
+                     if why == "search" and (stage in mine or len(mine) < self.args.searches)), None)
+
+    def start(self, stage):
+        """Search the stage and wait: the exit code, 128 + N after signal N. On Ctrl-C the child ends first (as
+        `tools.fetch_queue.run_child`), so that it can store its battles."""
+        full = self.next(stage)
+        # shortcut: beside a store that only spools the short search is the full one, and one that decides nothing is followed by
+        # the same search again in this run; renew the other path too when a climb with searches runs beside such a store
+        self.started.add((stage, full))
+        self.ctx = None  # the search reads the clock and the captures now, so its file has the key of now
+        del self.paths[stage, full]
+        self.path(stage, full)
+        argv = self.argv(stage, full)
+        print("search:", " ".join(["python", *argv[1:3], "STAGE", *argv[4:]]), flush=True)
+        child = subprocess.Popen(argv, cwd=str(REPO_ROOT), stdin=subprocess.DEVNULL)
+        try:
+            code = child.wait()
+        except KeyboardInterrupt:
+            if child.poll() is None:
+                child.send_signal(signal.SIGINT)
+            child.wait()
+            raise
+        return code if code >= 0 else 128 - code
+
+
+class Climber(Runner):
+    """`climb`: a `Runner` whose passes go up each line with its last winner. `won` {stage: lineup id} are the accepted
+    stages, `passed` those that only a search won, and `ends` {line: (stage, "search", "wall", "open", "error" or "undecided" (a wall
+    but for `holed`), how many lineups lost there)} where a line stops, all as of the last `next_pass`."""
+    searches = None  # the `Searches`, which also reads the saved ones without `--searches N`; None with `--when`
+
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.won, self.passed, self.ends = {}, [], {}
+        self.below = {}  # {stage: the `Table` of its stored winners}, by `stored_winners`
+        self.records = {}  # {stage: [lineup id]}, by `record_teams`
+        self.squares = {}  # {stage: {lineup id: seconds}} of its `seed_winners`, by `lower`
+        self.alone = set()  # (lineup id, stage) played as the last winner, so that one battle may be enough
+        self.on_lower = set()  # the stages whose tasks of this pass play formations of lower stages
+        self.holed = set()  # the stages where such a task raised
+
+    def verdict(self, lineup_, stage):
+        """`gamelab.push.accept` of a played pair; its key `accept` is set to match."""
+        pair = self.pairs[lineup_, stage]
+        _, seeds, held_out = self.lines[self.line_of[stage]]
+        alone = (lineup_, stage) in self.alone or pair.get("accept", {}).get("by") == "seconds"
+        # shortcut: a raised level forgets who was the last winner, so the old level again plays every seed of these stages; keep
+        # it in the file when levels change often
+        v = gp.accept(pair, seeds, held_out, self.args.accept, reserve=not alone)
+        pair.pop("accept", None)
+        if v.accept:
+            pair["accept"] = v.accept
+        return v
+
+    def status(self, lineup_, stage):
+        """The verdict's status; for a lineup without a battle there "lost" (`lost_today`) or "new"; "error" when a battle that it still
+        needs was sent in this run and did not come back."""
+        if (lineup_, stage) in self.pairs:
+            out = self.verdict(lineup_, stage).status
+        else:
+            out = "lost" if self.lost_today(lineup_, stage) else "new"
+        sent = out in ("new", "more") and any((lineup_, stage, x) in self.tried for x in self.missing(lineup_, stage, AUDIT_SEEDS))
+        return "error" if sent else out
+
+    def fail(self, stage, ids):
+        """Of a task with formations of lower stages only what it played is undecided (`status`), and the stage goes on without them."""
+        # shortcut: up to a task's worth of good formations stays undecided beside the one that raises, in every run; play them one
+        # by one when such a stage needs a search
+        if stage in self.on_lower:
+            self.holed.add(stage)
+        else:
+            super().fail(stage, ids)
+
+    def add(self, stage, battles):
+        super().add(stage, battles)
+        for i in battles:  # now, not in the next pass: an interrupted run must not forget who was the last winner
+            self.verdict(i, stage)
+
+    def play(self, tasks, log):
+        super().play([x for t in tasks for x in parts(t, self.args.workers)], log)
+
+    def missing(self, lineup_, stage, fresh):
+        """The search seeds and the first `fresh` held-out ones that the pair has not played."""
+        _, seeds, held_out = self.lines[self.line_of[stage]]
+        pair = self.pairs.get((lineup_, stage)) or {"battles": [], "held_out": []}
+        have = {b["seed"] for b in pair["battles"] + pair["held_out"]}
+        return [x for x in seeds + held_out[:fresh] if x not in have]
+
+    def reserves(self, ln, stage):
+        """The lineups to try on `stage`, the best first: its own fastest stored winners, then those of the stages of the line
+        below it, the nearest stage first: of the plan file or stored (`stored_winners`), those that lost another seed there last."""
+        t, k = self.c.table, RESERVES + 1  # the last winner, which lost, may be among them
+        ids = fastest(Table({stage: t.wins.get(stage) or self.c.partial.get(stage) or {}}, {stage: t.secs.get(stage, {})}, {}),
+                      stage, k)
+        with open_store() as db:
+            runs = [(played, [r for r in search_runs(db, tools) if r.uid == self.inputs["uid"] and not r.what_if])
+                    for tools, played in ((SEARCH_TOOLS, TEAM), (("push",), PUSH))]
+            for s in range(stage - 1, ln.row["first"] - 1, -1):
+                if len(ids) >= k:
+                    break
+                secs = self.stored_winners(db, runs, s)
+                pairs = {i: p for (i, x), p in self.pairs.items() if x == s}
+                secs.update((i, self.first_secs(i, s)) for i, p in pairs.items() if [b["result"] for b in p["battles"][:1]] == [1])
+                bad = {i for i, p in pairs.items()  # the last ones of the stage
+                       if "accept" not in p and any(b["result"] != 1 for b in p["battles"] + p["held_out"])}
+                ids += [i for i in sorted(secs, key=lambda i: (i in bad, secs[i], i)) if i not in ids]
+        return ids[:k]
+
+    def record_teams(self, stage):
+        """The lineups of the stage's own stored records that this account can field, the best copied first: each as `records.fit`
+        puts it on the record's squares, with the artifact it plays, so that it stands there exactly as its row says."""
+        if stage not in self.records:
+            group, row = self.where[stage]
+            rows, ids, acc = gl.play_order(ladder.store_rows([group])), [], self.acc
+            if rows:
+                prep = acc.world.stage(row, ladder.as_forms(rows))
+                tpl = prep["tpl"]
+                _, facts = ladder.stage_task(acc.world, row, group, rows, acc.expired, acc.hired, acc.levels, acc.template, prep=prep,
+                                             ends=acc.ends)
+                for r, f in zip(rows, facts):
+                    if f["case"] != "ok":
+                        continue
+                    team = f["team"]
+                    units = [*(("hero", h) for h in team),
+                             *(("sub", x["unitKey"]["subordinate"]["tid"]) for _, x in lineup.sub_units(tpl, team)),
+                             *(("pet", t) for t in records._pets(r["units"], acc.world.owned, prep.get("pets_of")))]
+                    units = formation_units([[*u, x] for u, x in zip(units, f["squares"] + f["pet_squares"], strict=True)], tpl)
+                    i = gp.ID_PREFIX + gp.lineup_id(units, f["artifact"])
+                    self.forms.setdefault(i, formation_row(i, None, units, f["artifact"]))
+                    ids.append(i)
+            self.records[stage] = list(dict.fromkeys(ids))
+        return self.records[stage]
+
+    def stored_winners(self, db, runs, stage):
+        """{lineup id: seconds} of the stored winners (on a run's first seed) of a stage, also of one below the position and of
+        older states of this account; `runs` [((source, site), [Run])]: the searches, and this tool's own runs, where a record's
+        team is. They are candidates only: nothing of their battles enters the results."""
+        if stage not in self.below:
+            found = self.below[stage] = Table({}, {}, {})
+            add_stage(found, stage, [b for played, some in runs for _, rows in lead_rows(db, stage, some, played)
+                                     for b in rows if b.result == 1],
+                      self.acc.world.owned)
+        found = self.below[stage]
+        self.c.table.lineups.update(found.lineups)
+        return {i: found.secs[stage].get(i, gp.LIMIT_SECS) for i in found.wins[stage]}
+
+    def usual(self, ln, stage, last):
+        """The reserves and the record teams of a stage, without the last winner."""
+        return list(dict.fromkeys([*[i for i in self.reserves(ln, stage) if i != last][:RESERVES],
+                                   *(i for i in self.record_teams(stage)[:RECORDS] if i != last)]))
+
+    def lower(self, ln, stage):
+        """The formations that won every search seed on a stage of the line below this one, on the squares where they won, `LOWER` at
+        the most: of the `LOWER_STAGES` nearest stages that have some, the nearest first, then the fastest. They are of this
+        account's stored battles (`seed_winners`) and of the plan file, candidates only, and field owned heroes only."""
+        uid, seeds, won, ids, left = self.inputs["uid"], self.lines[ln.row["line"]][1], self.winners(), {}, LOWER_STAGES
+        with open_store() as db:
+            for s in range(stage - 1, ln.row["first"] - 1, -1):
+                if not left or len(ids) >= LOWER:
+                    break
+                if s not in self.squares:
+                    found = self.squares[s] = {}
+                    for units, artifact, secs in seed_winners(db, uid, s, len(seeds)):
+                        if all(u[1] in self.acc.world.owned for u in units if u[0] == "hero"):
+                            i, secs = gp.ID_PREFIX + gp.lineup_id(units, artifact), gp.LIMIT_SECS if secs is None else secs
+                            found[i] = min(secs, found.get(i, secs))
+                            self.c.table.lineups.setdefault(i, (units, artifact))
+                secs = {**won.get(s, {}), **self.squares[s]}
+                left -= bool(secs)
+                ids.update(dict.fromkeys(sorted(secs, key=lambda i: (secs[i], i))))
+        return list(ids)[:LOWER]
+
+    def untried(self, ln, stage, last):
+        """Those of `lower` without a battle there."""
+        return [i for i in self.lower(ln, stage) if i != last and self.status(i, stage) == "new"]
+
+    def weak(self, lineup_, stage):
+        """Whether a lineup that was accepted on every seed won fewer than `WEAK` of the `AUDIT_SEEDS`; an audit only counts."""
+        pair = self.pairs[lineup_, stage]
+        return pair["accept"]["by"] == "seeds" and len(pair["held_out"]) >= AUDIT_SEEDS and self.fresh_wins(lineup_, stage) < WEAK
+
+    def fresh_wins(self, lineup_, stage):
+        return sum(b["result"] == 1 for b in self.pairs[lineup_, stage]["held_out"])
+
+    def decide(self, stage, lower, out):
+        """(stage, lineup ids, seeds) to play next of the formations `lower` of lower stages that won the first seed: first all
+        of them the other search seeds, then the fastest the `AUDIT_SEEDS` at once, so that one that is accepted has played them."""
+        need = {i: self.missing(i, stage, 0) for i in lower}
+        seeds = next((x for x in need.values() if x), None)
+        if seeds:
+            return stage, self.cut([i for i in lower if need[i] == seeds], out, len(seeds)), seeds
+        i = min(lower, key=lambda i: (self.first_secs(i, stage), i))
+        return stage, [i], self.missing(i, stage, AUDIT_SEEDS)
+
+    def cut(self, ids, out, seeds=1):
+        """As many of `ids` as the battle limit leaves beside the tasks `out` of this pass, one at the least."""
+        left = self.args.max_battles - self.battles_played - self.battles_lost
+        for _, sent, x in out:
+            n = len(sent) * len(x)
+            left -= n if n <= left else 0  # as `within`
+        return ids[:max(1, left // seeds)]
+
+    def results(self):
+        """`Runner.results` with one winner on an accepted stage and none where no lineup won, so that the cover shows
+        what the climb found."""
+        out = super().results()
+        for stage in [*self.won, *self.passed, *(s for s, why, _ in self.ends.values() if why != "error")]:
+            every = dict.fromkeys([*out.get(stage, ()), *self.c.table.lineups, *self.forms], False)
+            out[stage] = {**every, self.won[stage]: True} if stage in self.won else every
+        for stage, ids in self.winners().items():  # every search seed won, but the fresh one lost or not played
+            if stage in self.asked:
+                out[stage].update((i, False) for i in ids if "accept" not in self.pairs[i, stage])
+        return out
+
+    def heroes(self, lineup_):
+        units = self.forms[lineup_]["units"] if lineup_ in self.forms else self.c.table.lineups[lineup_][0]
+        return frozenset(u[1] for u in units if u[0] == "hero")
+
+    def tried_sets(self, lost, stage):
+        """`read_search`'s `tried` of the lineups `lost`. A record's team that lost a search seed is left out: where a search says
+        that its heroes win every one, they stand on other squares. Only a team that the search played counts as one that won the
+        first seed there (site `team`), not one that stands elsewhere."""
+        out, teams, own, bad = {}, self.c.today(stage), self.record_teams(stage), self.losses().get(stage, {})
+        for i in lost:
+            if i in own and i in bad and i not in teams:
+                continue
+            battles = self.pairs.get((i, stage), {}).get("battles")
+            out[self.heroes(i)] = out.get(self.heroes(i), False) or i in teams and bool(battles) and battles[0]["result"] == 1
+        return out
+
+    def walk(self, ln, out):
+        """Adds [(stage, lineup ids, seeds)] to play next on a line to `out`; fills `won`, `passed` and `ends`."""
+        last, left = None, self.args.workers  # `left`: stages that still fit into this pass
+        seeds = self.lines[ln.row["line"]][1]
+        at = {}
+        for i, stage in self.pairs:
+            at.setdefault(stage, []).append(i)
+        for stage in ln.stages:
+            if stage not in self.asked or stage in self.c.blocked:
+                continue
+            by = {}
+            for i in sorted(at.get(stage, ())):
+                by.setdefault(self.status(i, stage), []).append(i)
+            lower = []  # winners of the first seed that are neither the last winner, a reserve nor a record's team
+            new = []  # what a climb that was cut left of a pass: it plays first, so that the pass ends as an uncut one
+            unplayed = False  # the last winner has no battle here yet, so no other pass of this stage has begun
+            accepted = [i for i in by.get("accepted", ()) if not self.weak(i, stage)]
+            more = by.get("more", [])
+            if by.keys() & {"more", "accepted"} and not accepted and last not in more and stage not in self.broken:
+                tried = self.usual(ln, stage, last)
+                lower = [i for i in more if i not in tried]
+                unplayed = bool(last) and self.status(last, stage) == "new"
+                fresh = [i for i in tried if self.status(i, stage) == "new"]
+                # a former last winner that won further up is in `lower` too: the formations wait until no reserve is left
+                if unplayed:
+                    pass
+                elif len(lower) == len(more) and not fresh:
+                    new = self.untried(ln, stage, last)
+                elif not more or len(lower) < len(more) and (  # a line's start may come with one that only lacks the other seeds
+                        "lost" in by or last and self.status(last, stage) == "lost"):
+                    new = fresh
+            if "accepted" in by and not accepted and not new and not unplayed and (not more or stage in self.broken):
+                accepted = sorted(by["accepted"], key=lambda i: (-self.fresh_wins(i, stage), self.first_secs(i, stage), i))[:1]
+            if accepted:
+                last = self.won[stage] = last if last in accepted else accepted[0]
+                if self.pairs[last, stage]["accept"]["by"] == "seconds" and budget.audited(stage) and (
+                        stage not in self.broken):
+                    audit = self.missing(last, stage, AUDIT_SEEDS)
+                    if audit:
+                        out.append((stage, [last], audit))
+                continue
+            waiting = left < self.args.workers  # a stage below is not decided yet
+            if stage in self.broken:
+                self.ends[ln.row["line"]] = (stage, "error", 0)
+                break
+            if not left:
+                break
+            if new and waiting:
+                break
+            if new:
+                if not fresh:
+                    self.on_lower.add(stage)
+                    new = self.cut(new, out)
+                out.append((stage, new, seeds[:1]))
+                break
+            if lower and len(lower) == len(more):
+                self.on_lower.add(stage)
+                out.append(self.decide(stage, lower, out))
+                break
+            if "more" in by:  # one at a time, the last winner first, then the fastest
+                i = min((i for i in by["more"] if i not in lower), key=lambda i: (i != last, self.first_secs(i, stage), i))
+                out.append((stage, [i], self.missing(i, stage, 1)))
+                last = last or i
+            elif last and self.status(last, stage) == "new":
+                self.alone.add((last, stage))
+                out.append((stage, [last], seeds[:1]))
+            elif waiting:
+                break
+            else:
+                own, tried = self.record_teams(stage)[:RECORDS], self.usual(ln, stage, last)
+                new = [i for i in tried if self.status(i, stage) == "new"]
+                if not new:
+                    new = self.untried(ln, stage, last)
+                    if new:
+                        self.on_lower.add(stage)
+                        out.append((stage, self.cut(new, out), seeds[:1]))
+                        break
+                    lost = {i for i in [*at.get(stage, ()), *tried, *([last] if last else [])]
+                            if self.status(i, stage) == "lost"}
+                    # one formation of a lower stage among hundreds keeps the stage from no search, and says nothing of its heroes
+                    known = {last, *tried, *self.c.today(stage)}
+                    errors = {i for i in by.get("error", ()) if self.verdict(i, stage).status == "error"}  # not those of `holed`
+                    why = ("error" if known & errors else "search" if self.searches is None else
+                           self.searches.verdict(stage, self.tried_sets(lost & known, stage)))
+                    if why == "passed":
+                        self.passed.append(stage)
+                        continue
+                    if why == "wall" and stage in self.holed:
+                        why = "undecided"
+                    self.ends[ln.row["line"]] = (stage, why, len(lost))
+                    break
+                if last or by or new[0] in own:
+                    out.append((stage, new, seeds[:1]))
+                    break
+                last = new[0]  # the line's start: the stage's own best goes up at once, and plays every seed here
+                out.append((stage, [last], self.missing(last, stage, 1)))
+            left -= 1
+
+    def first_secs(self, lineup_, stage):
+        secs = next((b["secs"] for b in self.pairs[lineup_, stage]["battles"]), None)
+        return gp.LIMIT_SECS if secs is None else secs
+
+    def next_pass(self):
+        """As `Runner.next_pass`, by `walk`; the segments beyond a line's end are those of the stored winners.
+        Every pair in scope is judged first, also beyond that end: the file may be of another `--accept`."""
+        for i, stage in self.pairs:
+            if stage in self.asked:
+                self.verdict(i, stage)
+        while True:
+            self.won, self.passed, self.ends, self.alone, self.on_lower, unfit, out = {}, [], {}, set(), set(), self.unfit, []
+            for ln in self.scope:
+                self.walk(ln, out)
+            tasks = [self.fitted(*x) for x in out]
+            if self.unfit == unfit:
+                return self.covers(), tasks
+
+    def covers(self):
+        t = self.c.table
+        while True:
+            played = self.results()
+            out = [gp.cover(ln.stages, t.wins, t.secs, self.args.change_cost, played) for ln in self.scope]
+            bad = [s for segments in out for s in covered(segments) if not self.form(s.lineup, s.first)]
+            if not bad:
+                return out
+            for s in bad:
+                self.lost.setdefault(s.first, {})[s.lineup] = False
+
+    def report(self):
+        """What `climb` says of each line after the report."""
+        out = []
+        for ln in self.scope:
+            number = {s: s - ln.row["first"] + 1 for s in ln.stages if s in self.asked}
+            several = [s for s in number if s in self.c.blocked]
+            front = next((s for s in number if s not in self.won and s not in several and s not in self.passed), None)
+            passed = {s: self.pairs[self.won[s], s]["accept"] for s in number if s in self.won and (front is None or s < front)}
+            one = sum(a["by"] == "seconds" for a in passed.values())
+            text = (f"{ln.row['kind']}: {len(passed):,} of {len(number):,} stages accepted, {one:,} on one battle and "
+                    f"{len(passed) - one:,} on every seed")
+            low = [f"{number[s]} ({a['chance']:.1%})" for s, a in passed.items() if a["chance"] < self.args.accept]
+            if passed:
+                text += f"; the least chance to win another seed: {min(a['chance'] for a in passed.values()):.1%}"
+            if low:
+                text += f"; below the level of {100 * self.args.accept:g}%: stage{'s' if len(low) > 1 else ''} {', '.join(low)}"
+            entered = {}  # a record's team comes in on its own stage, on every seed
+            for s in passed:
+                entered.setdefault(self.won[s], s)
+            own = {i for i, s in entered.items() if passed[s]["by"] == "seeds" and i in self.record_teams(s)}
+            by_record = sum(self.won[s] in own for s in passed)
+            if by_record:
+                text += f"; {by_record:,} stage{'s' if by_record > 1 else ''} passed by a record's team"
+            below, squares, before = None, [], {}  # `before`: {stage: the last winner that came to it}
+            for s in number:
+                before[s], below = below, self.won.get(s, below)
+                # shortcut: known by its fresh battles, so a reserve of `run --held-out 10` is named too; keep it in the file when
+                # other numbers hang on it
+                if s in passed and passed[s]["by"] == "seeds" and before[s] != below and len(self.pairs[below, s]["held_out"]) >= AUDIT_SEEDS:
+                    squares.append(f"stage {number[s]} (won {self.fresh_wins(below, s)} of {AUDIT_SEEDS} fresh battles"
+                                   + (", weak)" if self.weak(below, s) else ")"))
+            if squares:
+                text += f"; {len(squares):,} stage{'s' if len(squares) > 1 else ''} passed on squares of a lower stage: {', '.join(squares)}"
+            alone = [number[s] for s in self.passed if s in number]
+            if alone:
+                text += (f"; {len(alone):,} stage{'s' if len(alone) > 1 else ''} passed by a search alone (on searched squares, with "
+                         f"another artifact or a record's team), not carried: {_numbers(alone)}")
+            stage, why, n = self.ends.get(ln.row["line"], (None, None, 0))
+            if front is not None:
+                text += f"; stage {number[front]} " + (
+                    "is not finished" if stage != front else "had a host error, nothing decided" if why == "error" else
+                    "is the wall: " + self.best_text(front) if why == "wall" else
+                    "is not decided: its search found no winner, but not every formation was played" if why == "undecided" else
+                    f"is not decided: {self.searches.why[front]} (tools.stage_pngs --rerun searches again)" if why == "open" else
+                    "needs a search: no lineup to carry" if not n else
+                    f"needs a search: {n:,} lineup{'s' if n > 1 else ''} tried, none won every seed")
+            if several:
+                text += f"; of several fields, left out: {_numbers([number[s] for s in several])}"
+            holed = [number[s] for s in sorted(self.holed) if s in number]
+            if holed:
+                text += f"; a host error left formations of lower stages undecided on {_numbers(holed)}"
+            audits = [p for (i, s), p in self.pairs.items() if s in number and budget.audited(s) and len(p["held_out"]) > 1
+                      and before[s] in (i, None)]  # not the fresh battles of a formation of a lower stage
+            if audits:
+                other = [b["result"] for p in audits for b in p["battles"][1:] + p["held_out"] if b["result"] is not None]
+                text += (f"; audited: {len(audits):,} stage{'s' if len(audits) > 1 else ''}, lost "
+                         f"{sum(r != 1 for r in other):,} of {len(other):,} battles")
+            out.append(text)
+            if why == "wall":
+                at = (f"STAGE: the Stage ID of stage {number[front]} of line {ln.row['line']}, python -m tools.stage_lines; CAPTURE: a "
+                      "capture folder of the account")
+                out += [f"  what can still be tried ({at}):", *(
+                    f"    .venv/bin/python -m {command.format(self.args.acct)} ({what})" for command, what in AT_A_WALL)]
+        return out
+
+    def best_text(self, stage):
+        """The best team of the search that found the wall. Without the file of names it names none."""
+        from tools import stage_pngs
+        best = self.searches.best[stage]
+        names = stage_pngs.names_line(best, *stage_pngs.english_names())
+        return f"the best team won {best['wins']:,} of {best['seeds']:,} seeds" + (f" ({names})" if names else "")
 
 
 def count_battles(tasks):
@@ -1005,14 +1649,19 @@ def count_battles(tasks):
 
 
 def within(tasks, left):
-    """The first of `tasks` that take `left` battles at the most."""
-    out = []
+    """(those of `tasks`, in order, that fit into `left` battles, the others)."""
+    out, rest = [], []
     for t in tasks:
-        left -= count_battles([t])
-        if left < 0:
-            break
-        out.append(t)
-    return out
+        fits = count_battles([t]) <= left
+        (out if fits else rest).append(t)
+        left -= count_battles([t]) if fits else 0
+    return out, rest
+
+
+def parts(task, workers):
+    """`task` as several that share its lineups: `PART` or more in each, and no more tasks than `workers`."""
+    n = max(1, min(workers, len(task["formations"]) // PART))
+    return [{**task, "formations": task["formations"][i::n]} for i in range(n)]
 
 
 def extend_counts(run, tasks):
@@ -1053,16 +1702,18 @@ def carried_lines(run, covers):
         search = next((s for s in lost if s in bare), None)
         if search is not None:
             searches = True
-            out.append("  full search of the first without a lineup, not started: .venv/bin/python -m tools.stage_pngs "
+            out.append("  search of the first without a lineup, not started: .venv/bin/python -m tools.stage_pngs "
                        f"STAGE --acct {run.args.acct} (STAGE: the Stage ID of stage {search - first + 1} of line "
                        f"{ln.row['line']}, python -m tools.stage_lines)")
     return out, searches
 
 
 def cmd_run(args, argv):
-    extend = args.command == "extend"
+    extend, climb = args.command == "extend", args.command == "climb"
+    if args.when != "now" and args.buff_date == "auto":
+        args.buff_date = f"auto@{args.when}"
     path = plan_path(args)  # refused inside the repository before the game loads
-    old = read_plan(path)
+    old, captures = read_plan(path), args.captures  # `ladder.context` sets `args.captures`
     box = {}
 
     def first(ctx):
@@ -1089,9 +1740,14 @@ def cmd_run(args, argv):
         if old and old["change_cost"] == args.change_cost and all(old["inputs"][k] == inputs[k] for k in FILE_KEYS):
             scope, other = widen(acc.ctx, scope, old)
         rows = {r[0]: r for group_rows in world.smap.values() for r in group_rows}
-        c = candidates(db, runs, acc.ctx, world.smap, scope, args.ults,
-                       lambda s: world.stage(rows[s], [])["meta"]()["buff"])
-    run = Runner(acc, scope, c, args, inputs, asked, old, other)
+
+        def stored(db, runs, lines=scope):
+            return candidates(db, runs, acc.ctx, world.smap, lines, args.ults,
+                              lambda s: world.stage(rows[s], [])["meta"]()["buff"])
+        c = stored(db, runs)
+    run = (Climber if climb else Runner)(acc, scope, c, args, inputs, asked, old, other)
+    if climb and args.when == "now":
+        run.searches = Searches(args, captures, acc.expired)
     run.load(old)
     covers, tasks = run.next_pass()
     sys.stdout.flush()
@@ -1112,36 +1768,63 @@ def cmd_run(args, argv):
         if args.plan:
             return 0
         tasks = lead or tasks
-    print_plan(scope, c, covers, {}, run.carry if extend else run.aim(FOLLOW))
+    print_plan(scope, c, covers, {}, run.carry if extend else
+               {ln.row["line"]: ([], []) for ln in scope} if climb else run.aim(FOLLOW))  # the hint names `extend`
     if beyond:
         kept = {s["stage"] for o in run.kept.values() for s in o["stages"]} | {s for ln in scope for s in ln.stages}
         print(f"stages of the plan file outside this scope: {len(beyond):,}; kept: {len(beyond & kept):,}"
               + ("" if beyond <= kept else "; the others are passed, or their inputs or the change cost are not today's"))
     print(f"played before with today's inputs: {sum(s in asked for _, s in run.pairs):,} pairs of a lineup and a stage; "
           f"to play: {len(tasks):,} stages, {count_battles(tasks):,} battles ({args.workers} workers); more only "
-          + ("for the other seeds of what the plan takes and " if lead else "")
+          + ("further up, for an audit or a slow win and " if climb else
+             "for the other seeds of what the plan takes and " if lead else "")
           + f"where a lineup loses, {args.max_battles:,} at the most")
     log = None
-    start, interrupted, limited, passes, left = time.monotonic(), False, False, 0, []
+    start, interrupted, limited, searched, passes, left = time.monotonic(), False, False, 0, 0, []
     try:
         with run_cost.keep_awake() as sleep:
-            while tasks:
-                todo = within(tasks, args.max_battles - run.battles_played - run.battles_lost)
-                left = tasks[len(todo):]
-                limited = bool(left)
-                if not todo:
+            while True:
+                while tasks:
+                    todo, left = within(tasks, args.max_battles - run.battles_played - run.battles_lost)
+                    limited = bool(left)
+                    if not todo:
+                        break
+                    if not passes:
+                        print(sleep)
+                        log = lineup.history_run(args, "push", argv, run.meta, {s: run.line_of[s] for s in asked})
+                    else:
+                        print(f"pass {passes + 1}: {len(todo):,} stages, {count_battles(todo):,} battles")
+                    passes += 1
+                    run.play(todo, {**log.log, "source": "transfer"} if log else None)
+                    saved = run.searches if climb else None
+                    if saved:  # the file first: reading the saved searches loads the account again and can end the process
+                        run.searches = None
+                    covers, tasks = run.next_pass()
+                    write_plan(path, run.doc(covers))
+                    if saved:
+                        run.searches = saved
+                        if any(why == "search" for _, why, _ in run.ends.values()):
+                            covers, tasks = run.next_pass()
+                            write_plan(path, run.doc(covers))
+                    if limited and not climb:
+                        break
+                if climb:  # it went on with what still fitted
+                    limited = limited and bool(tasks)
+                stage = run.searches.due(run.ends) if climb and run.searches and not limited else None
+                if stage is None:
                     break
-                if not passes:
-                    print(sleep)
-                    log = lineup.history_run(args, "push", argv, run.meta, {s: run.line_of[s] for s in asked})
-                else:
-                    print(f"pass {passes + 1}: {len(todo):,} stages, {count_battles(todo):,} battles")
-                passes += 1
-                run.play(todo, {**log.log, "source": "transfer"} if log else None)
+                searched = run.searches.start(stage)
+                if searched:
+                    print(f"push climb: the search ended with exit code {searched}: nothing is decided on its stage, what was played is "
+                          "saved and the same command goes on from there", file=sys.stderr)
+                    break
+                run.below.pop(stage, None)
+                run.squares.pop(stage, None)
+                # shortcut: only the searched stage is read again, so another stage's winner that an earlier, killed search stored is
+                # seen by the next run; read every stage when searches are often killed
+                with open_store() as db:  # the search's winners are the stage's reserves now
+                    replace_stage(run.c, stage, stored(db, search_runs(db), [scope[0]._replace(stages=[stage])]))
                 covers, tasks = run.next_pass()
-                write_plan(path, run.doc(covers))
-                if limited:
-                    break
     except KeyboardInterrupt:
         interrupted = True
         run.tried.clear()  # the file's segments are those of the pairs it holds
@@ -1158,7 +1841,8 @@ def cmd_run(args, argv):
           + (f"; battles with a host error: {run.host_errors:,}; stages that failed: {run.failed:,}"
              if run.host_errors or run.failed else ""))
     own, searches = carried_lines(run, covers) if extend else ([], False)
-    print("\n".join(report_lines(doc, asked=asked, search=not searches) + own))
+    print("\n".join(report_lines(doc, asked=asked, search=not (searches or climb))
+                    + (run.report() if climb else own)))
     if interrupted:
         print(f"push {args.command}: interrupted; what was played is saved and a new run goes on from there", file=sys.stderr)
         return 130
@@ -1169,7 +1853,7 @@ def cmd_run(args, argv):
         else:
             print(f"push {args.command}: stopped at the limit of {args.max_battles:,} battles; what was played is saved: the "
                   "same command goes on from there, --max-battles N sets another limit", file=sys.stderr)
-    return 3 if run.host_errors or run.failed else 1 if limited else 0
+    return searched or (3 if run.host_errors or run.failed else 1 if limited else 0)
 
 
 # ---- report ----------------------------------------------------------------------------------------------------
@@ -1220,7 +1904,7 @@ def report_lines(doc, lineup_text=None, asked=None, search=True):
         if lost:
             out.append(f"  a lineup lost a test battle on {_numbers([number[x] for x in stages if x in lost])}")
         if open_ and search:
-            out.append(f"  full search of an open stage, not started: .venv/bin/python -m tools.stage_pngs STAGE --acct "
+            out.append(f"  search of an open stage, not started: .venv/bin/python -m tools.stage_pngs STAGE --acct "
                        f"{doc['inputs']['acct']} (STAGE: the Stage ID of {_numbers(open_)} of line {ln['line']}, "
                        "python -m tools.stage_lines)")
     if lineup_text:
@@ -1630,6 +2314,16 @@ def _seconds(text):
     return x
 
 
+def _level(text):
+    try:
+        x = float(text)
+    except ValueError:
+        x = 0
+    if not 0 < x <= 1:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a chance above 0 and at most 1")
+    return x
+
+
 def build_parser():
     ap = argparse.ArgumentParser(prog="tools.push", description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="command", required=True)
@@ -1642,7 +2336,10 @@ def build_parser():
     ep = sub.add_parser("extend", conflict_handler="resolve",
                         help="carry the lineups of the stages below into the stages without a winner of today's inputs, "
                              "then the same as run (starts no search)")
-    for p in (pp, rp, ep):
+    mp = sub.add_parser("climb", conflict_handler="resolve",
+                        help="go up each line with its last winner, accept a fast win on one battle, and name the first "
+                             "stage that needs a search, or search it (--searches)")
+    for p in (pp, rp, ep, mp):
         ladder.add_game_options(p)
         ladder.add_scope_options(p)
         p.add_argument("--change-cost", type=_seconds, default=None, metavar="SECONDS",
@@ -1652,9 +2349,18 @@ def build_parser():
     for p in (rp, ep):
         p.add_argument("--held-out", type=_count, default=1, metavar="N",
                        help="play N more seeds that no search has seen on every stage of the plan (default 1)")
-        p.add_argument("--max-battles", type=_positive, default=MAX_BATTLES, metavar="N",
-                       help=f"stop after N battles at the most and keep them (default {MAX_BATTLES:,})")
-    ep.add_argument("--stage", type=int, action="append", default=None, help=argparse.SUPPRESS)
+    for p, most in ((rp, MAX_BATTLES), (ep, MAX_BATTLES), (mp, CLIMB_BATTLES)):
+        p.add_argument("--max-battles", type=_positive, default=most, metavar="N",
+                       help=f"stop after N battles at the most and keep them (default {most:,})")
+    for p in (ep, mp):
+        p.add_argument("--stage", type=int, action="append", default=None, help=argparse.SUPPRESS)
+    mp.add_argument("--accept", type=_level, default=gp.LEVEL, metavar="P",
+                    help="one battle is enough when its time gives this chance to win another seed (default "
+                         f"{gp.LEVEL}; 1: every seed everywhere)")
+    mp.add_argument("--searches", type=_count, default=0, metavar="N",
+                    help="where no lineup wins, start tools.stage_pngs, on N stages at the most, and go on with its winners (default 0: "
+                         "only name the stage)")
+    mp.set_defaults(held_out=AUDIT_SEEDS)
     ep.add_argument("--follow", type=_positive, default=FOLLOW, metavar="K",
                     help="carry the K fastest winners of the last searched stage below, beside the plan's own lineup "
                          f"(default {FOLLOW})")
@@ -1667,7 +2373,7 @@ def build_parser():
     accounts.add_argument(lp)
     lp.add_argument("folder", metavar="FOLDER", help="a capture folder with *_dn.bin streams "
                                                       "(WORK/captures/streams/<name>)")
-    for p in (rp, ep, tp, lp):
+    for p in (rp, ep, mp, tp, lp):
         p.add_argument("--out-dir", type=Path, default=None, metavar="DIR",
                        help="the push folder, holding <acct>/plan.json (default: push/ in the main work folder)")
     bp = sub.add_parser("backtest", help="the same counts for every line the store holds for one engine (no account, "
@@ -1703,10 +2409,17 @@ def main(argv=None):
             if not args.folder.is_dir():
                 ap.error("FOLDER is not a directory")
             return cmd_played(args, accounts.resolve(ap, args.acct)[1])
-        if args.command in ("plan", "run", "extend"):
+        if args.command in ("plan", "run", "extend", "climb"):
             ladder._check_scope(ap, args)
-        if args.command == "extend" and args.stage:
-            ap.error("extend carries along a line: --ahead, --all or --lines, not --stage")
+        if args.command in ("extend", "climb") and args.stage:
+            ap.error(f"{args.command} carries along a line: --ahead, --all or --lines, not --stage")
+        if args.command == "climb" and args.searches and (args.history == "off" or args.when != "now"):
+            ap.error("--searches reads the winners from the history store and searches with today's clock: not with --history off or "
+                     "--when")
+        if args.command == "climb" and luajit.selected():
+            print("push climb: not on LuaJIT: what it accepts rests on single battles, which only the stock engine decides "
+                  f"(unset {luajit.VARIABLE})", file=sys.stderr)
+            return 2
         if args.command == "plan":
             if args.out_dir is not None:
                 ap.error("plan writes no file: --out-dir has nothing to name")
@@ -1726,7 +2439,7 @@ def main(argv=None):
                 args.workers = run_cost.default_workers()
             except ValueError as e:
                 ap.error(str(e))
-        if args.command in ("run", "extend"):
+        if args.command in ("run", "extend", "climb"):
             return cmd_run(args, sys.argv[1:] if argv is None else list(argv))
         return cmd_plan(args) if args.command == "plan" else cmd_check(args)
     except NoStore as e:

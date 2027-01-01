@@ -53,8 +53,7 @@ class Boards(unittest.TestCase):
 
     def test_nothing_open_leaves_the_boards_without_a_schedule(self):
         got = {a.label for a in expand(boards, OPEN, ctx())}
-        self.assertEqual(got, {"Stage 0", "MagicTalentTower 0",
-                               *(f"DreamBoss {d}" for d in range(4))})
+        self.assertEqual(got, {"Stage 0", *(f"DreamBoss {d}" for d in range(4))})
 
     def test_a_new_server_has_no_board_of_the_days_before_it(self):
         self.assertEqual(asked(ctx(login_fields={"svrOpenTs": NOW - DAY}), "DreamBoss"), {"DreamBoss": [[0], [1]]})
@@ -228,6 +227,20 @@ class Pack(OnThePack, unittest.TestCase):
                              "for _, k in pairs(ed.RankBoardUtils.typeIsLocal) do o[#o+1] = n[k] end return o")
         self.assertTrue(elsewhere)
         self.assertEqual({n.removeprefix("RankBoardViewType_") for n in elsewhere} & set(VIEWS), set())
+
+    def test_every_board_asked_here_is_one_the_client_itself_asks_the_server_for(self):
+        """A view that overrides `RequestRankDatas` may build its board without a request. A third class that defines it was not
+        read: read it, then change this test."""
+        classes = self.lua("local o = {} for k, v in pairs(ed) do if type(v) == 'table' and rawget(v, 'RequestRankDatas') then "
+                           "o[#o+1] = k end end return o")
+        self.assertEqual(sorted(classes), ["BaseRankBoardView", "MagicTalentTowerRankView"])
+        local = {n.removeprefix("RankBoardViewType_") for n in self.lua(
+            "local n, o = {}, {} for k, v in pairs(enum.RankBoardViewType) do n[v] = k end "
+            "for _, k in pairs(ed.RankBoardUtils.typeIsLocal) do o[#o+1] = n[k] end return o")} | {"MagicTalentTower"}
+        asked = set(VIEWS) - local
+        print(f"boards asked that the client itself asks the server for: {len(asked)} of {len(VIEWS)}")
+        self.assertEqual(asked, set(VIEWS))
+        self.assertLessEqual(local, set(boards.NOT_ASKED))
 
     def test_the_six_types_get_the_server_or_the_war_zone_in_front(self):
         from gamelab.sim import host

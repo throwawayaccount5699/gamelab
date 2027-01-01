@@ -3173,3 +3173,27 @@ hu_game_common2.lua 262834-262853. READ IN CODE.
 9 of 9 list replies carry 10 records, MEASURED (3 captures). The click is locked
 with `ed.lockClick(2, ...)` (unit ASSUMED seconds; `tools.fetch_records --pace` defaults to 2 s). `tools.fetch_records`
 sends both through the client's own code (transport.md, "Sending as the client").
+
+### `1112/1` `rank.openPanel` (a rank board)
+
+The request holds the board's type (`enumx.RankBoardViewType`) and its parameters. The view that opens a board asks for it in
+`RequestRankDatas`, which two classes define: `BaseRankBoardView`, which sends the request, and `MagicTalentTowerRankView`, which
+sends nothing. That one builds the board itself from the panel of the mode (hu_game_module11.lua 183598-183655,
+`MagicTalentTowerModel.CreateRankBoardSnapshot`, hu_game_common3.lua 339989). READ IN CODE; that there are only two is MEASURED (every
+class of 1 pack). So the content of the board `MagicTalentTower` is in `magicTalentTower.openPanel`, and the server answers a request
+for it with 15005 `RankTypeInvalid`, MEASURED (1 of 1 replies).
+
+`gamelab/client/readings/boards.py` lists the types that `tools.scrape` asks for (`BOARDS`, 31, each one the client asks the server
+for) and the others with the reason (`NOT_ASKED`): a guild's boards go through `rank.openMemberPanel` or need ids of the guild's
+panels, `LocalArenaTopScore` goes through `localArena.queryTopScore`, and some need a span or a phase of their mode's panel.
+
+### `1047/1` `tower_raid.openPanel` and `1047/3` `tower_raid.query` (Stellar Ascent)
+
+`openPanel` takes the raid's id. Its reply holds the raid's state (`msg.TowerRaid`: the highest finished floor and the rewards taken)
+and the team, and no reward (SCHEMA). The client's handler only stores it (READ IN CODE, `TowerRaidController.ReqOpenPanel`). Beside the
+state override of a reply or a push it is the only message with the account's own floor: no login, board or player summary has it
+(SCHEMA, 197 files). ASSUMED, by the client's handler alone: that the request changes nothing on the server.
+
+`query` takes a player's uid and the raid's id, and its reply is the raid's id and that player's highest floor (SCHEMA). The client sends
+it for the other members of the team only: its own floor it takes from its model (READ IN CODE, `TowerRaidController.RefreshMaxFloor` and
+what it calls, hu_game_module8.lua 147679-147819).

@@ -19,7 +19,7 @@ const PLACE = {
   unknown: 'Your place on this line is not known yet, so it opens at the first stage. It appears after the next login is read.',
 }
 const team = {
-  heroes, won: 'number', of: 'number', 'secs?': 'text', 'held?': held, lost: [{ number: 'number', href: 'text' }], carried: 'bool', unplayed: 'number',
+  heroes, 'one?': 'text', won: 'number', of: 'number', 'secs?': 'text', 'held?': held, lost: [{ number: 'number', href: 'text' }], carried: 'bool', unplayed: 'number',
   'errors?': { n: 'number', of: 'number' },
 }
 const plan = { ...about, covered: 'number', stages: 'number', teams: 'number', rows: [{ state: oneOf('covered', 'open', 'unknown'), runs: [run], stages: 'number', 'team?': team }] }
@@ -38,17 +38,18 @@ function Use({ team, stages }) {
     <Team heroes={team.heroes} />
     {team.held && <p><Held {...team.held} />{team.lost.length > 0 && <> <Lost stages={team.lost} /></>}</p>}
     {team.unplayed > 0 && <p>Not played yet on {team.unplayed} of {stages} stages.</p>}
-    {team.carried && <p>Taken over from other stages; no search was made here with your own heroes.</p>}
+    {team.one && <p>{team.one}</p>}
+    {team.carried && !team.one && <p>Taken over from other stages; no search was made here with your own heroes.</p>}
     {team.errors && <p>{team.errors.n} of {team.errors.of} battles did not finish.</p>}
   </>
 }
 
 function Plan({ rows, covered, stages, teams, battles, ...age }) {
   return <Fold className="sheet" id="push" data-key="push" summary={`How far your teams reach (${covered} of ${stages} stages)`}>
-    <p>{teams === 1 ? '1 team wins' : `${teams} teams win`} {covered} of the {stages} stages ahead. <Played {...age} /> Each stage had {battles} test battles; an extra battle is one that no search used.</p>
+    <p>{teams === 1 ? '1 team wins' : `${teams} teams win`} {covered} of the {stages} stages ahead. <Played {...age} /> Each stage had {battles} test battles{rows.some(r => r.team?.one) && ', except where a team was accepted on one battle'}; an extra battle is one that no search used.</p>
     <DataTable head={[{ label: 'Stages' }, { label: 'Team' }, { label: 'Won', number: true }, { label: 'Seconds', number: true }]} rows={rows.map(r => [
       <span className="runs" data-status={r.state}><Runs runs={r.runs} />{r.stages > 1 && ` (${r.stages} stages)`}</span>,
-      r.team ? <Use {...r} /> : BARE[r.state], r.team && `${r.team.won} of ${r.team.of}`, r.team?.secs])} />
+      r.team ? <Use {...r} /> : BARE[r.state], r.team && (r.team.one && !r.team.of ? 'One battle a stage' : `${r.team.won} of ${r.team.of}`), r.team?.secs])} />
   </Fold>
 }
 

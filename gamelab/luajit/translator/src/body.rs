@@ -213,7 +213,8 @@ fn arithmetic(f: &Function, i: Ins, pair: Ins, ops: &Operands) -> String {
         "DIV" => format!("{x}/{y}"),
         "MUL" if op == "MUL" && b == c && is_generator(f.p) => format!("mulw({x},{y})"),
         "MUL" => infix("*"),
-        "POW" if y == "2" || y == "2.0" => format!("{0}*{0}", f.reg(b)),
+        // only here is the base in its register (`reads`); that of POW may be an expression, which must not be written twice
+        "POW" if op == "POWK" && (y == "2" || y == "2.0") => format!("{0}*{0}", f.reg(b)),
         "SHL" if op == "SHLI" => format!("shl({y},{x})"), // sC << R[B]
         _ => format!("{}({x},{y})", base.to_lowercase()),
     }
@@ -411,11 +412,11 @@ impl Gen {
                 Some(method) if a + 1 < MAX_LOCALS => Value(Kind::Method(method.into()), ops.prefix(b)),
                 _ => {
                     let key = if i.k() { field(&consts[c]) } else { format!("[{}]", f.reg(c)) };
-                    let (object, this) = (f.reg(b), f.reg(a + 1));
+                    let (object, this) = (ops.plain(b), f.reg(a + 1));
                     Statement(if !i.k() && c == a + 1 {
                         format!("{target},{this}={object}{key},{object}") // the key is where the object goes
                     } else {
-                        format!("{this}={object} {target}={object}{key}")
+                        format!("{this}={object} {target}={this}{key}")
                     })
                 }
             },

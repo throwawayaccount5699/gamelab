@@ -632,7 +632,7 @@ def stage_doc(app, stage, query=None):
         "hosted": say.hosted, "account": home._label(str(getattr(app.site, "name", None) or "")), "refresh": None if say.hosted else 2 if any((c["picture"] or {}).get("state") == "drawing" for c in cards) else 30,
         "stage": int(stage), "heading": heading, "season": season_facts(season, known or {}), "nav": stage_nav(
             app, stage, season, line, number, lambda r: stage_heading(kind, r[1], r[0], main)),
-        "fresh": fresh, "state": STATUS_CLASS[data["status"]], "squares": sorted([list(c) for c in {tuple(v) for v in (app.squares or {}).values()}]),
+        "fresh": fresh, "state": STATUS_CLASS[data["status"]], "part": budget.played(data["partial"]) or None, "squares": sorted([list(c) for c in {tuple(v) for v in (app.squares or {}).values()}]),
         "foes": None if lineup is None else foe_facts(app, lineup), "cards": cards,
         "battles": [{"won": r["result"] == 1, "damage": modes.damage_text(r["damage"]), "secs": _fmt(r["battle_secs"])}
                     for r in sorted(m["rows"], key=lambda r: str(r["seed"]))] if best else [],

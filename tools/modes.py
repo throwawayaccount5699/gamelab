@@ -1716,7 +1716,12 @@ def size_of(lineup_args):
 # What --carry passes on to tools.lineup, besides --plan: how much is searched, never what is played or for whom. The same list
 # as SIZE_OPTIONS of scripts/pc.py, which is not imported (it is a script that changes sys.path); a test holds them equal.
 SIZE_OPTIONS = ("--workers", "--seeds", "--phase1-seeds", "--top", "--effort", "--fit", "--place-when", "--place",
-                "--place-search", "--place-top", "--place-moves", "--pet-search", "--pet-top")
+                "--place-search", "--place-top", "--place-moves", "--pet-search", "--pet-top",
+                "--search-order", "--search-budget", "--search-further")
+# READ IN CODE (tools/lineup.py `_main`, tools/learn.py `stage_orders`)
+ORDER_HELP = ("After --, --search-order, --search-budget and --search-further go to the search of a floor alone, not to the call that plays "
+              "carried teams or record heroes. tools.lineup still refuses --search-order for a battle that is no stage, so such a search "
+              "ends with exit 2. The order speed has no history for tower floors: it reads the searches of stages.")
 LEGEND_FILE = re.compile(r"(dura|legend-trial)-(\d{4}-\d{2}-\d{2})-t(\d+)-f(\d+)\.json")
 
 
@@ -1907,7 +1912,10 @@ def legend_carry(run, tower, a, b, lineup_args, out=print):
     `--records`). A file placed here says how in `inputs.ladder`: step (`carry`, `records` or `search`), pool (the size of
     the full search's pool), of (the allowed owned heroes) and what the records gave."""
     counts, left, stop = Counter(), [], None   # left: the floors without a winner, stop: the one that ended the tower
-    alone = strip_option(strip_option(lineup_args, "fit"), "place") + ["--place", "0"]  # --fit would choose --place
+    alone = lineup_args   # what a carried team and the record heroes are played with: --fit would choose --place
+    for dest in ("fit", "place", "search_order", "search_budget", "search_further"):
+        alone = strip_option(alone, dest)
+    alone = [*alone, "--place", "0"]
 
     def keep(path, fl):
         doc = json.loads(path.read_text(encoding="utf-8"))
@@ -4452,7 +4460,7 @@ def main(argv=None):
                     help="play each recorded own battle through the scorer and count the damage equal to the recorded "
                          "one; reads no --acct")
     up = sub.add_parser("dura", help="play the open floors of Dura's Trials: day, tower, cap, then tools.lineup per "
-                                     "floor (lineup options after --)")
+                                     "floor (lineup options after --)", epilog=ORDER_HELP)
     up.add_argument("captures", nargs="+", help="capture stream folders (tools.pcap_streams output)")
     up.add_argument("--state", action="append", metavar="DIR",
                     help="folder of a fetched session (repeatable; default: the folders of <base>/modes/state/)")
@@ -4478,7 +4486,7 @@ def main(argv=None):
                     help="with --carry: before a full search play the teams of the owned heroes of the floor's stored server "
                          "records (no search is used up), and add those heroes to the pool of the search")
     lp = sub.add_parser("legend-trial", help="play the open floors of the Legend Trial: open towers, cap, race limit, "
-                                             "then tools.lineup per floor (lineup options after --)")
+                                             "then tools.lineup per floor (lineup options after --)", epilog=ORDER_HELP)
     lp.add_argument("captures", nargs="+", help="capture stream folders (tools.pcap_streams output)")
     lp.add_argument("--state", action="append", metavar="DIR",
                     help="folder of a fetched session (repeatable; default: the folders of <base>/modes/state/)")

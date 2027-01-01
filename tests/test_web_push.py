@@ -45,6 +45,13 @@ def pair(who, stage, results=(1, 1, 1), held=(1,), secs=41):
     return {"lineup": who["id"], "stage": stage, "battles": rows(11, results), "held_out": rows(21, held), "stored": None}
 
 
+def accepted(who, stage, secs, by="seconds", **kw):
+    """A pair that `push climb` accepted: on one battle, or `by` every seed."""
+    p = pair(who, stage, **{"results": (1,), "held": (), **kw}, secs=secs)
+    n = 1 if by == "seconds" else len(p["battles"]) + len(p["held_out"])
+    return {**p, "accept": {"level": gp.LEVEL, "chance": gp.chance(secs), "battles": n, "by": by}}
+
+
 def line(segments, stages=STAGES, number=LINE, first=5, kind="regular AFK"):
     return {"line": number, "kind": kind, "position": first, "buff": [], "seeds": [11, 12, 13], "held_out": [21, 22],
             "stages": [(s, first + i, "1a" * 8) for i, s in enumerate(stages)], "segments": segments}
@@ -276,6 +283,58 @@ class StagePage(Fx):
         body = ui.render(self.page(app, 201))
         at = [body.index(f' id="{k}"') for k in ("copied", "push", "enemies")]
         self.assertEqual(at, sorted(at))
+
+
+class Climbed(Fx):
+    """OPT-81: what `push climb` accepted on one battle is not said to have won every test battle."""
+    STAGE = "Carried here from another stage and accepted on one battle: won in 12.0 s, with a chance of 99.2% to win again."
+    LINE = "A carried team, accepted on one battle a stage, on 2 of 3 stages: won in 25.0 s at the most, with a chance of 96.5% or more to win again."
+
+    def climb(self, *pairs, last=203):
+        self.write(doc([line([seg(ONE, 201, last, (), "carried"), *(seg(gp.OPEN, s, s) for s in STAGES if s > last)])], list(pairs)))
+
+    def test_a_stage_accepted_on_one_battle_gives_its_seconds_and_chance(self):
+        self.climb(accepted(ONE, 201, 12), last=201)
+        self.assertEqual(self.on_stage(201)["team"]["one"], self.STAGE)
+        got = self.on_line()
+        self.assertEqual((got["rows"][0]["team"]["one"], got["covered"]), (self.STAGE, 1))
+
+    def test_a_stage_that_has_won_every_seed_since_gives_its_numbers(self):  # an audit or `run` played the others
+        self.climb(accepted(ONE, 201, 12, results=(1, 1, 1), held=(1, 2)), last=201)
+        for team in (self.on_stage(201)["team"], self.on_line()["rows"][0]["team"]):
+            self.assertEqual([team[k] for k in ("one", "won", "of", "secs")], [None, 3, 3, "12.0"])
+            self.assertEqual((team["held"]["won"], team["held"]["of"]), (1, 2))
+
+    def test_one_that_has_not_played_every_seed_was_still_accepted_on_one_battle(self):
+        self.climb(accepted(ONE, 201, 12, results=(1, 1)), last=201)
+        self.assertEqual(self.on_stage(201)["team"]["one"], self.STAGE)
+
+    def test_a_stage_accepted_on_every_seed_gives_its_numbers(self):
+        self.climb(accepted(ONE, 201, 41, "seeds", results=(1, 1, 1), held=(1,)), last=201)
+        for team in (self.on_stage(201)["team"], self.on_line()["rows"][0]["team"]):
+            self.assertEqual([team[k] for k in ("one", "won", "of", "secs")], [None, 3, 3, "41.0"])
+
+    def test_a_row_of_the_line_counts_only_the_stages_with_every_test_battle(self):
+        self.climb(accepted(ONE, 201, 12), accepted(ONE, 202, 25), accepted(ONE, 203, 41, "seeds", results=(1, 1, 1), held=(1,)))
+        team = self.on_line()["rows"][0]["team"]
+        self.assertEqual([team[k] for k in ("one", "won", "of", "secs")], [self.LINE, 3, 3, "41.0"])
+        self.climb(*(accepted(ONE, s, 12) for s in (201, 202, 203)))
+        team = self.on_line()["rows"][0]["team"]  # three stages of one battle are no "3 of 3"
+        self.assertEqual([team[k] for k in ("won", "of", "secs")], [0, 0, None])
+
+    def test_a_battle_without_a_time_names_none(self):
+        p = accepted(ONE, 201, 12)
+        p["battles"][0]["secs"] = None
+        self.climb(p, last=201)
+        self.assertEqual(self.on_stage(201)["team"]["one"], self.STAGE.replace("won in 12.0 s", "won"))
+
+    def test_the_pages_draw_it(self):
+        self.climb(*(accepted(ONE, s, 12) for s in (201, 202, 203)))
+        with (app := self.app()).lock:
+            drawn = ui.render(pages.line_doc(app, LINE, {})).split('id="push"')[1].split('class="details"')[0]
+        for text, want in ((self.drawn(201), self.STAGE), (drawn, "accepted on one battle a stage, on 3 of 3 stages")):
+            self.assertIn(want, text)
+            self.assertNotRegex(text, "3 of 3 test|>3 of 3<|0 of 0|fastest|Taken over")
 
 
 class HeldOut(Fx):

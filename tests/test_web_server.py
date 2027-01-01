@@ -24,6 +24,7 @@ from gamelab import wire
 from gamelab.paths import REPO_ROOT
 from gamelab.web import board, art, build, home, levels, mode_cards, pages, server, stage_cards, store, ui
 from gamelab.web.data import Site
+from tests import test_lineup_budget as _lb
 from tests import test_web_data as _wd
 from tests import test_web_hero_pages as _hp
 from tests.test_web_hero_pages import seed_heroes, seed_skills, png_bytes
@@ -571,7 +572,7 @@ class StageCard(Matched):
     def drawn(self, best, stage=101):
         """The facts of the page of `stage` with `best` as its best team."""
         self.start()
-        data = {"status": "every seed" if best else "none", "best": best, "candidates": [], "entries": [], "other": None, "searched": {}, "replay_off": None}
+        data = {"status": "every seed" if best else "none", "best": best, "candidates": [], "entries": [], "other": None, "partial": None, "searched": {}, "replay_off": None}
         with mock.patch.object(self.app.site, "stage", return_value=data):
             return self.props(stage=stage)
 
@@ -1520,6 +1521,43 @@ class SecondCard(PictureView):
         self.assertIn("From a search with 25 of 56 teams played.", panel)
         rows = re.findall(r"<tr.*?</tr>", re.search(r'<details[^>]* id="teams".*?</details>', body, re.S).group(0), re.S)[1:]  # without the head
         self.assertTrue(rows and all("25 of 56 teams played" in r for r in rows), rows)
+
+    def search(self, name, *argv, battle):
+        """A file of `tools.lineup` itself on its tests' fakes, for stage 100, which has no other search."""
+        fakes = _lb.Base()
+        fakes.setUp()
+        self.addCleanup(fakes.doCleanups)
+        fakes.learn_from(2, 3, 4)
+        doc = fakes.play(100, *argv, battle=battle)[2]
+        (self.lineup / name).write_text(json.dumps(doc), encoding="utf-8")
+        return doc
+
+    IN_PART = (*_lb.Budget.ON, "--search-further", "off")
+
+    def test_a_search_in_part_without_a_winner_says_how_many_teams_were_played(self):
+        seeds = []
+
+        def once(lua, msg, ults=None):  # a team with heroes 7 and 8 wins on the first seed only
+            seeds.append(msg["data"]["seed"])
+            return (_lb.first if seeds[-1] == seeds[0] else _lb.lost)(lua, msg, ults)
+        for battle, won in ((_lb.lost, 0), (once, 1)):
+            doc = self.search("part.json", *self.IN_PART, battle=battle)
+            self.assertEqual((doc["stages"], list(doc["partial"])), ({}, ["100"]))
+            self.assertEqual(max(r["wins"] for r in doc["partial"]["100"]["ranking"]), won)
+            body = self.page(stage=100)
+            self.assertIn("Searched in part: 25 of 56 teams played. No team that wins every test battle was found among them.", self.cards(body)[0])
+            self.assertNotIn("Not searched yet", body)
+            self.assertIn("No complete search of this stage is saved.", body.split('id="results"')[1])
+        self.assertIn("Not searched yet.", self.page(stage=101))
+
+    def test_a_later_complete_search_counts_and_not_the_one_in_part(self):
+        self.search("part.json", *self.IN_PART, battle=_lb.lost)
+        self.assertIn("25 of 56 teams played", self.page(stage=100))
+        self.search("whole.json", battle=_lb.lost)
+        body = self.page(stage=100)
+        self.assertIn("Searched, and no team wins a test battle yet.", self.cards(body)[0])
+        self.assertNotIn("teams played", body)
+        self.assertNotIn("No complete search", body)
 
     def test_an_earlier_dated_search(self):
         self.date("a.json", self.NEXT)

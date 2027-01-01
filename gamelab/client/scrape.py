@@ -16,16 +16,24 @@ written down with its result `changed`, and no later run sends that request agai
 **Order** (`TIERS`): `open`, what is open today (rows behind a `ScheduleType_*` gate); `own`, the account's state and battles;
 `boards`, the rank boards, shared teams and battle records; `rest`. A row whose reply another one needs moves in front of it.
 
+Inside `boards` and the other players of `rest` by what the day's work uses (`PLACE`), so that a stop there costs the least: the
+shared lineups, where the day's climbs start; the boards of the modes open today (`of_a_mode`) and the rest of their ranks; battle
+records; the other boards and the rest of theirs; players; message boards and chat. A row whose boards stand in two places has a unit
+in each.
+
 **Refusals** are `SnapshotSession._group`'s, called for every job and not written again here: a code on a list skips the
 job, every other code ends the run at once, more than `max_refusals` in a row or `max_refused` in all end it too, and the
-jobs refused in the stopped runs it goes on from count. Beside that a source ends after `SOURCE_REFUSALS` refusals in a row
-with one code. That only cuts a source short: it never keeps a run going. There is no second login after any stop.
+jobs refused in the stopped runs it goes on from count. A code of a wrong argument (`session.ARGUMENT_CODES`) skips the job
+and holds it; a code nobody has read ends the run and holds the job (`HELD`), so that the next run goes on behind it; one that ended two
+runs in a row with a fault of the server is held for a day. Beside that a source ends after `SOURCE_REFUSALS` refusals in a row with
+one code. That only cuts a source short: it never keeps a run going. There is no second login after any stop.
 
 **Walk.** `Walk` holds which jobs there are and what became of each, and no connection: a session drives it with a function that
 sends, a plan with one that does not. `hold(job, ttl_h, needed)` gives what is known without asking.
 
 `Ctx` is the contract of `readings`. shortcut: its `now` is this machine's clock, as in `tools.snapshot.gate_reader`.
 """
+import hashlib
 import time
 from collections import Counter
 from typing import NamedTuple
@@ -38,12 +46,19 @@ TIERS = ("open", "own", "boards", "rest")
 BOARD_MODULES = frozenset({"rank", "share_lineup", "btrecord", "firstPass", "hero_vote"})   # the other modules of the
 # batch `boards` are friends, other players' pages and chat: the last tier
 BATCH_ORDER = ("pve", "pvp", "boards", "guild", "home", "account")   # inside a tier: battles first
+PLACE = {"share_lineup.queryLineup": 0, "share_lineup.topX": 1, "share_lineup.queryByUIDs": 2, "rank.openPanel": 3, "rank.scroll": 3,
+         "btrecord": 4, "rank.getTopUSummaries": 6, "social": 6, "friend": 6, "zoneGroup": 6, "msgBoard": 7, "chat": 7}
+OTHERS = 5   # the place of the other boards, and of what `PLACE` does not name
+SPLIT = frozenset({("rank", "openPanel"), ("rank", "scroll")})   # the rows with a second unit there
 SOURCE_REFUSALS = 3
 
+HELD = "held"       # the server's answer to this very request waits for somebody to read it; not asked until then
+STOPPED = "stopped"   # in the index: the code of its answer is on no list, and ended the run
+ENDED = "ended"       # in the index: its answer ended the run with a code of `session.Codes.ending`
 CHANGED = "changed the account"   # an earlier answer did: never sent again
 READ = frozenset({"fetched", "fetched earlier", "fresh", "planned"})
 # What became of a request that was not read, the first that applies. The last two are no gap: nothing is there to read.
-NOT_READ = ("not reached", CHANGED, "builder failed", "gate not read", "refused", "refused earlier", "waits for a reply",
+NOT_READ = ("not reached", CHANGED, "builder failed", "gate not read", "refused", HELD, "refused earlier", "waits for a reply",
             "no source for the argument", "state not met", "not open")
 NO_GAP = frozenset({"state not met", "not open"})
 GAPS = ("bound reached", *(w for w in NOT_READ if w not in NO_GAP))   # of single argument sets
@@ -56,6 +71,7 @@ class Job(NamedTuple):
     body: dict
     source: str   # "" for a row without one
     label: str
+    basis: str = ""   # `basis_of`: what was read that says whether, and with what, it is asked
 
     @property
     def key(self):
@@ -81,6 +97,23 @@ def tier(row, sources):
     return "own" if batch in ("pve", "pvp") or all(s.ttl_h == 0 for s in sources) else "rest"
 
 
+def of_a_mode(a):
+    """Whether a board's argument set belongs to a mode with a schedule or a boss of the day, not to the account's progress."""
+    return any(g.startswith("ScheduleType_") or g in ("Module_DreamBoss", "Module_MegaBoss") for g in a.gate)
+
+
+def _parts(row, source):
+    """[(place, Unit)] of a row with one of its sources."""
+    place = PLACE.get(f"{row.module}.{row.action}", PLACE.get(row.module, OTHERS))
+    if source is None or row.key not in SPLIT:
+        return [(place, Unit(row, source))]
+
+    def only(kind):
+        return lambda ctx: [a for a in source.expand(ctx) if of_a_mode(a) == kind]
+    return [(place, Unit(row, source._replace(expand=only(True)))),
+            (OTHERS, Unit(row, source._replace(name=f"{source.name}, others", expand=only(False))))]
+
+
 def units(rows, sources, tiers=(), only=()):
     """[Unit] in the order they are asked. `tiers` and `only` (row keys) narrow it; what their sources need stays in."""
     rows = {r.key: r for r in rows if r.kind == "read-only"}
@@ -90,19 +123,32 @@ def units(rows, sources, tiers=(), only=()):
     table = readings.batch_table()
     rank = {k: (TIERS.index(tier(r, by.get(k, ()))), BATCH_ORDER.index(readings.batch_of(r.module, table)))
             for k, r in rows.items()}
+    parts = [(rank[k] + (place,), u) for k, r in rows.items() for s in by.get(k) or (None,) for place, u in _parts(r, s)]
+    of_row = {}
+    for at, u in parts:
+        of_row.setdefault(u.row.key, []).append((at, u))
     order, seen = [], set()
 
-    def visit(key):
-        if key in rows and key not in seen:
-            seen.add(key)
-            for s in by.get(key, ()):
-                for need in s.needs:
-                    visit(need)
-            order.append(key)
-    for key in sorted(rows, key=rank.get):
-        if (not tiers or TIERS[rank[key][0]] in tiers) and (not only or key in only):
-            visit(key)
-    return [Unit(rows[k], s) for k in order for s in by.get(k) or (None,)]
+    def visit(at, u):
+        if u.id in seen:
+            return
+        seen.add(u.id)
+        for need in u.source.needs if u.source else ():
+            for at2, u2 in of_row.get(need, ()):
+                if at2 <= at or not {need, u.row.key} <= SPLIT:   # the ranks of the first boards do not wait for the others
+                    visit(at2, u2)
+        order.append(u)
+    for at, u in sorted(parts, key=lambda p: p[0]):
+        if (not tiers or TIERS[at[0]] in tiers) and (not only or u.row.key in only):
+            visit(at, u)
+    return order
+
+
+def basis_of(row, source, a):
+    """16 hex characters over what a hold waits for a change of: the client's code of the row, the gates of the row and of the
+    argument set, and what the source was read from."""
+    said = row.digest, row.gate, source.evidence if source else "", a.gate
+    return hashlib.sha256(repr(said).encode()).hexdigest()[:16]
 
 
 class BuildError(Exception):
@@ -199,6 +245,8 @@ class Walk:
         self.needed = {n for u in self.units if u.source for n in u.source.needs}
         self.left = dict(left)   # {row key: why it is not among the units}
         self.notes, self.failures = [], []
+        self.held = []   # [(job, the code of its answer)] of the jobs that are held, or are from now on
+        self.ended_by = None   # (the job whose answer ended the run, its code), when that is not held
         self._ended, self._jobs, self._got = set(), set(), set()
         self.ctx, self.gates = None, frozenset()
 
@@ -269,24 +317,28 @@ class Walk:
 
     def _job(self, u, a, body, ask):
         """The refusal code, or None."""
-        job = Job(*u.row.key, body_sha(body), body, u.id[1], a.label)
+        job = Job(*u.row.key, body_sha(body), body, u.id[1], a.label, basis_of(u.row, u.source, a))
         if job.key in self._jobs:   # another source gave the same request
             return None
         self._jobs.add(job.key)
         needed = u.row.key in self.needed
         what, dn, code = self.hold(job, u.source.ttl_h if u.source else 0, needed) or ask(job)
         self.note(u, what)
+        if what == HELD:
+            self.held.append((job, code))
+            return None   # says nothing about the other arguments of the source
         if dn is not None and needed:
             self.ctx.add(u.row.key, a, getattr(getattr(self.parse(dn), job.module), job.action))
             self._got.add(u.row.key)
         return code
 
     def _why_not(self, needs):
-        """Why no reply of `needs` is there: nothing to read when all of them are closed, else the first gap."""
-        whys = [self.became(k) for k in needs]
+        """Why no reply of `needs` is there: nothing to read when all of them are closed, else the first gap. Only by what was asked so
+        far: a unit of them that comes later (`SPLIT`) has a unit of its own behind it."""
+        whys = [self.became(k, so_far=True) for k in needs]
         return next(("waits for a reply" if w in READ or w in self.left.values() else w for w in whys if w not in NO_GAP), "state not met")
 
-    def became(self, key):
+    def became(self, key, so_far=False):
         """What became of a request of `units`: one of `READ`, else the first of `NOT_READ` that applies; of another row
         why it is not among them."""
         if key in self.left:
@@ -297,7 +349,7 @@ class Walk:
         read = next((w for w in whats if w in READ), None)
         if read:
             return read
-        if any(u.id not in self._ended for u in self.units if u.row.key == key):
+        if not so_far and any(u.id not in self._ended for u in self.units if u.row.key == key):
             return "not reached"
         return next((w for w in NOT_READ if w in whats), "not reached")
 
@@ -314,15 +366,17 @@ class Walk:
 
 class ScrapeSession(SnapshotSession):
     """The login, then every unit of `walk`. `record(job, what, code, dn)` puts an answer on disk before the next request;
-    `on_login(svr)` is told the game server. Stops, pace, budget, account check and limits are `SnapshotSession`'s."""
+    `on_login(svr)` is told the game server; `ending`: `Codes.ending`, which stop the run and do not hold its job. Stops,
+    pace, budget, account check and limits are `SnapshotSession`'s."""
 
-    def __init__(self, transport, request_key, sign_key, game_config, template, walk, *, record, on_login=lambda svr: None, **kw):
+    def __init__(self, transport, request_key, sign_key, game_config, template, walk, *, record, on_login=lambda svr: None,
+                 ending=(), **kw):
         rows = list({u.row.key: u.row for u in walk.units}.values())
         for r in rows:
             if not r.evidence.startswith("READ IN CODE"):
                 raise Forbidden(f"{r.module}.{r.action} is not read in the client's code")
         super().__init__(transport, request_key, sign_key, game_config, template, rows, **kw)
-        self.walk, self.record, self.on_login = walk, record, on_login
+        self.walk, self.record, self.on_login, self.ending = walk, record, on_login, frozenset(ending)
         self.groups = list(walk.units)
         self._bodies = {r.module: [] for r in rows}   # filled with the bodies built, one by one
         self._unit_of = {}   # job key: its unit
@@ -338,16 +392,30 @@ class ScrapeSession(SnapshotSession):
     def _ask(self, unit, job):
         self._bodies[job.module].append(job.body)
         self._unit_of[job.key] = unit
+        self.refusal_code = None   # a stop without an answer has no code, and not that of an earlier job
         try:
             SnapshotSession._group(self, job)
-        except BaseException:
+        except BaseException as e:
             if not self._changes and job.key in self.out.refused:   # the refusal that was one too many: written down too
+                self._hold_argument(job)
                 self.record(job, "refused", self.out.refused[job.key], None)
                 self.walk.note(unit, "refused")
+            elif not self._changes and isinstance(e, Stop) and e.reason in ("server", "signature") and self.refusal_code is not None:
+                known = e.reason == "signature" or self.refusal_code in self.ending
+                if known:
+                    self.walk.ended_by = job, self.refusal_code
+                else:
+                    self.walk.held.append((job, self.refusal_code))
+                self.record(job, ENDED if known else STOPPED, self.refusal_code, None)
             raise
         code = self.out.refused.get(job.key)
+        self._hold_argument(job)
         self.record(job, "refused" if code is not None else "fetched", code, None if code is not None else self._dn)
         return ("refused", None, code) if code is not None else ("fetched", self._dn, None)
+
+    def _hold_argument(self, job):
+        if self.out.refused.get(job.key) in self.arguments:
+            self.walk.held.append((job, self.out.refused[job.key]))
 
     def _changed(self, job, dn):
         self.record(job, "changed", self.out.refused.get(job.key), dn)
@@ -384,9 +452,23 @@ def results(classes, walk):
     return out
 
 
-def last_line(stop, detail, done, gaps):
+def name_of(job):
+    return f"{job.module}.{job.action} {job.label}".strip()
+
+
+def held_words(held):
+    """The held jobs by the code of their answer; "" when there are none."""
+    by = {}
+    for job, code in held:
+        by.setdefault(code, []).append(name_of(job))
+    return "; ".join(f"held: code {c}: {', '.join(by[c])}" for c in sorted(by))
+
+
+def last_line(stop, detail, done, gaps, held=(), ended_by=None):
+    words = held_words(held)
+    end = (f"; ended by {name_of(ended_by[0])}: code {ended_by[1]}" if ended_by else "") + (f"; {words}" if words else "")
     if stop:
-        return "stopped: " + (f"{stop} ({detail})" if detail else stop)
+        return "stopped: " + (f"{stop} ({detail})" if detail else stop) + end
     n = Counter(done.values())
     read = sum(n.pop(w, 0) for w in READ)
     word = "finished" if set(n) <= EXPECTED and not gaps else "not finished"
@@ -395,4 +477,4 @@ def last_line(stop, detail, done, gaps):
         line += "; left out: " + ", ".join(f"{w} {n[w]}" for w in sorted(n))
     if gaps:
         line += "; argument sets left out of what was read: " + ", ".join(f"{w} {gaps[w]}" for w in sorted(gaps))
-    return line
+    return line + end

@@ -684,6 +684,18 @@ class AccountSite(WebData):
         self.assertEqual(sorted(self.stages_of(self.site_of(11, 11))), ["none.json", "one.json"])
         self.assertEqual(sorted(self.stages_of(self.site_of(22, 11))), ["two.json"])
 
+    def test_a_search_in_part_counts_for_its_account_and_a_damaged_one_for_nobody(self):
+        for name, uid, played in (("less.json", 11, 25), ("more.json", 11, 50), ("other.json", 22, 55)):
+            self.result(name, raw=json.dumps({"inputs": {"account": {"uid": uid}}, "stages": {}, "partial": {
+                "9": {"searched": {"played": played, "of": 56}}}}))
+        for i, bad in enumerate(([], {"9": None}, {"9": {"searched": {"played": "x", "of": 56}}},
+                                 {"9": {"searched": {"played": float("inf"), "of": 56}}})):
+            self.result(f"bad{i}.json", raw=json.dumps({"inputs": {}, "stages": {}, "partial": bad}))
+        for uid, played in ((11, 50), (22, 55)):
+            got = self.site_of(uid, 11).stage(9)
+            self.assertEqual((got["status"], got["entries"], got["partial"]), ("none", [], {"played": played, "of": 56}))
+        self.assertIsNone(self.site_of(11, 11).stage(8)["partial"])
+
     def test_no_filter_without_a_registry(self):
         self.tagged("none.json", None)
         self.tagged("two.json", 22, wins=1)

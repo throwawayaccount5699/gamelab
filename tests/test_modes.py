@@ -1324,6 +1324,18 @@ Dura's Trials 2026-12-06: tower 3 floors 2-4: 1 of 2 floors have a team that win
         self.assertIn("Dura's Trials 2026-12-06: tower 3 floors 2-4: 3 of 3 floors have a team that wins every seed (1 saved before, "
                       "1 carried, 1 searched); floors left open: none\n", text)
 
+    def test_the_order_of_a_search_reaches_the_search_and_not_the_carried_team(self):
+        early = ("--search-order", "speed", "--search-budget=200", "--search-further", "on")
+        self.save(2, self.LOW, date=self.DATE)
+        self.wins = {(3, self.FULL): 3, (4, self.FULL): 3}
+        self.assertEqual(self.play(*self.GO, "--", *early)[0], 0)
+        self.assertEqual({a[a.index("--pool") + 1] == self.FULL for a in self.calls}, {True, False})
+        for argv in self.calls:
+            search = argv[argv.index("--pool") + 1] == self.FULL
+            self.assertEqual([x for x in argv if x in early], list(early) if search else [])
+        self.play("--", *early)
+        self.assertTrue(self.calls and all(a[-5:] == list(early) for a in self.calls))
+
     def test_rejected_options(self):
         for argv in (("--searches", "1"), ("--carry", "--searches", "-1"), ("--carry", "--", "--pool", "1,2,3,4,5"),
                      ("--carry", "--", "--pool=1"), ("--carry", "--", "--score", "damage"), ("--carry", "--", "--see", "3")):
@@ -2031,6 +2043,19 @@ Legend Trial 2026-12-07: tower 1 (Human) floors 1-2: 1 of 2 floors have a team t
             with self.subTest(errors=errors):
                 text = self.play("--tower", "1", "--carry", "--searches", "1")[1]
                 self.assertEqual((self.FULL in self.played(), "searched before" in text), (again, not again))
+
+    def test_the_order_of_a_search_reaches_the_search_and_not_the_carried_team(self):
+        early = ("--search-order", "speed", "--search-budget=200", "--search-further", "on")
+        self.save(1, self.TEAM)
+        go = ("--tower", "1", "--from-floor", "2", "--to-floor", "2")
+        self.play(*go, "--carry", "--searches", "1", "--", *early)
+        self.assertEqual(self.played(), [self.team(self.TEAM), self.FULL])
+        carried, search = self.calls
+        self.assertEqual(carried[-2:], ["--place", "0"])
+        self.assertFalse([x for x in carried if x.startswith("--search")])
+        self.assertEqual(search[-5:], list(early))
+        self.play(*go, "--", *early)
+        self.assertEqual([a[-5:] for a in self.calls], [list(early)])
 
     def test_what_if_and_json_are_refused_before_any_battle(self):
         for argv in (("--what-if", "1:x"), ("--what-if=1:x",), ("--what", "1:x"), ("--json", "x"), ("--js", "x"), ("--js=x",)):

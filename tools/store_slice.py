@@ -1,4 +1,4 @@
-"""The part of the history store that the push plan and the climbs read, as files that can travel (ENV-12).
+"""The part of the history store that the push plan and the mode climbs read, as files that can travel (ENV-12).
 
     .venv/bin/python -m tools.store_slice sync [--dir DIR]
     .venv/bin/python -m tools.store_slice build [--dir DIR]
@@ -9,6 +9,11 @@ Without it `tools.push` has no plan and a climb silently loses its shared starts
 writes what those readers need as text files, and the other machine makes a store of its own from them, with the schema
 of its own code. No reader knows the difference. Nothing on the PC runs `build`, so `history/slice` is in no scope
 of `scripts/pc.py`, and what runs there does without the store: a Dream Realm climb names its start with `--teams FILE`.
+
+What it leaves out: of the battles only site `team` travels. `tools.push climb` also reads others: the formations that won
+every seed at any site but `flip` (a square search, `tools.push.seed_winners`) and the battles of `tools.push` itself (site
+`push`). On a built store it runs, but it does not try those, so it can name a search for a stage that it passes on the real store.
+No reader of `check` is a climb of `tools.push`.
 
 `sync` reads the store (read-only) and writes `<history>/slice/`:
 

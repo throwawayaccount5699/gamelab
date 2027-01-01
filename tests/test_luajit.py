@@ -26,6 +26,11 @@ CASES = {
  'float mod': "for i = 1, 300 do local a, b = math.sin(i) * 10 ^ (i % 14), math.cos(i) * 7 p(string.format('%.17g', a % b)) end p(string.format('%.17g', 5.5 % math.huge), string.format('%.17g', -5.5 % math.huge))",
  'bits': "for _, a in ipairs{5, -5, 4294967296 + 7, -123456789, 1 << 45} do for _, b in ipairs{3, -2, 1 << 40, 255} do p(a & b, a | b, a ~ b, ~a) end for n = 0, 7 do p(a >> n + 12, a << n) end end",
  'pow': "p(3 ^ 2 == 9, 2 ^ 0.5 == math.sqrt(2)) for i = 1, 50 do p(string.format('%.17g', (i * 0.37) ^ (i * 0.11))) end",
+ 'a square by a local': "local function f(a) a = a + 1 local e = 2 return a ^ e end local function g(a) a = a + 1 local e = 2.0 return a ^ e end p(f(4) == 25, g(5) == 36) for i = 1, 200 do p(f(i * 0.37) == (i * 0.37 + 1) * (i * 0.37 + 1)) end",
+ 'a square after 260 constants': "local function f(a) local t = {" + ', '.join(f"'k{i}'" for i in range(260)) + "} a = a + 1 return a ^ 2, #t end local x, n = f(4) p(x == 25, n)",
+ 'the square of a call': "local n = 0 local function tick() n = n + 1 return n + 2 end local function f() local x = tick() local e = 2 return x ^ e end p(f() == 9, n) p(f() == 16, n)",
+ 'a method past the last local': 'local o = {n = 7} function o.m(s, x) return s.n + x end local b = {o = o} local function f(b, g, ...) ' + ''.join(f'local a{i} = {i} ' for i in range(190))
+                                 + 'return g(' + '1, ' * 30 + 'b.o:m(5)) end p(f(b, function(...) return (select(31, ...)) end))',
  'text': "p(12 .. '', -0 .. 'x', 0 * -3 .. '', 99999999999999 .. '', 123456789012345678 // 1000 .. '', 1.5 .. 'y') p(tostring(2 ^ 53 | 0), #('a' .. 1 .. 2), -(3) .. 'z')",
  'sort': "local s = 7 local function r() s = s * 48271 % 16777213 return s end for n = 1, 90 do local t = {} for i = 1, n do t[i] = {r() % 5, i} end table.sort(t, function(a, b) return a[1] < b[1] end) local o = {} for i = 1, n do o[i] = t[i][1] .. ':' .. t[i][2] end p(table.concat(o, ' ')) end",
  'closures': "local f = {} for i = 1, 5 do local x = i * 10 f[#f + 1] = function(d) x = x + (d or 0) return x + i end f[#f + 1] = function() return x end end for i = 1, 10, 2 do f[i](i) p(f[i](), f[i + 1]()) end "

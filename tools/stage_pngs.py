@@ -20,7 +20,9 @@ pack the client runs, as scripts/pr_gate.py does):
    (the bytes of gamelab/sim/**/*.py, tools/lineup.py, share_image.py, phase_buff.py, formation_card.py; no git
    needed). With `--seed-from records` the key also holds the stage's group's record formations (a digest of their
    teams and units), `--seed-max` and the digest of tools/records.py and tools/lineup_seeds.py (OPT-26); a group with
-   no formation keeps the key of `none`. With that file present the search is not run (`--rerun` runs it again). `now` is read once per run and each stage gets the
+   no formation keeps the key of `none`. The search stops early by default (`default_search`, OPT-80); `--search-order speed` without
+   `--search-budget` plays every team. A saved full result of the same inputs serves both, and goes before a saved part unless
+   the options ask for the part; a saved part serves only the early stop (`full_opts`). With `--pool` every team is played. With that file present the search is not run (`--rerun` runs it again). `now` is read once per run and each stage gets the
    buff of its own season.
 3. Every team of the saved ranking with wins >= `--min-wins` (default 1) of the seeds is drawn: in its best slot
    order when the search placed it, else in pool order, with the best artifact when the artifact phase ran, else
@@ -190,6 +192,31 @@ def sync_folder(out_dir, key, keep):
         json.dump({"key": key, "files": sorted(keep)}, f, indent=1)
 
 
+ORDER, BUDGET = "speed", 200  # the default search: so many teams in this order, then on while none wins every seed (OPT-80)
+FULL_SEARCH = (f"By default a stage is searched with --search-order {ORDER} --search-budget {BUDGET}: it stops after "
+               f"{BUDGET} teams when one wins every seed, else it plays the next {BUDGET}, up to all; with --pool it plays every team. "
+               f"--search-order {ORDER} without --search-budget plays every team.")
+
+
+def default_search(args):
+    """Give `args` the early stop, unless an order, a budget, `--search-further off` or a `--pool` was given: a named pool is small
+    or new, and has few earlier searches to order its teams by. Then `args.part_asked` is False: nobody asked for a part. It is set here and not in
+    tools.lineup, whose results name an order and a budget only when they are not its defaults. Without the history store, or beside a
+    copy of it that only spools (`scripts/pc.py`), there is no order: the search stays the full one, and a line says so."""
+    from gamelab.paths import InsideRepoError
+    from tools import history
+    if args.search_order is not None or args.search_budget is not None or args.search_further != "on" or args.pool is not None:
+        return
+    try:
+        known = record_file.has_store(history.history_dir(cli=True))
+    except InsideRepoError:
+        known = False
+    if known:
+        args.search_order, args.search_budget, args.part_asked = ORDER, BUDGET, False
+    else:
+        print("search: no history store here to order the teams by, so every team is played")
+
+
 def _opts(args):
     """The options that go into the result key (`--fit` is none of them: the effort it chose is already five values)."""
     opts = {a: getattr(args, a) for a in lineup.RESULT_OPTIONS if a not in lineup.NON_DEFAULTS}
@@ -198,6 +225,15 @@ def _opts(args):
     if opts["place_when"] == "always":  # the behaviour before OPT-28: those keys stay
         del opts["place_when"]
     return opts
+
+
+def full_opts(opts):
+    """The options of the full searches whose saved result also serves a run with `opts`: in the same order, and in none. An order
+    alone changes no result, and a full search holds every team of a part. None for a run without an order."""
+    if "search_order" not in opts:
+        return []
+    plain = {k: v for k, v in opts.items() if k not in ("search_order", "search_budget", "search_further")}
+    return [{**plain, "search_order": opts["search_order"]}, plain]
 
 
 def fit_effort(args, ctx, infos, todo):
@@ -324,9 +360,12 @@ def stage_infos(stages, args, ctx, shared=True):
         except ValueError as e:
             sys.exit(str(e))
         played = phase_buff.played(mode, buff, ctx["tpl_daily"])
-        k = result_key(stage, ctx["opts"], played, ctx["tpl_hash"], ctx["digest"], ctx["pack"], ctx["code"], pets,
-                       ctx["account"], seed_key(args, group, ctx.get("record_forms", [])))
-        path = ensure_outside_repo(work_dir("lineup") / f"{stage}-{k}.json")
+        seed, found = seed_key(args, group, ctx.get("record_forms", [])), []
+        for opts in (ctx["opts"], *full_opts(ctx["opts"])):
+            k = result_key(stage, opts, played, ctx["tpl_hash"], ctx["digest"], ctx["pack"], ctx["code"], pets, ctx["account"], seed)
+            found.append((k, ensure_outside_repo(work_dir("lineup") / f"{stage}-{k}.json")))
+        first = found if getattr(args, "part_asked", True) else [*found[1:], found[0]]  # a full result hides no part that was asked for
+        k, path = next((f for f in first if f[1].is_file() and not args.rerun), found[0])
         out.append({"stage": stage, "buff_text": buff_text, "played": played, "line": line, "key": k, "path": path,
                     "saved": path.is_file() and not args.rerun})
     del lua
@@ -390,13 +429,15 @@ def totals(plan, n, top, seeds, rates):
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0], epilog=FULL_SEARCH)
     ap.add_argument("stages", type=int, nargs="+", help="Stage IDs")
     ap.add_argument("--captures", type=Path, nargs="+", help="capture stream folders (default: every readable one in"
                                                               " WORK/captures/streams)")
     ap.add_argument("--rerun", action="store_true", help="search and draw again even when saved")
     ap.add_argument("--min-wins", type=int, default=1, help="draw teams that win at least this many seeds")
     ap.add_argument("--art", type=Path, help="art folder (tools.share_image)")
+    ap.add_argument("--no-pictures", action="store_true",
+                    help="list the winners and draw nothing; the same command without it draws them from the saved file")
     ap.add_argument("--plan", action="store_true",
                     help="print the stage-set totals (stages saved and to search, battles, time) and stop: plays,"
                          " draws and writes nothing")
@@ -422,6 +463,7 @@ def main(argv=None):
             args.workers = run_cost.default_workers()
         except run_cost.WorkersError as e:
             sys.exit(str(e))
+    default_search(args)
     ctx = _context(args)
     ctx["text"] = english_text()
     if ctx["text"] is None:
@@ -440,11 +482,12 @@ def main(argv=None):
                 return
             from gamelab.paths import work_dir
             rates, source = run_cost.load_rates(work_dir("run_cost") / "rates.json", run_cost.host_key())
-            lo, hi, draw = totals(plan, len(todo), args.top, args.seeds, rates)
+            top = 0 if args.no_pictures else args.top
+            lo, hi, draw = totals(plan, len(todo), top, args.seeds, rates)
             now = time.time()
             clock = lambda sec: time.strftime("%H:%M", time.localtime(now + sec))
             print(f"all {len(todo)} stages to search: {run_cost._dur(lo)} to {run_cost._dur(hi)} (every stage "
-                  f"already won to none won), then drawings of up to {args.top} x {args.seeds} battles a stage in "
+                  f"already won to none won), then drawings of up to {top} x {args.seeds} battles a stage in "
                   f"one process, about {run_cost._dur(draw)}; finish {clock(lo + draw)} to {clock(hi + draw)} "
                   f"(local clock; rates: {source})")
     if args.plan:  # a plan only: lineup.main plays nothing and hands its plan to `show`
@@ -498,8 +541,9 @@ def _draw(args, ctx, info, argv):
     if part:
         print(f"stage {stage}: {part}")
     win = winners(found, args.min_wins)
-    no_pictures = bool(luajit.stamp())  # a picture plays its battles anew
-    if win and no_pictures:
+    on_luajit = bool(luajit.stamp())  # a picture plays its battles anew
+    no_pictures = on_luajit or args.no_pictures  # the folder and its index stay as they are, so a later run draws
+    if win and on_luajit:
         print(f"stage {stage}: no pictures: {luajit.UNCONFIRMED}")
     if not win:
         print(f"stage {stage}: " + (f"a team that wins {args.min_wins} or more of {args.seeds} seeds was {lineup.not_found(found['searched'])}"
