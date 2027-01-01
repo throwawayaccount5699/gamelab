@@ -72,7 +72,7 @@ CLONE_SETS = {f"core.{key}" for key in ("repositoryformatversion", "filemode", "
 # The lines of git's errors that name an object, a ref or a folder, and so cannot repeat the value of a setting.
 SAFE = re.compile(r"(?:error: |fatal: )?(?:(?:missing|broken link from|to|error in) +\w+ [0-9a-f]{40}.*"
                   r"|[0-9a-f]{40,64}: .*|(?:refs/\S+|HEAD): .*|bad object .*|Could not read .*|Failed to traverse .*"
-                  r"|not a git repository.*|detected dubious ownership .*|inflate: .*)")
+                  r"|not a git repository.*|gitfile does not point to .*|detected dubious ownership .*|inflate: .*)")
 MAGIC = b"SQLite format 3\0"
 SIDES = ("-wal", "-journal", "-shm")  # the first two can hold data that the database file lacks
 # Header fields that a copy by the backup API does not share: journal mode, change counters, schema counter, version.

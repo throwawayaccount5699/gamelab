@@ -451,7 +451,8 @@ class Repositories(Machines):
             self.put(side / "wt" / ".git", b"gitdir: /nowhere/at/all\n")
         code, _, text = self.compare()
         self.assertEqual(code, 1)
-        self.assertRegex(self.repo_line(text, "wt"), "in FIRST: .*not a git repository")
+        # git 2.56 says the second, git 2.43 the first
+        self.assertRegex(self.repo_line(text, "wt"), "in FIRST: .*(not a git repository|gitfile does not point to)")
 
     def test_uncommitted_and_unpushed_changes_are_counted_and_nothing_in_git_changes(self):
         self.git(self.repo, "remote", "add", "origin", str(self.twin))
