@@ -139,6 +139,7 @@ sys.path[:0] = [str(ROOT), str(ROOT / "scripts")]
 import pc_remote  # noqa: E402
 import q  # noqa: E402
 from gamelab import accounts, paths  # noqa: E402
+from gamelab.learn import rank  # noqa: E402
 from gamelab.server import codec  # noqa: E402
 from tools import clean_streams  # noqa: E402
 
@@ -182,7 +183,7 @@ LANG = "android/device-files/files-data/Config/AutoGenConfigBytes/LanguageDbEN.b
 SIM_INPUTS = (
     "afk-work/igame", "afk-work-hotupdate/igame", "afk-work/igame-hotupdate-*/Pb", "afk-work/packs/*/igame",
     "afk-work/protos", "afk-work/captures/streams", "afk-work/records/sessions", "afk-work/modes", "afk-work/ladder",
-    "afk-work/arena", "afk-work/learn/examples", "afk-work/stage_lines.json",
+    "afk-work/arena", "afk-work/learn/examples", "afk-work/learn/orders", "afk-work/stage_lines.json",
     *(f"{w}/{p}" for w in pc_remote.WORK_FOLDERS
       for p in ("lineup", "hero_names.json", "artifact_names.json", LANG, "keys")),
     "afk-work/packs/*/keys", "afk-work-hotupdate/hotfix", "afk-work/packs/*/hotfix")
@@ -203,17 +204,18 @@ LINEUP_FIELDS = {f"--{f.replace('_', '-')}": f for f in (
 RAID_FIELDS = {f"--{f.replace('_', '-')}": f for f in ("screen", "link_screen", "top", "place_max", "final")}
 ACCOUNT = ("--acct", "--uid")
 JUDGED = {"tools.stage_pngs": (*LINEUP_FIELDS, *ACCOUNT, "--effort", "--score", "--pool", "--seed-from", "--seed-max",
-                               "--buff-date", "--captures"),
+                               "--buff-date", "--captures", "--search-order", "--search-budget", "--search-further"),
           "tools.raid": (*RAID_FIELDS, *ACCOUNT, "--seeds", "--floors", "--date", "--pool", "--artifacts")}
 JUDGED["tools.lineup"] = (*(o for o in JUDGED["tools.stage_pngs"] if o != "--captures"), "--stage", "--battle",
                           "--battle-kind", "--battle-field", "--std-level")
 # The files that not_covered() has the defaults and the seeds from.
 DEFAULTS_FROM = ("tools/accounts.py", "tools/lineup.py", "tools/lineup_seeds.py", "tools/raid.py", "tools/stage_pngs.py",
-                 "gamelab/sim/rng.py")
+                 "gamelab/sim/rng.py", "gamelab/learn/budget.py", "gamelab/learn/rank.py")
 # Every key of a result's `inputs` that not_covered() knows; one more is a setting of a kind it cannot judge.
-SHARED_INPUTS = {"captures", "ults", "seeds", "size", "seed_list", "key", "battle", "pets", "pack_hash", "account"}
+SHARED_INPUTS = {"captures", "ults", "seeds", "size", "seed_list", "key", "battle", "pets", "pack_hash", "account", "engine", "confirmed"}
 LINEUP_INPUTS = {*SHARED_INPUTS, *LINEUP_FIELDS.values(), "stages", "effort", "fit_minutes", "what_if", "records", "score",
-                 "pool", "battle_field", "buff", "regular_line", "template_hash", "cost"}
+                 "pool", "battle_field", "buff", "regular_line", "template_hash", "cost", "search_order", "search_budget",
+                 "search_further"}
 
 # What may run on the PC. `adopt`: where its results go; `machine`: the fields of a result that name the machine, not
 # the battle; `canary`: how the first unit is checked, `spool` by the PC's own replay, `overlap` against the same unit
@@ -226,7 +228,7 @@ LINEUP_INPUTS = {*SHARED_INPUTS, *LINEUP_FIELDS.values(), "stages", "effort", "f
 # (row_of()). A module gets a row after its source was read for what it connects to, writes and logs, and which pack it
 # plays with GAMELAB_WORK_DIR unset and on the hot-update folder.
 LINEUP = {"kind": "search", "pack": "hot", "canary": ("spool", "overlap"), "adopt": ("afk-work*/lineup/*.json", "afk-work*/modes/*/*.json"),
-          "machine": ("inputs/captures", "inputs/cost")}
+          "machine": ("inputs/captures", "inputs/cost", "inputs/confirmed")}
 MODULES = {
     "tools.replay_all": {"kind": "check", "pack": None, "canary": (), "adopt": (), "machine": ()},
     "tools.verdict check": {"kind": "check", "pack": None, "canary": (), "adopt": (), "machine": ()},
@@ -243,14 +245,14 @@ MODULES = {
         "inputs": tuple(f"{pc_remote.HOT}/frontier/*/{f}.json" for f in ("rank-" + 4 * "[0-9a-f]" + "*", "rank-levers",
                                                                        "closeness"))},
     "tools.modes dura": {"kind": "search", "pack": "hot", "canary": ("spool",), "adopt": ("afk-work*/modes/**/*.json",),
-                         "machine": ("inputs/captures", "inputs/cost"), "replace": ("afk-work*/modes/*/dura-*.json",)},
+                         "machine": ("inputs/captures", "inputs/cost", "inputs/confirmed"), "replace": ("afk-work*/modes/*/dura-*.json",)},
     "tools.modes dream-realm": {"kind": "search", "pack": "hot", "canary": (), "machine": (), "logs": False,
                                 "adopt": ("afk-work*/modes/**/*.json", "afk-work*/studies/**/*.json"),
                                 "code": ("tools/charms.py", "tools/modes.py", "tools/score_pool.py", "tools/team_split.py",
                                          "gamelab/learn/order.py", "gamelab/learn/ridge.py")},
     "tools.modes legend-trial": {
         "kind": "search", "pack": "hot", "canary": ("spool",), "adopt": ("afk-work*/modes/**/*.json",),
-        "machine": ("inputs/captures", "inputs/cost"), "replace": ("afk-work*/modes/*/legend-trial-*.json",)},
+        "machine": ("inputs/captures", "inputs/cost", "inputs/confirmed"), "replace": ("afk-work*/modes/*/legend-trial-*.json",)},
     "tools.modes dream-hunt": {"kind": "search", "pack": "hot", "canary": (), "machine": (), "logs": False,
                                "adopt": ("afk-work*/modes/**/*.json", "afk-work*/modes/**/*.teams.jsonl"),
                                "inputs": ("afk-work/learn/briefs",),
@@ -285,7 +287,7 @@ ON_PC = "--on-pc"  # the option of scripts/pr_gate.py that leaves the personal c
 GATE_ARGUMENTS = ["--sim", "--base", ON_PC]  # of scripts/pr_gate.py on the PC; a part of gate_key()
 MAC_LINES = ("the data check with every key", "the personal check with the private list", "the report lines")
 RULED = ("--plan", "--min-wins", "--buff-date", "--acct", "--out-dir", "--battle", "--fit",
-         "--date", "--floors", "--stage")  # options that a rule reads
+         "--date", "--floors", "--stage", "--search-order")  # options that a rule reads
 RANK_NUMBERS = ("--held-out", "--blockers", "--horizon", "--seeds", "--max-formations", "--min-wins", "--season")
 RANK_OPTIONS = (*RANK_NUMBERS, *ACCOUNT, "--when", "--lever", "--baseline", "--hero-levers", "--include-saving", "--verbose",
                 "--plan", "--show", "--json", "--results", "--account-from")  # all that tools.frontier rank takes
@@ -1587,6 +1589,9 @@ def module_kind(module, arguments, canary):
         elif not dates or not all((d or "").startswith("auto@") and is_day(d[5:]) for d in dates):
             refuse(f"{module} needs --buff-date auto@YYYY-MM-DD: the tool's own rule for each line on a fixed day (a "
                    "plain date forces the daily buff on regular lines too)")
+    if row is LINEUP and not plan and {*option(arguments, "--search-order")} & {*rank.ORDERS}:
+        refuse("--search-order speed or simple reads the history store, which the PC does not have: write the order into a file with "
+               "`tools.learn order` here, push it, and name that file")
     if module == "tools.stage_pngs":
         wins = option(arguments, "--min-wins")
         if not option(arguments, "--acct"):
@@ -1609,6 +1614,8 @@ def not_covered(module, arguments, file, pack):
     covers a unit that this machine holds, computed again. Settings left out count with the tool's default. A default
     that follows the account must be written out, because the file does not say how it came about. `pack` is
     tools.lineup.pack_hash() of the pack that the run plays."""
+    from gamelab import luajit
+    from gamelab.learn import budget
     from tools import lineup, raid
     try:
         doc = json.loads(file.read_bytes())
@@ -1669,6 +1676,8 @@ def not_covered(module, arguments, file, pack):
         off.append("FILE is no finished result of this unit")
 
     same("the pack", pack, at("inputs", "pack_hash"))
+    engine = at("inputs", "engine")  # only LuaJIT is named
+    same("the engine", luajit.stamp().get("engine"), None if engine is missing else engine)
 
     # the account and what it was read from
     if ("--acct" in given) == ("--uid" in given):
@@ -1730,9 +1739,18 @@ def not_covered(module, arguments, file, pack):
         if field != "ults":
             same(option_ + (" (of the effort)" if field in lineup.EFFORTS[effort] else ""), settings[field],
                  at("inputs", field))
-    for field in ("score", "pool"):  # tools.lineup writes them only when they are not the default
-        have = at("inputs", field)
-        same(f"--{field}", value(f"--{field}", default[field]), default[field] if have is missing else have)
+    order = None
+    if "--search-order" in given:
+        try:
+            order = budget.label(value("--search-order"))
+        except OSError:
+            order = "no such file"
+    for field in ("score", "pool", "search_order", "search_budget", "search_further"):  # tools.lineup writes them only when they are not the default
+        have, option_ = at("inputs", field), f"--{field.replace('_', '-')}"
+        same(option_, order if field == "search_order" else value(option_, default[field]), default[field] if have is missing else have)
+    part = at("stages", unit, "searched")
+    if "--search-budget" not in given and isinstance(part, dict) and part.get("played") != part.get("of"):
+        off.append(f"FILE is a search of {part.get('played')} of {part.get('of')} teams, and the run is one of all")
     if at("inputs", "what_if") != []:
         off.append("the what-if of FILE")
     records, source = at("inputs", "records"), value("--seed-from", default["seed_from"])

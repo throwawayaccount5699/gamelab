@@ -64,6 +64,7 @@ import re
 import sys
 from pathlib import Path
 
+from gamelab.learn import budget
 from gamelab.names import CJK
 from gamelab.web import art, data, levels, modes, modes_pages, pages, upgrades
 
@@ -238,10 +239,10 @@ def line_tries(entries, crystals=()):
             continue
         account = inputs.get("account") if isinstance(inputs.get("account"), dict) else {}
         ms = modes.num(account.get("login_ms"))
-        full = modes.full_search(inputs, x["doc"])
+        full, part = modes.full_search(inputs, x["doc"]), budget.played(x["doc"].get("searched"))
         out.setdefault(x["stage"], []).extend({
             "login_ms": ms and int(ms), "file": x["file"], "name": x["file"], "team": team, "artifact": artifact, "wins": wins, "seeds": seeds, "mark": mark, "full": full,
-            "text": "" if not team else f"won {wins} of {seeds} test battles" if seeds else "test battles not recorded"}
+            "text": "" if not team else f"won {wins} of {seeds} test battles" + (f", {part}" if part else "") if seeds else "test battles not recorded"}
             for team, artifact, wins, seeds, mark in won or [(None, None, 0, 0, None)])
     return out
 

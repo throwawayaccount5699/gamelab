@@ -32,7 +32,7 @@ Definitions (ours; each is a rule of this tool, not a client fact):
 - a cleared stage is one before a line's position (`first + point`); `report` counts the cleared stages that have a
   saved verdict over every line with points, the endless lines of earlier phases too, to check the verdicts against the
   game;
-- a verdict is fresh when the result's uid, account state, `login_ms`, pack hash and played daily buff equal today's
+- a verdict is fresh when the result's uid, account state, `login_ms`, pack hash, engine and played daily buff equal today's
   (`tools.lineup.account_info` and `tools.phase_buff.played`, the same values the result key hashes);
 - a line is in progress when its points are above 0 and it is a regular line (category 1) or a line of the current
   phase. An endless line of an earlier phase with points is listed, not counted;
@@ -67,6 +67,7 @@ from types import SimpleNamespace
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from gamelab import luajit  # noqa: E402
 from gamelab.accounts import result_is_of  # noqa: E402
 
 SEASON = 108  # the season of the plan's measurements (tools.stage_lines default)
@@ -90,12 +91,14 @@ def read_progress(user, season=SEASON):
 
 
 def is_fresh(inputs, today, buff_for, stage):
-    """True when a result's `inputs` carry today's uid, account state, login time, pack hash and played buff.
+    """True when a result's `inputs` carry today's uid, account state, login time, pack hash and played buff, and
+    the engine of this process (`gamelab.luajit.may_reuse`; no stamp is the stock engine).
     `today` is {"uid", "state", "login_ms", "pack_hash"}; `buff_for(stage)` gives today's (buff id, level, mode)
     for the stage and is called only when the other four match. A missing field is not equal to today's."""
     a = inputs.get("account") if isinstance(inputs.get("account"), dict) else {}
     saved = (a.get("uid"), a.get("state"), a.get("login_ms"), inputs.get("pack_hash"))
-    if saved != (today["uid"], today["state"], today["login_ms"], today["pack_hash"]):
+    if saved != (today["uid"], today["state"], today["login_ms"], today["pack_hash"]) \
+            or not luajit.may_reuse(inputs):
         return False
     b = inputs.get("buff") if isinstance(inputs.get("buff"), dict) else {}
     return (b.get("id"), b.get("level"), b.get("mode")) == tuple(buff_for(stage))
@@ -366,19 +369,23 @@ class _Tap:
 
 CONFIG_COLS = ("data_blob", "team_blob", "units", "artifact_id", "artifact_level", "artifact_swap", "ults")
 _ROW_SQL = ("SELECT b.battle_key, b.result, b.seed, b.data_blob, b.team_blob, b.units, b.artifact_id, "
-            "b.artifact_level, b.artifact_swap, b.ults, s.site FROM sightings s JOIN battles b "
+            "b.artifact_level, b.artifact_swap, b.ults, s.site, b.engine_digest FROM sightings s JOIN battles b "
             "ON b.battle_key = s.battle_key WHERE s.stage = ? AND b.pack_hash = ? AND b.error IS NULL "
             "AND b.result IS NOT NULL")
 
 
 def stage_rows(db, stage, pack):
-    """The stage's played battles of `pack` as dicts, one per battle key ("team" is True when any sighting at the stage
-    was site `team`), in key order. Error rows are left out."""
+    """The stage's played battles of `pack` on this process's engine, the stock one or LuaJIT, of any version, as dicts, one
+    per battle key ("team" is True when any sighting at the stage was site `team`), in key order. Error rows are left out.
+    A battle's `engine_digest` is that of its run, and a run on LuaJIT says so in its options (`lineup.history_run`)."""
+    jit = {d for (d,) in db.execute("SELECT DISTINCT engine_digest FROM runs WHERE json_extract(options, '$.engine') IS NOT NULL")}
     rows = {}
     cur = db.execute(_ROW_SQL, (str(stage), pack))
     names = [c[0] for c in cur.description]
     for r in cur:
         d = dict(zip(names, r))
+        if (d.pop("engine_digest") in jit) != bool(luajit.stamp()):
+            continue
         site = d.pop("site")
         d["key"] = d.pop("battle_key")
         d["team"] = rows.get(d["key"], {}).get("team", False) or site == "team"

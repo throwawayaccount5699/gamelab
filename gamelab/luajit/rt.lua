@@ -73,7 +73,8 @@ local function wide(op)
     if type(b) == 'string' then b = tonumber(b) end
     if floor(a) ~= a or floor(b) ~= b then error('number has no integer representation', 2) end
     local ah, bh = floor(a / P32), floor(b / P32)
-    local low = op(tobit(a - ah * P32), tobit(b - bh * P32))
+    -- floor changes nothing, but without it a trace has `tobit(a) - tobit(ah * P32)`, and `tobit` is only right below 2^51
+    local low = op(tobit(floor(a - ah * P32)), tobit(floor(b - bh * P32)))
     if low < 0 then low = low + P32 end
     return op(tobit(ah), tobit(bh)) * P32 + low
   end
@@ -96,6 +97,12 @@ function shr(a, n)
   return tonumber(ffi.cast(I64, rshift(ffi.cast(U64, I64(a)), n)))
 end
 H.shl, H.shr = shl, shr
+
+-- The step of a `for` that is no constant.
+function H.step(x)
+  if x == 0 or type(x) == 'string' and tonumber(x) == 0 then error("'for' step is zero", 2) end
+  return x
+end
 
 -- The items base + 1... of a constructor. The array part first gets their exact number, as SETLIST does: its size decides the
 -- order of `pairs` and `#` of a table with holes.
@@ -354,7 +361,10 @@ function utf8.len(s, i, j)
 end
 function utf8.codepoint(s, i, j)
   i = i or 1
+  if i < 0 then i = #s + i + 1 end
   j = j or i
+  if j < 0 then j = #s + j + 1 end
+  if i < 1 or j > #s then error("bad argument to 'codepoint' (out of bounds)", 2) end
   local o = {}
   while i <= j do
     local v, size = decode(s, i)

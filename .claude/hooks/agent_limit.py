@@ -42,7 +42,7 @@ def spend(folder, session, agent, now):
 def main():
     try:
         event = json.load(sys.stdin)
-        agent = event.get("agent_id")
+        agent = event.get("agent_id") or event.get("agent_type")  # `claude -p --agent` has only a type
         if not agent or event.get("tool_name") in HAND_BACK:
             return 0
         folder = os.path.join(tempfile.gettempdir(), "gamelab-agent-budget")

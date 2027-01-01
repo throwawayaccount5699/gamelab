@@ -2959,6 +2959,41 @@ class RefusalTest(RunBase):
         self.assertEqual(self.judged("tools.stage_pngs", run, self.STAGE_DOC), "the captures: name them")
         self.assertIn("--top is there twice", self.judged("tools.stage_pngs", [*self.STAGE_RUN, "--top=9"], self.STAGE_DOC))
 
+    def test_an_overlap_of_a_search_with_an_order_and_a_budget(self):
+        """SIM-23: the order, the budget and the engine of a file are compared, and a search of a part of the teams stands only for a run
+        that asks for one."""
+        from gamelab.learn import budget
+        from tools import lineup
+        for module, run in (("tools.stage_pngs", self.STAGE_RUN), ("tools.lineup", self.LINEUP_RUN)):
+            def judged(change=None, module=module, run=run, inputs=(), played=20, full=None, **swap):
+                def both(doc):
+                    doc["inputs"].update(inputs)
+                    doc["stages"]["700"]["searched"] = {"played": played, "of": 56}
+                    (change or (lambda doc: None))(doc)
+                return self.judged(module, run, self.STAGE_DOC, both, **swap)
+            some = {"search_order": budget.label("speed"), "search_budget": 20}
+            asked = {"search_order": "speed", "search_budget": "20"}
+            self.assertEqual(judged(inputs=some, **asked), "")
+            self.assertEqual(judged(inputs=some, **asked, search_further="on"), "")
+            self.assertEqual(judged(inputs=some, played=56, **asked), "")
+            self.assertIn("--search-budget", judged(inputs=some, search_order="speed", search_budget="30"))
+            self.assertIn("--search-further", judged(inputs=some, **asked, search_further="off"))
+            self.assertIn("--search-order", judged(inputs=some, search_order="simple", search_budget="20"))
+            self.assertIn("--search-order", judged(inputs=some, search_order="no/such/file", search_budget="20"))
+            whole = judged(inputs=some, search_order="speed")
+            self.assertIn("--search-budget", whole)
+            self.assertIn("FILE is a search of 20 of 56 teams, and the run is one of all", whole)
+            self.assertIn("20 of 56 teams", judged())  # a file that does not even name its budget
+            self.assertEqual(judged(inputs={"search_order": budget.label("speed")}, played=56, search_order="speed"), "")
+
+            def in_part(doc):
+                doc["partial"], doc["stages"] = doc["stages"], {}
+            self.assertIn("no finished result", judged(in_part, inputs=some, **asked))
+            with mock.patch.object(lineup.luajit, "stamp", return_value={"engine": "luajit x"}):
+                self.assertEqual(judged(inputs={"engine": "luajit x", "confirmed": {"battles": 5}}, played=56), "")
+                self.assertIn("the engine", judged(played=56))
+            self.assertIn("the engine", judged(inputs={"engine": "luajit x"}, played=56))
+
     def test_an_overlap_of_a_battle(self):
         run = ["x/cap-a", "x/cap-b", "--battle", "700:9", "--battle-kind", "k", "--ults", "backstage", *self.SETTINGS]
         doc = json.loads(json.dumps(self.STAGE_DOC))
@@ -3048,6 +3083,10 @@ class RefusalTest(RunBase):
 
     def test_r2_only_what_the_table_allows(self):
         dated = ["--buff-date", "auto@2026-12-20"]
+        for order in (["--search-order", "speed"], ["--search-order=simple"]):  # the store is not there
+            self.refuse(4, *SEARCH, command=[*STAGE, *order, "--search-budget", "20"], word="tools.learn order")
+        self.refuse(4, *SEARCH, command=[*STAGE, "--search-ord", "speed"], word="(R2)")
+        self.assertTrue(pc_remote.in_scope("afk-work/learn/orders/ab.json", pc.SIM_INPUTS))
         for command in (["tools.nothing"], ["scripts/pr_gate.py"], ["tools.fetch_records"],
                         ["tools.replay_all", "--work", "x"], ["tools.raid", "play"], ["tools.raid"],
                         ["tools.raid", "--plan", "search"],
@@ -6427,7 +6466,8 @@ class EqualityTest(ResultBase):
         self.assertEqual(self.inbox(), {"afk-work/modes/deep/unit.json"})
 
     def test_what_equal_means(self):
-        machine = ("inputs/captures", "inputs/cost")
+        machine = pc.LINEUP["machine"]
+        self.assertIn("inputs/confirmed", machine)  # how many battles a search plays ahead depends on its workers
         near = self.work / "near.json"
 
         def same(far, mine):

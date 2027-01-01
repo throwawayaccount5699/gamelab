@@ -10,7 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from tools import frontier as F
+from tools import frontier as F, history
 
 UID = 777
 TODAY = {"uid": UID, "state": "s-today", "login_ms": 1000, "pack_hash": "pk"}
@@ -60,6 +60,19 @@ def unranked(wins, stage=110, more=(), art=None, **kw):
     e["doc"]["placed"] = [*more, team]
     e["doc"]["artifacts"] = [{"order": [7, 6], "ranking": [{"artifact": 5, "level": 2, "wins": art, "damage": 9}]}] if art else []
     return e
+
+
+class Engine(unittest.TestCase):
+    """SIM-23: a result of another engine is stale; one without a stamp is of the stock engine."""
+
+    def test_a_result_is_fresh_on_its_own_engine_only(self):
+        stamp = {"engine": "luajit x"}
+        sure = {**stamp, "confirmed": {"battles": 5}}
+        for its, now, fresh in (({}, {}, True), (sure, stamp, True), (sure, {}, False), ({}, stamp, False), (stamp, stamp, False)):
+            with self.subTest(its=its, now=now), mock.patch("gamelab.luajit.stamp", return_value=now):
+                e = saved(110)
+                e["inputs"].update(its)
+                self.assertEqual(verdicts_of([e])[0][110]["fresh"], fresh)
 
 
 class PlacedOnly(unittest.TestCase):
@@ -689,15 +702,18 @@ class Store:
     def __init__(self):
         self.db = sqlite3.connect(":memory:")
         self.db.executescript("""CREATE TABLE battles (battle_key, result, seed, data_blob, team_blob, units,
-            artifact_id, artifact_level, artifact_swap, ults, pack_hash, error);
-            CREATE TABLE sightings (battle_key, stage, source, site);""")
+            artifact_id, artifact_level, artifact_swap, ults, pack_hash, error, engine_digest);
+            CREATE TABLE sightings (battle_key, stage, source, site);
+            CREATE TABLE runs (engine_digest, options);""")
         self.n = 0
 
-    def add(self, cfg, result, stage=100, seed=1, data="d", pack="pk", error=None, site="team", source="optimizer"):
+    def add(self, cfg, result, stage=100, seed=1, data="d", pack="pk", error=None, site="team", source="optimizer",
+            engine=None):
         self.n += 1
         key = f"k{self.n:04d}"
-        self.db.execute("INSERT INTO battles VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                        (key, result, seed, data, "t", f'[["hero",{cfg},1]]', 1, 25, 0, '"u"', pack, error))
+        self.db.execute("INSERT INTO battles VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (key, result, seed, data, "t", f'[["hero",{cfg},1]]', 1, 25, 0, '"u"', pack, error,
+                         engine or history.engine_digest()))
         self.db.execute("INSERT INTO sightings VALUES (?,?,?,?)", (key, str(stage), source, site))
         return key
 
@@ -719,6 +735,16 @@ class Selection(unittest.TestCase):
         got, why = self.pick(st)
         self.assertEqual((got["witness"]["key"], got["positive"]["key"], [n["key"] for n in got["negatives"]]),
                          (w, p, ns[:30]))
+
+    def test_battles_of_the_other_engine_are_no_rows_and_older_ones_of_this_engine_are(self):
+        st = Store()
+        st.db.executemany("INSERT INTO runs VALUES (?,?)", [
+            ("old", None), ("older", '{"top":20}'), ("jit", '{"engine":"luajit x","top":20}'), ("jit2", '{"engine":"luajit y"}')])
+        stock = {st.add(1, 1, engine="old"), st.add(2, 2, engine="older"), st.add(3, 2)}
+        jit = {st.add(4, 2, engine="jit"), st.add(5, 2, engine="jit2")}
+        self.assertEqual({r["key"] for r in F.stage_rows(st.db, 100, "pk")}, stock)
+        with mock.patch("gamelab.luajit.stamp", return_value={"engine": "luajit z"}):
+            self.assertEqual({r["key"] for r in F.stage_rows(st.db, 100, "pk")}, jit)
 
     def test_wins_only_and_losses_only_give_no_set(self):
         st = Store()

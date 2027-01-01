@@ -32,7 +32,7 @@ class Effort(unittest.TestCase):
         self.assertEqual((ns.place_when, ns.place_search, ns.place, ns.place_top, ns.place_moves),
                          ("always", "squares", 3, 10, 100))
         opts = {a: getattr(ns, a) for a in lineup.RESULT_OPTIONS}
-        del opts["what_if"], opts["score"], opts["pool"], opts["battle_field"]  # OPT-32, OPT-47: left out of the key at their defaults
+        del opts["what_if"], opts["score"], opts["pool"], opts["battle_field"], opts["search_order"], opts["search_budget"], opts["search_further"]  # left out of the key at their defaults
         self.assertEqual(opts["place_when"], "always")
         del opts["place_when"]  # what stage_pngs.main does for `always`
         # OPT-27 adds pet_search/pet_top to RESULT_OPTIONS on purpose (pet stage on by default, so every saved result

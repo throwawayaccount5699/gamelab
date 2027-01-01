@@ -57,6 +57,9 @@ def runtime():
     lua = host.new_runtime()
     host.load(lua)
     return lua
+engine = sys.modules.get("gamelab.luajit")  # not in every base
+if engine:
+    engine.may_play = True
 lua = runtime()
 for line in sys.stdin:
     with open(line.rstrip("\\n"), "rb") as f:

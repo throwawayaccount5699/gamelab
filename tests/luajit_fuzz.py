@@ -1,9 +1,10 @@
-"""Random programs about tables, on Lua 5.4 and on LuaJIT (SIM-23). tests/test_luajit.py runs a few; many of them:
+"""Random programs about tables and bit operations, on Lua 5.4 and on LuaJIT (SIM-23). tests/test_luajit.py runs a few; many of them:
 
     .venv/bin/python -m tests.luajit_fuzz FIRST COUNT     # the seeds FIRST ... FIRST + COUNT - 1; exit 1 for a difference
 
 The keys are integers, floats and booleans: their places are the same in every run of Lua 5.4. With strings and objects they are not
-(that is what the tests of keys of all types are for)."""
+(that is what the tests of keys of all types are for). So a table with names as keys is only read, and one with a table as a key has
+only that one."""
 import random
 import sys
 
@@ -11,13 +12,13 @@ import sys
 MODES = {"interpreter": None, "jit": ("hotloop=9", "hotexit=3"), "jit, hot loops": ("hotloop=2", "hotexit=2", "maxside=100", "tryside=4")}
 
 HEAD = """local OUT={} local sum=0
-local function acc(v) if v==nil then sum=sum*3%65521 elseif type(v)=='number' and v==v and v<1e9 and v>-1e9 then sum=math.tointeger((sum*7+math.floor(v))%65521) else sum=(sum+11)%65521 end end
+local function acc(v) if v==nil then sum=sum*3%65521 elseif type(v)=='string' then for j=1,#v do sum=(sum*31+v:byte(j))%65521 end elseif type(v)=='number' and v==v and v<1e9 and v>-1e9 then sum=math.tointeger((sum*7+math.floor(v))%65521) else sum=(sum+11)%65521 end end
 local function va(m,...) if m==0 then return ... elseif m==1 then return 1 elseif m==2 then return 1,nil elseif m==3 then return nil,2,3 elseif m==4 then return 1,2,3,4 end return m,m,nil,m,m,m end
 local function wrap(...) return {...} end
 local function wrap2(...) return {7,...} end
 local function count(...) local q={...} return #q end
 local u={1,2,3,4,5,6,7} local n=3
-local function text(v) return type(v)=='number' and string.format('%.14g',v) or tostring(v) end
+local function text(v) return type(v)=='number' and string.format('%.14g',v) or type(v)=='table' and '{'..#v..'}' or type(v)=='function' and 'f' or tostring(v) end
 local function dump(t) local o={} for k,v in pairs(t) do o[#o+1]=text(k)..'='..text(v) end return table.concat(o,' ') end"""
 
 
@@ -54,8 +55,59 @@ def program(seed):
                 9: lambda: f"{c(['wrap', 'wrap2'])}({','.join(items(0, 9)) or 'va(i%8)'})",
                 10: lambda: "{" + ",".join(["1"] * 50 + items(1, 60)) + "}"}[k]()
 
+    def rich():
+        """A constructor with fields, a list, more tables and calls, often in more than one group of 50 items."""
+        one = [lambda: f"[{c(['0.5', 'true', '-1', '99', 'i%4+70'])}]={value()}", value, lambda: "{}", lambda: f"{{{value()}}}", lambda: "i", lambda: "(va(i%6))"]
+        out = [c(one)() for _ in range(r.randrange(1, 6))] + ["i"] * c([0, 0, 47, 50, 97]) + [c(one)() for _ in range(r.randrange(3))]
+        return "{" + ",".join(out + c([[], ["va(i%7)"], ["count(i,i)"]])) + "}"
+
+    def assign():
+        """`x` is a local that inner functions share."""
+        a, b = f"({value()})", f"({value()})"
+        return "x=" + c([f"{a} or {b}", f"{a} and {b}", f"x or {b}", f"x and {b}", f"{a} and x or {b}", f"i<{r.randrange(3, 30)}", f"not (i%5<{r.randrange(5)})", f"i%3=={r.randrange(3)}",
+                         "not x", f"x=={a}", b, "va(i%7)", rich()])
+
+    def shared():
+        """Closures that change a local or a table, called or kept in a table, between uses by its own name."""
+        k = r.randrange(1, 6)
+        return c([lambda: f"local x,y={value()},i local f,g=function(v) x=v end,function() return x,y end f({value()}) {assign()} acc(x) acc((g())) f({value()}) {assign()} acc((g())) f(i) acc(x)",
+                  lambda: f"local x={value()} local o={{set=function(v) x=v end,get=function() return x end}} o.set(i) {assign()} acc(o.get()) o.set({value()}) acc(x) t[{k}]=o.get()",
+                  lambda: f"local q={c([constructor, rich])()} local f=function(k,v) q[k]=v return #q end acc(f({k},{value()})) acc(q[{k}]) f({key()},i) acc(#q) acc(q[{k}]) q[{k}]=n acc(f(9,nil)) acc(q[{k}]) acc(#q)",
+                  lambda: f"local q={{0}} local f=function(v) q[1]=v end f(i) acc(q[1]) f({value()}) acc(q[1]) t[{k}]=q[1]",
+                  lambda: f"local q={{n=0,m=i}} local f=function(v) q.n=v end f({value()}) acc(q.n) f(i) acc(q.n) q.n={value()} acc(q.n) acc(q.m)",
+                  lambda: f"local f=function(k,v) t[k]=v end f({key()},{value()}) acc(#t) f({k},i) acc(t[{k}]) f=function() t={{{value()},i}} end f() acc(t[{c([1, 2])}])"])()
+
+    def as_key():
+        k = r.randrange(1, 4)
+        return c([lambda: f"local q={{0,{value()}}} local set={{}} set[q]={c(['true', 'i', 'q'])} local w=next(set) w[{k}]=i acc(q[{k}]) acc(#q) w[{k}]={value()} acc(q[{k}])",
+                  lambda: f"local q={{n=0}} local set={{}} set[q]=true for w in pairs(set) do w.n=i end acc(q.n) set[q]=nil acc(next(set))",
+                  lambda: f"local q={rich()} local set={{[q]=i}} for w,v in pairs(set) do w[{k}]=v end acc(q[{k}]) acc(set[q]) acc(#q)"])()
+
+    def bits():
+        """Bit operations on integers around the borders: of 32 bits, of LuaJIT's `tobit` (2^51) and of the exact integers. All answers are below 2^53."""
+        def number():
+            power = c([31, 32, 51, 52, 53])
+            low = c([str(r.randrange(1, 300)), f"i%{r.randrange(2, 99)}", "i", "n", "b"])
+            return c(["", "-"]) + f"((1<<{power}){'-1-' if power == 53 else c(['+', '-'])}{low})"
+
+        def small():
+            return c([str(r.randrange(300)), "i", "-i", "n", "-1", "(1<<40)+i", number()])
+        return (f"local b=i%50 local x,y={number()},{number()} for j=1,{r.randrange(1, 9)} do "
+                + " ".join(c([lambda: f"acc(tostring({c(['x', 'y', number()])}{c('&|~')}{c(['x', 'y', small()])}))",
+                              lambda: f"acc(tostring(x{c('&|~')}{small()}{c('&|~')}y))",
+                              lambda: f"acc((x{c('&|~')}{small()})&{c([7, 8, 1023, 65535])})",
+                              lambda: f"acc(tostring({c(['x', 'y', number()])}{c(['<<', '>>'])}{c(['j+10', 'i%50+11', r.randrange(11, 66)])}))",
+                              lambda: f"acc(tostring(~{c(['x', 'y'])}))",
+                              lambda: f"x=x{c('&|~')}{small()}",
+                              lambda: "y=y//2+j"])() for _ in range(r.randrange(1, 7))) + " end")
+
     def op():
-        k = r.randrange(28)
+        k = r.randrange(44)
+        if k >= 40:
+            return f"do {bits()} end"
+        if k >= 28:
+            return "do " + (shared() if k < 34 else as_key() if k < 36 else f"local q={rich()} acc(#q) acc(q[{r.randrange(1, 5)}]) acc(q[0.5]) acc(dump(q))" if k < 38 else
+                            f"local q={{x=i,{rich()[1:]} acc(q.x) acc(#q) acc(q[1]) acc(q[2])") + " end"
         if k < 9:
             return f"t[{key()}]={value()}"
         return {

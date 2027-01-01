@@ -3,12 +3,35 @@
 Why: a search plays every team of a pool; a good order would find the best team in a fraction of the battles. The
 model only orders teams; the simulator plays them and decides.
 
-    WORK/learn/net-env/bin/python -m tools.learn_net DATA --out FILE [--model speed|regression|lambdarank|net|live|trees]
-                                                     [--variant A|B] [--parts block,lines,late] [--seed N]
-    WORK/learn/net-env/bin/python -m tools.learn_net DATA --out FILE --mean FILE FILE...
+    WORK/learn/net-env/bin/python -m tools.learn_net train DATA --out MODEL [--part late] [--seed N]
+    WORK/learn/net-env/bin/python -m tools.learn_net order MODEL DATA --out FILE [--stages 1-5,9] [--missing N]
+    WORK/learn/net-env/bin/python -m tools.learn_net scores DATA --out FILE [--model speed|regression|lambdarank|net|live|trees]
+                                                            [--variant A|B] [--parts block,lines,late] [--seed N]
+    WORK/learn/net-env/bin/python -m tools.learn_net scores DATA --out FILE --mean FILE FILE...
 
-DATA is the file of `tools.learn export`; FILE gets the scores of the test searches of each part, with the digest of
-the split. `--mean` writes the mean of files of scores, each on the same scale within a search. The command needs numpy
+An order file for a search, from the stored searches (every stage of `--stages` by its id):
+
+    .venv/bin/python -m tools.learn export --out DATA
+    WORK/learn/net-env/bin/python -m tools.learn_net train DATA --out MODEL
+    WORK/learn/net-env/bin/python -m tools.learn_net order MODEL DATA --out FILE --stages 1-5,9
+
+A stage won within its budget is not a complete search and adds no history. So refresh the file (`export`, `order`)
+after new audits or searches played to the end, about every 10 stages. Retrain (`export`, `train`, `order`)
+about every 20 new stages of a line, when `order` refuses the model, and for a new pool or season. `export` takes the main pool
+of the newest season with a search. For another pool than the main one, take `speed`: it needs no file.
+
+`train` learns from every search of DATA (`--part late`: from the training part of the late test alone, to judge it) and
+writes the trees with the digest of the searches they learned from. LambdaRank or its mean with a regression, and the
+settings of both, are chosen by `split.forward` inside the training searches. `order` writes the file that `tools.lineup
+--search-order` reads: scores of every team for the stages asked for (a model of the late part: that test's stages),
+searched or not. It reads the results of earlier stages of the line in its season only; a model whose own searches changed
+in DATA is refused. The file says its model, the model's `part` (not null: made to judge the model, not for a search), its
+`seasons` and the stages left out (`missing`). A warning says when the newest history is of an account state that the model did
+not learn from. `--missing N` leaves out the newest N of the earlier
+stages, to measure what an old file costs (`tools.learn rank --search-order FILE --missing N`).
+
+`scores` is the back-test of all parts: FILE gets the scores of the test searches of each part, with the digest of the
+split. `--mean` writes the mean of files of scores, each on the same scale within a search. The command needs numpy
 with lightgbm or torch: a separate environment in the work folder, not the project's.
 
 Every feature of a team that comes from other searches is a weighted mean of their results for that same team, so it is
@@ -24,9 +47,10 @@ does not beat it has learned nothing more than an average.
 `live` starts with `lambdarank` and learns during the search: after 20, 40, 80 and 160 battles the results
 so far reorder the rest.
 
-Settings (tree size, rounds, epochs) are chosen on an inner split of the training searches, never on the test.
+The settings of `scores` (tree size, rounds, epochs) are chosen on an inner split of the training searches, never on the test.
 """
 import argparse
+import hashlib
 import itertools
 import json
 import os
@@ -51,12 +75,19 @@ SAMPLE = (100, 200)  # training teams per search: its best, and others at random
 
 
 class Data:
-    """The searches as arrays; axis 0 is the search, axis 1 the team in key order."""
+    """The searches as arrays; axis 0 is the search, axis 1 the team in key order. Each stage of `ask` is one more
+    search at the end, without results: what is known before it is played."""
 
-    def __init__(self, raw):
-        self.searches = ss = raw["searches"]
+    def __init__(self, raw, ask=(), missing=0):
         self.pool = raw["pool"]
         self.teams = np.array(list(itertools.combinations(range(len(self.pool)), raw["k"])))
+        none = dict.fromkeys(("win", "secs", "damage"), [0] * len(self.teams))
+        self.searches = ss = raw["searches"] + [
+            dict(raw["stages"][str(s)], stage=s, run="", asked=True, **none) for s in ask]
+        self.hist = rank.history(ss, missing)
+        for s, (_, window) in zip(ss, self.hist):
+            if s.get("asked") and window:  # the account as it was in the newest search that the stage may know
+                s["state"] = max((ss[j] for j in window), key=lambda p: (str(p.get("started")), p["stage"])).get("state")
         self.win = np.array([s["win"] for s in ss], np.float32)
         self.secs = np.array([s["secs"] for s in ss], np.float32)
         damage = np.array([s["damage"] for s in ss], np.float64)
@@ -76,10 +107,10 @@ class Data:
         self.speed = np.where(self.win > 0, np.exp(-np.maximum(self.secs - fast, 0) / 8), 0).astype(np.float32)
         self.member = np.zeros((len(self.teams), len(self.pool)), np.float32)
         np.put_along_axis(self.member, self.teams, 1, 1)
+        self.season = np.array([s["season"] for s in ss])
         self.line = np.array([s["line"] for s in ss])
         self.number = np.array([s["number"] for s in ss])
         self.state = np.array([str(s.get("state")) for s in ss])
-        self.hist = rank.history(ss)
         self.targets = np.array(rank.targets(ss, self.hist), int)
         heroes = raw["heroes"]
         kinds = {k: {v: n for n, v in enumerate(sorted({str(h.get(k)) for h in heroes.values()}), 1)} for k in KINDS}
@@ -88,6 +119,7 @@ class Data:
             h = heroes.get(str(tid)) or {}
             return [kinds[k].get(str(h.get(k)), 0) for k in KINDS]
         self.kind_sizes = [len(kinds[k]) + 1 for k in KINDS]
+        self.kind_names = [list(kinds[k]) for k in KINDS]
         self.hero_attrs = np.array([attrs(t) for t in self.pool])
         most = max(len(s["enemies"]) for s in ss)
         self.enemy = np.zeros((len(ss), most), int)
@@ -125,14 +157,11 @@ def known_weights(d, train, far=False):
     `far`: none of its line at all, so that a training row looks like a search on a line never seen."""
     n = len(d.searches)
     allowed = np.zeros((n, n), bool)
-    allowed[:, train] = True
-    near = (d.line[:, None] == d.line[None]) & (abs(d.number[:, None] - d.number[None]) <= NEAR_BLOCK)
-    allowed &= ~near
-    if far:
-        allowed &= d.line[:, None] != d.line[None]
+    for i, js in enumerate(split.known(d.searches, train, NEAR_BLOCK, far)):
+        allowed[i, list(js)] = True
     ids = sorted(set(d.enemy.ravel()) - {0})
     bag = np.stack([(d.enemy == t).any(1) for t in ids], 1).astype(np.float32)
-    idf = np.log(n / np.maximum(bag.sum(0), 1))
+    idf = np.log(len(train) / np.maximum(bag[train].sum(0), 1))
     vec = bag * idf
     vec /= np.maximum(np.linalg.norm(vec, axis=1, keepdims=True), 1e-9)
     like = vec @ vec.T
@@ -162,7 +191,7 @@ def features(d, train, variant, far=False):
         for what, a in (("win", d.win), ("fast", d.speed), ("share", d.share)):
             if what == "share" and k not in ("known both", "past decay5"):
                 continue
-            m = w @ a
+            m = np.round(w @ a, 5)  # the last digits change with the number of searches, and would part equal teams
             add(f"{k} {what}", m)
             if what == "fast":
                 add(f"{k} place", (-m).argsort(1, kind="stable").argsort(1, kind="stable") / m.shape[1])
@@ -178,8 +207,12 @@ def features(d, train, variant, far=False):
         add(f"enemy {a}", ((d.enemy_stats[..., n] * there).sum(1) / there.sum(1))[:, None])
     for n, k in enumerate(KINDS[:4]):
         for v in range(1, d.kind_sizes[n]):
-            add(f"enemy {k} {v}", ((d.enemy_attrs[..., n] == v) & there).sum(1)[:, None])
-    return np.stack(cols, -1), names
+            add(f"enemy {k} {d.kind_names[n][v - 1]}", ((d.enemy_attrs[..., n] == v) & there).sum(1)[:, None])
+    x = np.stack(cols, -1)
+    bad = [name for name, ok in zip(names, np.isfinite(x).all((0, 1))) if not ok]
+    if bad:  # trees read NaN as "missing" and would give an order all the same
+        raise ValueError(f"features that are no number: {', '.join(bad)}")
+    return x, names
 
 
 def scale(s):
@@ -215,8 +248,7 @@ def rank_places(score):
 def hold_out(d, train, f):
     """`(held, rest)`: the searches of `train` in block fold `f`, and those at least a margin away from it."""
     held = [i for i in train if split.fold(d.number[i]) == f]
-    places = {(d.line[i], d.number[i] + m) for i in held for m in range(-split.MARGIN, split.MARGIN + 1)}
-    return np.array(held, int), np.array([i for i in train if (d.line[i], d.number[i]) not in places], int)
+    return np.array(held, int), np.array(split.hold_out(d.searches, train, held), int)
 
 
 def inner(d, train):
@@ -242,19 +274,19 @@ def sample(d, idx, seed):
     return out
 
 
-def boost(d, train, variant, objective, seed, far, leaves, aim, rounds):
-    """`(booster, feature names, predict)`: trees on the searches `train` that somebody won."""
-    x, names = features(d, train, variant, far)
+def boost(d, x, train, objective, seed, leaves, aim, rounds):
+    """Trees on the features `x` of the searches `train` that somebody won."""
     idx = won(d, train)
     teams = sample(d, idx, seed)
     rows = np.concatenate([x[i][t] for i, t in zip(idx, teams)])
     y = np.concatenate([d.grade[i][t] for i, t in zip(idx, teams)])
-    booster = train_trees(rows, y, [len(t) for t in teams], objective, seed, leaves, aim, rounds)
+    return train_trees(rows, y, [len(t) for t in teams], objective, seed, leaves, aim, rounds)
 
-    def predict(idx, rounds=None):
-        return booster.predict(x[idx].reshape(-1, x.shape[-1]), num_iteration=rounds,
-                               num_threads=THREADS).reshape(len(idx), -1)
-    return booster, names, predict
+
+def predict(booster, x, idx, rounds=None):
+    """Scores (search x team) of the searches `idx`."""
+    return booster.predict(x[idx].reshape(-1, x.shape[-1]), num_iteration=rounds,
+                           num_threads=THREADS).reshape(len(idx), -1)
 
 
 def train_trees(rows, y, groups, objective, seed, leaves, aim, rounds):
@@ -268,24 +300,83 @@ def train_trees(rows, y, groups, objective, seed, leaves, aim, rounds):
     return lgb.train(params, lgb.Dataset(rows, y, group=groups), rounds)
 
 
-def choose(d, train, variant, objective, seed, log, far):
-    """`(leaves, aim, rounds)` that are best on the inner split."""
-    fit, check = inner(d, train)
+def choose(d, folds, variant, objective, seed, log, far=False):
+    """`((leaves, aim, rounds), scores)`: the settings that are best on the inner `folds` [(fit, check)], and their scores
+    of all the checked searches."""
     tried = {}
-    for leaves, aim in itertools.product((7, 31), range(len(GAINS))):
-        _, _, predict = boost(d, fit, variant, objective, seed, far, leaves, aim, ROUNDS[-1])
-        tried.update({(leaves, aim, r): quality(d, predict(check, r), check) for r in ROUNDS})
-    best = min(tried, key=tried.get)
-    log(f"inner {tried[best]:.3f}: {best[0]} leaves, gains {best[1]}, {best[2]} rounds")
-    return best
+    for fit, check in folds:
+        x, _ = features(d, fit, variant, far)
+        for leaves, aim in itertools.product((7, 31), range(len(GAINS))):
+            booster = boost(d, x, fit, objective, seed, leaves, aim, ROUNDS[-1])
+            for r in ROUNDS:
+                tried.setdefault((leaves, aim, r), []).append(predict(booster, x, check, r))
+    checks = np.concatenate([check for _, check in folds])
+    tried = {k: np.concatenate(v) for k, v in tried.items()}
+    worth = {k: quality(d, v, checks) for k, v in tried.items()}
+    best = min(worth, key=worth.get)
+    log(f"inner {worth[best]:.3f} on {len(checks)}: {objective}, {best[0]} leaves, gains {best[1]}, {best[2]} rounds")
+    return best, tried[best]
 
 
 def fit_trees(d, train, test, variant, objective, seed, log, far):
-    booster, names, predict = boost(d, train, variant, objective, seed, far,
-                                    *choose(d, train, variant, objective, seed, log, far))
+    best, _ = choose(d, [inner(d, train)], variant, objective, seed, log, far)
+    x, names = features(d, train, variant, far)
+    booster = boost(d, x, train, objective, seed, *best)
     gain = booster.feature_importance("gain")
     log("gain: " + ", ".join(names[i] for i in np.argsort(-gain)[:6]))
-    return predict(test)
+    return predict(booster, x, test)
+
+
+def learn(d, train, seed, log):
+    """The model that `train` saves, from the searches `train`: LambdaRank with history, or its mean with the regression,
+    whichever is better on the inner split; the test is never read."""
+    folds = [(np.array(fit, int), np.intersect1d(check, d.targets)) for fit, check in split.forward(d.searches, train)]
+    folds = [(fit, check) for fit, check in folds if len(check) and len(won(d, fit))]
+    if not folds:
+        raise ValueError("too few searches to choose the settings on")
+    checks = np.concatenate([check for _, check in folds])
+    got = {o: choose(d, folds, "B", o, seed, log) for o in MIX["trees"]}
+    worth = {"lambdarank": quality(d, got["lambdarank"][1], checks),
+             "trees": quality(d, sum(scale(s) for _, s in got.values()), checks)}
+    name = min(worth, key=worth.get)
+    log(f"inner, lower is better: {', '.join(f'{k} {v:.3f}' for k, v in worth.items())}; taken: {name}")
+    train = np.array(train, int)
+    x, names = features(d, train, "B")
+    return {"model": name, "seed": seed, "pool": d.pool, "size": d.teams.shape[1], "features": names,
+            "settings": {o: got[o][0] for o in MIX.get(name, (name,))},
+            "trees": {o: boost(d, x, train, o, seed, *got[o][0]).model_to_string() for o in MIX.get(name, (name,))},
+            "digest": split.digest([d.searches[i] for i in train]), "searches": [split.name(d.searches[i]) for i in train]}
+
+
+def order_stages(model, raw, stages, missing=0, log=print):
+    """`{stage: a score for every team}` from a saved model and the results on earlier stages in `raw`."""
+    import lightgbm as lgb
+    if (model["pool"], model["size"]) != (raw["pool"], raw["k"]):
+        raise ValueError("the model is of another pool or team size")
+    lack = [s for s in stages if str(s) not in raw.get("stages", {})]
+    if lack:
+        raise ValueError(f"stages without enemy units in the data: {lack}")
+    names = set(model["searches"])
+    train = [i for i, s in enumerate(raw["searches"]) if split.name(s) in names]
+    if split.digest([raw["searches"][i] for i in train]) != model["digest"]:
+        raise ValueError("the searches that the model learned from are not the same in this data: train it again")
+    d = Data(raw, stages, missing)
+    x, columns = features(d, np.array(train, int), "B")
+    if columns != model["features"]:
+        raise ValueError("the heroes' attributes are not those the model learned from: train it again")
+    idx = np.arange(len(raw["searches"]), len(d.searches))
+    scores = sum(scale(predict(lgb.Booster(model_str=text), x, idx)) for text in model["trees"].values())
+    for season, line in sorted({split.line_of(d.searches[i]) for i in idx}):
+        on = [i for i in idx if (d.season[i], d.line[i]) == (season, line)]
+        gaps = [int(d.number[i] - d.number[d.hist[i][1]].max()) for i in on if d.hist[i][1]]
+        log(f"season {season}, line {line}: {len(on)} stages, {sum(len(d.hist[i][0]) < rank.NEAR for i in on)} of them with fewer than "
+            f"{rank.NEAR} earlier searches" + (f"; the newest one is up to {max(gaps)} stages before" if gaps else ""))
+    learned = {str(raw["searches"][i].get("state")) for i in train}
+    other = [i for i in idx if d.hist[i][1] and d.state[i] not in learned]
+    if other:
+        log(f"warning: the newest history of {len(other)} of {len(idx)} stages comes from an account state that the model "
+            "did not learn from")
+    return {s: [round(float(v), 6) for v in row] for s, row in zip(stages, scores)}
 
 
 def build_net(d, width, n_features, ids):
@@ -432,8 +523,11 @@ def live_order(d, i, weights, score, booster):
 def fit_live(d, train, test, variant, seed, log, far):
     """Trees for the first battles, then trees that also see the results so far. Those learn from training searches
     whose first scores come from trees that did not train on them, as it will be in the test."""
-    settings = choose(d, train, variant, "lambdarank", seed, log, far)
+    settings, _ = choose(d, [inner(d, train)], variant, "lambdarank", seed, log, far)
 
+    def first_scores(train, idx):
+        x, _ = features(d, train, variant, far)
+        return scale(predict(boost(d, x, train, "lambdarank", seed, *settings), x, idx))
     weights = known_weights(d, train, far)["state"]
     weights /= np.maximum(weights.sum(1, keepdims=True), 1e-12)
     if variant == "B":
@@ -446,7 +540,7 @@ def fit_live(d, train, test, variant, seed, log, far):
         held = won(d, held)
         if not len(held) or not len(rest):
             continue
-        for i, score in zip(held, scale(boost(d, rest, variant, "lambdarank", seed, far, *settings)[2](held))):
+        for i, score in zip(held, first_scores(rest, held)):
             order = np.argsort(-score, kind="stable")
             for n in LOOKS:
                 if d.grade[i][order[:n]].max() == 5:  # found: the rest of the order no longer matters
@@ -457,7 +551,7 @@ def fit_live(d, train, test, variant, seed, log, far):
                 rows.append(seen_features(d, i, weights[i], score, order[:n])[take])
                 y.append(d.grade[i][take])
                 groups.append(len(take))
-    first = scale(boost(d, train, variant, "lambdarank", seed, far, *settings)[2](test))
+    first = first_scores(train, test)
     if not rows:  # the first battles always find the best team: nothing to learn from
         return first
     booster = train_trees(np.concatenate(rows), np.concatenate(y), groups, "lambdarank", seed, 15, settings[1], 200)
@@ -482,16 +576,60 @@ def fit(d, train, test, model, variant, seed, log, far=False):
     return fit_trees(d, train, test, variant, model, seed, log, far)
 
 
+def saved_model(a, raw):
+    d = Data(raw)
+    train = split.parts(d.searches)[a.part]["train"] if a.part else list(range(len(d.searches)))
+    model = learn(d, train, a.seed, lambda t: print(t, flush=True))
+    print(f"{model['model']} of {len(train)} searches, digest {model['digest']}")
+    return dict(model, part=a.part, split=split.digest(d.searches))
+
+
+def order_file(a, raw):
+    text = Path(a.model).read_bytes()
+    model = json.loads(text)
+    stages = a.stages
+    if stages is None:
+        if not model["part"]:
+            raise ValueError("say which stages: --stages")
+        stages = sorted({raw["searches"][i]["stage"] for i in split.parts(raw["searches"])[model["part"]]["test"]})
+    return {"pool": model["pool"], "size": model["size"], "scores": order_stages(model, raw, stages, a.missing),
+            "model": hashlib.sha256(text).hexdigest()[:16], "part": model["part"], "split": model["split"],
+            "seasons": sorted({raw["stages"][str(s)]["season"] for s in stages}), "missing": a.missing}
+
+
+def stage_list(text):
+    """`1-5,9` as a list of stages."""
+    out = []
+    for part in text.split(","):
+        first, _, last = part.partition("-")
+        out += range(int(first), int(last or first) + 1)
+    return sorted(set(out))
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="tools.learn_net", description=__doc__.split("\n")[0])
-    ap.add_argument("data")
-    ap.add_argument("--out", required=True)
-    ap.add_argument("--model", choices=("speed", "regression", "lambdarank", "net", "live", *MIX), default="lambdarank")
-    ap.add_argument("--variant", choices=("A", "B"), default="B")
-    ap.add_argument("--parts", default="block,lines,late")
-    ap.add_argument("--seed", type=int, default=1)
-    ap.add_argument("--mean", nargs="+", help="files of scores to take the mean of; nothing is trained")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    t = sub.add_parser("train", help="learn from every search and save the model")
+    t.add_argument("data")
+    t.add_argument("--part", choices=("late",), help="only the training part of this test, to judge the model on the rest")
+    o = sub.add_parser("order", help="write the scores of all teams for given stages, for a search")
+    o.add_argument("model", help="a file by `train`")
+    o.add_argument("data")
+    o.add_argument("--stages", type=stage_list, help="such as 1-5,9 (a model of the late part: that test's stages)")
+    o.add_argument("--missing", type=int, default=0, help="leave out the newest N of the earlier stages")
+    s = sub.add_parser("scores", help="the back-test of all parts")
+    s.add_argument("data")
+    s.add_argument("--model", choices=("speed", "regression", "lambdarank", "net", "live", *MIX), default="lambdarank")
+    s.add_argument("--variant", choices=("A", "B"), default="B")
+    s.add_argument("--parts", default="block,lines,late")
+    s.add_argument("--mean", nargs="+", help="files of scores to take the mean of; nothing is trained")
+    for p in (t, o, s):
+        p.add_argument("--out", required=True, help="the file to write (outside the repo)")
+    for p in (t, s):
+        p.add_argument("--seed", type=int, default=1)
     a = ap.parse_args(argv)
+    if a.cmd == "order" and a.missing < 0:
+        ap.error("--missing counts stages, 0 or more")
     try:
         out = paths.ensure_outside_repo(a.out)
     except paths.InsideRepoError as e:
@@ -499,6 +637,20 @@ def main(argv=None):
         return 2
     with open(a.data, encoding="utf-8") as f:
         raw = json.load(f)
+    try:
+        split.need_season(raw)
+    except ValueError as e:
+        print(e, file=sys.stderr)
+        return 2
+    if a.cmd != "scores":
+        try:
+            result = saved_model(a, raw) if a.cmd == "train" else order_file(a, raw)
+        except ValueError as e:
+            print(e, file=sys.stderr)
+            return 2
+        out.write_text(json.dumps(result, separators=(",", ":")), encoding="utf-8")
+        print(f"{out}: {hashlib.sha256(out.read_bytes()).hexdigest()[:16]}")
+        return 0
     if a.mean:
         try:
             result = mean_of([json.loads(Path(p).read_text(encoding="utf-8")) for p in a.mean],

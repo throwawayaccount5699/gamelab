@@ -148,6 +148,13 @@ CASES.update({
     "tables of all kinds": MIX % 77,
     "tables of all kinds 2": MIX % 4242,
 })
+CASES.update({
+    "a step of zero": "local function loop(a, b, c) for i = a, b, c do return i end return 'no round' end for i = 1, 60 do for _, step in ipairs{0, 0.0, -0.0, 1, -1, 0.5, '0', '1'} do "
+                      "p(select(2, pcall(loop, 1, 10, step)) == 1, (pcall(loop, 10, 1, step)), (pcall(loop, 1.5, 2, step))) end end "
+                      "p((pcall(function() for i = 1, 10, 0 do return i end end)), (pcall(function() for i = 1, 10, 0.0 do return i end end)), (pcall(function(x) for i = 1, 10, 1 - x do return i end end, 1)))",
+    "utf8.codepoint from the end": "for _, s in ipairs{'aé中', 'x', ''} do for i = -7, 8 do for j = -7, 8 do local r = table.pack(pcall(utf8.codepoint, s, i, j)) p(i, j, r[1], r[1] and table.concat(r, ' ', 2)) end end end "
+                                   "p(utf8.codepoint('aé中', -3), utf8.codepoint('aé中', 1, -1))",
+})
 # Each in a loop that is compiled also with the options of the simulator (hotloop=3000).
 LOOPS = {
     "a key off and on around #": "local t={[1]=1,[2]=2,[3]=3} for i=1,N do t[3]=nil local n=#t t[3]=i acc(n) end",
@@ -165,6 +172,27 @@ LOOPS = {
     "{...} in a table from before": "local t local function g(...) t={...} end for i=1,N do g(1,nil,3) t[4]=4 acc(#t) t[4]=nil acc(#t) end",
     "pack, unpack and select": "local function g(...) local t=table.pack(...) return #t+select('#',table.unpack(t))*10+select('#',table.unpack(t,1,t.n))*100 end for i=1,N do acc(g(1,nil,3)) acc(g(nil,2,3,nil)) end",
 }
+LOOPS.update({
+    "bits of numbers from 2^51 on": "local f,k=(1<<51)|(1<<3),(1<<52)-1 for i=1,N do acc(f&8) acc((f|1)-f) acc((f~5)-f) acc((k+i&1023)==(i-1&1023)) acc((-f-i&15)==(-8-i&15)) end",
+    "bits of a sum of halves": "local h=0.5 for i=1,N do local a=(i%9+h)+h acc(a&7) acc(a|8) acc(a~3) acc(a<<60>>60) acc(-a>>60) end",
+    "shifts of numbers from 2^51 on": "local t={1<<51,(1<<52)+5,(1<<53)-1,-(1<<51)-3} for i=1,N do local a=t[i%4+1]-i%3 acc(a>>20) acc(a>>50) acc(a<<11) acc(a<<20) acc(a<<62) acc(a<<-30) end",
+})
+# A new table that code reaches in another way than by its local: a trace may not keep what it knows of it.
+LOOPS.update({
+    "a field set through a closure": "local function g(i) local q={n=0} local f=function(v) q.n=v end f(i) return q.n end for i=1,N do acc(g(i)==i) end",
+    "an item set through a closure": "for i=1,N do local q={0} local f=function(v) q[1]=v end f(i) acc(q[1]==i) end",
+    "a new field through a closure": "local function g(i) local q={} local f=function(v) q.n=v end f(i) return q.n end for i=1,N do acc(g(i)==i) end",
+    "a field removed through a closure": "local function g() local q={a=1} local f=function() q.a=nil end f() return q.a end for i=1,N do acc(g()) end",
+    "a field read in a closure": "local function g(i) local q={n=0} local f=function() return q.n end q.n=i local a=f() q.n=-i return a+q.n end for i=1,N do acc(g(i)) end",
+    "a length changed through a closure": "local function g(i) local q={} local f=function(v) q[#q+1]=v end f(i) f(i) return #q end for i=1,N do acc(g(i)) end",
+    "a metatable set through a closure": "local mt={__index={z=5}} local function g() local q={} local f=function() setmetatable(q,mt) end f() return q.z end for i=1,N do acc(g()) end",
+    "a local set through a closure": "for i=1,N do local t=9 local f=function(x) t=x end f(i) acc(t==i) end",
+    "a local set through a closure in a closure": "for i=1,N do local t=9 local f=function(x) local g=function() t=x end g() end f(i) acc(t==i) end",
+    "a local set through a closure in a table": "for i=1,N do local t=9 local o={set=function(x) t=x end,get=function() return t end} o.set(i) acc(t==i and o.get()==i) t=5 acc(o.get()) end",
+    "a table as a key, next": "local function g(i) local t={n=0} local set={} set[t]=true local k=next(set) k.n=i return t.n end for i=1,N do acc(g(i)==i) end",
+    "a table as a key, pairs": "local function g(i) local t={0} local set={} set[t]=true for k in pairs(set) do k[1]=i end return t[1] end for i=1,N do acc(g(i)==i) end",
+    "a table as a key and a value": "local function g(i) local t={n=0} local set={} set[t]=t set[t].n=i return t.n end for i=1,N do acc(g(i)==i) end",
+})
 for name, code in LOOPS.items():
     CASES[name] = ("local c, N = {}, 7000 local function acc(n) n = tostring(n) c[n] = (c[n] or 0) + 1 end " + code
                    + " local o = {} for k, v in pairs(c) do o[#o + 1] = k .. ': ' .. v end table.sort(o) p(table.concat(o, ', '))")
@@ -173,6 +201,18 @@ for name, items in {"a branch": "nil, i % 3 == 0 and 1 or nil, 1", "no branch": 
                     "an open end": "nil, i, nil, f()", "groups and an open end": "nil, " * 57 + "i, f()"}.items():
     CASES[f"more than 50 items, {name}"] = ("local function f() return nil, 1, nil end for i = 1, 7 do for _, t in ipairs{{" + "1, " * 50 + items + "}, {" + "i, " * 50 + items
                                            + "}} do p(#t) t[90] = 1 t[160] = 1 t[300] = 1 local o = {} for k in pairs(t) do o[#o + 1] = k end p(#t, table.concat(o, ' ')) end end")
+for count in (2044, 2045, 2046, 2047, 2048):  # LuaJIT's instruction has 11 bits for the size, and its largest number means another one
+    CASES[f"{count} items"] = ("for i = 1, 3 do local t = {" + "i, " * (count - 3) + f"nil, i, nil}} p(#t) for _, k in ipairs{{{count + 40}, {count + 1}}} do t[k] = 1 p(#t) end "
+                               "local o = 0 for k in pairs(t) do o = (o * 31 + k) % 65521 end p(o) end")
+FIELDS = "local function f(...) return ... end for i = 1, 3 do local t = {%s} local n = #t for k, v in pairs(t) do if type(v) == 'table' then n = n * 10 + #v end end p(n, t.x, t[1] and 1, t[2], t[3], t[0.5]) end"
+for name, items in {"a table first": "x = i, {}, 7", "an empty table only": "x = i, {}", "a table and a call": "x = i, {}, f(i, 8)", "a full table first": "x = i, {i, 2}, 7",
+                    "a float key": "[0.5] = i, {}, 7", "a field after it": "{}, 7, x = i", "a call as a field": "x = f(i), {}, f(7)", "50 more": "x = i, {}, " + "i, " * 60 + "9",
+                    "a table in the second group": "x = i, " + "i, " * 50 + "{}, 9"}.items():
+    CASES[f"fields and a list, {name}"] = FIELDS % items
+# A local that inner functions share, in a loop: each assignment must reach them, also one by a jump.
+for value in ("i % 2 == 0 and i or 7", "x or 7", "x and i", "a and i", "a or i", "i == 2", "i < 3", "not (i < 3)", "not a", "x == 9 or nil", "a and x and i or x", "f(i)", "nil", "{i} and i"):
+    CASES[f"a shared local becomes {value}"] = ("local function f(...) return ... end for i = 1, 4 do local a, x = i % 2 == 0, 0 local function get() return x end local function set(v) x = v end "
+                                                f"set(i > 2 and 9 or nil) x = {value} p(x, get()) set(8) x = {value} p(get(), x) set(6) p(x) end")
 CASES["more than 2046 items"] = "for i = 1, 2 do local t = {" + "i, " * 2060 + "nil, i} p(#t) t[5000] = 1 t[4000] = 1 local o = {} for k in pairs(t) do o[#o + 1] = k end p(#t, o[#o]) end"
 
 
@@ -199,6 +239,46 @@ def test_a_program_prints_the_same_on_both_engines(engine, name, jit):
     want, got = lua54.LuaRuntime().execute(code).split("\n"), lua.execute(code).split("\n")
     different = [(w, g) for w, g in zip(want, got) if w != g]
     assert not different and len(want) == len(got), f"{len(different)} of {len(want)} lines differ: {different[:3]}"
+
+
+# What the docstring of gamelab.luajit says under "What differs": {program: (Lua 5.4's answer, LuaJIT's)}, "error" for an error.
+DIFFERENCES = {
+    "return 3.0 .. ' ' .. 1e15 .. ' ' .. math.type(1.0)": ("3.0 1e+15 float", "3 1000000000000000 integer"),
+    "return (1 << 53) + 1 .. ''": ("9007199254740993", "9007199254740992"),
+    "local z = 0 return 1 / (z * -1)": ("inf", "-inf"),
+    "return 1 / math.ceil(-0.5)": ("inf", "-inf"),
+    "return 5 // 0.0": ("inf", "error"),
+    "return 1.5 << 1": ("error", "3"),
+    "return ~1.5": ("error", "-2.5"),
+    "return '3' & 1": ("error", "1"),
+    "return 1e30 & 1": ("error", "0"),
+    "return tostring(math.fmod(1, 0)):gsub('-', '') .. ''": ("error", "nan"),
+    "return string.format('%d', 2.5)": ("error", "2"),
+    "return (select(2, utf8.len('abc', 1, 4)))": ("error", "4"),
+    "return setmetatable({}, {__mod = function() return 1 end}) % 1": ("1", "error"),
+    "return setmetatable({}, {__band = function() return 1 end}) & 1": ("1", "error"),
+    "return setmetatable({}, {__pow = function() return 'pow' end, __mul = function() return 'mul' end}) ^ 2": ("pow", "mul"),
+    "local function new() return setmetatable({}, {__eq = function() return true end}) end return new() == new()": ("True", "False"),
+    "return setmetatable({}, {__concat = function(_, x) return type(x) end}) .. 5": ("number", "string"),
+    "return setmetatable({}, {__call = setmetatable({}, {__call = function() return 1 end})})()": ("1", "error"),
+    "return (string.gsub('a b cd', ' *', '-'))": ("-a-b-c-d-", "-a--b--c-d-"),
+    "return string.gmatch('abc', '%a', 3)()": ("c", "a"),
+    "return (string.find('b$a', '$\\0?'))": ("2", "4"),
+    "return tostring(tonumber('inf')) .. tostring(tonumber('0b11'))": ("nilnil", "inf3"),
+    "math.randomseed(1) return math.random(1000000) == 757150": ("True", "False"),
+    "local x <close> = setmetatable({}, {__close = function() end}) return 1": ("1", "error"),
+    "return tostring(coroutine.close or utf8.offset or string.packsize or warn):sub(1, 8)": ("function", "nil"),
+    "return #string.pack('i2', 1)": ("2", "error"),
+    "return select('#', table.unpack({}, 1, 100000))": ("100000", "error"),
+    "return string.format('%q', 0.5)": ("0x1p-1", '"0.5"'),
+}
+
+
+@pytest.mark.parametrize("code", DIFFERENCES)
+def test_the_differences_are_those_of_the_docstring(engine, code):
+    from lupa import lua54
+    answers = tuple(luajit_fuzz.run(lua, code)[0] for lua in (lua54.LuaRuntime(), engine()))
+    assert tuple("error" if a.startswith("error") else a for a in answers) == DIFFERENCES[code]
 
 
 @pytest.mark.parametrize("first", range(1, 201, 25))
@@ -471,6 +551,48 @@ def test_a_module_that_cannot_be_loaded_is_no_build(work):
     made_up_build(work, [PACK])
     p = child(TELL, work, **{luajit.VARIABLE: "luajit"})
     assert p.returncode and "NoBuild" in p.stderr and "luajit21.so" in p.stderr
+
+
+def on_luajit(code):
+    """stdout and the last line of stderr of `code` in a process on LuaJIT."""
+    p = subprocess.run([sys.executable, "-c", code], cwd=ROOT, env={**os.environ, luajit.VARIABLE: "luajit"}, capture_output=True, text=True)
+    if "was not made for the pack" in p.stderr or "no decoded pack" in p.stderr:
+        pytest.skip("the build has no pack")
+    return p.stdout.split(), p.stderr.strip()
+
+
+BATTLE = """from concurrent.futures import ProcessPoolExecutor
+from gamelab.sim import host
+from tools import opt_bench
+def play(_):
+    lua = host.new_runtime()
+    host.load(lua)
+    out = host.run(lua, host.stage(lua, 102105, [{{"tid": t, "level": 100, "quality": 4}} for t in range(1, 6)], seed=1))
+    return out["result"]
+with ProcessPoolExecutor(1, initializer={start}, initargs=(None,)) as pool:
+    print("played", next(pool.map(play, [1])))"""
+
+
+def test_a_command_that_the_stock_engine_does_not_confirm_plays_no_battle(engine):
+    assert on_luajit(BATTLE.format(start="id")) == ([], luajit.UNCONFIRMED)
+
+
+def test_the_comparison_of_the_engines_plays(engine):
+    out, err = on_luajit(BATTLE.format(start="opt_bench._init"))
+    assert out[-2:-1] == ["played"], err
+
+
+def test_the_tables_of_a_picture_are_read_on_luajit(engine):
+    out, err = on_luajit("from gamelab.sim import host; from tools import card_tables\n"
+                         "print(card_tables.lua_to_py(host.new_runtime().eval('{a = {1, 2}}')) == {'a': [1, 2]})")
+    assert out[-1:] == ["True"], err
+
+
+def test_only_these_may_play_on_luajit():
+    """Each other command that plays battles stores or shows them without the stock engine's word."""
+    found = {str(f.relative_to(ROOT)) for d in ("gamelab", "tools", "scripts") for f in (ROOT / d).rglob("*.py")
+             if "may_play = True" in f.read_text(encoding="utf-8")}
+    assert found == {"tools/lineup.py", "tools/opt_bench.py", "tools/check_sim.py", "scripts/sim_bench.py"}
 
 
 def test_new_runtime_gives_luajit_to_every_thread(engine):

@@ -54,6 +54,8 @@ impl Held {
 /// What an instruction becomes.
 enum Out {
     Statement(String),
+    /// An assignment, and the jump that follows it in the same statement.
+    Jump(String, String),
     /// A value for register A, which may wait.
     Value(Kind, String),
     /// All results of a call, or `...`: the next instruction that ends in an open list takes them.
@@ -276,6 +278,7 @@ impl Gen {
             }
         };
         let (out, next) = self.translate(body, n, to, &ops, o);
+        let leave = if let Out::Jump(_, goto) = &out { goto.clone() } else { String::new() };
         match out {
             Out::Open(e) => {
                 body.open = Some((a, e));
@@ -309,7 +312,7 @@ impl Gen {
                     }
                 }
             }
-            Out::Statement(s) => {
+            Out::Statement(s) | Out::Jump(s, _) => {
                 body.flush(o);
                 if s.starts_with('(') {
                     o.push(';'); // else it would call the line before
@@ -321,6 +324,7 @@ impl Gen {
                     body.strings.retain(|r| !(first..end).contains(r));
                 }
                 write_back(o);
+                o.push_str(&leave); // after it: nothing behind a jump is run
                 o.push('\n');
                 assert!(body.open.is_none(), "an open list is not used at once {} pc {n}", f.place());
             }
@@ -335,7 +339,7 @@ impl Gen {
 
     /// Instruction `n` with its operands, and the number of the next one. Only loops and closures write to `o` themselves.
     fn translate(&mut self, body: &mut Body, n: usize, to: usize, ops: &Operands, o: &mut String) -> (Out, usize) {
-        use Out::{Open, Statement, Value};
+        use Out::{Jump, Open, Statement, Value};
         let f = body.f;
         let (code, consts) = (&f.p.code, &f.p.consts);
         let i = Ins(code[n]);
@@ -368,7 +372,7 @@ impl Gen {
             "LOADKX" => return (Statement(format!("{target}={}", constant(&consts[pair().ax()]))), n + 2),
             "LOADFALSE" => Value(Kind::Const, "false".into()),
             "LOADTRUE" => Value(Kind::Const, "true".into()),
-            "LFALSESKIP" => Statement(format!("{target}=false goto L{}", n + 2)),
+            "LFALSESKIP" => Jump(format!("{target}=false"), format!(" goto L{}", n + 2)),
             "LOADNIL" if b == 0 => Value(Kind::Const, "nil".into()),
             "LOADNIL" => Statement(format!("{}=nil", f.regs(a, b + 1))),
             "GETUPVAL" => Value(Kind::Prefix, f.upval(b)),
@@ -397,8 +401,8 @@ impl Gen {
                 let out = match (array, hash) {
                     (0, 0) => Value(Kind::Array(0), "{}".into()),
                     (0, _) => Value(Kind::Fields(String::new(), hash), format!("{{[nil]={hash}}}")), // patch 0008
-                    // LuaJIT's instruction for a table without constants has 11 bits for this size
-                    (..2047, 0) => Value(Kind::Array(array), text),
+                    // LuaJIT's instruction for a table without constants has 11 bits for this size; their largest number stands for 2049
+                    (..2046, 0) => Value(Kind::Array(array), text),
                     _ => Value(Kind::Call, text),
                 };
                 return (out, n + 2);
@@ -439,7 +443,7 @@ impl Gen {
             "TESTSET" => {
                 let (value, not) = (f.reg(b), if i.k() { "" } else { "not " });
                 let label = jump(code, n + 1);
-                return (Statement(format!("if {not}{value} then {target}={value} goto L{label} end")), n + 2);
+                return (Jump(format!("if {not}{value} then {target}={value}"), format!(" goto L{label} end")), n + 2);
             }
             "CALL" | "TAILCALL" | "VARARG" => {
                 let e = if i.name() == "VARARG" {
@@ -469,7 +473,11 @@ impl Gen {
                 let end = n + 1 + i.bx();
                 assert_eq!(Ins(code[end]).name(), "FORLOOP");
                 assert!(end < to, "a loop leaves its block {}", f.place());
-                let (start, stop, step) = (ops.single(a), ops.single(a + 1), ops.single(a + 2));
+                let (start, stop, mut step) = (ops.single(a), ops.single(a + 1), ops.single(a + 2));
+                // LuaJIT's own loop with a step of zero never ends; a constant needs no test at run time
+                if !step.trim_matches(['(', ')']).parse::<f64>().is_ok_and(|x| x != 0.0) {
+                    step = format!("step({step})");
+                }
                 body.flush(o);
                 writeln!(o, "for i={start},{stop},{step} do {}=i", f.reg(a + 3)).unwrap();
                 self.block(f, n + 1, end, o);
@@ -491,7 +499,8 @@ impl Gen {
             }
             "SETLIST" => {
                 let (base, next) = if i.k() { (c + (pair().ax() << 8), n + 2) } else { (c, n + 1) };
-                let out = if let Some(Held { kind: Kind::Array(array), .. }) = ops.taken.first() {
+                let out = if let Some(Held { kind: Kind::Array(array), .. }) = ops.taken.first().filter(|h| h.reg == a) {
+                    // the table itself, not its first item, which may be a constructor, too;
                     // later groups of 50 items follow, but the room for them is made here (patch 0008)
                     let more = if b > 0 && *array > b { format!(",[nil]=-{array}") } else { String::new() };
                     Value(Kind::Other, format!("{{{}{more}}}", list(a + 1, (b > 0).then_some(b))))

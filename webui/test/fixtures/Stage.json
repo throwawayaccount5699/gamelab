@@ -14,19 +14,19 @@
         "stats": [{"name": "Haste", "value": "12.5"}], "zeros": ["Reduces damage", "Max HP"], "hidden": 4},
       {"mark": "B", "id": 3, "name": "Cat", "face": null, "half": null, "faction": null, "href": "/hero/3", "cell": [2, 2], "level": "9", "health": "9", "attack": "-", "stats": [], "zeros": [], "hidden": 0}],
     "cards": [
-      {"tag": "updated", "searched": "14 Nov 2029", "token": "0123456789ab", "won": 3, "of": 3, "checked": 2, "secs": "10.5", "damage": "45K", "played": "12 Nov 2029",
+      {"tag": "updated", "searched": "14 Nov 2029", "token": "0123456789ab", "won": 3, "of": 3, "checked": 2, "secs": "10.5", "damage": "45K", "part": "25 of 56 teams played", "played": "12 Nov 2029",
         "picture": {"state": "ready", "url": "/stage-card/0123456789abcdef.webp"}, "artifact": {"text": "Try Spell, level 5", "icon": "/art/fairy/7"}, "no_pet": false, "template": true,
         "board_href": "/stage/5?view=board", "picture_href": null, "href": "/stage/5?team=0123456789ab",
         "units": [{"id": 1, "kind": "hero", "name": "Ann", "face": "/art/unit/1", "half": "l", "faction": "/art/faction/1", "frame": "/art/frame/3", "level": 245, "href": "/hero/1", "number": 1, "square": 4, "cell": [-1, -2]}]},
-      {"tag": "earlier", "searched": null, "token": "ba9876543210", "won": 1, "of": 3, "checked": null, "secs": null, "damage": "9", "played": null,
+      {"tag": "earlier", "searched": null, "token": "ba9876543210", "won": 1, "of": 3, "checked": null, "secs": null, "damage": "9", "part": null, "played": null,
         "picture": {"state": "drawing", "url": null}, "artifact": {"text": "Artifact not recorded", "icon": null}, "no_pet": true, "template": false, "board_href": null, "picture_href": null,
         "href": "/stage/5?team=ba9876543210", "units": [
           {"id": 1, "kind": "hero", "name": "Ann", "face": null, "half": null, "faction": null, "frame": null, "level": null, "href": "/hero/1", "number": 1, "square": 4, "cell": [-1, -2]},
           {"id": 9, "kind": "sub", "name": "Ann's <second> unit", "face": null, "half": null, "faction": null, "frame": null, "level": null, "href": null, "number": 2, "square": null, "cell": null}]}],
     "battles": [{"won": true, "damage": "15K", "secs": "10.5"}, {"won": false, "damage": "1", "secs": "90"}], "again": "ready", "best_href": null,
     "teams": [
-      {"token": "0123456789ab", "drawn": true, "href": "/stage/5?team=0123456789ab", "heroes": [{"id": 1, "name": "Ann", "face": "/art/unit/1", "href": "/hero/1"}], "won": 3, "of": 3, "checked": 2, "secs": "10.5", "damage": "45K"},
-      {"token": "ba9876543210", "drawn": false, "href": "/stage/5?team=ba9876543210", "heroes": [], "won": 1, "of": 3, "checked": null, "secs": null, "damage": "9"}],
+      {"token": "0123456789ab", "drawn": true, "href": "/stage/5?team=0123456789ab", "heroes": [{"id": 1, "name": "Ann", "face": "/art/unit/1", "href": "/hero/1"}], "won": 3, "of": 3, "checked": 2, "secs": "10.5", "damage": "45K", "part": "25 of 56 teams played"},
+      {"token": "ba9876543210", "drawn": false, "href": "/stage/5?team=ba9876543210", "heroes": [], "won": 1, "of": 3, "checked": null, "secs": null, "damage": "9", "part": null}],
     "plan": {"stale": "login", "login": [{"text": "1 January (9 days ago)"}], "newest": [{"text": "8 January (2 days ago)"}], "battles": 3, "state": "covered", "href": "/line/2#push", "team": {
       "run": {"first": {"number": 4, "href": "/stage/4"}, "last": {"number": 5, "href": "/stage/5"}}, "others": [{"first": {"number": 9, "href": "/stage/9"}, "last": null}],
       "won": 3, "of": 3, "secs": "11.0", "carried": true, "errors": {"n": 1, "of": 4}, "held": {"won": 47, "of": 48, "least": "88.9%"}, "lost": [{"number": 9, "href": "/stage/9"}],

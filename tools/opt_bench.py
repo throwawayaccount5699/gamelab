@@ -134,6 +134,7 @@ _W = {}
 
 
 def _init(work):
+    luajit.may_play = True  # a comparison; it writes no history
     if work:
         os.environ["GAMELAB_WORK_DIR"] = work
 
@@ -316,6 +317,7 @@ def main(argv=None):
         cases = {f"g{a.group}": dict(group=a.group, pool=a.pool, level=a.level, seeds=a.seeds, ults=a.ults)}
     else:
         cases = {n: CASES[n] for n in (a.case or DEFAULT)}
+    luajit.may_play = True
     restarts = [int(x) for x in a.restarts.split(",")]
     cache_dir = work_dir("opt-bench")
     results = []

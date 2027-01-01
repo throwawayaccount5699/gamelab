@@ -506,7 +506,7 @@ class ResultKey(unittest.TestCase):
     def test_default_key_is_the_key_before(self):
         from tools import stage_pngs
         ns = self.ns()
-        before = {a: getattr(ns, a) for a in lineup.RESULT_OPTIONS if a not in ("score", "pool", "battle_field", "what_if")}
+        before = {a: getattr(ns, a) for a in lineup.RESULT_OPTIONS if a not in (*lineup.NON_DEFAULTS, "what_if")}
         if before["place_when"] == "always":
             del before["place_when"]
         self.assertEqual(self.key(ns), stage_pngs.result_key(10, before, (1, 2, "none"), "t", "d", "p"))

@@ -379,7 +379,17 @@ class ParentSide(unittest.TestCase):
         self.assertEqual(lineup.RESULT_OPTIONS, ("extra", "seeds", "ults", "phase1_seeds", "top", "size", "place_when",
                                                  "place", "place_search", "place_top", "place_moves", "pet_search",
                                                  "pet_top", "artifacts", "account",
-                                                 "what_if", "score", "pool", "battle_field"))  # OPT-32: score, pool; OPT-47: battle_field
+                                                 "what_if", "score", "pool", "battle_field",  # OPT-32: score, pool; OPT-47: battle_field
+                                                 "search_order", "search_budget", "search_further"))  # SIM-23
+
+    def test_a_run_on_luajit_names_its_engine_in_the_store(self):
+        stamp = {"engine": "luajit x"}
+        for now, meta, want in (({}, {}, None), ({}, {"options": {"top": 5}}, {"top": 5}), (stamp, {}, stamp),
+                                (stamp, lambda: {"options": {"top": 5}}, {"top": 5, **stamp})):
+            with self.subTest(now=now, want=want), mock.patch.object(lineup.luajit, "stamp", return_value=now), \
+                    mock.patch.object(history, "sweep"), mock.patch.object(history, "start_run") as start:
+                lineup.history_run(self._args(), "lineup", [], meta, {})
+                self.assertEqual(start.call_args[0][2].get("options"), want)
 
     def test_history_option_in_run_argv_and_rejects_other_values(self):
         ns = self._args()
@@ -804,19 +814,19 @@ class HistoryMeta(unittest.TestCase):
             return lineup._history_meta(account, "t", "d", "auto", (98, 16, "template"), args, [1, 2])
 
     def test_options(self):
-        args = argparse.Namespace(**{a: i for i, a in enumerate(lineup.RESULT_OPTIONS)})
+        args = argparse.Namespace(**{**{a: i for i, a in enumerate(lineup.RESULT_OPTIONS)}, "search_order": None})
         m = self.meta(args)
         self.assertEqual(m["options"], {a: getattr(args, a) for a in lineup.RESULT_OPTIONS})
 
     def test_without_args(self):
-        args = argparse.Namespace(**{a: 0 for a in lineup.RESULT_OPTIONS})
+        args = argparse.Namespace(**dict.fromkeys(lineup.RESULT_OPTIONS))
         m, n = self.meta(args), self.meta(None)
         self.assertNotIn("options", n)
         self.assertEqual({k: v for k, v in m.items() if k != "options"}, n)
 
     def test_keys_are_run_columns(self):
         self.assertTrue(set(self.meta(None)) <= set(history.RUN_COLS))
-        self.assertTrue(set(self.meta(argparse.Namespace(**{a: 0 for a in lineup.RESULT_OPTIONS}))) <= set(history.RUN_COLS))
+        self.assertTrue(set(self.meta(argparse.Namespace(**dict.fromkeys(lineup.RESULT_OPTIONS)))) <= set(history.RUN_COLS))
 
 
 if __name__ == "__main__":

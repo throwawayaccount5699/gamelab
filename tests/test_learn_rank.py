@@ -47,6 +47,22 @@ class Rank(unittest.TestCase):
             self.assertTrue(all(ss[j]["stage"] < ss[i]["stage"] and ss[j]["line"] == ss[i]["line"]
                                 for j in near + window))
 
+    def test_history_stays_in_the_season(self):
+        ss = [dict(search(n, [1], number=n), season=1) for n in range(1, 6)]
+        ss += [dict(search(100 + n, [1], number=n), season=2) for n in range(1, 6)]
+        got = rank.history(ss)
+        self.assertEqual(got[5], ([], []))  # stage 1 of the new season
+        self.assertEqual(got[9][1], [5, 6, 7, 8])
+
+    def test_history_without_the_newest_stages(self):
+        ss = [search(n, [1]) for n in range(1, 9)] + [search(7, [1], run="q")]
+        self.assertEqual(rank.history(ss, 2)[7][1], [0, 1, 2, 3, 4])  # stages 7 (searched twice) and 6 are missing
+        self.assertEqual(rank.history(ss, 9)[7], ([], []))
+
+    def test_a_stage_that_is_only_asked_for_is_no_history(self):
+        ss = [search(1, [1]), dict(search(2, [0]), asked=True), dict(search(3, [0]), asked=True)]
+        self.assertEqual(rank.history(ss)[2][1], [0])
+
     def test_window_counts_stages(self):
         ss = [search(n, [1]) for n in range(1, 61)] + [search(59, [1], run="q")]
         self.assertEqual(len(rank.history(ss)[59][1]), 51)  # 50 stages, one of them searched twice
@@ -95,6 +111,21 @@ class Split(unittest.TestCase):
         self.assertEqual({self.ss[i]["number"] for i in self.parts["late"]["test"]}, set(range(161, 201)))
         self.assertEqual(max(self.ss[i]["number"] for i in self.parts["late"]["train"]), 157)
 
+    def test_a_line_of_another_season_is_another_line(self):
+        old = [dict(s, season=1) for s in self.ss if s["line"] == 2]
+        new = [dict(s, season=2, stage=s["stage"] + 9000) for s in old[:50]]
+        ss, n = old + new, len(old)
+        late = split.parts(ss)["late"]["test"]
+        self.assertEqual({ss[i]["number"] for i in late if i < n}, set(range(161, 201)))
+        self.assertEqual({ss[i]["number"] for i in late if i >= n}, set(range(41, 51)))
+        self.assertIn(n + 9, split.known(ss, range(len(ss)), 10)[9])  # the same number in the other season is not next door
+        self.assertIn(n + 9, split.hold_out(ss, range(len(ss)), [9]))
+        fit, _ = split.forward(ss, range(len(ss)))[0]
+        self.assertEqual(max(ss[i]["number"] for i in fit if i >= n), 7)  # a fifth of 50, less the margin
+
+    def test_digest_is_that_of_the_same_searches_exported_without_a_season(self):
+        self.assertEqual(split.digest([dict(s, season=1) for s in self.ss]), split.digest(self.ss))
+
     def test_twins_have_the_enemies_of_a_search_outside_the_test(self):
         self.assertEqual(self.parts["block0"]["twins"], [])
         self.ss[0]["enemies"] = list(reversed(self.ss[30]["enemies"]))  # numbers 1 and 31 of line 2
@@ -105,6 +136,28 @@ class Split(unittest.TestCase):
         a = split.digest(self.ss)
         self.assertEqual(a, split.digest(self.ss))
         self.assertNotEqual(a, split.digest(self.ss[:-1]))
+        for change in ({"win": [0]}, {"secs": [31]}, {"damage": [1]}):  # a changed result is another split
+            self.assertNotEqual(a, split.digest([dict(self.ss[0], **change), *self.ss[1:]]))
+
+    def test_known_is_only_training_searches_and_none_next_door(self):
+        for part, p in self.parts.items():
+            for i, js in enumerate(split.known(self.ss, p["train"], 10)):
+                self.assertLessEqual(js, set(p["train"]), part)
+                near = [j for j in js if self.ss[j]["line"] == self.ss[i]["line"]
+                        and abs(self.ss[j]["number"] - self.ss[i]["number"]) <= 10]
+                self.assertEqual(near, [], part)
+        far = split.known(self.ss, range(len(self.ss)), 10, far=True)
+        self.assertEqual({self.ss[j]["line"] for j in far[0]}, {3, 9, 10})
+
+    def test_forward_checks_each_piece_with_earlier_stages_only(self):
+        train = self.parts["late"]["train"]
+        folds = split.forward(self.ss, train)
+        self.assertEqual(len(folds), split.FOLDS - 1)
+        for fit, check in folds:
+            self.assertTrue(fit and check and set(fit) | set(check) <= set(train))
+            for line in (2, 3, 9, 10):
+                newest = max(self.ss[i]["number"] for i in fit if self.ss[i]["line"] == line)
+                self.assertGreater(min(self.ss[i]["number"] for i in check if self.ss[i]["line"] == line), newest + split.MARGIN)
 
 
 POOL = range(1, 8)
@@ -114,14 +167,14 @@ TEAMS = ["-".join(map(str, t)) for t in itertools.combinations(POOL, 5)]
 def stores(folder, stages=8):
     """A made-up history store and site store: one pool of 7 heroes on line 2, team `(stage + i) % 21 < 5` wins."""
     store, site = sqlite3.connect(folder / "battles.db"), sqlite3.connect(folder / "site.db")
-    store.executescript("CREATE TABLE runs (run_id, started_at, seed_list, account_state);"
+    store.executescript("CREATE TABLE runs (run_id, started_at, seed_list, account_state, options);"
                         "CREATE TABLE battles (battle_key, seed, team_key, result, battle_secs, damage, error);"
                         "CREATE TABLE sightings (battle_key, run_id, source, site, stage, line);")
-    site.executescript("CREATE TABLE stages (stage, number); CREATE TABLE enemies (stage, json);"
+    site.executescript("CREATE TABLE stages (stage, season, line, number); CREATE TABLE enemies (stage, json);"
                        "CREATE TABLE heroes (id, json);")
     for stage in range(1, stages + 1):
-        store.execute("INSERT INTO runs VALUES (?, ?, '[7, 8]', 'x')", (f"r{stage}", stage))
-        site.execute("INSERT INTO stages VALUES (?, ?)", (stage, stage))
+        store.execute("INSERT INTO runs VALUES (?, ?, '[7, 8]', 'x', NULL)", (f"r{stage}", stage))
+        site.execute("INSERT INTO stages VALUES (?, 1, 2, ?)", (stage, stage))
         unit = {"tid": 50 + stage, "cell": [0, 1], "level": 9, "attribs": {"HP": 5.0, "ATK": 0}}
         site.execute("INSERT INTO enemies VALUES (?, ?)", (stage, json.dumps({"units": [unit]})))
         for i, team in enumerate(TEAMS):
@@ -130,6 +183,9 @@ def stores(folder, stages=8):
                 key = f"{stage}/{i}/{seed}"
                 store.execute("INSERT INTO battles VALUES (?, ?, ?, ?, ?, ?, NULL)", (key, seed, team, result, 20 + i, i))
                 store.execute("INSERT INTO sightings VALUES (?, ?, 'optimizer', 'team', ?, 2)", (key, f"r{stage}", str(stage)))
+    for stage, line in ((stages + 1, 2), (stages + 2, 3)):  # never searched; the second is of a line without searches
+        site.execute("INSERT INTO stages VALUES (?, 1, ?, ?)", (stage, line, stage))
+        site.execute("INSERT INTO enemies VALUES (?, ?)", (stage, json.dumps({"units": [unit]})))
     site.execute("INSERT INTO heroes VALUES (1, ?)", (json.dumps({"job": 2, "name": "x"}),))
     for db in (store, site):
         db.commit()
@@ -141,6 +197,19 @@ def run_main(*argv):
     with contextlib.redirect_stderr(err):
         rc = learn.main([str(a) for a in argv], out=lambda s: out.write(s + "\n"))
     return rc, out.getvalue(), err.getvalue()
+
+
+class Text(unittest.TestCase):
+    def test_the_page_and_the_command_say_how_an_order_file_is_kept_fresh(self):
+        for name in ("tools/learn_net.py", "docs/sim/optimizer.md"):
+            text = " ".join((paths.REPO_ROOT / name).read_text(encoding="utf-8").split())
+            for say in ("tools.learn export --out DATA", "tools.learn_net train DATA --out MODEL",
+                        "tools.learn_net order MODEL DATA --out FILE --stages",
+                        "A stage won within its budget is not a complete search and adds no history",
+                        "after new audits or searches played to the end, about every 10 stages",
+                        "about every 20 new stages of a line, when `order` refuses the model, and for a new pool or season",
+                        "For another pool than the main one, take `speed`"):
+                self.assertIn(say, text, name)
 
 
 class Command(unittest.TestCase):
@@ -161,6 +230,9 @@ class Command(unittest.TestCase):
         s = data["searches"][0]
         self.assertEqual((sum(s["win"]), s["secs"][0], s["number"], s["enemies"][0]["stats"]), (5, 20, 1, {"HP": 5.0}))
         self.assertEqual(s["win"][0], 1)
+        self.assertEqual(sorted(data["stages"], key=int), [str(n) for n in range(1, 10)])
+        self.assertEqual(data["stages"]["1"], {"season": 1, "line": 2, "number": 1, "enemies": s["enemies"]})
+        self.assertEqual((data["season"], {s["season"] for s in data["searches"]}), (1, {1}))
         scores = {"split": split.digest(data["searches"]), "name": "x",
                   "scores": {"block": {split.name(s): [rank.value(w, t) for w, t in zip(s["win"], s["secs"])]
                                        for s in data["searches"]}}}
@@ -176,6 +248,69 @@ class Command(unittest.TestCase):
         rc, _, err = run_main("rank", self.file, "--scores", path)
         self.assertEqual(rc, 2)
         self.assertIn("made on split another", err)
+
+    def test_rank_reads_an_order_file_as_a_search_does(self):
+        run_main(*self.export, self.file)
+        data = json.loads(self.file.read_text())
+        late = [data["searches"][i] for i in split.parts(data["searches"])["late"]["test"]]
+        doc = {"pool": data["pool"], "size": 5, "split": split.digest(data["searches"]), "part": "late",
+               "scores": {str(s["stage"]): [rank.value(w, t) for w, t in zip(s["win"], s["secs"])] for s in late}}
+        path, table = self.dir / "best.json", self.dir / "table.json"
+        path.write_text(json.dumps(doc))
+        rc, out, err = run_main("rank", self.file, "--search-order", path, "--json", table)
+        self.assertEqual((rc, err), (0, ""))
+        rows = json.loads(table.read_text())
+        self.assertEqual(rows["late"]["all"]["best"]["Q3"][0], rows["late"]["all"]["of"])
+        self.assertIn("speed order", rows["late"]["all"])
+        self.assertNotIn("best", rows["block"]["all"])  # it is judged on the late test alone
+        self.assertEqual(run_main("rank", self.file, "--search-order", path, "--played")[0], 0)
+        for change in ({"part": None}, {"split": "x"}, {"pool": [1]}, {"missing": 5}, {"scores": {}}):
+            path.write_text(json.dumps(dict(doc, **change)))
+            self.assertEqual(run_main("rank", self.file, "--search-order", path)[0], 2, change)
+
+    def test_the_pool_is_that_of_the_newest_season_or_of_the_named_one(self):
+        with contextlib.closing(sqlite3.connect(self.dir / "battles.db")) as db, db:  # stages 7 and 8: another pool
+            db.execute("UPDATE battles SET team_key = replace(team_key, '1-', '0-') WHERE battle_key LIKE '7/%' OR battle_key LIKE '8/%'")
+        with contextlib.closing(sqlite3.connect(self.dir / "site.db")) as db, db:
+            db.execute("UPDATE stages SET season = 2, number = number - 6 WHERE stage > 6")
+        for argv, season, first, stages in (((), 2, 0, {7, 8}), (("--season", 1), 1, 1, set(range(1, 7)))):
+            rc, out, err = run_main(*self.export, self.file, *argv)
+            self.assertEqual((rc, err), (0, ""))
+            data = json.loads(self.file.read_text())
+            self.assertEqual((data["season"], data["pool"][0]), (season, first))
+            self.assertEqual({s["stage"] for s in data["searches"]}, stages)
+            self.assertIn(f"season {season}", out)
+        self.file.unlink()
+        self.assertEqual(run_main(*self.export, self.file, "--season", 3)[0], 1)
+        self.assertFalse(self.file.exists())
+
+    def test_the_pool_keeps_its_searches_of_other_seasons(self):  # a saved model learned from them
+        with contextlib.closing(sqlite3.connect(self.dir / "site.db")) as db, db:
+            db.execute("UPDATE stages SET season = 2, number = number - 6 WHERE stage > 6")
+        run_main(*self.export, self.file)
+        data = json.loads(self.file.read_text())
+        self.assertEqual([s["season"] for s in data["searches"]], [1] * 6 + [2] * 2)
+        self.assertEqual((data["stages"]["6"]["season"], data["stages"]["9"]["season"]), (1, 2))
+
+    def test_an_export_without_a_season_is_refused(self):
+        run_main(*self.export, self.file)
+        data = json.loads(self.file.read_text())
+        for s in data["searches"]:
+            del s["season"]
+        self.file.write_text(json.dumps(data))
+        rc, _, err = run_main("rank", self.file)
+        self.assertEqual(rc, 2)
+        self.assertIn("tools.learn export", err)
+
+    def test_two_files_of_one_name_are_refused(self):
+        run_main(*self.export, self.file)
+        searches = json.loads(self.file.read_text())["searches"]
+        for folder in ("a", "b"):
+            (self.dir / folder).mkdir()
+            (self.dir / folder / "x.json").write_text(json.dumps({"split": split.digest(searches), "scores": {}}))
+        rc, _, err = run_main("rank", self.file, "--scores", self.dir / "a/x.json", "--scores", self.dir / "b/x.json")
+        self.assertEqual(rc, 2)
+        self.assertIn("same name: x", err)
 
     def test_refuses_a_path_inside_the_repository(self):
         inside = paths.REPO_ROOT / "searches.json"

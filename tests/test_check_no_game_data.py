@@ -1,6 +1,7 @@
 import contextlib
 import gzip
 import io
+import json
 import os
 import subprocess
 import sys
@@ -51,6 +52,16 @@ class CheckNoGameData(unittest.TestCase):
             z.writestr("h.db", b"x")
         self.assertTrue(any(".db file in archive" in r for r in c.check_file("b.zip", buf.getvalue())))
         self.assertEqual(c.check_file("docs/x.md", b"The SQLite format 3 header is refused.\n"), [])
+
+    def test_order_files_and_models_are_known_by_their_keys(self):
+        order = {"pool": [1, 2], "size": 1, "scores": {"7": [0.5, 1]}}  # the least that a search reads
+        model = {"model": "trees", "pool": [1, 2], "size": 1, "features": ["a"], "trees": {"regression": "tree"}, "digest": "0"}
+        for doc, what in ((order, "order of teams"), (dict(order, model="0", part=None), "order of teams"), (model, "model of teams")):
+            for name, data in (("notes.txt", json.dumps(doc)), ("a.json", "\n" + json.dumps(doc, indent=1)), ("b.md", "\ufeff" + json.dumps(doc))):
+                self.assertTrue(any(what in r for r in c.check_file(name, data.encode())), (name, what))
+            self.assertTrue(any(what in r for r in c.check_file("x.gz", gzip.compress(json.dumps(doc).encode()))), what)
+        for fine in ('{"pool": [1], "size": 5}', '["pool", "size", "scores"]', "{" * 9, "[" * 200000, 'x = {"pool": 1, "size": 2, "scores": 3}'):
+            self.assertEqual(c.check_file("x.txt", fine.encode()), [], fine[:40])
 
     def test_long_hex_dump_in_text(self):
         self.assertTrue(c.check_file("x.py", b"data = '" + b"ab " * 600 + b"'\n"))

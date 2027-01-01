@@ -66,6 +66,7 @@ from pathlib import Path
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from gamelab import luajit  # noqa: E402
+from gamelab.learn import budget  # noqa: E402
 from gamelab.sim import search_key  # noqa: E402
 from tools import accounts, lineup, lineup_seeds, record_file, run_cost  # noqa: E402
 
@@ -492,9 +493,17 @@ def _draw(args, ctx, info, argv):
     caps, account, data = ctx["caps"], ctx["account"], ctx["data"]
     tpl_hash, digest = ctx["tpl_hash"], ctx["digest"]
     doc = json.loads(path.read_text(encoding="utf-8"))
-    win = winners(doc["stages"][str(stage)], args.min_wins)
+    found = doc.get("partial", {}).get(str(stage)) or doc["stages"][str(stage)]  # SIM-23: `partial`: no team wins every seed
+    part = budget.note(found.get("searched"))
+    if part:
+        print(f"stage {stage}: {part}")
+    win = winners(found, args.min_wins)
+    no_pictures = bool(luajit.stamp())  # a picture plays its battles anew
+    if win and no_pictures:
+        print(f"stage {stage}: no pictures: {luajit.UNCONFIRMED}")
     if not win:
-        print(f"stage {stage}: no team wins {args.min_wins} or more of {args.seeds} seeds")
+        print(f"stage {stage}: " + (f"a team that wins {args.min_wins} or more of {args.seeds} seeds was {lineup.not_found(found['searched'])}"
+                                    if part else f"no team wins {args.min_wins} or more of {args.seeds} seeds"))
     out_dir = ensure_outside_repo(accounts.area(ctx.get("name"), "share") / str(stage))
     out_dir.mkdir(parents=True, exist_ok=True)
     index_path = out_dir / "index.json"
@@ -505,8 +514,8 @@ def _draw(args, ctx, info, argv):
     try:
         for w in win:
             png = out_dir / png_name(w)
-            note = "kept"
-            if args.rerun or index.get("key") != k or not png.is_file():
+            note = "not drawn" if no_pictures else "kept"
+            if not no_pictures and (args.rerun or index.get("key") != k or not png.is_file()):
                 if not started:
                     started = True
                     run = lineup.history_run(
@@ -527,7 +536,8 @@ def _draw(args, ctx, info, argv):
             rows.append((w, png, note))
     finally:
         lineup.history_finish(run)
-    sync_folder(out_dir, k, {png.name for _, png, _ in rows})
+    if not no_pictures:
+        sync_folder(out_dir, k, {png.name for _, png, _ in rows})
     print(f"stage {stage}: {len(rows)} winning teams (wins >= {args.min_wins} of {args.seeds} seeds)")
     print(f"  {'rank':>4}  {'order':<26} {'artifact':<12} {'wins':>6} {'secs':>6} {'damage':>9}  png")
     heroes, artifacts = english_names()

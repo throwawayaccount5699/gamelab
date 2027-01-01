@@ -1505,6 +1505,22 @@ class SecondCard(PictureView):
         self.one_search(self.page())
         self.assertRegex(self.props()["results"][0]["searched"], r"^[0-9]+ [A-Z][a-z]{2} [0-9]{4}$")
 
+    def test_a_team_of_a_search_in_part_says_how_many_teams_it_played(self):
+        self.assertNotIn("teams played", self.page())
+        path = self.lineup / "a.json"
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        for s in doc["stages"].values():
+            s["searched"] = {"played": 25, "of": 56, "order": "speed ab", "budget": 25, "audit": False}
+        path.write_text(json.dumps(doc), encoding="utf-8")
+        for view in ("", "?view=board"):
+            card = self.cards(self.page(view))[0]
+            self.assertIn("test battles, in a search with 25 of 56 teams played", card)
+        body = self.page()
+        panel = re.search(r'<section class="again" id="team">.*?</section>', body, re.S).group(0)
+        self.assertIn("From a search with 25 of 56 teams played.", panel)
+        rows = re.findall(r"<tr.*?</tr>", re.search(r'<details[^>]* id="teams".*?</details>', body, re.S).group(0), re.S)[1:]  # without the head
+        self.assertTrue(rows and all("25 of 56 teams played" in r for r in rows), rows)
+
     def test_an_earlier_dated_search(self):
         self.date("a.json", self.NEXT)
         self.saved(at=self.DAY)

@@ -31,7 +31,7 @@ that the request lacks. After the hero phase of `--place-search squares`, `--pet
 pet and its subordinate too: a screen of their squares, then local searches over all units and all 13 squares from the
 hero phase's result and the `--pet-top` best screened. A placement of n squares leaves the pets on their start squares
 (`pet_start`), n + p squares places them; the final score is never below the hero phase's.
-The pet stage runs in rounds (`search_rounds`, with progress) and only for stages that `--place-when` leaves to
+The pet stage runs on the whole pool (`search_rounds`, with progress) and only for stages that `--place-when` leaves to
 place: under `needed`, a stage whose placed team wins every seed after the hero phase gets no pet search.
 
 OPT-29: a team with no camp pet may put its heroes on the pet start squares (maintainer decision 2026-12-06; the
@@ -77,6 +77,12 @@ WEB-14: it says what each team was played on. A ranking row has `slots` (the tem
 subordinates, then the pets) and `pets` ([{tid, slot, row}]), as a placed row has; a team from the records that was
 ranked on its record's own squares has neither (its placed row does). A stage has `start`: `artifact` ([id, level] of
 the template's artifact as played, null for none) and `cells` ({square: [x, y]} of its field).
+SIM-23: `--search-order` plays the teams of phase 1 in an order (gamelab.learn.budget), which changes no result; `--search-budget N`
+plays only the first N of it. A stage with a budget has `searched`: `played` teams `of` those that fit, the `order`, the
+`budget`, whether it was an `audit` (played in full to judge the order), and in `full` why it was played in full when the
+store knows too little. Where no team wins every seed the search goes on, N teams at a time, until one does or all are played:
+`played` says how far, and a stage played to the end is a complete search with the same result as one without a budget. With `--search-further off`
+it stops after N, and such a stage is under `partial`, not under `stages`: no reader of `stages` can take it for a stage that no team wins.
 OPT-70: a stage has `left_out` when teams of the pool do not fit its field: `teams` counts those with more units (heroes,
 their subordinates and the team's own pets) than the field has squares, none of which was played there, `of` all teams of
 the pool, `reason` names the first.
@@ -146,24 +152,27 @@ import argparse
 import contextlib
 import functools
 import hashlib
+import io
 import itertools
 import json
 import math
 import os
 import sys
+import tempfile
 import time
 from collections import Counter
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from pathlib import Path
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from gamelab import hotfix  # noqa: E402
+from gamelab import hotfix, luajit  # noqa: E402
 from gamelab.framing import Framing  # noqa: E402
+from gamelab.learn import budget  # noqa: E402
 from gamelab.server import codec  # noqa: E402
 from gamelab.sim import search_key  # noqa: E402
 from gamelab.sim.search_key import Score  # noqa: E402
-from tools import history, run_cost, what_if  # noqa: E402
+from tools import confirm, history, run_cost, what_if  # noqa: E402
 
 PUSH = 0x06
 
@@ -1365,10 +1374,11 @@ def _init(work, data_bytes, team, roster_bytes, ults="backstage", log=None, scor
         _open_log(log)
 
 
-def _init_worker(*args):
+def _init_worker(*args, played=None):
     """The pools' initializer (OPT-28 step 4): `_init` after fd 1 goes to /dev/null, because the game's Lua prints about
     200 `CLCHECK` lines a battle (MEASURED: no CPU cost, but they bury the progress). GAMELAB_ENGINE_STDOUT keeps them.
-    `_init` itself is unchanged: tools.records and tools.share_image call it in-process."""
+    `_init` itself is unchanged: tools.records and tools.share_image call it in-process. `played`: the folder where a worker
+    on LuaJIT keeps its battles for `tools.confirm`."""
     if not os.environ.get("GAMELAB_ENGINE_STDOUT"):
         try:
             sys.stdout.flush()
@@ -1378,6 +1388,10 @@ def _init_worker(*args):
         os.dup2(fd, 1)
         os.close(fd)
     _init(*args)
+    if played:
+        luajit.may_play = True  # they are kept for the stock engine
+        # unbuffered: a worker ends without closing it
+        _W.update(own=_W["roster"], played=open(Path(played) / str(os.getpid()), "ab", buffering=0))
 
 
 def _team_pets(heroes, rule):
@@ -1510,12 +1524,20 @@ def score_refusal(lua, score, mode):
 
 
 def _battle(task):
+    """`_battle_once`; on LuaJIT the battle is kept for the stock engine (`tools.confirm`)."""
+    done = _battle_once(task)
+    if _W.get("played"):
+        confirm.keep(_W, task, done)
+    return done
+
+
+def _battle_once(task):
     """(stage, group, rule, team, seed[, (artifact id, level)[, slots]]) -> (stage, team, seed, result, damage, ms);
     result None when the host fails. Without an artifact the template's is played; `slots` (one square per hero, OPT-18)
     replaces the template's hero slots. `ms` (OPT-65) is the battle's time, the engine's `rounds[].battleMs` summed:
     0 on a host error, and 0 under a score of `VALUE_SCORES` (no time in it, and `damage` is that score's value). The engine's output of this battle stays
-    in `_W["out"]`: None while the battle runs and after a host error."""
-    _W["out"] = None
+    in `_W["out"]`: None while the battle runs and after a host error; its input in `_W["msg"]`."""
+    _W["out"] = _W["msg"] = None
     stage, group, rule, heroes, seed, *artifact = task
     slots = artifact[1] if len(artifact) > 1 else None
     tpl = (_W.get("fits") or {}).get(group, _W["team"])
@@ -1577,6 +1599,7 @@ def _battle(task):
         msg = {"data": host.lua_shape(d), "input": {"rounds": [{
             "roundID": k, "fieldTid": field, "sceneID": scene, "self": self_team,
             "oppo": {"monster": {"teamID": k, "monsterWaveIDs": [waves[i] for i in range(1, len(waves) + 1)]}}}]}}
+        _W["msg"] = msg
         out = host.run(lua, msg, ults=ults)
         score = _W.get("score")
         value = kills(out) if score == "kills" else out.get("damage", 0)  # before the log: a missing count is a failed battle
@@ -1678,30 +1701,71 @@ def _play_search(task):
 
 
 def search_rounds(ex, starts, progress, site=None):
-    """The local searches of `starts` ((stage, group, rule, team, start slots, free, seeds, budget, known score[, prior scores])) in
-    rounds: each round plays the next placement of every active start on all its seeds (`_play_search`, history site
-    `site` or `search`), scored like phase 2 (`_rank`; a host error is a loss), and sends the score to that start's
-    `local_search_steps`. Returns [(best slots, {slots: score})] in the order of `starts`. `progress` counts the
+    """The local searches of `starts` ((stage, group, rule, team, start slots, free, seeds, budget, known score[, prior scores]))
+    side by side on the pool: the next placement of each is played on all its seeds (`_play_search`, history site `site` or
+    `search`), scored like phase 2 (`_rank`; a host error is a loss), and its score is sent to that start's `local_search_steps`.
+    No start waits for another. A worker with nothing to do plays ahead (SIM-23): the placement that a start asks for next when
+    the ones being played do not improve it. So the battles played depend on the workers, and the result does not: each start's
+    path reads only its own scores. Returns [(best slots, {slots: score})] in the order of `starts`. `progress` counts the
     battles (the caller sets the phase)."""
+    given = [0] * len(starts)  # placements given to the pool
+    workers = getattr(ex, "_max_workers", 0)  # an executor does not say it otherwise; without it nothing is played ahead
     runs = [local_search_steps(st[4], st[5], st[7], st[8], *st[9:]) for st in starts]
-    done, want = {}, {}
-    for i, run in enumerate(runs):
+    done, want, results, flying = {}, {}, {}, {}  # results: {(start, slots): [a result or None per seed]}; flying: {future: its place there}
+
+    def play(i, p):
+        given[i] += 1
+        results[i, p] = [None] * len(starts[i][6])
+        for k, seed in enumerate(starts[i][6]):
+            flying[ex.submit(_play_search, (*starts[i][:4], p, seed, *([site] if site else [])))] = i, p, k
+
+    def score(i, p):
+        got = results.get((i, p), [None])
+        return None if None in got else _rank([(st, t, sd, res, dmg, ms) for st, t, _, sd, res, dmg, ms in got])[0][1]
+
+    def go_on(i):
+        """Send start i the scores that are there, up to a placement whose battles are not over."""
         try:
-            want[i] = next(run)
+            while i not in want or score(i, want[i]) is not None:
+                want[i] = runs[i].send(score(i, want[i]) if i in want else None)
         except StopIteration as fin:
             done[i] = fin.value
-    while want:
-        tasks = [(*starts[i][:4], p, seed, *([site] if site else [])) for i, p in want.items() for seed in starts[i][6]]
-        played = iter(progress.over(ex.map(_play_search, tasks, chunksize=1)))
-        again = {}
-        for i in want:
-            score = _rank([(st, t, sd, res, dmg, ms) for st, t, _, sd, res, dmg, ms in
-                           (next(played) for _ in starts[i][6])])[0][1]
-            try:
-                again[i] = runs[i].send(score)
-            except StopIteration as fin:
-                done[i] = fin.value
-        want = again
+            want.pop(i, None)
+        else:
+            if (i, want[i]) not in results:
+                play(i, want[i])
+
+    def ahead(i):
+        st = starts[i]
+        steps, last = local_search_steps(st[4], st[5], st[7], st[8], *st[9:]), None
+        with contextlib.suppress(StopIteration):
+            while st[7] is None or given[i] < st[7]:  # so a start plays at most twice its budget
+                p = steps.send(last)
+                if (i, p) not in results:
+                    yield p
+                last = score(i, p) or Score()  # still being played: taken as no better
+    try:
+        for i in range(len(starts)):
+            go_on(i)
+        while want:
+            coming = {i: ahead(i) for i in want} if len(flying) < workers else {}
+            while coming and len(flying) < workers:
+                for i in list(coming)[:workers - len(flying)]:
+                    p = next(coming[i], None)
+                    if p is None:
+                        del coming[i]
+                    else:
+                        play(i, p)
+            over = wait(flying, return_when=FIRST_COMPLETED).done
+            for f in [f for f in flying if f in over]:  # in the order they were given out: a set has none
+                i, p, k = flying.pop(f)
+                results[i, p][k] = f.result()
+                progress.tick()
+                if want.get(i) == p and score(i, p) is not None:
+                    go_on(i)
+    finally:
+        for f in flying:
+            f.cancel()
     return [done[i] for i in range(len(starts))]
 
 
@@ -2067,6 +2131,7 @@ RUN_OPTIONS = (("--extra", "extra"), ("--seeds", "seeds"), ("--ults", "ults"), (
                ("--buff-date", "buff_date"), ("--artifacts", "artifacts"), ("--account", "account"), ("--uid", "uid"),
                ("--account-from", "account_from"), ("--what-if", "what_if"), ("--score", "score"), ("--pool", "pool"),
                ("--workers", "workers"), ("--history", "history"), ("--battle-field", "battle_field"),
+               ("--search-order", "search_order"), ("--search-budget", "search_budget"), ("--search-further", "search_further"),
                ("--seed-from", "seed_from"), ("--seed-max", "seed_max"))
 # `score` and `pool` decide the result but are left out of the result key and the --json inputs at their defaults
 # (`win`, no pool: `NON_DEFAULTS`), so the option part of the key is unchanged. Results saved before OPT-32 do NOT keep
@@ -2076,12 +2141,17 @@ RUN_OPTIONS = (("--extra", "extra"), ("--seeds", "seeds"), ("--ults", "ults"), (
 RESULT_OPTIONS = tuple(a for _, a in RUN_OPTIONS if a not in ("workers", "buff_date", "uid", "account_from", "history", "seed_from", "seed_max"))
 # `seed_from`/`seed_max` neither: the key holds what they resolve to (the record formations, tools.lineup_seeds.key_part)
 
-NON_DEFAULTS = {"score": "win", "pool": None, "battle_field": None}
+NON_DEFAULTS = {"score": "win", "pool": None, "battle_field": None, "search_order": None, "search_budget": None,
+                "search_further": "on"}
 
 
 def non_default_options(args):
-    """{score, pool} of `args` where they differ from the defaults (for the result key and the --json inputs; the history options hold all of RESULT_OPTIONS)."""
-    return {a: getattr(args, a) for a, d in NON_DEFAULTS.items() if getattr(args, a, d) != d}
+    """The options of NON_DEFAULTS where `args` differs from the defaults (for the result key and the --json inputs; the history
+    options hold all of RESULT_OPTIONS). An order of teams is named by its hash (`budget.label`), never by its path."""
+    out = {a: getattr(args, a) for a, d in NON_DEFAULTS.items() if getattr(args, a, d) != d}
+    if "search_order" in out:
+        out["search_order"] = budget.label(out["search_order"])
+    return out
 
 
 # OPT-28: a named effort is a bundle of the five placement options; it is expanded (resolve_effort) before any key or
@@ -2167,13 +2237,13 @@ def set_effort(ns, name):
 
 
 def effort_totals(args, tpl, teams, stages, free, size, n_arts, rates_path, free_all=None, records=None, fewest=None,
-                  left=None):
+                  left=None, further=0):
     """(totals, source) for `run_cost.choose`: {effort: (low_seconds, high_seconds)} for every effort, by the same
     count and estimate the plan uses (rates from `rates_path` for this host, else the reference rates; `source` says
     which)."""
     rates, source = run_cost.load_rates(rates_path, run_cost.host_key())
     opts = {"seeds": args.seeds, "phase1_seeds": args.phase1_seeds, "top": args.top, "size": size,
-            "pet_search": args.pet_search, "pet_top": args.pet_top, **record_opts(args, records)}
+            "pet_search": args.pet_search, "pet_top": args.pet_top, **record_opts(args, records), "further": further}
     out = {}
     for name, eff in EFFORTS.items():
         o = {**opts, **eff}
@@ -2272,6 +2342,16 @@ def add_run_options(ap):
                          " milliseconds (Heroic Gauntlet; with --battle only); --place-when then defaults to always")
     ap.add_argument("--pool", default=None, metavar="T1,T2,...",
                     help="the hero pool is exactly these heroes (tids of the roster) in this order; not with --extra")
+    ap.add_argument("--search-order", default=None, metavar="speed|simple|FILE",
+                    help="SIM-23: play the teams of phase 1 in this order: speed or simple, from the stored searches of earlier"
+                         " stages of the line, or a file of scores (gamelab.learn.budget). It changes no result")
+    ap.add_argument("--search-budget", type=int, default=None, metavar="N",
+                    help="SIM-23: with --search-order, play only the first N teams of it, a tenth of them drawn at random. A stage"
+                         " whose line has fewer than three complete searches on earlier stages, or drawn as an audit (one in"
+                         " ten), is still played in full")
+    ap.add_argument("--search-further", choices=("on", "off"), default="on",
+                    help="with --search-budget: on (default) plays the next N teams, and so on up to all of them, while no team"
+                         " wins every seed; off: stop after N, and a stage without such a team is no result (`partial`)")
     ap.add_argument("--place-when", choices=("always", "needed"), default=None,
                     help="always: place the best teams of every stage; needed: only a stage where no team wins every"
                          " seed (default from --effort)")
@@ -2316,8 +2396,9 @@ def add_run_options(ap):
                          " gems=12:8 or none, quality=13,awakenLevel=1,...); repeatable; tools.what_if says the rules")
 
 
-def run_flips(ex, picks, rows, seeds, roster, rules, ctx, args):
-    """OPT-20: `picks` {stage: (team, slots or None)} -> {stage: flip document}; prints each table (tools.what_if.flip)."""
+def run_flips(ex, picks, rows, seeds, roster, rules, ctx, args, shown=None):
+    """OPT-20: `picks` {stage: (team, slots or None)} -> {stage: flip document}; prints each table (tools.what_if.flip).
+    `shown` gets the rows that are printed, as (stage, team, slots, None, changed heroes): `main`'s `row`."""
     docs = {}
     for s_, (order, slots) in picks.items():
         t0 = time.monotonic()
@@ -2325,9 +2406,11 @@ def run_flips(ex, picks, rows, seeds, roster, rules, ctx, args):
                                              roster, rules, ctx, args.flip_down)
         what_if.print_flip(s_, order, base, ranked, len(seeds[:args.flip_seeds]), battles, time.monotonic() - t0,
                            args.flip_top)
+        if shown is not None:
+            shown += [(s_, order, slots, None, ()), *((s_, order, slots, None, ((r["hero"], r["new"]),)) for r in ranked[:args.flip_top])]
         docs[s_] = {"team": list(order), "slots": list(slots) if slots else None, "seeds": len(seeds[:args.flip_seeds]),
                     "base": {"wins": base[0], "damage": base[1]}, "battles": battles, "down": args.flip_down,
-                    "candidates": [{k: v for k, v in r.items() if k != "cost"} for r in ranked]}
+                    "candidates": [{k: v for k, v in r.items() if k not in ("cost", "new")} for r in ranked]}
     return docs
 
 
@@ -2366,13 +2449,17 @@ def run_argv(ns):
 
 def history_run(args, tool, argv, meta, stages):
     """The battle history's run for this process (OPT-21): None when `--history off`; else the spools of earlier runs
-    are swept in and a new run starts. `meta` is the run's metadata dict or a function that builds it (called only
+    are swept in and a new run starts. A run on LuaJIT stores nothing before `Run.confirmed`. It names its engine in the run's options (`luajit.stamp`), because the engine
+    digest of a stored battle is a hash that does not say which engine it is (`tools.frontier.stage_rows` asks). `meta` is the run's metadata dict or a function that builds it (called only
     when history is on). Any failure is one warning and None (no history, the run goes on)."""
     if args.history == "off":
         return None
     try:
         history.sweep()
-        return history.start_run(tool, argv, meta() if callable(meta) else meta, stages)
+        meta = meta() if callable(meta) else meta
+        if luajit.stamp():
+            meta = {**meta, "options": {**(meta.get("options") or {}), **luajit.stamp()}}
+        return history.start_run(tool, argv, meta, stages, **({"unconfirmed": True} if luajit.stamp() else {}))
     except Exception as e:
         _warn("is off", e)
         return None
@@ -2389,17 +2476,40 @@ def history_finish(run):
         _warn("merge failed (the spool stays for the next run)", e)
 
 
-def _history_meta(account, tpl_hash, digest, ults, played, args, seeds):
+def _history_meta(account, tpl_hash, digest, ults, played, args, seeds, audit=None):
+    """`audit`: {stage: its teams (their places in key order) in the order of the budget} of the stages played in full to
+    judge it; `tools.learn audit` reads it."""
     from tools import stage_pngs  # lazy: stage_pngs imports this module
     return {"uid": account["uid"], "account_state": account["state"], "login_ms": account["login_ms"],
             "template_hash": tpl_hash, "captures_digest": digest, "pack_hash": pack_hash(),
             "code_digest": stage_pngs.code_digest(), "ults": ults, "buff": list(played),
             "seed_list": list(seeds), **({"options": {
-                **{a: getattr(args, a) for a in RESULT_OPTIONS},
+                **{a: getattr(args, a) for a in RESULT_OPTIONS}, **non_default_options(args),
+                **({"audit": audit} if audit else {}),
                 **({"seed_from": "records", "seed_max": args.seed_max}
                    if getattr(args, "seed_from", "none") == "records" else {}),
                 **({"battle_kind": args.battle_kind, "std_level": args.std_level}
                    if getattr(args, "battle", None) else {})}} if args else {})}
+
+
+def confirmed(run, init, folder, *what):
+    """`confirm.check` of a search on LuaJIT (`what`: its last arguments), {"confirmed": its counts}; {} on the stock engine (`folder` None). Only then may the
+    battles reach the history. A difference, or a replay that does not answer, ends the run."""
+    if not folder:
+        return {}
+    t0 = time.monotonic()
+    try:
+        got = confirm.check((*init[:5], None, *init[6:]), folder, *what)
+    except (confirm.Differs, confirm.Unanswered) as e:
+        sys.exit(str(e))
+    if run:
+        try:
+            run.confirmed()
+        except OSError as e:  # the result is confirmed all the same; `history_finish` counts what is missing
+            _warn("does not get all battles of this search", e)
+    print(f"confirmed on the stock engine: {got['battles']} of {got['of']} battles, all behind the reported rows and {got['sampled']} of "
+          f"{got['sampled_of']} of the others, in {time.monotonic() - t0:.0f}s")
+    return {"confirmed": got}
 
 
 PLAN_OPTIONS = ("place_when", "place_search", "place", "place_top", "place_moves")
@@ -2449,7 +2559,7 @@ def plan_shape(tpl, teams, stages, free, top, place, n_arts, free_all=None, reco
 
 def make_plan(args, tpl, teams, stages, free, size, n_arts, why, sleep, rates_path, flip_only=False,
               environ=os.environ, free_all=None, pets=True, records=None, fewest=None, fetched=None,
-              left=None):
+              left=None, further=0):
     """The plan of a run (OPT-28 step 4): battles and time per site for the options, the same for the other efforts, the
     workers and why, the rates' source, a busy-machine warning and the sleep line. Returns {"lines", "counts",
     "seconds", ...}; `counts` is empty for `--team` (a flip is not estimated). The "pet squares:" line is printed only
@@ -2472,7 +2582,7 @@ def make_plan(args, tpl, teams, stages, free, size, n_arts, why, sleep, rates_pa
     rates, source = run_cost.load_rates(rates_path, run_cost.host_key())
     plan["rates_source"] = source
     opts = {"seeds": args.seeds, "phase1_seeds": args.phase1_seeds, "top": args.top, "size": size,
-            "pet_search": args.pet_search, "pet_top": args.pet_top, **record_opts(args, records)}
+            "pet_search": args.pet_search, "pet_top": args.pet_top, **record_opts(args, records), "further": further}
     if not flip_only:
         def counted(eff):
             o = {**opts, **eff}
@@ -2576,6 +2686,14 @@ def _main(argv, on_plan, stack):
             ap.error("--pool: a hero is given twice")
         if len(pool_tids) < args.size:
             ap.error(f"--pool: {len(pool_tids)} heroes, fewer than --size {args.size}")
+    if args.search_budget is not None and (args.search_order is None or args.search_budget < 1):
+        ap.error("--search-budget must be 1 or more and goes with --search-order")
+    if args.search_budget is not None and args.score != "win":
+        ap.error(f"--search-budget does not go with --score {args.score}: every battle counts as won there, so the first teams would end it")
+    if args.search_further == "off" and args.search_budget is None:
+        ap.error("--search-further goes with --search-budget")
+    if args.search_order is not None and (args.battle or args.team):
+        ap.error("--search-order does not go with --battle or --team: the order is of a stage search")
     if args.score in ("kills", "survival") and not args.battle:
         ap.error(f"--score {args.score} goes with --battle: a stage is won or lost")
     if args.score in VALUE_SCORES and args.place_when == "needed":
@@ -2843,6 +2961,39 @@ def _main(argv, on_plan, stack):
             if len(out_) == len(teams):
                 raise NoTeamFits(f"stage {s_}: none of the {len(teams)} teams fits the field; {why}")
             print(f"stage {s_}: {len(out_)} of {len(teams)} teams left out, no square for a subordinate; first: {why}")
+    playing = {s_: [t for t in teams if s_ not in left or t not in left[s_][0]] for s_ in rows}
+    # SIM-23: {stage: what a run with a budget says about its teams}, `_history_meta`'s `audit`, {stage: the teams to go on with}
+    searched, audits, rest = {}, {}, {}
+    if args.search_order:
+        from tools import learn
+        by_key = sorted(teams, key=sorted)
+        try:
+            orders = learn.stage_orders(args.search_order, {s_: r_[2] for s_, r_ in rows.items()}, heroes, size,
+                                        lambda s_: phase_buff.stage_season_line(lua, s_)[0])
+        except (OSError, ValueError) as e:
+            sys.exit(f"--search-order: {e}")
+        name = budget.label(args.search_order)
+        for s_, (order, why) in orders.items():
+            fit = set(playing[s_])
+            if order:
+                playing[s_] = budget.sequence([by_key[i] for i in order if by_key[i] in fit], s_)
+            audit = not why and args.search_budget is not None and budget.audited(s_)
+            if audit:
+                place = {t: i for i, t in enumerate(by_key)}
+                audits[str(s_)] = [place[t] for t in playing[s_]]
+            elif not why and args.search_budget is not None:
+                if args.search_further == "on":
+                    rest[s_] = playing[s_][args.search_budget:]
+                playing[s_] = playing[s_][:args.search_budget]
+            note = f", in full: {why}" if why else ", in full: an audit of the budget" if audit else ""
+            print(f"stage {s_}: {len(playing[s_])} of {len(fit)} teams, order {name if order else 'of the pool'}{note}")
+            if args.search_budget is not None:
+                searched[s_] = {"played": len(playing[s_]), "of": len(fit), "order": name if order else None,
+                                "budget": args.search_budget, "audit": audit, **({"full": why} if why else {})}
+    unplayed = {s_: (set(teams) - set(ts), "") for s_, ts in playing.items() if len(ts) < len(teams)}  # for the plan
+    n_p1 = len(seeds[:args.phase1_seeds])
+    further = sum(len(ts) * n_p1 + min(len(ts), math.ceil(len(ts) / args.search_budget) * args.top) * (len(seeds) - n_p1)
+                  for ts in rest.values())
     del lua
     print(f"pool {len(heroes)} heroes ({len(deployed)} in stage records, {args.extra} extra): {heroes}")
     n_left = sum(len(out_) for out_, _ in left.values())
@@ -2858,7 +3009,7 @@ def _main(argv, on_plan, stack):
             print(f"fit {args.fit:g} min: nothing to choose for --team (a flip is not estimated); effort {args.effort}")
         else:
             totals, source = effort_totals(args, team, teams, list(rows), plan_free, size, len(arts),
-                                           work_dir("run_cost") / "rates.json", plan_all, cands, fewest, left)
+                                           work_dir("run_cost") / "rates.json", plan_all, cands, fewest, unplayed, further)
             chosen, fit_text = fit_lines(args.fit, totals, source)
             for line in fit_text:
                 print(line)
@@ -2870,7 +3021,7 @@ def _main(argv, on_plan, stack):
         fetched = sum(1 for r_ in rows.values() if r_[0] in got)
     plan = make_plan(args, team, teams, list(rows), plan_free, size, len(arts), workers_how, sleep,
                      work_dir("run_cost") / "rates.json", flip_only=bool(args.team), free_all=plan_all, pets=pets,
-                     records=cands, fewest=fewest, fetched=fetched, left=left)
+                     records=cands, fewest=fewest, fetched=fetched, left=unplayed, further=further)
     for line in plan["lines"]:
         print(line)
     if on_plan:
@@ -2878,10 +3029,21 @@ def _main(argv, on_plan, stack):
     if args.plan:
         return 0
     prog = run_cost.Progress()
+    kept = stack.enter_context(tempfile.TemporaryDirectory()) if luajit.stamp() else None  # the battles, for `confirmed`
+    start = functools.partial(_init_worker, played=kept) if kept else _init_worker
+    unseen = io.StringIO()  # on LuaJIT: what the search says of its battles, until they are confirmed
+    shown = unseen if kept else None  # for `print`; the flips print themselves
+    flipped, pets_of = [], {}  # the printed flips; {(stage, order): its pet tids}
+
+    def row(s, order, slots=None, artifact=None, changed=()):
+        """A row of the result or a battle, on LuaJIT: equal when the row stands on that battle, however its squares were given."""
+        tpl_, pets_ = fits.get(s, team), pets_of.get((s, tuple(order)), ())
+        return s, tuple(order), tuple(full_slots(tpl_, order, slots or default_slots(tpl_, order, len(pets_)), pets_)), artifact, changed
+
     def begin():  # after every check that can sys.exit: a run started earlier would never finish
         r = history_run(args, "lineup", sys.argv[1:] if argv is None else list(argv),
                         lambda: _history_meta(account, tpl_hash, captures_digest(user, template, deployed),
-                                              args.ults, played, args, seeds),
+                                              args.ults, played, args, seeds, audits),
                         {s_: r_[2] for s_, r_ in rows.items()})  # the stage's StageLineType (a battle run: its kind)
         more = (args.score, {rows[s_][0]: t_ for s_, t_ in fits.items()}) if fits else (
             (args.score,) if args.score in VALUE_SCORES else ())
@@ -2906,29 +3068,54 @@ def _main(argv, on_plan, stack):
         picks = {s_: (order, slots) for s_ in rows}
         run, init = begin()
         try:
-            with ProcessPoolExecutor(args.workers, initializer=_init_worker, initargs=init) as ex:
-                flips = run_flips(ex, picks, rows, flip_seeds, roster, rules, ctx, args)
+            with ProcessPoolExecutor(args.workers, initializer=start, initargs=init) as ex, \
+                    contextlib.redirect_stdout(unseen) if kept else contextlib.nullcontext():
+                flips = run_flips(ex, picks, rows, flip_seeds, roster, rules, ctx, args, flipped)
+            sure = confirmed(run, init, kept, row, {row(*f) for f in flipped}, {order}, args.workers)
+            print(unseen.getvalue(), end="")
         finally:
             history_finish(run)
         if args.json:
             write_json(args.json, {"inputs": {"stages": list(rows) if args.battle else list(args.stage), "what_if": what_if_doc(applied),
                                               "seed_list": flip_seeds, "account": account,
-                                              "template_hash": tpl_hash, "pack_hash": pack_hash()},
+                                              "template_hash": tpl_hash, "pack_hash": pack_hash(), **luajit.stamp(), **sure},
                                    "flip": {str(k): v for k, v in flips.items()}})
         return 0
     run, init = begin()
     rec_info, from_rec, rec_secs, rec_won = {}, set(), 0, set()
     n_open = n_one = n_to_place = 0
     try:
-        with ProcessPoolExecutor(args.workers, initializer=_init_worker, initargs=init) as ex:
+        with ProcessPoolExecutor(args.workers, initializer=start, initargs=init) as ex:
             n_team = plan["counts"]["team"]["battles"]
             prog.phase("team", n_team, sum(c["at_most"] or 0 for k, c in plan["counts"].items() if k != "team"))
-            phase1 = list(prog.over(ex.map(_battle, [(s, r[0], r[1], t, seed) for s, r in rows.items() for t in teams
-                                                     if s not in left or t not in left[s][0]
-                                                     for seed in seeds[:args.phase1_seeds]], chunksize=4)))
-            best = {s: [t for t, _ in _rank(r for r in phase1 if r[0] == s)[:args.top]] for s in rows}
-            phase2 = list(prog.over(ex.map(_battle, [(s, rows[s][0], rows[s][1], t, seed) for s in rows for t in best[s]
-                                                     for seed in seeds])))
+            place, phase1, known, now = {t: i for i, t in enumerate(teams)}, [], {}, playing
+
+            def replay(pairs):  # phase 2: the teams on every seed that is not in `known` {(stage, team, seed): result}
+                todo = [(s, t, seed) for s, t in pairs for seed in seeds if (s, t, seed) not in known]
+                known.update(zip(todo, prog.over(ex.map(_battle, [(s, *rows[s][:2], t, seed) for s, t, seed in todo]))))
+            while True:
+                phase1 += prog.over(ex.map(_battle, [(s, r[0], r[1], t, seed) for s, r in rows.items() for t in now.get(s, ())
+                                                     for seed in seeds[:args.phase1_seeds]], chunksize=4))
+                known.update({(s, tuple(t), seed): r for r in phase1 for s, t, seed, res in [r[:4]] if res is not None})  # a host error is tried again
+                if args.search_order:  # equal scores keep the order of the pool, whatever was played first
+                    phase1.sort(key=lambda r: place[tuple(r[1])])
+                ranked1 = {s: _rank(r for r in phase1 if r[0] == s)[:args.top] for s in rows}
+                rest = {s: ts for s, ts in rest.items() if ts}
+                maybe = [(s, t) for s in rest for t, sc in ranked1[s] if sc.wins == n_p1]  # no other wins every seed
+                replay(maybe)
+                won = {s for s, t in maybe if all(known[s, t, seed][3] == 1 for seed in seeds)}
+                now = {s: ts[:args.search_budget] for s, ts in rest.items() if s not in won}
+                if not now:
+                    break
+                for s, ts in now.items():
+                    rest[s] = rest[s][len(ts):]
+                    was, searched[s]["played"] = searched[s]["played"], searched[s]["played"] + len(ts)
+                    print(f"stage {s}: no team wins every seed in {was} of {searched[s]['of']} teams, on to {searched[s]['played']}", file=shown)
+                    if not rest[s]:
+                        searched[s]["full"] = "no team of a part wins every seed"
+            best = {s: [t for t, _ in ranked1[s]] for s in rows}
+            replay([(s, t) for s in rows for t in best[s]])
+            phase2 = [known[s, t, seed] for s in rows for t in best[s] for seed in seeds]
             ranked2 = {s: _rank(r for r in phase2 if r[0] == s) for s in rows}
             t0 = time.monotonic()
             scored, rec_won = {}, set()
@@ -2978,14 +3165,15 @@ def _main(argv, on_plan, stack):
                 placed = search_squares(ex, to_place, free, team, {(s, t): sc for s in rows for t, sc in ranked2[s]},
                                         seeds, args.place_top, args.place_moves, grid, prog, hero_scores,
                                         pet_later(plan["counts"]), free_of, fits, pre)
-            pet_info, pets_of = {}, {}
+            pet_info, pet_from = {}, []  # `pet_from`: the rows whose score `pet_info` starts from
             if team["pet_start"] and placed:  # the team's pet tids per placed team (JSON, twin link, pet search)
                 keys = [(p[0], p[2]) for p in placed]
-                pets_of = dict(zip(keys, ex.map(_pets_of, [(rows[s][1], o) for s, o in keys])))
+                pets_of.update(zip(keys, ex.map(_pets_of, [(rows[s][1], o) for s, o in keys])))
             if args.place_search == "squares" and args.pet_search == "squares" and team["pet_start"] and placed:
+                pet_from = [(p[0], p[2], p[5]) for p in placed]
                 pet_stages = pets_to_search(placed, args.place_when, len(seeds))
                 for line in pet_skip_lines(placed, pet_stages, pets_of):
-                    print(line)
+                    print(line, file=shown)
                 placed, pet_info = search_pets(ex, placed, team, {k: v for k, v in pets_of.items() if k[0] in pet_stages},
                                                free_all, seeds, args.pet_top, args.place_moves, rows, prog, art_n, hero_scores,
                                                fits)
@@ -3032,7 +3220,13 @@ def _main(argv, on_plan, stack):
                     mine = [p for p in placed if p[0] == s]
                     picks[s] = ((max(mine, key=lambda p: p[3])[2], max(mine, key=lambda p: p[3])[5]) if mine
                                 else (ranked2[s][0][0], None))
-                flips = run_flips(ex, picks, rows, flip_seeds, roster, rules, ctx, args)
+                with contextlib.redirect_stdout(unseen) if kept else contextlib.nullcontext():
+                    flips = run_flips(ex, picks, rows, flip_seeds, roster, rules, ctx, args, flipped)
+        reported = {row(*r) for r in (
+            *((s, t) for s in rows for t, _ in ranked2[s] if (s, t) not in own_ranked), *pet_from, *flipped,
+            *((p[0], p[2], p[5], a) for p in placed for a in (None, *arts)))} if kept else set()
+        sure = confirmed(run, init, kept, row, reported, set(teams), args.workers)
+        print(unseen.getvalue(), end="")
     finally:
         history_finish(run)
     cost = prog.cost()
@@ -3040,7 +3234,7 @@ def _main(argv, on_plan, stack):
     not_saved = run_cost.maybe_save(cost, args.workers, work_dir("run_cost") / "rates.json", run_cost.host_key(), True)
     if not_saved and not_saved.startswith("could not write"):
         print(f"warning: run cost rates not saved: {not_saved}", file=sys.stderr)
-    saved = {}
+    saved, partial = {}, set()  # partial: the stages played in part where no team wins every seed
     timed = args.score == "win"  # OPT-65: the run ranked by time, so its rows carry `ms` and its lines the seconds
     if cands is not None:
         for line in lineup_seeds.summary_lines(rec_info, len(seeds), rec_secs):
@@ -3055,6 +3249,8 @@ def _main(argv, on_plan, stack):
             print(f"stage {s} placement: " + (
                 "skipped, a record candidate wins every seed" if s in rec_won else
                 "skipped, a team wins every seed (--place-when always places it)" if skipped[s] else "needed"))
+        if budget.note(searched.get(s)):
+            print(f"stage {s}: {budget.note(searched[s])}")
         p1 = [r for r in phase1 if r[0] == s]
         wins1 = sum(r[3] == 1 for r in p1)
         print(f"stage {s} (line {line}, {name}; group {group}, rule {rule}): phase 1 ({args.phase1_seeds} seeds)"
@@ -3090,6 +3286,13 @@ def _main(argv, on_plan, stack):
                                   for ps, _, order, _, _, _, _ in placed if ps == s and (s, order) in by_art]}
         if s in left:  # the ranking does not cover these teams
             saved[s]["left_out"] = {"teams": len(left[s][0]), "of": len(teams), "reason": left[s][1]}
+        if s in searched:
+            saved[s]["searched"] = searched[s]
+            if searched[s]["played"] < searched[s]["of"] and not any(
+                    r["wins"] >= len(seeds) for r in (*saved[s]["ranking"], *saved[s]["placed"],
+                                                      *(r for a in saved[s]["artifacts"] for r in a["ranking"]))):
+                partial.add(s)
+                print(f"stage {s}: a team that wins every seed was {not_found(searched[s])}")
         if s in rec_info:
             saved[s]["records"] = rec_info[s]
         if s in flips:
@@ -3168,9 +3371,10 @@ def _main(argv, on_plan, stack):
                                    "phase": buff.phase if buff else None, "day": buff.day if buff else None,
                                    "text": buff_text},
                           "pets": pets, "regular_line": next(iter(kinds.values()))[0],
-                          "template_hash": tpl_hash, "pack_hash": pack_hash(), "account": account,
+                          "template_hash": tpl_hash, "pack_hash": pack_hash(), "account": account, **luajit.stamp(), **sure,
                           "cost": {**cost, "estimated_seconds": list(plan["seconds"]["total"]), "workers": args.workers}},
-               "stages": {str(s): v for s, v in saved.items()}}
+               "stages": {str(s): v for s, v in saved.items() if s not in partial},
+               **({"partial": {str(s): saved[s] for s in sorted(partial)}} if partial else {})}
         write_json(args.json, doc)
     if n_open:
         print(f"pet start squares: {n_open} of {n_to_place} placed teams have no camp pet; their heroes were placed"
@@ -3191,6 +3395,11 @@ def _main(argv, on_plan, stack):
         print(f"placement ({ {'all': 'all orders', 'swap': 'swap search', 'squares': 'squares search'}[args.place_search] }):"
               f" {len(placed)} teams, {sum(p[6] for p in placed)} battles, {place_time:.0f}s")
     return 0
+
+
+def not_found(searched):
+    """What a partial search without a winner says (`searched` of its stage): never that there is none."""
+    return f"not found in {searched['played']} of {searched['of']} teams: the others were not played"
 
 
 def _rank(results):

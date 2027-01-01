@@ -108,6 +108,11 @@ NO_FOLDER = ("A subagent changes files only in its own worktree under .claude/wo
              "another agent's folder. Work in your worktree, or hand back what should change there.")
 
 
+def is_agent(event):
+    """A subagent has an `agent_id`; a session of `claude -p --agent NAME` has only an `agent_type`."""
+    return event.get("agent_id") or event.get("agent_type")
+
+
 def caller(event):
     """Where the call comes from: its folder, the folder it may change and delete in, and the checkout that holds both.
     The session's own folder is the checkout or worktree it was started in, wherever a `cd` has brought it since."""
@@ -115,7 +120,7 @@ def caller(event):
     project = os.environ.get("CLAUDE_PROJECT_DIR") or cwd
     here, base = WORKTREE.match(cwd), WORKTREE.match(project)
     repo = here[1] if here else base[1] if base else project
-    agent = bool(event.get("agent_id"))
+    agent = bool(is_agent(event))
     own = (here[0] if here else None) if agent else (base[0] if base else project)
     return {"cwd": cwd, "own": own, "repo": repo, "agent": agent, "long": False}
 
@@ -912,7 +917,7 @@ def reason(event):
     path = str(given.get("file_path") or given.get("notebook_path") or "")
     if tool == "Read":
         return NO_SECRET if SECRET_FILE.search(path) else None
-    if tool in ("Edit", "Write", "NotebookEdit") and event.get("agent_id"):
+    if tool in ("Edit", "Write", "NotebookEdit") and is_agent(event):
         if re.search(r"/\.claude/(hooks/|settings)", path) or BUDGET in path:
             return NO_GATES
         if foreign(path, CALL["cwd"] or None):

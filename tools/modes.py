@@ -154,6 +154,7 @@ from pathlib import Path
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from gamelab import luajit  # noqa: E402
 from gamelab.learn import examples as learn_examples  # noqa: E402
 from gamelab.learn.order import MoveOrder  # noqa: E402
 from gamelab.paths import work_dir  # noqa: E402
@@ -1774,13 +1775,14 @@ def legend_files(folder, uid=None, owned=None, prefix="legend-trial"):
 
 def floor_state(entry, today, seeds):
     """What a floor's saved file (`legend_files`) says about a run of `seeds` seeds for `today`, (login_ms, account state,
-    pack): `none` (no file), `other` (of another login, state or pack), `won`, `few` (a team wins every seed, but of fewer
+    pack): `none` (no file), `other` (of another login, state, pack or engine; no stamp is the stock engine, and one of LuaJIT must be confirmed), `won`, `few` (a team wins every seed, but of fewer
     seeds) or `lost`. The login is compared as well because the state leaves the heroes out (`lineup.account_state`)."""
     if entry is None:
         return "none"
     inputs = entry["doc"]["inputs"]
     account = inputs.get("account") or {}
-    if (account.get("login_ms"), account.get("state"), inputs.get("pack_hash")) != tuple(today):
+    if (account.get("login_ms"), account.get("state"), inputs.get("pack_hash")) != tuple(today) \
+            or not luajit.may_reuse(inputs):
         return "other"
     if wins_all(entry["result"], seeds):
         return "won"
@@ -1885,7 +1887,7 @@ def carry_run(args, acc, lineup_args, size, prefix, label, stop_at_blocker, out)
     except ValueError as e:
         sys.exit(f"modes: {e}")
     return argparse.Namespace(files=files, today=(acc["user_ms"], lineup.account_state(data), lineup.pack_hash()),
-                              seeds=opts.seeds, battles=opts.phase1_seeds + opts.seeds, size=size, planned=False,
+                              seeds=opts.seeds, battles=max(opts.phase1_seeds, opts.seeds), size=size, planned=False,
                               phase1_seeds=opts.phase1_seeds, top=opts.top, records=None, any_records=False,
                               searches=args.searches or 0, folder=results_folder(args), date=args.date_value, prefix=prefix,
                               label=label, stop_at_blocker=stop_at_blocker, note=lambda fl: None)
@@ -1983,7 +1985,7 @@ def legend_carry(run, tower, a, b, lineup_args, out=print):
         if "--plan" in lineup_args and not known:   # the size of one search; nothing is played
             if rec:
                 n_cut = rec.teams if len(rec.cut) < len(heroes) else 0
-                plans.append((n_cut * run.phase1_seeds + min(run.top, n_cut) * run.seeds, fl, heroes))
+                plans.append((n_cut * run.phase1_seeds + min(run.top, n_cut) * max(0, run.seeds - run.phase1_seeds), fl, heroes))
                 continue
             run.planned = True
             return lineup.main(run.argv(fl, heroes, path) + list(lineup_args))

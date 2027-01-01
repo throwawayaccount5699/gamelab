@@ -16,6 +16,7 @@ import json
 import math
 import time
 
+from gamelab.learn import budget
 from gamelab.sim import search_key
 from gamelab.web import art, board, levels, modes
 from gamelab.web.data import _key
@@ -454,10 +455,12 @@ def saved_teams(app, stage, data, drawn):
 
 
 def _result(c):
-    """What a saved team did in its test battles. `checked`: the wins when they were run again on the game of today, None before."""
+    """What a saved team did in its test battles. `checked`: the wins when they were run again on the game of today, None before.
+    `part`: how many teams its search played, None when it played every one."""
     secs = search_key.secs(c["winner"])
     return {"won": int(c["saved_wins"]), "of": int(c["seeds"]), "checked": int(c["now"]["wins"]) if c["now"] else None,
-            "secs": None if secs is None else f"{secs:.1f}", "damage": modes.damage_text(c["damage"])}
+            "secs": None if secs is None else f"{secs:.1f}", "damage": modes.damage_text(c["damage"]),
+            "part": budget.played(c["entry"].get("doc", {}).get("searched")) or None}
 
 
 def artifact_of(app, best):

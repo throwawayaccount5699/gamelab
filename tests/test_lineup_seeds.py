@@ -10,6 +10,7 @@ from unittest import mock
 
 from gamelab.paths import REPO_ROOT, InsideRepoError
 from tests.test_records import CELLS13, FREE13, hero_units, put_lineup, put_record
+from tests.inline_pool import Submit
 from tools import history, lineup
 from tools import lineup_seeds as ls
 from tools import records
@@ -342,7 +343,7 @@ class SquareHost:
         pass
 
 
-class Ex:
+class Ex(Submit):
     def __init__(self):
         self.calls = []
 

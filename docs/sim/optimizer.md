@@ -1028,7 +1028,8 @@ An explicit placement option overrides the effort's value (the effort then shows
 - **Workers.** Default `GAMELAB_WORKERS` if set (a bad value is an error), else min(cores, half the physical memory /
   256 MiB). `--workers N` overrides it; the plan says which one applied. Workers are not part of any result key.
 - **Rates file** `WORK/run_cost/rates.json`: worker-seconds a battle per site, per machine (key `arch:cores:GiB`, not
-  the host name, which changes with the network; entries under the old `name:cores` keys are ignored and the reference
+  the host name, which changes with the network, and with `:luajit` behind it for that engine: a key without it is the stock engine's, and the
+  stock engine's replay of a LuaJIT search is in no estimate; entries under the old `name:cores` keys are ignored and the reference
   rate applies until a new run saves), each new measurement averaged with the old one. A run that slept or was interrupted does not save its rates. Without an entry the estimate uses
   `REFERENCE_WS` (1.1, MEASURED) and says so.
 - **Progress.** One stderr line every 15 s (`GAMELAB_PROGRESS_SECS`, 0 = off).
@@ -1821,6 +1822,96 @@ artifact, squares, 5 made-up spare artifacts).
 Limits: three tables, all Dream Realm. The tables know neither squares nor artifacts, so those moves never pay off
 there; it is not tested on a live climb, and Dream Hunt has no `--order`. No learned ranker is built
 for campaign stages: the bar is the won-most list.
+
+## Order of teams and budget (SIM-23, OPT-80)
+
+Phase 1 of `tools.lineup` plays every team of the pool. Options, off by default, let it play the likely teams first and
+stop early (`gamelab/learn/budget.py`, `gamelab/learn/rank.py`).
+
+- **`--search-order speed|simple|FILE`** plays the teams in an order and changes no result: equal scores still rank by the order of the
+  pool. `speed` is the mean speed of a team on the previous 50 stages, `simple` its wins on the nearby ones. Both read the complete
+  searches of the same pool on earlier stages of the line, in the same season. FILE holds scores (its format is in `budget.py`); the
+  result names it by its hash.
+- **`--search-budget N`** (with `--score win` alone: every other score counts each battle as won) plays the first N teams of that order. Two of every 20 are drawn at random, always the same ones for a stage, so that a
+  team which the order puts last is still tried now and then.
+- **`--search-further on|off`** (on): while no team wins every seed, a search with a budget plays the next N teams, up to all of them. So the
+  budget saves time where a team wins and never hides one that does. Played to the end it is a complete search: the same result as without a
+  budget, and history for later stages.
+- **Audit.** One stage in ten, chosen by a hash of its id, is played in full. `python -m tools.learn audit` says in how many of them the
+  budget, going on until a winner when `--search-further` is on, would have missed the best team, and by how many seconds.
+- **On a machine without the store** (`scripts/pc.py`) no stage has history, so a budget would never apply. `python -m tools.learn order`
+  writes the order of the stages it is given to `afk-work/learn/orders/<hash>.json`; `scripts/pc.py inputs --push` sends it, and
+  `--search-order` takes the file. `scripts/pc.py start` refuses the names `speed` and `simple`.
+- **In full without an audit:** a stage whose line has fewer than three searches on earlier stages of the season, and a stage that the file
+  does not hold. The searches count only when they are complete and of the same pool. A stage that was never searched itself uses order and
+  budget like any other: those are the stages being climbed.
+
+**Where an order file comes from.** From the stored complete searches, in three steps. DATA, MODEL and FILE stay outside the repository;
+`WORK/learn/net-env` is the environment with numpy and lightgbm.
+
+```sh
+.venv/bin/python -m tools.learn export --out DATA
+WORK/learn/net-env/bin/python -m tools.learn_net train DATA --out MODEL
+WORK/learn/net-env/bin/python -m tools.learn_net order MODEL DATA --out FILE --stages 1-5,9
+```
+
+- **Refresh** (`export`, `order`; under a minute) after new audits or searches played to the end, about every 10 stages. A stage won within
+  its budget is not a complete search and adds no history, so a new file after such stages alone says the same.
+- **Retrain** (`export`, `train`, `order`) about every 20 new stages of a line, when `order` refuses the model, and for a new pool or season.
+- **New season.** A line of the same name in another season is another line: its history starts empty, and until it has three complete
+  searches a search plays in full. `export` takes the pool with the most searches in the newest season that has one; `--season N` names
+  another. An old model still orders the new season's stages if the pool is the same.
+- For another pool than the main one, take `speed`: it needs no file, and a model knows only the pool it learned from.
+- The file says the `part` of its model (not null: made to judge the model, not for a search), its `seasons` and how many of the newest stages
+  were left out (`missing`). A search refuses a file with a `part`, with stages `missing`, or without these keys, and plays a stage of
+  another season in full. Its result names file and model, `file HASH model DIGEST`, and `audit` judges the files of one model together.
+
+**What the result says.** `searched` of a stage: teams `played`, `of` how many, the `order`, the `budget`, `audit`, and in `full` why
+it was played in full. With `--search-further off`, a stage played in part where no team wins every seed stands under `partial`, not under `stages`, and is reported as
+"not found in N of M teams". So the site, the frontier, the ladder and the reruns see a stage without a result, never one without a
+winner. A saved result also names its engine (`inputs.engine`; none is the stock engine).
+Where a team of a stage played in part is shown (the end of a search, `tools.stage_pngs` also for a result used again, the stage page and
+the lists of today on the site), "N of M teams played" stands beside it.
+
+**On LuaJIT** (`GAMELAB_SIM_ENGINE=luajit`) the stock engine plays again, in processes of its own, every battle behind a row that the result
+reports (all seeds of the ranked teams, of the placed ones on their final squares, of their artifacts, and of the flips that are printed) and
+one in 200 of all others, at least 20 and at least 3 of each kind (teams, placements, flips), drawn with a fixed seed (`tools/confirm.py`). They are drawn from the
+battles that were played, and which placements are played ahead depends on the workers, so two runs of one search can confirm another sample. A
+rejected placement of a reported team, and a flip that is in the `--json` only, are in the sample alone. One
+difference in result, damage or time ends the run, and so does a reported row that no battle stands behind: it names the battle, writes its input to `afk-work/luajit/differences/`, and saves neither
+result nor history. `inputs.confirmed` says how many battles were confirmed.
+
+Until then the run's battles lie in `history/unconfirmed/`, which no merge reads. They go to the history only after the replay, so a run that is
+interrupted, killed, or whose replay fails or takes too long (300 s, and 30 s for each battle of a worker) leaves none there; the next sweep deletes
+the folder of a killed run. A kill while they are moved to the history keeps only a part of the confirmed battles. If the disk is full then, the result is
+shown and saved all the same, and the run says how many battles are missing. Only `tools.lineup` searches on LuaJIT, alone, in `tools.stage_pngs` or in
+`tools.modes`, whose searches through `lineup.main` are confirmed like any other. Every other command that plays battles (`tools.raid`,
+`tools.share_image` and others), and what `tools.modes` plays itself (`check`, `rounds`, its own climb, charm and team searches), refuses it at its
+first battle, but for the three that compare engines and store nothing: `tools.opt_bench`, `tools.check_sim` and `scripts/sim_bench.py`. So `tools.stage_pngs` on LuaJIT lists the teams and draws no picture.
+
+**What it finds.** MEASURED (927 stored searches, one pool, no new battle), with the drawn teams: the best team is among the first 200 in 864
+(`speed`) and 713 (`simple`), any winner in 908 and 907; among the first 100 in 800 and 619, any winner in 888 and 897.
+
+A stage that both engines searched counts once as history, with the stock engine's search.
+
+Limits: a partial search is no history for later stages, so the history of a line ages while a budget is in use; only audits and
+searches played to the end renew it. Going on looks at phase 2 alone: a placement or a record formation that would win is tried only after
+the last round. A changed pool has no history. `--battle` runs have no budget. A partial result is used again under its key even when
+the store has learned more since.
+
+**Speed of a search, with the same result (SIM-23).** Phase 2 takes over the seeds that phase 1 has played; only a battle with a host error is
+played again. The square searches (`search_rounds`) run side by side, none waits for another, and a worker with nothing to do plays the placement
+that a search asks for next when nothing improves. So a search plays up to twice the battles of its budget, in less time; the extra ones are in the
+history like any other, and which ones they are depends on the workers. MEASURED with `scripts/sim_bench.py search`, base and new by turns, equal
+results: all sites 1.13 times faster with 8 workers (3 heroes a team, 5 starts for each of 3 teams; 2 pairs, 1.10 and 1.15), the hero search alone
+1.08, the pet search 1.31. With 4 workers and 2 heroes: all sites 1.17 (1.14 and 1.20), the hero search 1.20. What phase 2 takes over, measured alone
+with 8 workers: phases 1 and 2 1.17 (1.16 and 1.18) on a pool of 35 teams; it saves `--top` battles a stage, so 20 of 522 on a pool of 462.
+
+**Speed of a search on LuaJIT, the replay included (SIM-23).** MEASURED (one stage, 8 workers, 2 runs of each engine by turns, equal results), whole
+command: 1.66 times faster with 126 teams and one placed (5,214 battles, 95 s to 57 s), 1.61 with 2,002 teams and one placed (7,090 battles, 139 s
+to 86 s), 1.06 with 462 teams and none placed (502 battles, 12.1 s to 11.4 s). What does not shrink is about the same for each search: 2.1 s
+before the first battle (stock 1.7 s), 0.4 s a worker to load translated code in its first battle, and 2.2 to 2.5 s for the replay. The replay starts after the
+search, because the search leaves its workers idle for 1 to 3% of the time only.
 
 ## Examples from pictures (OPT-53)
 

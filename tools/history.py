@@ -56,7 +56,11 @@ sweep names the run in a warning, counts it, leaves its files alone and goes on 
 A lockless run whose process has exited but has not been reaped still counts as live until it is (OPT-40): its
 spool waits, nothing is lost.
 A merged run's lock file is removed, and
-so is a stale `<hex>.lock` that has no spool files and is free. A spool file with neither a header line nor a `runs` row is an orphan, counted and kept. The history
+so is a stale `<hex>.lock` that has no spool files and is free.
+A run whose battles must be confirmed first (`start_run(..., unconfirmed=True)`: a search on LuaJIT, SIM-23) spools below
+`<dir>/unconfirmed/<run_id>/`, which no merge reads. `Run.confirmed` moves its files to the spool; however else the run ends, `finish`,
+or after a kill the next sweep, deletes them. When not all files of a confirmed run could be moved, `finish` says how many
+battles are missing and leaves `finished_at` NULL. A spool file with neither a header line nor a `runs` row is an orphan, counted and kept. The history
 folder is `history_dir`: the argument, else `GAMELAB_HISTORY_DIR`, else (command line only) `<work>/history`. `stats`
 prints counts only (no uid, no hero IDs). A win is `result == 1`, a host error is `result IS NULL`, any other result
 is a loss (READ IN CODE tools/lineup.py `_rank`: `res == 1` counts a win, "a host error counts as a loss").
@@ -89,6 +93,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import socket
 import sqlite3
 import sys
@@ -491,11 +496,13 @@ def _take_lock(path):
 
 
 class Run:
-    def __init__(self, base, run_id, lock=None):
+    def __init__(self, base, run_id, lock=None, apart=None):
         self.base, self.run_id, self._lock = base, run_id, lock
+        self._apart = apart  # the folder of a run that is not confirmed yet, or whose files could not all be moved
+        self._sure = False  # is an unconfirmed run confirmed?
         self._pid = os.getpid()  # a forked child's copy must not touch the parent's lock or files
         self._exc = sys.exc_info()[1]  # a handler already running at start is not an interruption of this run
-        self.log = {"dir": str(base), "run_id": run_id, "source": "optimizer"}  # the kwargs of Spool
+        self.log = {"dir": str(apart or base), "run_id": run_id, "source": "optimizer"}  # the kwargs of Spool
 
     def release(self):
         """Give up the lock (once). The explicit unlock matters: a forked child's copy would keep it otherwise."""
@@ -509,6 +516,16 @@ class Run:
             finally:
                 os.close(fd)
 
+    def confirmed(self):
+        """The battles of an unconfirmed run may be stored from here on. Its workers have ended. OSError: some could not be moved; `finish`
+        counts and deletes them."""
+        self._sure = True
+        head = f"{self.run_id}-0.jsonl"
+        for f in sorted((self._apart / "spool").iterdir(), key=lambda p: p.name != head):  # the header first, as a merge wants it
+            os.replace(f, self.base / "spool" / f.name)
+        shutil.rmtree(self._apart)
+        self._apart = None
+
     def _interrupted(self):
         # Limits: see the module docstring (re-raise of the creation-time exception, a swallowed exception,
         # another thread: finished; sys.exit(0) after the work, finish inside an except: unfinished).
@@ -519,8 +536,17 @@ class Run:
         # started_at/finished_at are metadata only: the engine never reads the wall clock
         if self._pid != os.getpid():
             return _zero()
-        interrupted = self._interrupted()
+        interrupted, left = self._interrupted(), {}
         try:
+            if self._apart and self._sure:
+                n = sum(b'"k":"battle"' in line for f in self._apart.glob("spool/*") for line in f.read_bytes().splitlines())
+                shutil.rmtree(self._apart)
+                if n:
+                    left, interrupted = {"unstored": n}, True  # not a finished run: readers take the battles of one for all of them
+            elif self._apart:
+                shutil.rmtree(self._apart)
+                _unlink(_lock_path(self.base, self.run_id))
+                return {**_zero(), "unconfirmed": True}
             if _spool_only(self.base):  # the files stay for the machine that owns the store; only the lock goes
                 head = self.base / "spool" / f"{self.run_id}-0.jsonl"
                 if not interrupted:  # an interrupted run gets no finish line, as a swept one gets none
@@ -528,15 +554,25 @@ class Run:
                         f.write(canon({"k": "finish", "finished_at": int(time.time())}) + "\n")
                 kept = len(list((self.base / "spool").glob(f"{self.run_id}-*.jsonl")))
                 _unlink(_lock_path(self.base, self.run_id))
-                return {**_zero(), "kept": kept}
+                return {**_zero(), "kept": kept, **left}
             counts = _merge_run(self.base, self.run_id, finished_at=None if interrupted else int(time.time()))
             _unlink(_lock_path(self.base, self.run_id))  # still held: no sweep sees it free
-            return counts
+            return {**counts, **left}
         finally:
             self.release()
 
 
-def start_run(tool, argv, meta, stages, path=None, cli=True):
+def _apart(base, run_id):
+    return base / "unconfirmed" / run_id
+
+
+def _drop_lock(base, run_id):
+    """Remove the lock file, but not before the run's unconfirmed folder: by a free lock the next sweep knows that the folder is dead."""
+    if not _apart(base, run_id).exists():
+        _unlink(_lock_path(base, run_id))
+
+
+def start_run(tool, argv, meta, stages, path=None, cli=True, unconfirmed=False):
     base = history_dir(path, cli)
     run_id = secrets.token_hex(8)
     meta = meta or {}
@@ -545,19 +581,23 @@ def start_run(tool, argv, meta, stages, path=None, cli=True):
             "pid": os.getpid(), "process": _process_id(os.getpid()), "host": socket.gethostname(),
             "started_at": int(time.time())}
     line.pop("machine", None)
-    spool = base / "spool"
-    spool.mkdir(parents=True, exist_ok=True)
+    apart = _apart(base, run_id) if unconfirmed else None
+    spool = (apart or base) / "spool"
+    (base / "spool").mkdir(parents=True, exist_ok=True)
     fd = _take_lock(_lock_path(base, run_id))
     try:
+        spool.mkdir(parents=True, exist_ok=True)
         with open(spool / f"{run_id}-0.jsonl", "w", encoding="utf-8", newline="\n") as f:
             f.write(canon(line) + "\n")
     except BaseException:
         run = Run(base, run_id, fd)
+        if apart:
+            shutil.rmtree(apart, ignore_errors=True)
         _unlink(spool / f"{run_id}-0.jsonl")  # delete while still holding, as finish does: no sweep sees a
-        _unlink(_lock_path(base, run_id))  # header with a free lock
+        _drop_lock(base, run_id)  # header with a free lock
         run.release()
         raise
-    return Run(base, run_id, fd)
+    return Run(base, run_id, fd, apart)
 
 
 def _header(base, run_id):
@@ -693,6 +733,24 @@ def _elsewhere(head):
     return ident is not None and ident[2] is not None and boot in (None, ident[0]) and space != ident[2]
 
 
+def _lives(head):
+    """Does the run of this header, which has no lock file, still run? ValueError or OverflowError: the header is damaged."""
+    return head.get("host") == socket.gethostname() and (_alive(head.get("pid")) and not _reused(head) or _elsewhere(head))
+
+
+def _dead_apart(apart, base):
+    """Is it shown that the run of the unconfirmed folder `apart` is dead? `start_run` holds the lock before it makes the folder. Without a
+    lock file the header must say it; a run of another machine, or one that has no header yet, may be alive."""
+    state = _lock_state(_lock_path(base, apart.name))
+    if state:
+        return state == "free"
+    try:
+        head = _header(apart, apart.name)
+        return head is not None and head.get("host") == socket.gethostname() and not _lives(head)
+    except (OSError, ValueError, OverflowError):
+        return False
+
+
 def _alive(pid):
     if pid is None:  # the record names no process
         return False
@@ -751,12 +809,14 @@ def _unlink(path):
 
 def sweep(path=None, cli=True):
     base = history_dir(path, cli)
+    for apart in base.glob("unconfirmed/*"):
+        if _dead_apart(apart, base):
+            shutil.rmtree(apart, ignore_errors=True)  # another sweep may be at it
     total = {**_zero(), "runs_merged": 0, "runs_live": 0, "orphans": 0, "damaged": 0}
     if _spool_only(base):
         return total
     spool = base / "spool"
     ids = sorted({p.name.rpartition("-")[0] for p in spool.glob("*-*.jsonl")}) if spool.is_dir() else []
-    me = socket.gethostname()
     for run_id in ids:
         head = _header(base, run_id)
         if head is None:
@@ -765,7 +825,7 @@ def sweep(path=None, cli=True):
         state = _lock_state(_lock_path(base, run_id))
         if state is None:
             try:
-                live = head.get("host") == me and (_alive(head.get("pid")) and not _reused(head) or _elsewhere(head))
+                live = _lives(head)
             except (ValueError, OverflowError):  # OverflowError: os.kill takes no number that long
                 print(f"warning: battle history: the record of run {run_id} is damaged, it names process {head['pid']!r}: "
                       f"nothing of it is merged, its files stay in {spool}", file=sys.stderr)
@@ -778,10 +838,10 @@ def sweep(path=None, cli=True):
         else:
             _add(total, _merge_run(base, run_id))
             total["runs_merged"] += 1
-            _unlink(_lock_path(base, run_id))
+            _drop_lock(base, run_id)
     if spool.is_dir():  # locks of runs that left no spool file
         for lock in sorted(spool.glob("*.lock")):
-            if re.fullmatch(r"[0-9a-f]+", lock.stem) and not any(spool.glob(f"{lock.stem}-*.jsonl")):
+            if re.fullmatch(r"[0-9a-f]+", lock.stem) and not any(spool.glob(f"{lock.stem}-*.jsonl")) and not _apart(base, lock.stem).exists():
                 _lock_state(lock, reap=True)
     return total
 
@@ -872,6 +932,12 @@ def backfill(store, dirs):
 
 
 def summary(counts):
+    if "unconfirmed" in counts:
+        return "history: nothing is stored, because the stock engine has not confirmed the battles of this run"
+    if "unstored" in counts:
+        n = counts["unstored"]
+        return (f"history: this run is confirmed, but {n} of its battles could not be stored\n"
+                + summary({k: v for k, v in counts.items() if k != "unstored"}))
     if "kept" in counts:
         return f"history: spool kept for another machine ({counts['kept']} files)"
     sites = ", ".join(f"{k} {v}" for k, v in sorted(counts["by_site"].items(), key=lambda x: str(x[0])))

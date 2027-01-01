@@ -15,6 +15,7 @@ Checks, per file (docs/data-policy.md):
      64 MiB expanded budget);
   6. no file or archive member holds a key from WORK/keys/ (GAMELAB_WORK_DIR, else afk-work/ beside the
      repository, also from a worktree inside it), as raw bytes or hex in either case. The keys are read on this machine only and never printed; without that folder (CI) this check is off.
+  7. no file or archive member is an order of teams or a model of `tools/learn_net.py`, known by its keys (MADE_FROM_BATTLES).
 Exceptions need an entry with a reason in ALLOWED below and a line in docs/data-policy.md.
 
 Prints `<path>: <reason>` per match and exits 1 if any; exits 2 if a file cannot be read or git fails.
@@ -23,6 +24,7 @@ Standard library only.
 import bz2
 import gzip
 import io
+import json
 import lzma
 import os
 import re
@@ -98,6 +100,12 @@ MAGICS = [
     (b"SQLite format 3\x00", 0, "SQLite database"),
 ]
 
+# Keys that a JSON file made from stored battles always has (OPT-80, tools/learn_net.py).
+MADE_FROM_BATTLES = [
+    ({"pool", "size", "scores"}, "an order of teams (tools.learn_net order)"),
+    ({"pool", "size", "features", "trees"}, "a model of teams (tools.learn_net train)"),
+]
+
 LONG_RUN = re.compile(rb"(?:[0-9A-Fa-f]{2}[\s,]*){512,}|[A-Za-z0-9+/=]{2048,}")
 
 
@@ -112,6 +120,14 @@ def looks_binary(data):
     return b"\0" in data[:8192]
 
 
+def made_from_battles(data):
+    try:
+        doc = json.loads(data)
+    except (ValueError, RecursionError):
+        return []
+    return [label for keys, label in MADE_FROM_BATTLES if isinstance(doc, dict) and keys <= doc.keys()]
+
+
 def check_blob(name, data, depth, budget, keys=()):
     """Return a list of reasons for this blob (and its archive members)."""
     reasons = []
@@ -122,6 +138,7 @@ def check_blob(name, data, depth, budget, keys=()):
     label = magic_of(data[:16])
     if label:
         reasons.append(label)
+    reasons += made_from_battles(data)
     if depth >= MAX_DEPTH:
         return reasons
     members = None

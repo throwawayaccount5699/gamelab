@@ -22,50 +22,53 @@ from unittest import mock
 from gamelab.server import codec
 from gamelab.sim import host
 from gamelab.paths import REPO_ROOT
-from tools import lineup, lineup_seeds, phase_buff, records, run_cost
+from tools import confirm, lineup, lineup_seeds, phase_buff, records, run_cost
+from tests.inline_pool import Submit, on_stock
 from tests.test_lineup_history import BtData, Hero, UID, make_data, make_team
 from tests.test_lineup_history import FakeLua as HistoryLua
 from tests.test_lineup_squares import CELLS
 from tests.test_records import put_record
 
+# SIM-23 re-pinned every digest of this file: phase 2 takes over the battles of phase 1, so the counts and the estimates that a document
+# and its output give are lower. Without them they were compared with the run before, in the five modes: equal. Before that:
 # OPT-31 steps 2 and 3 re-pinned all six (step 3: a pet of one unit leaves a start square to the heroes; step 2: the screen range follows the fewest pet units). Pinned before OPT-26 touched tools/; re-pinned ("out") for OPT-30 step 7: the default
 # --seed-from is records, which adds the record lines of an empty store to the output (the documents are unchanged).
 PINS = {
-    ("always", "json"): "6970aa695c7cb590",
-    ("always", "out"): "fdc05b1ba490cf50",
-    ("needed", "json"): "66bb9978cbaac910",
-    ("needed", "out"): "616ea9ca494363f9",
+    ("always", "json"): "101d47790bc688d6",
+    ("always", "out"): "2c58241b660501ca",
+    ("needed", "json"): "57bf3e2e299f9923",
+    ("needed", "out"): "807575ffcbc819b3",
 }
 
 # origin/main's "out" pins: `--seed-from none` must reproduce them exactly (the old output, no record lines).
-NONE_OUT = {"always": "343ee1f55d1271fc", "needed": "a0555a0d35b4d03a"}
+NONE_OUT = {"always": "761d7aa2f554b608", "needed": "eec20b1972b78d3f"}
 
 # OPT-31 step 2: the values above before the plan's screen range followed the fewest pet units: a run with every team's
 # fewest pets at 2 (the template's two) must reproduce them.
 OPT29_PINS = {
-    ("always", "json"): "0a90ed4d4a856c6b",
-    ("always", "out"): "acc9fe7602e23a01",
-    ("needed", "json"): "5e52c199a14584e2",
-    ("needed", "out"): "86e62aa8c6f9a4f5",
+    ("always", "json"): "69e5ceb188822200",
+    ("always", "out"): "beb45bad059f68fa",
+    ("needed", "json"): "e2b0af38d2d97e62",
+    ("needed", "out"): "df7371654bc24cef",
 }
-OPT29_NONE_OUT = {"always": "826672c3202e4dfb", "needed": "3f8fb9dc637449fc"}
+OPT29_NONE_OUT = {"always": "a5c1f518de4e2f13", "needed": "200abf7e9b1d7cf7"}
 
 # OPT-65: every pin above is of a run before the time key. This fake world's battles take 0 ms, so a run ranked by
 # time orders as (wins, damage) did, and the pins must still hold once what the key added is taken out again
 # (`untimed`, `untimed_out`). The pins below are (document, output) of the same fake world computed before the
 # time key: the damage runs, and `--place-search all` / `swap`.
 BEFORE_KEY = {
-    ("damage", "squares"): ("68776365c49279e9", "a71998233cfc3cd4"),
-    ("damage", "none"): ("68776365c49279e9", "1d8ef7be3993d1b1"),
-    ("damage", "all"): ("4737570ef3f371cb", "cde9451fc579f840"),
-    ("damage", "swap"): ("ebe202b6ec76fe43", "6d49e751bfdb3b00"),
-    ("win", "all"): ("d8532cbbe100a103", "265bafee8654bc93"),
-    ("win", "swap"): ("2e258d268f00edec", "7e3dd03dd699cf05"),
+    ("damage", "squares"): ("108443920b724adf", "08b184e12f972d55"),
+    ("damage", "none"): ("108443920b724adf", "3a0a04b64cbdd3ca"),
+    ("damage", "all"): ("fe9ab394a80a59b7", "78d4722f4bc194b2"),
+    ("damage", "swap"): ("3043a6534c2f70f9", "25818dfaf4bdd139"),
+    ("win", "all"): ("9c6584a1154bf4d1", "aa6a70f778effa69"),
+    ("win", "swap"): ("1756c61d9a19b1c8", "1e788f1b5a1fcf8e"),
 }
 # OPT-70: (output, document, battle keys), the expected digests of a run on a field of 10 squares where every team fits
 # (`SmallField`).
-FITTED_BEFORE = ("21cbeb5e8cf4bd6e", "c8d4b603a49d8f02", "31c1c23eb4634113")
-PLAN_OUT = {"needed": "51e754cf0c0fc352", "always": "390c000b07224e4f", "damage": "46968bd00ba179af"}
+FITTED_BEFORE = ("b7b9602f122eb05d", "ed5abf65e576441e", "808c2fd434652fc2")
+PLAN_OUT = {"needed": "292b9ee117b5a4b8", "always": "58beef15d1c1eff0", "damage": "b39a46e6eb60f3d7"}
 
 SUBS = {}
 
@@ -139,7 +142,7 @@ def fake_init(work, data_bytes, team, roster_bytes, ults="backstage", log=None, 
         lineup._open_log(log)
 
 
-class FakePool:
+class FakePool(Submit):
     def __init__(self, workers, initializer=None, initargs=()):
         self.initializer, self.initargs = initializer, initargs
 
@@ -191,6 +194,7 @@ def run(extra_argv=(), env=None, setup=None, patches=()):
         po(lineup, "pack_hash", return_value="p")
         po(lineup, "_init", fake_init)
         po(lineup, "ProcessPoolExecutor", FakePool)
+        po(confirm, "on_stock", on_stock)
         po(phase_buff, "stage_season_line", return_value=(108, 7))
         po(run_cost, "load_warning", return_value=None)
         po(host, "run", side_effect=fake_run)
@@ -304,10 +308,10 @@ class MainUnseeded(unittest.TestCase):
 
 # OPT-31 step 1: worlds that must not change (pinned before that step, `--seed-from none`): no pet, and two pets.
 UNCHANGED_PINS = {
-    ("none", "always"): ("21870de3f06cd5e6", "b45dec1628b9c113"),
-    ("none", "needed"): ("a369dc2b50671e29", "d0326688cd1cf813"),
-    ("two", "always"): ("3f0d68f032b5153c", "740de19f7739064d"),
-    ("two", "needed"): ("140bba2ec52e7976", "135809a24ae4b7da"),
+    ("none", "always"): ("e6576c5b9e4680a9", "f1912aabc457d605"),
+    ("none", "needed"): ("ee5e0fd19f3acb7d", "3863e3d12e5bc639"),
+    ("two", "always"): ("ed8260522a4a2547", "0b4e1e2f2413b398"),
+    ("two", "needed"): ("d57a313f712e15f7", "6c2984b7141a5038"),
 }
 
 
@@ -746,6 +750,11 @@ class MainKey(unittest.TestCase):
                 self.assertEqual(digest(norm_out(text)), PLAN_OUT[name])
         played.assert_not_called()
 
+    def test_the_document_names_the_engine_when_it_is_not_the_stock_one(self):
+        with mock.patch("gamelab.luajit.stamp", return_value={"engine": "luajit x"}):
+            self.assertEqual(run()[2]["inputs"]["engine"], "luajit x")
+        self.assertNotIn("engine", run()[2]["inputs"])
+
     def test_a_team_flip_gets_five_values_a_battle_and_its_document_has_no_key(self):
         # `--team --flip` ranks nothing by time: tools.what_if plays through `_play_hero` and writes its own rows
         from tools import what_if
@@ -759,6 +768,10 @@ class MainKey(unittest.TestCase):
                    (what_if, "account_context", lambda u: mock.Mock(floor=0, knight_ep=0, balances={})),
                    (host, "run", timed(lambda heroes, damage: 40000, win_run)),
                    (lineup, "ProcessPoolExecutor", PicklePool)]
+        with mock.patch("gamelab.luajit.stamp", return_value={"engine": "luajit x"}):
+            inputs = run(["--flip", "--team", "1,2,3,4,5"], patches=patches)[2]["inputs"]
+            self.assertEqual((inputs["engine"], inputs["confirmed"]["battles"], inputs["confirmed"]["sampled"]), ("luajit x", len(got), 0))
+        got.clear()
         rc, _, doc = run(["--flip", "--team", "1,2,3,4,5"], patches=patches)
         self.assertEqual(rc, 0)
         self.assertTrue(got)
@@ -878,7 +891,7 @@ class SmallField(unittest.TestCase):
                 heroes = {tuple(sorted(u[1] for u in r["units"] if u[1] in range(1, 7))) for r in rows}
                 self.assertEqual(heroes, {(1, 3, 4, 5, 6), (2, 3, 4, 5, 6)})
                 inp = doc["inputs"]
-                n = 2 * inp["phase1_seeds"] + 2 * inp["seeds"]  # the plan counts the teams that are played
+                n = 2 * inp["seeds"]  # phase 2 takes over the seeds of phase 1; the plan counts the teams that are played
                 self.assertEqual(cost_battles(doc, "team"), n)
                 self.assertRegex(text, rf"team +{n}\b")
                 self.assertRegex(text, r"(?m)^6 teams x 1 stages, 2 of 6 played; ")
@@ -934,7 +947,7 @@ class SmallField(unittest.TestCase):
         self.assertEqual(two["left_out"]["teams"], 4)
         self.assertEqual({tuple(x["team"]) for x in one["ranking"]}, set(itertools.combinations(range(1, 7), 5)))
         self.assertFalse({tuple(x["team"]) for x in two["ranking"]} & set(self.BOTH))
-        n = 8 * doc["inputs"]["phase1_seeds"] + 8 * doc["inputs"]["seeds"]
+        n = 8 * doc["inputs"]["seeds"]
         self.assertEqual(cost_battles(doc, "team"), n)
         self.assertRegex(text, rf"team +{n}\b")
         for stage, group in ((1, 1), (2, 9)):  # each stage is the stage of a run of its own

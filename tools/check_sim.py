@@ -16,6 +16,7 @@ WORK/igame (tools.decode_pkg). Nothing is written. Recorded battles are separate
 import argparse
 from collections import Counter
 
+from gamelab import luajit
 from gamelab.sim import host, rules_target
 from gamelab.sim.rng import battle_seeds
 from tools import (check_ai, check_cooldowns, check_dodge, check_heal, check_hits, check_lifesteal, check_mana,
@@ -79,6 +80,7 @@ def main(argv=None):
     ap.add_argument("--every", type=int, default=20)
     ap.add_argument("--seeds", type=int, default=2)
     a = ap.parse_args(argv)
+    luajit.may_play = True  # a comparison with the rules in Python; it stores nothing
     lua = runtime()
     gids = check_hits.groups(lua, a.every)
     teams = [[{"tid": t, "level": 100, "quality": 4} for t in range(lo, lo + 5)] for lo in (1, 6, 11)]

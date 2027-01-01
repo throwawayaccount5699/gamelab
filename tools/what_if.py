@@ -537,7 +537,7 @@ def flip(ex, play_hero, stage, group, rule, team, slots, seeds, roster, rules, c
     """Play every single-step candidate of every hero of `team` on `seeds`, plus the base (`play_hero` is
     tools.lineup._play_hero, which the pool's workers can run) ->
     (base, rows): base = (wins, damage), rows = [dict(hero, change, wins, seeds, damage, delta, cost, afford,
-    forgeable, applied, errors)] best first by (wins, damage), then hero and label (deterministic)."""
+    forgeable, applied, errors, new: the changed msg.Hero bytes)] best first by (wins, damage), then hero and label (deterministic)."""
     jobs = [(None, "base", None, None)]
     for tid in team:
         for label, edits in candidates(roster[tid], rules, down):
@@ -561,11 +561,11 @@ def flip(ex, play_hero, stage, group, rule, team, slots, seeds, roster, rules, c
         score[j][2] += r[3] is None
     base_w, base_d, _ = score[0]
     rows = []
-    for (tid, label, _, ap), (w, d, err) in list(zip(jobs, score))[1:]:
+    for (tid, label, new, ap), (w, d, err) in list(zip(jobs, score))[1:]:
         rows.append({"hero": tid, "change": label, "wins": w, "seeds": len(seeds), "damage": d,
                      "delta": d / base_d - 1 if base_d else None, "afford": affordable(ap, ctx.balances),
                      "forgeable": ap.forgeable, "past_gap": any("Knight.epLv" in x for x in ap.warnings),
-                     "cost": short_cost(ap, ctx.balances), "cost_full": cost_text(ap, ctx.balances), "errors": err})
+                     "cost": short_cost(ap, ctx.balances), "cost_full": cost_text(ap, ctx.balances), "errors": err, "new": new})
     rows.sort(key=lambda r: (-r["wins"], -r["damage"], r["hero"], r["change"]))
     return (base_w, base_d), rows, len(tasks)
 

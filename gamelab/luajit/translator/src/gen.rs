@@ -5,7 +5,7 @@ use crate::parse::Proto;
 use std::fmt::Write;
 
 /// What the output calls where LuaJIT's own operators differ from Lua 5.4's. rt.lua defines them.
-pub const HELPERS: &str = "mod,idiv,pow,T,band,bor,bxor,shl,shr,bnot,setlist,tnew,mulw";
+pub const HELPERS: &str = "mod,idiv,pow,T,band,bor,bxor,shl,shr,bnot,setlist,tnew,mulw,step";
 
 /// How a function reaches one of its upvalues: by an expression, which may be a box (a table of one item).
 #[derive(Clone)]

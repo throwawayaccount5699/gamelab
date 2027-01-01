@@ -22,7 +22,7 @@ const AGAIN = {
 const NOTHING = { none: 'Not searched yet.', nowinner: 'Searched, and no team wins a test battle yet.' }
 const BARE = { open: 'No team tried here wins every test battle.', unknown: 'Not searched yet, and no team reaches across.' }
 
-const result = { won: 'number', of: 'number', 'checked?': 'number', 'secs?': 'text', damage: 'text' }
+const result = { won: 'number', of: 'number', 'checked?': 'number', 'secs?': 'text', damage: 'text', 'part?': 'text' }
 const played = { won: 'number', of: 'number', 'secs?': 'text', units: [unit], artifact }
 const card = {
   tag: oneOf(...Object.keys(TITLE)), 'searched?': 'text', token: 'text', ...result, 'played?': 'text', 'picture?': picture, units: [unit], artifact, 'records?': 'code',
@@ -52,7 +52,7 @@ export const shape = {
 }
 
 /** What a team did, in one sentence; `on` stands before it. */
-const said = ({ won, of, secs, damage, played }, on) => `${on ? `${on}: won` : 'Won'} ${won} of ${of} test battles${secs ? `, ${secs} s a win` : ''}${damage ? `, ${damage} damage in all` : ''}${played ? `, with your heroes of ${played}` : ''}.`
+const said = ({ won, of, part, secs, damage, played }, on) => `${on ? `${on}: won` : 'Won'} ${won} of ${of} test battles${part ? `, in a search with ${part}` : ''}${secs ? `, ${secs} s a win` : ''}${damage ? `, ${damage} damage in all` : ''}${played ? `, with your heroes of ${played}` : ''}.`
 
 /** The marks of a board in words: the own units, then the enemies, each a link where it has a page. */
 function Side({ units, artifact, foes, numbered }) {
@@ -126,7 +126,7 @@ function Teams({ teams }) {
     <p>{RULE}</p>
     <DataTable head={[{ label: 'Team' }, { label: 'Won', number: true }, { label: 'Seconds a win', number: true }, { label: 'Damage', number: true }]} rows={teams.map(t => [
       <><Team heroes={t.heroes} />{t.drawn ? <b data-drawn={t.token}>Shown above</b> : <a className="tap" href={t.href}>Show this team</a>}</>,
-      `${t.won} of ${t.of}${t.checked != null ? `, checked: ${t.checked} of ${t.of}` : ''}`, t.secs ?? 'Not saved', t.damage])} />
+      `${t.won} of ${t.of}${t.checked != null ? `, checked: ${t.checked} of ${t.of}` : ''}${t.part ? `, ${t.part}` : ''}`, t.secs ?? 'Not saved', t.damage])} />
   </Fold>
 }
 
@@ -209,7 +209,7 @@ export default function Stage({ hosted, account, refresh, stage, heading, season
     {(season.name || season.opens) && <p className="muted">{season.name}{season.name && season.opens && ', '}{season.opens && <Dates {...season} />}</p>}
     {top && <section className="again" id="team">
       <Heading level={2}>Its test battles</Heading>
-      <div className="facts"><p>{top.checked == null ? 'Not checked on the newest game version yet.' : `Checked on the newest game version: won ${top.checked} of ${top.of}.`}</p></div>
+      <div className="facts"><p>{top.checked == null ? 'Not checked on the newest game version yet.' : `Checked on the newest game version: won ${top.checked} of ${top.of}.`}{top.part && ` From a search with ${top.part}.`}</p></div>
       <Battles battles={battles} />
       <Again state={again} stage={stage} token={top.token} />
     </section>}

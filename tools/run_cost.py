@@ -8,8 +8,8 @@ Count rules, each READ IN CODE tools/lineup.py `main` (the phase 1 and phase 2 m
 `search_squares` (screen, twin placements, starts) and `local_search` (the budget), and MEASURED against the finished
 `lineup` runs in the history store (tests/test_run_cost.py, real-data test):
 
-    team      stages x teams x phase1_seeds + stages x min(top, teams) x seeds. Phase 2 replays the seeds that phase 1
-              already played and logs them again ("team 522" = 462 x 1 + 20 x 3).
+    team      stages x teams x phase1_seeds + stages x min(top, teams) x (seeds - phase1_seeds): phase 2 takes over what phase 1
+              has played ("team 502" = 462 x 1 + 20 x 2). Runs before SIM-23 played and logged those battles again ("team 522").
     placed    per stage min(place, top, teams) teams (`ranked2[s][:place]`, `ranked2` has min(top, teams) rows).
     all       per placed team size! x seeds.
     swap      about 25 orders a team x seeds: `optimize.place` is a search, so the count is an estimate, not exact.
@@ -22,7 +22,9 @@ Count rules, each READ IN CODE tools/lineup.py `main` (the phase 1 and phase 2 m
               `at_most` and `tasks` = sum(screen_open) + twins; without it, as before.
     search    at most (1 + place_top) starts per placed team, each scoring at most place_moves placements of `seeds`
               battles (`local_search` raises BudgetSpent at `budget` scores); the real number is lower (starts can
-              coincide, a search stops when nothing improves), so only `at_most` is known and `battles` is None.
+              coincide, a search stops when nothing improves), so only `at_most` is known and `battles` is None. Workers that
+              would be idle play ahead (SIM-23, `search_rounds`): up to as many battles again, in no more time. The same for
+              record-search and pet-search.
     pet-screen  (OPT-27) with squares, `pet_search` "squares" and a non-empty `shape["pet_screen"]` (per placed team
               perm(spare squares, pets) - 1), when `pet_top` > 0: at most the sum of `pet_screen`, one battle each on
               the first seed; `battles` None.
@@ -60,6 +62,7 @@ import sys
 import time
 from pathlib import Path
 
+from gamelab import luajit
 from gamelab.paths import ensure_outside_repo
 
 REFERENCE_WS = 1.1
@@ -80,14 +83,15 @@ def _site(battles, at_most, tasks, **extra):
 def count(shape, opts):
     """Battles per site for a run of `shape` ({stages, teams, screen: [size per placed team], artifacts, twin_teams, pet_screen: [pet placements to screen per placed team,
     optional], stage_teams: [teams of each stage, optional: when a stage plays fewer than `teams`, OPT-70]})
-    under `opts` (the result options of tools.lineup `RESULT_OPTIONS`; `place_when` may be absent = "always")."""
+    under `opts` (the result options of tools.lineup `RESULT_OPTIONS`; `place_when` may be absent = "always"; `further`: the most
+    battles that a search with a budget goes on with, 0 when absent)."""
     stages, teams = shape["stages"], shape["teams"]
     seeds, p1, top = opts["seeds"], opts["phase1_seeds"], opts["top"]
     place = opts.get("place", 0)
     per_stage = shape.get("stage_teams") or [teams] * stages
     placed = sum(min(place, top, n) for n in per_stage)
-    n_team = sum(per_stage) * p1 + sum(min(top, n) for n in per_stage) * seeds
-    out = {"team": _site(n_team, n_team, n_team)}
+    n_team = sum(per_stage) * p1 + sum(min(top, n) for n in per_stage) * max(0, seeds - p1)
+    out = {"team": _site(n_team, n_team + opts.get("further", 0), n_team)}
     if placed:
         kind = opts.get("place_search", "squares")
         needed = opts.get("place_when") == "needed"
@@ -146,13 +150,13 @@ def estimate(counts, rates, workers):
 
 def host_key():
     """Machine key of the rates file: arch, cores and physical memory (GiB, when sysconf gives it). Not the host name:
-    on macOS `platform.node()` changes with the network."""
+    on macOS `platform.node()` changes with the network. LuaJIT has a key of its own; one without an engine is the stock engine's (SIM-23)."""
     key = f"{platform.machine()}:{os.cpu_count() or 1}"
     try:
         gib = round(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 2**30)
     except (AttributeError, ValueError, OSError):
         gib = 0
-    return f"{key}:{gib}GiB" if gib > 0 else key
+    return key + (f":{gib}GiB" if gib > 0 else "") + (":luajit" if luajit.selected() else "")
 
 
 def _read(path):

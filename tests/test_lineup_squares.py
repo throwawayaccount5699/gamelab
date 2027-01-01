@@ -1,9 +1,13 @@
 """OPT-18: the squares of the formation, the screen and the local search of tools.lineup on hand-made inputs."""
 import itertools
+import random
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
 from gamelab.sim.search_key import Score
+from tests.inline_pool import Submit
 from tools import lineup
 from tools.lineup import (check_slots, front_to_back, local_moves, local_search, local_search_steps, row_of, screen_placements,
                           template_team)
@@ -314,7 +318,6 @@ class Rounds(unittest.TestCase):
         self.assertEqual(done[2][0], self.START)  # every move ties with the start: it never moves
 
     def test_rounds_match_local_search_on_seeded_tables(self):
-        import random
         for seed in range(20):
             for budget in (None, 40):
                 table, rnd = {}, random.Random(seed)
@@ -327,6 +330,74 @@ class Rounds(unittest.TestCase):
                 self.assertEqual(got[0], want[0])
                 self.assertEqual(len(got[1]), len(want[1]))
                 self.assertEqual(len(order), len(got[1]))
+
+
+class Workers(unittest.TestCase):
+    """SIM-23: `search_rounds` keeps the workers busy and gives what the searches one after the other give."""
+    START, FREE = Rounds.START, [1, 2, 3, 4, 5, 6, 8]
+
+    def go(self, battle, starts, workers):
+        """`battle(team, slots, seed)` -> (result, damage, ms)."""
+        def play(task):
+            stage, _, _, team, slots, seed, *_ = task
+            return (stage, team, slots, seed, *battle(team, slots, seed))
+        with mock.patch.object(lineup, "_play_search", play), ThreadPoolExecutor(workers) as ex:
+            return lineup.search_rounds(ex, starts, lineup.run_cost.Progress(interval=0))
+
+    def test_whatever_ends_first_the_results_are_those_of_one_search_after_the_other(self):
+        for table in range(6):
+            def battle(team, slots, seed):
+                rnd = random.Random(f"{table} {team} {slots} {seed}")
+                return rnd.choice((1, 2, None)), rnd.randint(0, 3), rnd.randint(1, 3)
+
+            def evaluate(team):
+                return lambda slots: lineup._rank((1, team, s, *battle(team, slots, s)) for s in (7, 8))[0][1]
+            starts = [(1, 2, 3, (t,), self.START, self.FREE, (7, 8), b, Score(1, 1, 1) if t == 2 else None)
+                      for t, b in ((1, 30), (2, 5), (3, None), (4, 1))]
+            want = [local_search(st[4], st[5], evaluate(st[3]), st[7], st[8]) for st in starts]
+            for workers in (1, 2, 16):
+                with self.subTest(table=table, workers=workers):
+                    self.assertEqual(self.go(battle, starts, workers), want)
+
+    def test_a_slow_battle_does_not_hold_the_other_searches(self):
+        others, free = [], threading.Event()
+
+        def battle(team, slots, seed):
+            if team == ("slow",):
+                self.assertTrue(free.wait(10), "the other search waits for this battle")
+            elif len(others) >= 7:
+                free.set()
+            else:
+                others.append(slots)
+            return 2, 0, 0
+        starts = [(1, 2, 3, (t,), self.START, self.FREE, (7,), b, None) for t, b in (("slow", 1), ("quick", 8))]
+        self.assertEqual([len(scores) for _, scores in self.go(battle, starts, 2)], [1, 8])
+
+    def test_idle_workers_play_the_placements_that_come_next(self):
+        together = threading.Barrier(4)
+
+        def battle(team, slots, seed):
+            together.wait(10)
+            return 2, 0, 0
+        starts = [(1, 2, 3, ("one",), self.START, self.FREE, (7,), 8, None)]
+        self.assertEqual(len(self.go(battle, starts, 4)[0][1]), 8)
+
+    def test_playing_ahead_is_at_most_as_much_again(self):
+        played = []
+
+        def battle(team, slots, seed):
+            played.append(slots)
+            return 1, sum(i * q for i, q in enumerate(slots)), 0  # most moves are better: what was played ahead is lost
+        starts = [(1, 2, 3, ("one",), self.START, self.FREE, (7,), 10, None)]
+        self.assertEqual(len(self.go(battle, starts, 40)[0][1]), 10)
+        self.assertEqual(len(set(played)), len(played))
+        self.assertLessEqual(len(played), 20)
+
+    def test_an_error_of_a_battle_ends_the_search(self):
+        def battle(team, slots, seed):
+            raise ValueError("stacked")
+        with self.assertRaisesRegex(ValueError, "stacked"):
+            self.go(battle, [(1, 2, 3, ("one",), self.START, self.FREE, (7,), 8, None)], 2)
 
 
 class OpenSquares(unittest.TestCase):
@@ -448,7 +519,7 @@ class OpenSquares(unittest.TestCase):
 
 class TwinSeeding(unittest.TestCase):
     """search_squares adds the twin placements to the screen only for a team with twins (a fake pool records the work)."""
-    class Ex:
+    class Ex(Submit):
         def __init__(self):
             self.tasks, self.search = [], []
 
@@ -486,7 +557,7 @@ class TimedSquares(unittest.TestCase):
     TPL = {"subs": {}, "hero_slots": [8, 10, 4, 5, 12], "pet_start": None}
     TEAM = (87, 92, 85, 86, 88)
 
-    class Ex:
+    class Ex(Submit):
         """Every battle wins. The time is 1 s per square number of the first hero plus 1 s per seed, and the damage
         grows with that square: the fastest placement has the least damage."""
         def __init__(self):

@@ -384,7 +384,7 @@ class PlanTest(unittest.TestCase):
         text = "\n".join(pl["lines"])
         self.assertEqual(pl["rates_source"], "reference")
         self.assertIn("rates: reference", text)
-        self.assertIn("team: 522 battles", text)
+        self.assertIn("team: 502 battles", text)
         self.assertIn("workers: 8 (test)", text)
         self.assertIn("if quick:", text)
         self.assertIn("if thorough:", text)

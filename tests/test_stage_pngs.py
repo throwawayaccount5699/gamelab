@@ -242,18 +242,18 @@ class TimedWinners(unittest.TestCase):
 class DrawTable(unittest.TestCase):
     """The table `_draw` prints, with every PNG already on disk under the file's key (nothing is played or drawn)."""
 
-    def table(self, doc, key="k1"):
+    def table(self, doc, key="k1", section="stages", saved_key=None):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         work = Path(tmp.name)
         path = work / "result.json"
-        path.write_text(json.dumps({"stages": {"7": doc}}), encoding="utf-8")
+        path.write_text(json.dumps({"stages": {}, section: {"7": doc}}), encoding="utf-8")
         out_dir = work / "share" / "7"
         out_dir.mkdir(parents=True)
         names = [sp.png_name(w) for w in sp.winners(doc)]
         for n in names:
             (out_dir / n).write_bytes(b"png")
-        sp.sync_folder(out_dir, key, set(names))
+        sp.sync_folder(out_dir, saved_key or key, set(names))
         args = mock.Mock(min_wins=1, seeds=3, rerun=False)
         ctx = {"caps": [], "account": None, "data": None, "tpl_hash": "t", "digest": "d", "name": None}
         info = {"stage": 7, "key": key, "path": path, "played": None, "line": None}
@@ -277,6 +277,32 @@ class DrawTable(unittest.TestCase):
                           ("3", "[5,6]", "2/3", "30.5", "3.0B")])
         self.assertTrue(all(c[-1] == "[kept]" and c[-2].endswith(f"{c[0]}-{c[4].replace('/', 'of')}-"
                                                                  f"{c[1][1]}-{c[2][0]}.png") for c in cells))
+
+    def test_on_luajit_the_teams_are_listed_and_no_picture_is_drawn_or_removed(self):
+        from gamelab import luajit
+        with mock.patch.object(luajit, "stamp", return_value={"engine": "luajit x"}):
+            lines = self.table({"ranking": [trow([1, 2], 3, 6e9)]}, saved_key="stock")
+        self.assertIn(luajit.UNCONFIRMED, lines[0])
+        self.assertTrue(lines[-1].endswith("[not drawn]"), lines)
+
+    def test_a_stage_played_in_part_is_never_said_to_have_no_winner(self):
+        part = {"searched": {"played": 20, "of": 56, "order": "speed ab", "budget": 20, "audit": False}}
+        said = "stage 7: 20 of 56 teams played (order speed ab, no audit): a better team may be among the others"
+        lines = self.table({"ranking": [trow([1, 2], 0, 6e9)], **part}, section="partial")
+        self.assertEqual(lines[0], said)
+        self.assertIn("not found in 20 of 56 teams", lines[1])
+        self.assertNotIn("no team wins", "".join(lines))
+        lines = self.table({"ranking": [trow([1, 2], 2, 6e9)], **part}, section="partial")  # wins some seeds, not all
+        self.assertEqual(lines[0], said)
+        self.assertIn("1 winning teams", lines[1])
+
+    def test_a_winner_of_a_stage_played_in_part_is_never_shown_as_the_best_of_all(self):
+        doc = {"ranking": [trow([1, 2], 3, 6e9)]}
+        for played, audit in ((20, False), (56, True), (56, False)):
+            with self.subTest(played=played, audit=audit):
+                lines = self.table({**doc, "searched": {"played": played, "of": 56, "order": "speed ab", "budget": 20, "audit": audit}})
+                self.assertEqual("20 of 56 teams played (order speed ab, no audit)" in lines[0], played == 20)
+                self.assertEqual(any("teams played" in x for x in lines), played == 20)
 
     def test_secs_is_blank_for_a_file_saved_without_the_time(self):
         lines = self.table({"ranking": [trow([1, 2], 3, 6e9), trow([3, 4], 3, 3e9)]})

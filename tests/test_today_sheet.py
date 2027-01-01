@@ -957,6 +957,12 @@ class Settle(unittest.TestCase):
             web_today._settle_line(got, tries(seeds, wins), LOGIN_MS)
             self.assertEqual((got["state"], got["team"]["text"]), (state, text))
 
+    def test_a_team_of_a_search_in_part_says_so(self):
+        doc = lineup("x", 502, 5e9, wins=3, login=LOGIN_MS)
+        doc["stages"]["502"]["searched"] = {"played": 25, "of": 56}
+        got = web_today.line_tries([{"file": "a.json", "stage": 502, "inputs": doc["inputs"], "doc": doc["stages"]["502"]}])
+        self.assertEqual(got[502][0]["text"], "won 3 of 3 test battles, 25 of 56 teams played")
+
     def test_a_newer_stated_floor_takes_the_passed_floors_off(self):
         row = {**self.FLOORS, "sweep": [2, 2], "season": 7}
         for ms, floor, left, sweep in ((LOGIN_MS + 1, 2, [3], None), (LOGIN_MS, 2, [2, 3], [2, 2]), (LOGIN_MS + 1, 0, [2, 3], [2, 2]),

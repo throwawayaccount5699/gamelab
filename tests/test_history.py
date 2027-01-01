@@ -1299,6 +1299,74 @@ class RunLockTests(unittest.TestCase):
         self.assertEqual(list(self.spool.glob("*-0.jsonl")), [])
         self.assertFalse(h._LOCKS)
 
+    def unconfirmed(self):
+        return h.start_run("tool", [], {}, {}, path=self.dir, unconfirmed=True)
+
+    def folders(self):
+        return [p.name for p in self.dir.glob("unconfirmed/*")]
+
+    def test_10a_failed_start_of_an_unconfirmed_run_leaves_no_folder(self):
+        with mock.patch.object(h, "canon", side_effect=OSError(errno.ENOSPC, "full")), self.assertRaises(OSError):
+            self.unconfirmed()
+        self.assertEqual((self.folders(), list(self.spool.iterdir())), ([], []))
+
+    @unittest.skipIf(h.fcntl is None, "no fcntl")
+    def test_an_unconfirmed_run_that_dies_during_a_sweep_goes_with_the_next(self):
+        run, real = self.unconfirmed(), h._spool_only
+
+        def dies(base):  # called between the sweep's look at the folders and its lock clean-up
+            run.release()
+            return real(base)
+        with mock.patch.object(h, "_spool_only", dies):
+            h.sweep(self.dir)
+        h.sweep(self.dir)
+        self.assertEqual((self.folders(), list(self.spool.iterdir())), ([], []))
+
+    def test_an_unconfirmed_folder_without_a_lock_file_goes_when_its_process_is_gone(self):
+        with mock.patch.object(h, "fcntl", None):
+            run = self.unconfirmed()
+        head = Path(run.log["dir"]) / "spool" / f"{run.run_id}-0.jsonl"
+        line = json.loads(head.read_text(encoding="utf-8"))
+        gone = subprocess.Popen([sys.executable, "-c", ""])
+        gone.wait()
+        for what, text, stays in (("alive", h.canon(line), True), ("another machine's", h.canon({**line, "host": "x"}), True),
+                                  ("damaged", h.canon({**line, "pid": "7"}), True), ("no header yet", "", True),
+                                  ("dead", h.canon({**line, "pid": gone.pid, "process": None}), False)):
+            with self.subTest(what):
+                head.write_text(text, encoding="utf-8")
+                h.sweep(self.dir)
+                self.assertEqual(self.folders(), [run.run_id] if stays else [])
+
+    def test_a_sweep_leaves_an_unconfirmed_run_that_is_just_being_created(self):
+        """Safe by the order in `start_run`: the lock is held before the folder exists, and `Run.finish` removes it after the folder.
+        So a folder with a free lock is a dead run's. Where nothing can be locked, only a header that names a dead process says so,
+        and a folder without a header stays."""
+        real_mkdir, real_canon = Path.mkdir, h.canon
+        for locks in (h.fcntl, None):
+            with self.subTest(locks=bool(locks)), mock.patch.object(h, "fcntl", locks):
+                seen = []
+
+                def look():
+                    seen.append(len(self.folders()))
+                    h.sweep(self.dir)
+
+                def mkdir(path, *a, **k):
+                    real_mkdir(path, *a, **k)
+                    if path.parent.parent.name == "unconfirmed" and path.name == "spool":
+                        look()
+
+                def canon(obj):  # the header's file is open and empty
+                    look()
+                    return real_canon(obj)
+                with mock.patch.object(Path, "mkdir", mkdir), mock.patch.object(h, "canon", canon):
+                    run = self.unconfirmed()
+                h.sweep(self.dir)
+                self.assertGreaterEqual(len(seen), 2)
+                self.assertEqual(set(seen), {1})
+                self.assertTrue((Path(run.log["dir"]) / "spool" / f"{run.run_id}-0.jsonl").read_text(encoding="utf-8"))
+                self.assertEqual(run.finish()["unconfirmed"], True)
+                self.assertEqual(self.folders(), [])
+
     @unittest.skipIf(h.fcntl is None, "no fcntl")
     def test_10b_failed_start_deletes_before_unlocking(self):
         events, real_unlink, real_flock = [], os.unlink, h.fcntl.flock

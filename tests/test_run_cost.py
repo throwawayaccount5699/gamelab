@@ -30,7 +30,7 @@ SHAPE = {"stages": 1, "teams": 462, "screen": [1287] * 3, "artifacts": 12, "twin
 class CountTest(unittest.TestCase):
     def test_team_site(self):
         c = run_cost.count(SHAPE, DEFAULT)["team"]
-        self.assertEqual(c["battles"], 522)  # 462 x 1 + 20 x 3, the history line "team 522"
+        self.assertEqual(c["battles"], 502)  # 462 x 1 + 20 x 2: phase 2 takes over the first seed
 
     def test_squares_sites(self):
         c = run_cost.count(SHAPE, DEFAULT)
@@ -46,11 +46,11 @@ class CountTest(unittest.TestCase):
     def test_two_stages_phase1_equals_seeds(self):
         o = dict(DEFAULT, phase1_seeds=3, top=4, place=0)
         c = run_cost.count({"stages": 2, "teams": 10, "screen": [], "artifacts": 0}, o)
-        self.assertEqual(c["team"]["battles"], 84)  # 2 x 10 x 3 + 2 x 4 x 3
+        self.assertEqual(c["team"]["battles"], 60)  # 2 x 10 x 3, nothing left for phase 2
 
     def test_top_above_teams(self):
         c = run_cost.count({"stages": 1, "teams": 5, "screen": [10] * 3, "artifacts": 2}, DEFAULT)
-        self.assertEqual(c["team"]["battles"], 20)  # 5 x 1 + min(20, 5) x 3
+        self.assertEqual(c["team"]["battles"], 15)  # 5 x 1 + min(20, 5) x 2
         self.assertEqual(c["artifact"]["battles"], 18)  # placed min(3, 20, 5) = 3; 3 x 2 x 3
 
     def test_place_zero(self):
@@ -84,7 +84,7 @@ class CountTest(unittest.TestCase):
         c = run_cost.count(SHAPE, dict(DEFAULT, place_when="needed"))
         for s, n in (("screen", 3895), ("search", 9900), ("artifact", 108)):
             self.assertEqual((c[s]["battles"], c[s]["at_most"]), (0, n))
-        self.assertEqual(c["team"]["battles"], 522)
+        self.assertEqual(c["team"]["battles"], 502)
         lines = run_cost.format_plan(c, run_cost.estimate(c, run_cost.REFERENCE_RATES, 8), 8, "reference")
         self.assertTrue(any(x.startswith("artifact: 0, or 108") for x in lines), lines)
 
@@ -237,7 +237,7 @@ class EstimateTest(unittest.TestCase):
         self.assertEqual(run_cost.REFERENCE_WS, 1.1)
         c = run_cost.count(SHAPE, DEFAULT)
         e = run_cost.estimate(c, run_cost.REFERENCE_RATES, 1)
-        self.assertAlmostEqual(e["sites"]["team"][0], 522 * 1.1)
+        self.assertAlmostEqual(e["sites"]["team"][0], 502 * 1.1)
 
 
 class RatesTest(unittest.TestCase):
@@ -282,7 +282,7 @@ class FormatTest(unittest.TestCase):
     def test_lines(self):
         c = run_cost.count(SHAPE, DEFAULT)
         lines = run_cost.format_plan(c, run_cost.estimate(c, run_cost.REFERENCE_RATES, 8), 8, "reference")
-        self.assertTrue(lines[0].startswith("team: 522 battles"))
+        self.assertTrue(lines[0].startswith("team: 502 battles"))
         self.assertTrue(any(x.startswith("search: at most 9,900") for x in lines))
         self.assertIn("8 workers", lines[-1])
         self.assertIn("rates: reference", lines[-1])
@@ -342,6 +342,21 @@ class BoundAndHostTest(unittest.TestCase):
                 mock.patch("os.sysconf", side_effect=ValueError):
             self.assertEqual(run_cost.host_key(), "x86_64:4")
 
+    def test_the_rates_of_the_two_engines_are_kept_apart(self):
+        from unittest import mock
+        from gamelab import luajit
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "rates.json"
+            with mock.patch.object(luajit, "selected", return_value=False):
+                stock = run_cost.host_key()
+            self.assertNotIn("luajit", stock)  # an entry of the time before SIM-23 is the stock engine's
+            run_cost.save_rates(path, stock, {"team": 2.0})
+            with mock.patch.object(luajit, "selected", return_value=True):
+                self.assertEqual(run_cost.load_rates(path, run_cost.host_key())[1], "reference")
+                run_cost.save_rates(path, run_cost.host_key(), {"team": 0.5})
+                self.assertEqual(run_cost.load_rates(path, run_cost.host_key())[0]["team"], 0.5)
+            self.assertEqual(run_cost.load_rates(path, stock)[0]["team"], 2.0)
+
 
 class RecordSitesCheckTest(unittest.TestCase):
     """The per-run record check of RealRunsTest, on synthetic runs (no store)."""
@@ -395,8 +410,8 @@ def check_record_sites(tc, played, c, recs, opts, run_id=""):
         tc.assertLessEqual(played["record"], cr["at_most"], f"{run_id}: record")
     else:
         tc.assertEqual(played["record"], cr["battles"], run_id)
-    for s in ("record-search", "record-team"):
-        tc.assertLessEqual(played[s], c.get(s, {"at_most": 0})["at_most"], f"{run_id}: {s}")
+    for s, more in (("record-search", 2), ("record-team", 1)):  # idle workers play ahead in a search, up to as much again
+        tc.assertLessEqual(played[s], more * c.get(s, {"at_most": 0})["at_most"], f"{run_id}: {s}")
 
 
 class StoredRuns(unittest.TestCase):
@@ -404,7 +419,7 @@ class StoredRuns(unittest.TestCase):
 
     def finished_runs(self, con):
         return con.execute("SELECT run_id, options, argv FROM runs WHERE tool = 'lineup' AND finished_at IS NOT NULL"
-                           " AND options IS NOT NULL").fetchall()
+                           " AND options IS NOT NULL AND json_extract(options, '$.search_budget') IS NULL").fetchall()
 
     def matching(self, con, runs):
         """How many of `runs` played what `run_cost.count` says; prints each one that did not."""
@@ -494,7 +509,7 @@ class StoredRuns(unittest.TestCase):
             if recorded:
                 check_record_sites(self, played, c, shape.get("records", ()), opts, run_id)
             if pet_screen:
-                self.assertLessEqual(played["pet-search"], c["pet-search"]["at_most"])
+                self.assertLessEqual(played["pet-search"], 2 * c["pet-search"]["at_most"])
             else:
                 self.assertEqual((played["pet-screen"], played["pet-search"]), (0, 0))
             if opts.get("place_when") == "needed":  # nothing is played unless a team needs it: 0, or the full count
@@ -513,8 +528,10 @@ class StoredRuns(unittest.TestCase):
                         and (opts.get("place_when") == "needed" or played[site] == c[site]["battles"])
                 else:
                     placed_ok = placed_ok and played[site] == 0
-            good = (c["team"]["battles"] == played["team"] and placed_ok
-                    and played["search"] <= c["search"]["at_most"])
+            # before SIM-23 phase 2 played the seeds of phase 1 again
+            again = shape["stages"] * min(opts["top"], shape["teams"]) * min(opts["phase1_seeds"], opts["seeds"])
+            good = (played["team"] in (c["team"]["battles"], c["team"]["battles"] + again) and placed_ok
+                    and played["search"] <= 2 * c["search"]["at_most"])
             if not good:
                 print(f"{run_id}: counted {c}, played {dict(played)}")
             ok += good

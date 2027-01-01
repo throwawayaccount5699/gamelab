@@ -1451,7 +1451,7 @@ Dura's Trials 2026-12-06: tower 3 floors 2-4: 1 of 2 floors have a team that win
     def test_plan_prints_one_search_and_plays_nothing(self):
         code, text = self.play(*self.GO, "--", "--plan")
         self.assertEqual((code, self.played(), list(self.folder.iterdir())), (0, [(2, self.FULL)], []))
-        self.assertIn("at most 2 teams a floor, 8 battles a floor, 24 for 3 floors; full searches left: 9", text)
+        self.assertIn("at most 2 teams a floor, 6 battles a floor, 18 for 3 floors; full searches left: 9", text)
 
 
 LEG_ACTIVE = "ed.ConditionX.EpActiveDays()>=1"
@@ -1801,7 +1801,7 @@ class LegendRecords:
         # floor 1's cut is too small and floor 2's is its whole pool; floor 3's is one team, so 2 + 3 battles
         self.assertEqual((code, self.played(), self.saved()), (0, [self.FULL], []))
         self.assertIn("9101003:5", self.calls[0])
-        self.assertIn("  record heroes: at most 5 battles a floor (floor 3); one full search of floor 3:\n", text)
+        self.assertIn("  record heroes: at most 3 battles a floor (floor 3); one full search of floor 3:\n", text)
 
 
 class LegendCarry(LegendRecords, unittest.TestCase):
@@ -1917,7 +1917,7 @@ Legend Trial 2026-12-07: tower 1 (Human) floors 1-2: 1 of 2 floors have a team t
         self.assertNotIn("--fit", self.calls[0])
         self.assertEqual(self.calls[0].count("--place"), 1)
         self.assertEqual(self.saved(), [self.name(f) for f in (2, 3, 4)])
-        self.assertIn("at most 2 teams a floor, 8 battles a floor, 24 for 3 floors", text)
+        self.assertIn("at most 2 teams a floor, 6 battles a floor, 18 for 3 floors", text)
         self.assertIn("3 of 3 floors have a team that wins every seed (0 saved before, 3 carried, 0 searched)", text)
 
     def test_the_own_older_file_comes_first_and_wins(self):
@@ -1955,7 +1955,7 @@ Legend Trial 2026-12-07: tower 1 (Human) floors 1-2: 1 of 2 floors have a team t
         self.wins = {(2, self.team(self.TEAM[::-1])): 3}
         _, text = self.play("--tower", "1", "--from-floor", "2", "--to-floor", "2", "--carry")
         self.assertEqual(self.played(), [self.team(self.TEAM), self.team(self.TEAM[::-1])])
-        self.assertIn("at most 2 teams a floor, 8 battles a floor", text)
+        self.assertIn("at most 2 teams a floor, 6 battles a floor", text)
 
     def test_a_team_that_lost_today_is_not_carried_onto_its_own_floor(self):
         self.save(2, self.TEAM, wins=1, date=self.DATE)
@@ -2113,6 +2113,14 @@ Legend Trial 2026-12-07: tower 1 (Human) floors 1-2: 1 of 2 floors have a team t
                 self.assertIn("floor 2: saved, 3 of 3 wins", text)
         self.assertEqual(modes.floor_state(None, (1, "now", "p"), 3), "none")
         self.assertEqual((state(2), state(3), state(3, 4)), ("lost", "won", "few"))
+        stamp = {"engine": "luajit x"}   # SIM-23: a file without the stamp is of the stock engine
+        for saved, now, want in (({}, {}, "won"), ({**stamp, "confirmed": {}}, stamp, "won"), (stamp, stamp, "other"), (stamp, {}, "other"), ({}, stamp, "other"),
+                                 ({"engine": "luajit y"}, stamp, "other")):
+            with self.subTest(saved=saved, now=now), mock.patch("gamelab.luajit.stamp", return_value=now):
+                doc = self.doc(1, self.TEAM, 3)
+                doc["inputs"].update(saved)
+                got = modes.floor_state({"doc": doc, "result": modes.floor_result(doc)}, (T0 * 1000, "now", "p"), 3)
+                self.assertEqual(got, want)
 
     def test_an_unreadable_file_is_named_and_treated_as_absent(self):
         for text in ('{"inputs": {"seed', "[]", '{"stages": {}}', '{"stages": {"9101002": null}, "inputs": {}}'):
@@ -2160,7 +2168,7 @@ Legend Trial 2026-12-07: tower 1 (Human) floors 1-2: 1 of 2 floors have a team t
         self.assertIn("--plan", self.calls[0])
         self.assertEqual(self.calls[0][self.calls[0].index("--battle") + 1], "9101002:0")
         self.assertEqual(self.played(), [self.FULL])
-        self.assertIn("at most 2 teams a floor, 8 battles a floor, 32 for 4 floors; full searches left: 2", text)
+        self.assertIn("at most 2 teams a floor, 6 battles a floor, 24 for 4 floors; full searches left: 2", text)
         self.assertEqual(self.saved(), [self.name(1)])
 
     def test_an_exit_code_of_lineup_ends_the_run_and_leaves_no_carry_file(self):

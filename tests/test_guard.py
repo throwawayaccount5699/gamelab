@@ -952,3 +952,16 @@ def test_the_ordinary_commands_beside_a_detour_pass(command):
 def test_a_loop_whose_variables_build_on_each_other_is_read_in_time(command):
     start = time.monotonic()
     assert ask(command, agent=None, cwd=REPO) is None and time.monotonic() - start < 1
+
+
+def test_an_agent_started_with_claude_p_is_held_like_a_subagent(tmp_path):
+    """Such a session has an `agent_type` and no `agent_id` (MEASURED, 1 run of `claude -p --agent`, 2027-01-01)."""
+    edit = {"tool_name": "Edit", "cwd": REPO, "agent_type": "scout", "tool_input": {"file_path": f"{REPO}/.claude/hooks/guard.py"}}
+    with mock.patch.dict(os.environ, {"CLAUDE_PROJECT_DIR": REPO}):
+        assert guard.reason(edit) == guard.NO_GATES
+        assert guard.reason({**edit, "tool_input": {"file_path": f"{REPO}/tools/x.py"}}) == guard.NO_FOLDER
+        assert guard.reason({**edit, "tool_name": "Bash", "tool_input": {"command": f"echo x > {REPO}/f"}}) == guard.NO_FOLDER
+    env = {**os.environ, "TMPDIR": str(tmp_path), "GAMELAB_AGENT_CALLS": "1"}
+    codes = [subprocess.run([sys.executable, str(HOOKS / "agent_limit.py")], env=env, capture_output=True, text=True, timeout=20,
+                            input=json.dumps({"session_id": "s", "tool_name": "Bash", "agent_type": "scout"})).returncode for _ in range(2)]
+    assert codes == [0, 2]

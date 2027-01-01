@@ -8,16 +8,52 @@ code. A build is for one state of the translator and the patches (`source_hash`:
 made for (`build.json`). Without a build that fits, importing the host or making a runtime raises `NoBuild`: there is no silent way back to
 the stock engine. The variable is read when `gamelab` is imported; a later change is refused where a key is made.
 
+Who may use it: only a command whose battles the stock engine checks. A search (`tools.lineup`, also when `tools.stage_pngs` or
+`tools.modes` starts it) has them played again (`tools.confirm`);
+`tools.opt_bench`, `scripts/sim_bench.py` and `tools.check_sim` compare engines and store no battle. Each sets `may_play` in the
+processes where it plays. In every other command `host.run` refuses LuaJIT; reading the game's tables stays allowed.
+
 How it works. The game's scripts are Lua 5.4 bytecode, which LuaJIT cannot load. `load` (rt.lua) hands each chunk to `_compile`:
 the translator (`translator/`, Rust) writes it as Lua source, LuaJIT compiles that, and the result is kept in the build's `cache/` under
 the hash of the bytecode. So another pack or a new hotfix can never meet an old translation. Text goes through the real Lua 5.4
 compiler first. `patches/` changes LuaJIT where its tables behave otherwise than Lua 5.4's, and where it could not compile the
 game's code. rt.lua is the library of Lua 5.4 on it.
 
-What differs from the stock engine: a whole number is an int in Python also where Lua 5.4 had a float (1 for 1.0; they are equal, but
-JSON text shows it), and integers above 2^53 are rounded. For the same reason a whole number by the float 0.0 is an error here, too (`//`
-and `%`), as by the integer 0. The place of an object among the keys of a table is its address on both engines: where that decides the
-order of `pairs`, the stock engine's own answer is chance, and so is it here. An error in the game's code names its chunk, but no line.
+What differs from the stock engine. The use in battles was counted once, on a stock engine with counters, in 360 random battles
+("no battle": 0 times there); every result was equal on both engines, also where battles use a difference. `tests/test_luajit.py`
+(DIFFERENCES) has a program for most of these; when one of them gives the same on both engines, this list must change.
+
+- Numbers are doubles. Battles use these:
+  - A whole number is an integer: 1.0 is written `1`, 1e15 as 1000000000000000, `math.type(1.0)` is "integer" (no battle asks that), and Python
+    gets an int (equal, but JSON text shows it).
+  - Integers above 2^53 are rounded, do not wrap at 64 bits (but in the game's generator), and `math.maxinteger` is 2^63.
+  - The integer 0 can be -0 when it is made from a negative number (`0 * -1`, `math.ceil(-0.5)`, `math.fmod(-6, 3)`): `1 / x` is then
+    -inf, and `math.atan(0, x)` can be pi. Battles make many such zeros; none reached a place where it shows.
+- For the same reason a whole number by the float 0.0 is an error, too (`//` and `%`), as by the integer 0. No battle.
+- Where Lua 5.4 raises an error, these go on. Not counted: bit operations on fractions (but `&`, `|`, `~` with two operands raise it), on strings,
+  and on numbers from 2^63 on; `math.fmod(x, 0)` (nan); `string.format('%d', 2.5)`; `utf8.len` with places outside the string.
+- Metamethods. Those of `//`, `%`, `^` and the bit operations are never called: an error, and `x ^ 2` calls `__mul`. `__eq` is only
+  called when both tables have the same function. `__concat` gets a number as a string. A `__call` that is itself a table with
+  `__call` is an error. No battle uses any of these.
+- Patterns. One that can match nothing (`[^,]*`) also matches the nothing right after a match, as in Lua 5.1. `string.gmatch` ignores its third
+  argument. A zero byte ends a pattern. No battle.
+- `tonumber` also takes 'inf', 'nan' and binary numbers ('0b11'). Battles give it texts that start so, with no difference in a result.
+- `math.random` is another generator, so its numbers differ for the same seed. Battles call it, with no difference in a result.
+- Missing, all with an error: variables with `<close>`, `coroutine.close`, `utf8.offset`, `string.packsize`, `warn`, all formats of `string.pack`
+  but f, d, i4, I4 and i8 alone, UTF-8 above 0x10FFFF, and `table.unpack` of very many values (Lua 5.4 takes up to a million). No
+  battle uses the first five.
+- `string.format` with `%q` of a number, and `%p`, write another text. `table.sort` of more than 100 items in a very uneven order can put equal items
+  elsewhere: 5.4 itself then goes by the clock. `debug` knows no lines, and other upvalues. No battle uses the first three.
+- The texts of errors are LuaJIT's. An error in the game's code names its chunk, but no line.
+- The place of an object among the keys of a table is its address on both engines: where that decides the order of `pairs`, the stock
+  engine's own answer is chance, and so is it here.
+- Endless recursion through the callback of `string.gsub`, or through `coroutine.wrap`, crashes the process (the C stack is full); the
+  stock engine raises an error after 200 levels. A `__tostring` that calls `tostring` of its own object never ends. Other endless
+  recursion is an error on both. No battle has done any of this.
+
+Known and not fixed: with a memory limit (`max_memory`) that is reached while LuaJIT starts to record a trace, the process can crash
+(`trace_start` in lj_trace.c fails before it has set the place of the new trace, and `blacklist_pc` then writes to an old one). The simulator
+sets no limit.
 
 Like `gamelab.no_battle`, this is not in `gamelab/sim`, and host.py does not know it: the text of those files is in the key of
 every saved result. `digest` or `stamp` is in those keys only when LuaJIT is selected (`tools.stage_pngs.code_digest`,
@@ -50,6 +86,9 @@ class NoBuild(BaseException):
     """There is no LuaJIT build that fits, or it is broken. No Exception: a search takes each of those for a battle that is lost."""
 
 
+UNCONFIRMED = (f"{VARIABLE}=luajit is only for searches, whose battles the stock engine plays again (tools.confirm), and for comparing engines: "
+               "the battles of this command would stay unconfirmed. Unset the variable for it")
+may_play = False   # may this process play battles on LuaJIT? See the docstring
 _at_import = None  # what `selected` said when gamelab was imported
 _failure = None    # the first NoBuild of a compilation in this process
 
@@ -84,6 +123,12 @@ def digest():
 def stamp():
     """The same for the `inputs` of a result file: {} for the stock engine."""
     return {"engine": "luajit " + hashlib.sha256(digest()).hexdigest()[:16]} if selected() else {}
+
+
+def may_reuse(inputs):
+    """May a search on this process's engine take a result file with these `inputs` for its own? One of LuaJIT must say that the stock
+    engine has confirmed it."""
+    return inputs.get("engine") == stamp().get("engine") and ("engine" not in inputs or "confirmed" in inputs)
 
 
 def builds():
@@ -166,6 +211,16 @@ def whole(function):
         finally:
             if _failure:
                 raise _failure
+    return checked
+
+
+def _only_checked(run):
+    """`run`, but it ends the command with `UNCONFIRMED` where nobody has set `may_play`. SystemExit: a search takes an Exception for a lost battle."""
+    @functools.wraps(run)
+    def checked(*args, **kwargs):
+        if not may_play:
+            raise SystemExit(UNCONFIRMED)
+        return run(*args, **kwargs)
     return checked
 
 
@@ -324,7 +379,7 @@ def patch(host):
         g.HOST_F32, g.HOST_ODD, g.HOST_FRESH_SEED = engine.f32, engine.odd, engine.fresh_seed
         lua.execute(RUN_CHUNK, engine.bseek)
         return lua
-    host.new_runtime, host.load, host.run = whole(new_luajit_runtime), whole(host.load), whole(host.run)
+    host.new_runtime, host.load, host.run = whole(new_luajit_runtime), whole(host.load), _only_checked(whole(host.run))
 
 
 class _Finder:

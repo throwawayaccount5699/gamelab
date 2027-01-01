@@ -134,8 +134,8 @@ end""" % ", ".join(f"'{n}'" for n in _NAMES)
 
 def lua_to_py(v):
     """A Lua value as plain Python: a table with keys 1..n is a list, any other table a dict with str keys."""
-    from lupa.lua54 import lua_type
-    if lua_type(v) == "table":
+    from lupa import lua54  # not `lupa.lua54` itself: on LuaJIT, `gamelab.luajit` puts its own in this place
+    if lua54.lua_type(v) == "table":
         keys = list(v.keys())
         if keys and all(isinstance(k, int) for k in keys) and sorted(keys) == list(range(1, len(keys) + 1)):
             return [lua_to_py(v[k]) for k in sorted(keys)]

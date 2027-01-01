@@ -384,7 +384,7 @@ resumable), and imports nothing from `gamelab/sim/` beyond the hosted runtime's 
 
 Learning helpers for the optimizer (OPT-53, [sim/optimizer.md](sim/optimizer.md#learned-move-order-opt-53)):
 `gamelab/learn/` (pure Python: the learned move order, the stored damage tables, the example rows and the picture
-reader), `tools/learn.py` (the move-order back-test; `export` and `rank`: how many battles an order of teams needs to find the best one, OPT-80), `tools/learn_net.py` (learned orders of teams: boosted trees and a set net, in a separate environment of the work folder) and `tools/examples.py` (lineup pictures to example rows).
+reader), `tools/learn.py` (the move-order back-test; `export` and `rank`: how many battles an order of teams needs to find the best one, OPT-80; `order`: that order as a file; `audit`), `tools/learn_net.py` (learned orders of teams: `train` saves boosted trees, `order` writes the file of `tools.lineup --search-order`, `scores` is the back-test, also of a set net; in a separate environment of the work folder) and `tools/examples.py` (lineup pictures to example rows).
 
 Primal Lord (OPT-59, [sim/optimizer.md](sim/optimizer.md#primal-lord-opt-59)): `tools/primal.py` rebuilds the recorded
 battles of the mode (`back-test`), prints the open boss, its pool and the starts (`show`) and searches a team from a shared
@@ -402,6 +402,7 @@ names the saved team for exactly that battle (`gamelab/web/today.py`, which also
 The simulator's second engine (SIM-23): `GAMELAB_SIM_ENGINE=luajit` plays the battles on LuaJIT, off by default. `gamelab/luajit` holds the
 translator of Lua 5.4 bytecode (Rust), the patches for LuaJIT, Lua 5.4's library on it, and the switch; its docstring says how
 they fit together. `tools/luajit_build.py` builds it into the work folder. A missing or stale build is refused.
+`tools/confirm.py` has the stock engine play a search's battles again before its result is shown.
 
 Game routes (ENV-4 part 3, [emulator.md](emulator.md#routes)): a route is a file of screens and steps,
 `tools/macros/<name>.toml`. `gamelab/macro.py` loads it and holds every stop rule (pure Python, no device);

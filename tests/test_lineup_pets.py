@@ -11,6 +11,7 @@ from unittest import mock
 
 from gamelab.sim.search_key import Score
 from tests import real_captures
+from tests.inline_pool import Submit
 from tools import lineup
 from tests.test_lineup_squares import CELLS
 from tools.lineup import team_pets, template_team
@@ -348,7 +349,7 @@ class PetStage(unittest.TestCase):
         self.t = tpl(*[hero(s, hid=h) for s, h in zip((8, 10, 4, 5, 12), self.HEROES)], pet(9), pet_sub(7))
         self.screened, self.sites, self.score = [], [], lambda sl: (0, 0)
         stage = self
-        self.rounds = []  # the tasks of each `_play_search` map call
+        self.rounds = []  # the tasks of `_play_search`, in the order they were given to the pool
 
         def play_slots(task):
             s, g, r, o, c, seed, site = task
@@ -365,11 +366,11 @@ class PetStage(unittest.TestCase):
                 return s, o, c, seed, None, 0, 0
             return s, o, c, seed, 1 if sc[0] else 0, sc[1] / 2, (sc[2:] or (0,))[0] / 2
 
-        class Ex:
+        class Ex(Submit):
             def map(self, fn, tasks, chunksize=1):
                 tasks = list(tasks)
                 if fn is lineup._play_search:
-                    stage.rounds.append(tasks)
+                    stage.rounds += tasks
                     return [play_search(t) for t in tasks]
                 assert fn is lineup._play_slots
                 return [play_slots(t) for t in tasks]
@@ -491,7 +492,7 @@ class PetStage(unittest.TestCase):
     def test_top_zero_no_screen_one_search_from_base(self):
         self.run_stage(top=0)
         self.assertEqual(set(self.sites), {"pet-search"})
-        self.assertEqual(len(self.rounds[0]), 2)  # one start, two seeds
+        self.assertEqual(len({t[4] for t in self.rounds[:2]}), 1)  # one start, two seeds
         self.sites.clear()
         self.run_stage(top=2)
         self.assertEqual(self.sites.count("pet-screen"), 55)
@@ -557,11 +558,11 @@ class PetStage(unittest.TestCase):
 
     def test_first_round_is_starts_times_seeds_and_top_zero_has_no_screen(self):
         self.run_stage()
-        self.assertEqual(len(self.rounds[0]), 3 * 2)  # base + 2 screened starts, 2 seeds
+        self.assertEqual(len({t[4] for t in self.rounds[:3 * 2]}), 3)  # base + 2 screened starts, 2 seeds
         self.assertEqual(self.sites.count("pet-screen"), 55)
         self.rounds.clear(), self.screened.clear()
         self.run_stage(top=0)
-        self.assertEqual(len(self.rounds[0]), 2)
+        self.assertEqual(len({t[4] for t in self.rounds[:2]}), 1)
         self.assertEqual(self.screened, [])
 
     def test_search_equals_local_search_per_start_on_seeded_tables(self):
@@ -599,10 +600,10 @@ class PetStage(unittest.TestCase):
             base = self.scored(table(sl + (9, 7)))
             self.rounds.clear(), self.screened.clear()
             (want, winfo), _ = self.run_stage(budget=30, base_score=base)
-            n_plain = sum(len(r) for r in self.rounds)
+            n_plain = len(self.rounds)
             self.rounds.clear(), self.screened.clear()
             (got, ginfo), _ = self.run_stage(budget=30, base_score=base, hero_scores={(1, order): hscores})
-            n_reuse = sum(len(r) for r in self.rounds)
+            n_reuse = len(self.rounds)
             # expected: the base search's visited placements that the hero phase had scored (not the base itself)
             _, visited = lineup.local_search(sl + (9, 7), self.SQ, lambda q: self.scored(table(q)), 30, base)
             reused = len((set(visited) & {k + (9, 7) for k in hscores}) - {sl + (9, 7)})
@@ -632,7 +633,7 @@ class PetStage(unittest.TestCase):
         self.assertEqual(i["reused"] + i["placements"], 9)  # the budget of 10 holds the base (known), reused and played alike
 
     def test_search_squares_returns_the_winning_starts_scores(self):
-        class Ex:
+        class Ex(Submit):
             def map(self, fn, tasks, chunksize=1):
                 return [(t[0], tuple(t[3]), t[4], t[5], 1, 1, 0) for t in tasks]
         t = {"subs": {}, "hero_slots": [8, 10, 4, 5, 12], "pet_start": None}
@@ -656,6 +657,9 @@ class PetStage(unittest.TestCase):
         def over(self, it):
             return it
 
+        def tick(self, n=1):
+            pass
+
     def test_pet_stage_progress_counts_the_search_to_come(self):
         rec = self.Rec()
         self.run_stage(progress=rec)
@@ -667,7 +671,7 @@ class PetStage(unittest.TestCase):
     def test_hero_phase_progress_counts_the_pet_stage(self):
         rec = self.Rec()
 
-        class Ex:
+        class Ex(Submit):
             def map(self, fn, tasks, chunksize=1):
                 return [(t[0], tuple(t[3]), t[4], t[5], 1, 1, 0) for t in tasks]
         t = {"subs": {}, "hero_slots": [8, 10, 4, 5, 12], "pet_start": None}
@@ -701,7 +705,7 @@ class PetStage(unittest.TestCase):
         starts = [(1, 9, 9, self.HEROES, sl, self.SQ, (11,), b, None) for b in (2, 3, 5)]
         got = lineup.search_rounds(self.ex, starts, lineup.run_cost.Progress(interval=0), "pet-search")
         self.assertEqual([len(g[1]) for g in got], [2, 3, 5])  # in start order
-        self.assertEqual([len(r) for r in self.rounds], [3, 3, 2, 1, 1])
+        self.assertEqual(len(self.rounds), 2 + 3 + 5)
         self.assertEqual(set(self.sites), {"pet-search"})
 
     def test_play_search_without_a_site_logs_search(self):
