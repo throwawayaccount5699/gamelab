@@ -852,7 +852,7 @@ class EndedHire(unittest.TestCase):
         for given, said in (("1,98,99", True), ("1", False), ("none", False)):
             text = self.run_("--place", "0", "--ended-hires", given, patches=hired(2))[1]
             self.assertEqual("--ended-hires: 2 not on the roster" in text, said, given)
-            self.assertNotIn("98", text)
+            self.assertNotRegex(text, r"(hire|roster).*9[89]|9[89].*(hire|roster)")  # in its lines only: a digest or a time may hold a 98
 
     def test_stage_pngs_and_its_searches_say_it_once(self):
         search, acc = lineup.main, {**world.make_acc(), "name": "acct1"}
