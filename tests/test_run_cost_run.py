@@ -491,14 +491,14 @@ class PlanTest(unittest.TestCase):
 
     def test_screen_line_one_unit_pet(self):  # OPT-31 step 2
         tpl = {**self.TPL, "pet_start": (9, 7)}
-        for when, line in (("always", "screen: 1,386 to 2,376 battles"), ("needed", "screen: 0, or 2,376 battles")):
+        for when, line in (("always", "screen: 1,386 to 2,376 battles"), ("needed", "screen: 0, or 7,128 battles")):
             pl = self.plan(self.args(place_when=when), TPL=tpl, free_all={1: list(range(1, 14))}, fewest={1: 1})
             self.assertTrue(any(x.startswith(line) for x in pl["lines"]), pl["lines"])
 
     def test_pet_start_screen_line_and_effort_totals(self):  # OPT-29 step 4
         tpl = {**self.TPL, "pet_start": (9, 7)}
         free_all = {1: list(range(1, 14))}
-        for when, line in (("always", "screen: 1,386 to 3,861 battles"), ("needed", "screen: 0, or 3,861 battles")):
+        for when, line in (("always", "screen: 1,386 to 3,861 battles"), ("needed", "screen: 0, or 11,583 battles")):
             pl = self.plan(self.args(place_when=when), TPL=tpl, free_all=free_all)
             self.assertTrue(any(x.startswith(line) for x in pl["lines"]), pl["lines"])
         teams = [tuple(range(i, i + 5)) for i in range(462)]

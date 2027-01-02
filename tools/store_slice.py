@@ -11,7 +11,7 @@ of its own code. No reader knows the difference. Nothing on the PC runs `build`,
 of `scripts/pc.py`, and what runs there does without the store: a Dream Realm climb names its start with `--teams FILE`.
 
 What it leaves out: of the battles only site `team` travels. `tools.push climb` also reads others: the formations that won
-every seed at any site but `flip` (a square search, `tools.push.seed_winners`) and the battles of `tools.push` itself (site
+every seed at any site but `flip` (a square search, `tools.lineup_seeds.seed_winners`) and the battles of `tools.push` itself (site
 `push`). On a built store it runs, but it does not try those, so it can name a search for a stage that it passes on the real store.
 No reader of `check` is a climb of `tools.push`.
 

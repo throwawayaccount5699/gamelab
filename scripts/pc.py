@@ -204,7 +204,8 @@ LINEUP_FIELDS = {f"--{f.replace('_', '-')}": f for f in (
 RAID_FIELDS = {f"--{f.replace('_', '-')}": f for f in ("screen", "link_screen", "top", "place_max", "final")}
 ACCOUNT = ("--acct", "--uid")
 JUDGED = {"tools.stage_pngs": (*LINEUP_FIELDS, *ACCOUNT, "--effort", "--score", "--pool", "--seed-from", "--seed-max",
-                               "--buff-date", "--captures", "--search-order", "--search-budget", "--search-further"),
+                               "--buff-date", "--captures", "--search-order", "--search-budget", "--search-further",
+                               "--lower-formations", "--ended-hires"),
           "tools.raid": (*RAID_FIELDS, *ACCOUNT, "--seeds", "--floors", "--date", "--pool", "--artifacts")}
 JUDGED["tools.lineup"] = (*(o for o in JUDGED["tools.stage_pngs"] if o != "--captures"), "--stage", "--battle",
                           "--battle-kind", "--battle-field", "--std-level")
@@ -215,7 +216,7 @@ DEFAULTS_FROM = ("tools/accounts.py", "tools/lineup.py", "tools/lineup_seeds.py"
 SHARED_INPUTS = {"captures", "ults", "seeds", "size", "seed_list", "key", "battle", "pets", "pack_hash", "account", "engine", "confirmed"}
 LINEUP_INPUTS = {*SHARED_INPUTS, *LINEUP_FIELDS.values(), "stages", "effort", "fit_minutes", "what_if", "records", "score",
                  "pool", "battle_field", "buff", "regular_line", "template_hash", "cost", "search_order", "search_budget",
-                 "search_further"}
+                 "search_further", "ended_hires"}
 
 # What may run on the PC. `adopt`: where its results go; `machine`: the fields of a result that name the machine, not
 # the battle; `canary`: how the first unit is checked, `spool` by the PC's own replay, `overlap` against the same unit
@@ -1755,16 +1756,25 @@ def not_covered(module, arguments, file, pack):
     if at("inputs", "what_if") != []:
         off.append("the what-if of FILE")
     records, source = at("inputs", "records"), value("--seed-from", default["seed_from"])
+    on_squares = battle is None and settings["place_search"] == "squares" and str(settings["place"]) != "0"
     if source == "auto":
-        wanted = battle is None and settings["place_search"] == "squares" and str(settings["place"]) != "0"
-        source = "records" if wanted else "none"
+        source = "records" if on_squares else "none"
     if source == "none" and records is not missing or source != "none" and records is missing:
         off.append("--seed-from")  # a group without a stored formation leaves no trace in FILE: not judged either
     elif source != "none":
         same("--seed-from", source, at("inputs", "records", "from"))
         same("--seed-max", value("--seed-max", default["seed_max"]), at("inputs", "records", "max"))
     if battle is None:
-        # R2 has let auto@DATE pass only. FILE has the buff that was played, not the date: a line without one fits any.
+        if settings["place_when"] == "needed" and on_squares and value("--lower-formations") != "off":
+            off.append("--lower-formations: give off, the history store of the other machine is another")
+        if at("stages", unit, "lower") is not missing:
+            off.append("FILE tried formations of lower stages: make it again with --lower-formations off")
+        ended = at("inputs", "ended_hires")  # there only when a hire had ended
+        want = "none" if ended is missing else ",".join(map(str, ended)) if isinstance(ended, list) else None
+        if settings["place_when"] == "needed" and value("--ended-hires") != want:
+            off.append("--ended-hires: give the ended_hires of FILE's inputs, or none when it has none")
+        # R2 has let auto@DATE pass only. The date decides the daily buff, and the ended hires unless they are given. FILE has the
+        # buff that was played, not the date: a line without one fits any.
         if at("inputs", "regular_line") is not True or at("inputs", "buff", "mode") != "none":
             off.append("--buff-date: FILE does not have the date")
     else:

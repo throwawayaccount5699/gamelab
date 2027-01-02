@@ -11,12 +11,14 @@ import os
 import sys
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from gamelab import luajit, push as gp
 from gamelab.learn import budget
 from gamelab.paths import REPO_ROOT
 from tests import test_ladder_cli as tlc
+from tests import test_hard_search as ths
 from tests import test_push_run as tpr
 from tests.test_push_extend import C, D
 from tools import history, ladder, lineup, push, records, stage_pngs, winprob
@@ -28,7 +30,7 @@ ALL = (7, 8, FRESH[0])  # what a lineup that is no last winner plays
 TEAMS = {A: (1, 5), B: (1, 6), C: (1, 7)}
 NAMES = ({str(h): f"Hero {i}" for i, h in enumerate(tlc.H)}, {})
 OTHER, THIRD = (tlc.H[6], *A[1:]), (A[1], A[0], tlc.H[6], *A[3:])  # A, B, C and D are the same five heroes, these are not
-PART, START_RUN = push.PART, history.start_run  # before a test replaces them
+PART, START_RUN, PLAY = push.PART, history.start_run, lineup._play  # before a test replaces them
 GONE = (tlc.H[5], *A[1:])  # with a hired hero whose hire has ended
 
 
@@ -353,6 +355,29 @@ class Reserves(Base):
         self.assertEqual(self.tried(P + 2, reserves=2, ahead=3), {A[0], B[0]})
         self.assertEqual(self.accepted()[P + 2], (B[0], "seconds"))
 
+    def test_what_is_left_of_a_cut_pass_waits_for_the_stages_below(self):
+        self.store({P: TEAMS})
+        self.lose((P + 2, A[0]))
+        real = ladder.play_stages
+
+        def four(tasks, *a):  # A on the three stages, then one of the two reserves on the last one
+            for x in real(tasks, *a):
+                yield x
+                left.pop()
+                if not left:
+                    raise KeyboardInterrupt
+        left = [1] * 4
+        with mock.patch.object(ladder, "play_stages", four), mock.patch.object(push, "PART", 1):
+            self.assertEqual(self.climb(ahead=3)[0], 130)
+        rows = {r["id"]: r["units"][0][1] for r in self.file()["lineups"]}
+        one, = {rows[p["lineup"]] for p in self.file()["played"] if p["stage"] == P + 2} - {A[0]}
+        # a higher level asks A for every seed on P + 1, where it loses one; the reserve that has played then goes on from there
+        self.secs = lambda stage, hero, seed: 5 if hero == one else 7
+        self.rule = lambda s, h, x: 2 if h == A[0] and s > P else 1
+        self.assertEqual(self.climb("--accept", "1", ahead=3)[0], 0)
+        self.assertEqual([self.accepted()[P + i][0] for i in (1, 2)], [one] * 2)
+        self.assertEqual({h for h, _ in self.at(P + 2)}, {one})
+
     def test_a_lineup_planned_as_the_last_winner_but_tried_as_a_reserve_plays_every_seed(self):
         real = ladder.stage_task
 
@@ -619,6 +644,113 @@ class Lower(Base):
                 self.assertEqual(self.accepted()[P + 3][0], winner)
                 self.assertEqual({h for h, _ in self.at(P + 3)}, {A[0], *lost, winner})
                 self.assertEqual((self.climb(ahead=4)[0], self.played), (0, []))
+
+    def test_a_weak_winner_gives_way_also_when_the_task_of_the_last_winner_or_of_a_reserve_raises(self):
+        self.store({P + 1: {C: (1, 5), D: (1, 6)}})
+        self.squares(P - 1, [(OTHER, n, 9, (1, 1)) for n in (1, 2, 3, 4)])
+        self.secs = lambda stage, hero, seed: 40 if (stage, hero) == (P + 3, A[0]) else 5
+        weak = {(P + 3, A[0], x) for x in FRESH[1:]}
+        for broken, lost, winner in ((C[0], (), D[0]), (C[0], (D[0],), OTHER[0]), (D[0], (C[0],), OTHER[0])):
+            with self.subTest(broken=broken, winner=winner), mock.patch.object(push, "RESERVES", 1):
+                self.plan_file.unlink(missing_ok=True)
+                self.rule = lambda s, h, x: 2 if h == A[0] and s in (P + 1, P + 2) or s == P + 3 and h in lost or (s, h, x) in weak else 1
+                with self.raises(broken, stage=P + 3):
+                    rc, out, err = self.climb(ahead=5)
+                self.assertEqual((rc, err.count("a stage failed")), (3, 1))
+                self.assertEqual(self.accepted()[P + 3][0], winner)
+                self.assertIn(P + 4, self.accepted())  # the line goes on
+                self.assertNotIn("weak", self.last(out))
+                self.assertEqual((self.climb(ahead=5)[0], self.played), (0, []))
+
+    def test_after_a_host_error_a_cut_climb_takes_the_formation_of_an_uncut_one(self):
+        self.store({P: {A: (1, 5), OTHER: (1, 9)}})
+        self.squares(P - 1, [(C, 1, 8, (1, 1)), (D, 1, 9, (1, 1))])  # C is tried first, D is the faster one on the stage
+        self.secs = lambda stage, hero, seed: {D[0]: 5, C[0]: 8}.get(hero, 6)
+        for bad, lost in ((A[0], OTHER[0]), (OTHER[0], A[0])):  # the last winner has the host error, or the reserve
+            self.rule = lambda s, h, x: 1 if s != P + 1 else {bad: None, lost: 2}.get(h, 1)
+            for limits in ((), (6,), (6, 1), (6, 1, 1)):  # three at the start, A, the reserve and one of the two formations
+                with self.subTest(bad=bad, limits=limits):
+                    self.plan_file.unlink(missing_ok=True)
+                    for n in limits:
+                        self.assertEqual(self.climb("--max-battles", str(n))[0] & 1, 1)
+                    self.climb()
+                    self.assertEqual(self.accepted()[P + 1], (D[0], "seeds"))
+                    before = self.plan_file.read_bytes()
+                    self.assertEqual((self.climb()[0], self.played, self.plan_file.read_bytes()), (0, [], before))
+
+    def test_a_winner_of_the_first_seed_with_a_host_error_stays_a_reserve_further_up_after_a_cut(self):
+        self.fill(P, "a", heroes=OTHER)
+        self.fill(P, "b", heroes=D)
+        self.secs = lambda stage, hero, seed: 5 if hero == OTHER[0] else 6  # OTHER is judged first on P, and has its host error there
+        self.rule = lambda s, h, x: 2 if h == A[0] or (s, h) == (P + 1, D[0]) else None if (s, h, x) == (P, OTHER[0], 8) else 1
+        for n in (99, *range(1, 14)):
+            with self.subTest(n):
+                self.plan_file.unlink(missing_ok=True)
+                self.climb("--max-battles", str(n))
+                self.climb()
+                self.assertEqual({s: h for s, (h, _) in self.accepted().items()}, {P: D[0], P + 1: OTHER[0]})
+
+    def test_a_host_error_in_a_battle_that_decides_nothing_keeps_the_winner_in_a_rerun(self):
+        self.squares(P - 1, [(C, 1, 8, (1, 1)), (D, 1, 9, (1, 1))])
+        self.secs = lambda stage, hero, seed: {D[0]: 5, C[0]: 8}.get(hero, 6)
+        for wins, winner in ((9, D[0]), (3, C[0])):  # D has a host error, and then wins enough of the others or is weak
+            with self.subTest(wins=wins):
+                self.plan_file.unlink(missing_ok=True)
+                self.rule = lambda s, h, x: 1 if s != P + 1 or h == C[0] else 2 if h == A[0] else None if x == FRESH[9] else (
+                    1 if x in (7, 8, *FRESH[:wins]) else 2)
+                self.assertEqual((self.climb()[0], self.accepted()[P + 1]), (3, (winner, "seeds")))
+                before = self.plan_file.read_bytes()
+                self.assertEqual((self.climb()[0], self.played, self.plan_file.read_bytes()), (0, [], before))
+
+    def test_a_host_error_is_played_again_when_nobody_else_won_also_after_two_cuts(self):
+        self.squares(P - 1, [(C, 1, 8, (1, 1)), (D, 1, 9, (1, 1))])
+        self.rule = lambda s, h, x: 1 if s != P + 1 or h == C[0] and x == 7 else None if h == A[0] else 2
+        for n in (5, 1):  # three at the start, A and C; then D
+            self.climb("--max-battles", str(n))
+        self.assertEqual(self.at(P + 1), [(D[0], 7)])
+        self.rule = lambda s, h, x: 1 if s != P + 1 or h == A[0] else 2
+        self.assertEqual(self.climb()[0], 0)
+        self.assertEqual(self.at(P + 1), [(A[0], 7), (C[0], 8)])
+        self.assertEqual(self.accepted()[P + 1], (A[0], "seconds"))
+
+    def test_a_winner_of_every_search_seed_with_a_host_error_on_the_fresh_one_plays_further_up_after_a_cut(self):
+        self.store({P: {C: (1, 40)}})
+        self.fill(P + 1, "a", heroes=D)
+        self.fill(P + 1, "b", heroes=OTHER)
+        self.secs = lambda stage, hero, seed: {D[0]: 5, C[0]: 6}.get(hero, 7)  # D is judged first on P + 1; OTHER takes the one reserve's place
+        self.rule = lambda s, h, x: (2 if (s, h) == (P + 1, A[0]) or s == P + 2 and h != D[0] else
+                                     None if (s, h, x) == (P + 1, D[0], FRESH[0]) else 1)
+        with mock.patch.object(push, "RESERVES", 1):
+            for n in (99, *range(1, 20)):
+                with self.subTest(n):
+                    self.plan_file.unlink(missing_ok=True)
+                    self.climb("--history", "off", "--max-battles", str(n), ahead=3)
+                    self.climb("--history", "off", ahead=3)
+                    self.assertEqual({s: h for s, (h, _) in self.accepted().items()}, {P: A[0], P + 1: C[0], P + 2: D[0]})
+
+    def test_a_formation_with_a_host_error_waits_after_a_cut_while_another_one_is_judged(self):
+        self.squares(P - 1, [(C, 1, 8, (1, 1)), (D, 1, 9, (1, 1))])
+        self.secs = lambda stage, hero, seed: 5 if hero == D[0] else 8
+        self.rule = lambda s, h, x: 1 if s != P + 1 or h == C[0] else 2 if h == A[0] else None
+        self.climb("--max-battles", "6")  # three at the start, A, C and D
+        self.assertEqual(self.at(P + 1), sorted((h, 7) for h in (A[0], C[0], D[0])))
+        self.rule = lambda s, h, x: 1  # the error does not come back, and D would be the faster one
+        self.assertEqual(self.climb()[0], 0)
+        self.assertEqual(self.at(P + 1), sorted((C[0], x) for x in (8, *FRESH)))
+        self.assertEqual(self.accepted()[P + 1], (C[0], "seeds"))
+
+    def test_a_weak_winner_with_a_host_error_is_played_again_and_may_be_weak_no_more(self):
+        self.squares(P - 1, [(D, 1, 9, (1, 1))])
+        wins, last = FRESH[:push.WEAK - 1], [None]
+        self.rule = lambda s, h, x: (1 if s != P + 1 or h == D[0] and x in (7, 8, *wins) else
+                                     last[0] if (h, x) == (D[0], FRESH[9]) else 2)
+        rc, out, _ = self.climb()
+        self.assertEqual((rc, self.accepted()[P + 1]), (3, (D[0], "seeds")))
+        self.assertIn("won 4 of 10 fresh battles, weak)", self.last(out))
+        last[0] = 1
+        rc, out, _ = self.climb()
+        self.assertEqual((rc, self.at(P + 1)), (0, sorted((D[0], x) for x in (7, 8, *FRESH))))
+        self.assertIn("won 5 of 10 fresh battles)", self.last(out))
 
     def test_a_weak_winner_stays_named_after_run_and_extend(self):
         self.squares(P - 1, [(B, 1, 9, (1, 1))])
@@ -980,6 +1112,40 @@ class Stops(Base):
         self.rule = lambda *a: 1
         self.assertEqual((self.climb()[0], self.played), (0, [(P + 1, A[0], 7)]))
 
+    def test_a_host_error_of_a_stored_winner_beyond_the_end_covers_nothing_in_a_rerun(self):
+        self.store({P: {A: (1, 5)}, P + 2: {A: (1, 5)}})
+        self.rule = lambda s, h, x: {P + 1: 2, P + 2: None}.get(s, 1)
+        self.assertEqual(self.climb(ahead=3)[0], 3)
+        before = self.plan_file.read_bytes()
+        self.assertEqual((self.climb(ahead=3)[0], self.played, set(self.accepted())), (0, [], {P}))
+        self.assertEqual(self.plan_file.read_bytes(), before)
+
+    def test_a_rerun_plays_a_host_error_of_a_former_last_winner_again_before_it_names_a_search(self):
+        self.store({P: {A: (1, 9), C: (1, 5)}, P + 1: {B: (1, 5), D: (1, 6), C: (1, 7)}})
+        # C starts, and plays P + 1 before it loses P; there it is the third reserve
+        lost = {(P, C[0], 8), *((P + 1, t[0], 7) for t in (A, B, D))}
+        self.rule = lambda *b: None if b == (P + 1, C[0], 7) else 2 if b in lost else 1
+        with mock.patch.object(push, "RESERVES", 2):
+            for _ in range(3):
+                rc, out, _ = self.climb(ahead=2)
+                self.assertEqual((rc, (C[0], 7) in self.at(P + 1)), (3, True))
+                self.assertIn("stage 22 had a host error, nothing decided", self.last(out))
+            self.rule = lambda *b: 2 if b in lost else 1
+            self.assertEqual(self.climb(ahead=2)[0], 0)
+        self.assertEqual(self.accepted()[P + 1], (C[0], "seeds"))
+
+    def test_a_host_error_at_the_start_of_a_line_lets_the_others_play_before_one_is_judged(self):
+        self.store({P: {A: (1, 5), B: (1, 6)}})
+        self.fill(P + 1, "a", heroes=OTHER)
+        self.assertEqual(self.go("extend", "--ahead", "2", "--max-battles", "2")[0], 1)
+        self.assertEqual(self.at(P + 1), sorted([(A[0], 7), (B[0], 7)]))
+        self.ctx["progress"][1] = {"cur": P + 1, "point": 21}  # the line starts where both won the first seed
+        self.secs = lambda stage, hero, seed: 5 if hero == OTHER[0] else 6
+        self.rule = lambda s, h, x: None if h == A[0] else 1
+        self.assertEqual(self.climb(ahead=1)[0], 3)
+        self.assertEqual(self.accepted(), {P + 1: (OTHER[0], "seeds")})
+        self.assertNotIn((B[0], 8), self.at(P + 1))
+
     def test_a_failed_stage_is_not_played_again_in_the_run(self):
         real = ladder._play_stage
 
@@ -1081,13 +1247,27 @@ class Search(Base):
         self.assertIn("3 of 3 stages accepted", self.last(out))
         self.assertEqual((self.search()[0], self.started, self.played), (0, [], []))
 
+    def test_a_lineup_that_lost_a_seed_beside_its_host_error_is_not_played_again_and_the_stage_is_searched(self):
+        self.store({P: {C: (1, 1)}})
+        c = {7: None, 8: 1, FRESH[0]: 2}
+        self.rule = lambda s, h, x: c[x] if h == C[0] else 2
+        rc, out, _ = self.climb(ahead=1)
+        self.assertEqual((rc, self.at(P)), (3, sorted([(A[0], 7), *((C[0], x) for x in ALL)])))
+        self.assertIn("stage 21 needs a search: 2 lineups tried", self.last(out))
+        rc, again, _ = self.climb(ahead=1)
+        self.assertEqual((rc, self.played, self.last(again)), (0, [], self.last(out)))
+        self.found[P, False] = self.found[P, True] = self.ALL_LOSE
+        self.search(ahead=1)
+        self.assertEqual(self.started[:1], [(21, "short")])
+
     def test_the_command_of_a_search(self):
         self.lose((P + 1, A[0]))
         self.found.update({(P + 1, False): self.PART, (P + 1, True): self.ALL_LOSE})
         seen, child = [], self.child
         self.child = lambda argv, **kw: seen.append((argv, kw["cwd"])) or child(argv, **kw)
         self.search("--account-from", "none")
-        rest = ["--seeds", "3", "--ults", "backstage", "--buff-date", "auto", "--workers", "16", "--account-from", "none"]
+        rest = ["--seeds", "3", "--ults", "backstage", "--buff-date", "auto", "--workers", "16", "--lower-formations", "off",
+                "--ended-hires", str(GONE[0]), "--account-from", "none"]
         tool = [sys.executable, "-m", "tools.stage_pngs", str(P + 1), "--no-pictures", "--acct", "acct1"]
         self.assertEqual(seen, [([*tool, *rest], str(REPO_ROOT)), ([*tool, "--search-order", "speed", *rest], str(REPO_ROOT))])
 
@@ -1342,6 +1522,12 @@ class Search(Base):
         with mock.patch.object(self, "store"):  # such a row is none of site `team`
             self.assertIn("1 stage passed by a search alone", self.search()[1])
 
+    def test_a_formation_of_a_lower_stage_that_a_search_by_hand_found_passes_the_stage(self):
+        self.lose((P + 1, A[0]))  # it also wins on the template's squares, where the climb did not play it
+        self.found[P + 1, False] = ((OTHER, 2), (A, 0)), ((OTHER, 2),), {"lower": {"orders": [list(OTHER)], "ranking_rows": 1}}
+        with mock.patch.object(self, "store"):  # such a row is none of site `team`
+            self.assertIn("1 stage passed by a search alone", self.search()[1])
+
     def test_without_the_option_the_saved_searches_still_count(self):
         self.lose((P + 1, A[0]))
         self.found[P + 1, False] = ((A, 0),), ((C, 2),), {}
@@ -1401,6 +1587,40 @@ class Search(Base):
                      ("--searches", "1", "--when", "2027-01-01")):
             self.assertEqual(self.climb(*argv)[0], 2, argv)
         self.assertFalse(hasattr(self, "loaded"))
+
+    def test_a_climb_loses_no_stage_to_an_ended_hire_whatever_its_buff_date(self):
+        """OPT-82: here the search is the real `tools.lineup` in the made-up world of tests/test_lineup_main.py, at noon of a day on
+        which a hire ended at 06:00. Only hero 6 wins there, on one square: every other hero leaves a team that wins."""
+        now, hire = ths.NOON, ths.NOON - 6 * 3600 - 30 * ths.DAY
+        self.ctx["now"] = now
+        self.lose((P + 1, A[0]))
+        test = self
+
+        class Real(self.child):
+            def wait(self):
+                given = [x for o in ("--buff-date", "--ended-hires", "--lower-formations") if o in self.argv
+                         for x in (o, self.argv[self.argv.index(o) + 1])]
+                doc = ths.Main().run_("--place-moves", "60", *given, stages=(self.stage,), patches=[
+                    *ths.hired(hero, start=hire), (lineup, "_play", PLAY),
+                    (ths.phase_buff, "time", SimpleNamespace(time=lambda: now)),
+                    (ths.phase_buff, "resolve", lambda *a: ("none", None, "none", None))])[2]
+                path = test.path(self.stage, self.full)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(json.dumps(doc), encoding="utf-8")
+                return 0
+        self.child = Real
+        for argv in ((), ("--buff-date", "2024-10-04"), ("--buff-date", "2024-09-20"), ("--buff-date", "now"), ("--buff-date", "template")):
+            lost = []
+            for hero in range(1, 9):
+                self.ctx["acc"]["user"].voidRent.heroes[2:] = [SimpleNamespace(heroID=hero, ts=hire)]
+                for x in (self.plan_file, self.path(P + 1, False), self.path(P + 1, True)):
+                    x.unlink(missing_ok=True)
+                rc, out, _ = self.search(*argv, ahead=2)
+                self.assertEqual((rc, self.started[:1]), (0, [(22, "short")]), out)
+                if "1 stage passed by a search alone" not in out:
+                    lost.append(hero)
+            with self.subTest(argv=argv):
+                self.assertEqual(lost, [6])
 
 
 if __name__ == "__main__":

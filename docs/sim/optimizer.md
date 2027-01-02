@@ -391,6 +391,45 @@ are scored. Deterministic: the restarts are the screen's best, there is no rando
 before any battle (`check_slots`). Results and the options are in the OPT-15 key, and `--json` has each placed team's
 `slots` and `rows`; tools.stage_pngs draws the team on those squares.
 
+**First full win (OPT-82).** The above is `--place-when always` (`--effort thorough`), which looks for the fastest placement. Under
+`needed` (the default effort) a stage ends at the first placement that wins every seed and then holds (below): the winner is the first
+found, not the fastest. In order, for a stage where no ranked team wins every seed and no record candidate does and holds:
+1. Site `lower`: the formations of this account that won every search seed on a lower stage of the same line and season, on the
+   squares where they won, nearest stage first, then the fastest; at most 300, of the 10 nearest stages that have some. Left out and
+   counted: an unowned hero, a square that the stage lacks, other subordinates or pets than the team has there. They play with the
+   template's artifact (shortcut). Only with `--stage` and a history store that does not only spool. `--lower-formations off` plays
+   none; it is in no result key, because both results are valid. `tools.push climb` passes it: it has just played them.
+2. The screen, where the teams take turns and the squares of each come in the order of a hash. A placement that wins the first seed
+   plays the others at once. Without a full win that holds the local searches start where they always did.
+3. The local searches, also of the pets and of the record candidates: the full win that holds with the fewest scored placements counts,
+   then the earlier start.
+
+**It has to hold.** With 3 test seeds some full wins are luck. MEASURED (12 searches of real stages with a winner): 3 of the 12 winners then won only 3 or 4
+of 10 fresh seeds, where the full search finds a team that wins all 10. So a placement that wins every test seed plays up to 10 more
+battles (site `confirm`, `lineup.Held`; the numbers are in `gamelab/sim/search_key.py`) and holds with 8 wins. It stops at the 8th win or the
+3rd loss, and gives out only battles that it needs in any case, so how many it plays depends on no timing. Its seeds are of
+`rng.battle_seeds` after the first 14, and none is a test seed; the fresh seeds of `tools.push climb` are of another list (`winprob.fresh_seeds`).
+- It holds: the stage ends. A faster full win that did not hold, and the same team with another artifact, rank after it
+  (`search_key.row_key`), in `tools.stage_pngs` and on the website.
+- It does not hold: the search goes on as if the stage had no full win there, also through the pet search and, after a record
+  candidate, the hero search. When nothing holds in the end, every placement of the full search was played, and its rows and
+  artifacts are the result. A full win of a lower formation or of the screen that did not hold and is no row there is in `unconfirmed` of the
+  stage ({order, slots, wins, seeds, ms, damage, confirm}, best first) and in a printed line. It ranks nowhere, and the search plays
+  no more battles with it: not the template's squares, no artifact. On LuaJIT the stock engine plays its battles again (below).
+- A placed row that played them has `confirm`: {wins, seeds}; `lower` has `unconfirmed`. They are in the run's cost, but not in the history
+  store: `tools.frontier` and `tools.nearby` read a win of any seed, and would pick other battles.
+- A team of the ranking that wins every seed still ends its stage without them, as before OPT-82.
+
+A team with a hero whose hire has ended on the run's date (`lineup.ended_hires`: `--buff-date`, a date from its 00:00 UTC; `template`
+is now; `--ended-hires` names them instead, and `tools.push climb` passes those that it refuses itself; one that is not on the roster is counted in a line and left out) ends none of this: it stays in the ranking, because the learned orders compare searches by their pool, but it counts for no
+full win there, is not placed, and is neither a lower formation nor a record candidate. The result key holds these heroes under `needed`. Only for
+`--stage`: `tools.modes` leaves such heroes out itself. `always` is unchanged.
+
+What comes after the winner in these orders is cancelled and not counted, so the result does not depend on the workers or on timing
+(`lineup.first_wins`, `search_rounds` with `first`). On a stage with a placed row that holds the artifacts are played only for the rows
+that win every seed; on every other stage for every placed row, because the winner may need another artifact. The
+JSON of a stage that needed placement has `lower` (formations, left_out, tried, won, unconfirmed, battles).
+
 **Subordinate units (OPT-58).** `tpl["subs"]` is `{hero: [unit, ...]}`: one unit per `SubordinateID` tid in config order,
 the template's own unit (same square) when it has that tid, else a new one on the lowest free square of 1-13 (`shortcut:`,
 `add_config_subs`). `lineup.subordinate_tids`, `sub_units` and `sub_tids` are the only readers of the shape. The units
@@ -1038,7 +1077,9 @@ An explicit placement option overrides the effort's value (the effort then shows
 
 - **`--place-when always|needed`.** `needed` places a stage's teams only when no team of the phase-2 ranking wins every
   seed; `always` places them as before. It cannot change whether a stage has an all-seed winner (that is decided before
-  placement), only whether placement is played for a stage that already has one.
+  placement), only whether placement is played for a stage that already has one. Under `needed` a stage's placement also ends at its
+  first full win that holds ("Squares of the formation"), so the counts of its sites are `at most`; the screen's is times the seeds. The
+  count of `confirm` is ten for every placement, which no run comes near, so it is in no total and no time and `--fit` does not see it.
 - **Pet options.** `--pet-search {squares,off}` and `--pet-top N` (OPT-27, "Camp pet squares") are not set by
   `--effort`; the effort only sets the placement options, so `quick` and `standard` differ in the pet stage through
   `--place-moves` (20 vs 100). The plan shows two sites, `pet-screen` and `pet-search`, both `at most`: which pet a team
@@ -1048,7 +1089,7 @@ An explicit placement option overrides the effort's value (the effort then shows
   `plan_shape`'s `screen_open`. The range also
   appears when the fewest pet units on a stage is 1 (OPT-31: upper end 792).
 - **`--plan`** (`tools.lineup` and `tools.stage_pngs`) prints the battles and the time estimate per site (team,
-  screen, search, all, swap, pet-screen, pet-search, record, record-search, record-team, artifact; the pet and record
+  lower, screen, search, all, swap, pet-screen, pet-search, record, record-search, record-team, artifact; the pet, record and lower
   sites only when the options give them) for the options, the same for the other efforts, the workers and why, where the
   rates come from, and a warning when the machine is busy, then stops without playing. Counts follow from the options
   and the account alone; a site with an unknown count shows `at most`.
@@ -1132,7 +1173,7 @@ formation of the stage's group is fitted with `records.fit(units, tpl, free_all,
 
 **Order under `--place-when needed`: candidates before placement.** A stage whose best ranked team already wins every
 seed plays no candidates. Otherwise the candidates play their own squares (`seeds` battles each), and the record search
-runs only if none wins every seed. A stage where a candidate wins every seed skips its placement and pet stage (the
+runs only if none wins every seed and holds ("It has to hold"). A stage where one does skips its placement and pet stage (the
 line reads `skipped, a record candidate wins every seed`). A candidate costs `seeds` battles and a placed team hundreds.
 Under `always` everything plays and `to_place` equals the `none` run's.
 
@@ -1922,8 +1963,8 @@ the lists of today on the site), "N of M teams played" stands beside it. The sta
 other saved search it says how many teams were played and that no team that wins every test battle was found among them.
 
 **On LuaJIT** (`GAMELAB_SIM_ENGINE=luajit`) the stock engine plays again, in processes of its own, every battle behind a row that the result
-reports (all seeds of the ranked teams, of the placed ones on their final squares, of their artifacts, and of the flips that are printed) and
-one in 200 of all others, at least 20 and at least 3 of each kind (teams, placements, flips), drawn with a fixed seed (`tools/confirm.py`). They are drawn from the
+reports (all seeds of the ranked teams, of the placed ones on their final squares, of their artifacts, of the flips that are printed, and
+of the formations in `unconfirmed`) and one in 200 of all others, at least 20 and at least 3 of each kind (teams, placements, flips), drawn with a fixed seed (`tools/confirm.py`). They are drawn from the
 battles that were played, and which placements are played ahead depends on the workers, so two runs of one search can confirm another sample. A
 rejected placement of a reported team, and a flip that is in the `--json` only, are in the sample alone. One
 difference in result, damage or time ends the run, and so does a reported row that no battle stands behind: it names the battle, writes its input to `afk-work/luajit/differences/`, and saves neither

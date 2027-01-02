@@ -16,6 +16,7 @@ from gamelab.sim import host
 from gamelab.web.data import saved_entries
 from tools import learn, lineup, nearby, phase_buff, stage_pngs
 from tests import test_lineup_main as base
+from tests.test_hard_search import hired
 from tests.test_lineup_main import fake_run, norm_doc, run
 
 POOL = range(1, 9)
@@ -103,6 +104,15 @@ class Order(Base):
             self.assertTrue(all({7, 8} <= set(t) for t in five), (name, five))
             self.assertRegex(doc["inputs"]["search_order"], f"^{name} [0-9a-f]{{16}}$")
             self.assertNotIn("searched", doc["stages"]["5"])
+
+    def test_a_team_with_an_ended_hire_does_not_end_the_search(self):
+        self.learn_from(2, 3, 4)
+        ask = ("--search-order", "speed", "--search-budget", "20")
+        self.assertEqual(self.play(PLAIN[0], *ask)[2]["stages"][str(PLAIN[0])]["searched"]["played"], 20)
+        doc = self.play(PLAIN[0], *ask, patches=hired(8))[2]  # the winners of `first` have hero 8
+        self.assertEqual(doc["stages"][str(PLAIN[0])]["searched"]["played"], 56)
+        doc = self.play(PLAIN[0], *ask, "--search-further", "off", patches=hired(8))[2]
+        self.assertIn(str(PLAIN[0]), doc["partial"])  # played in part, and no team that can stand there wins
 
     def test_bad_options(self):
         bad = [("--search-budget", "9"), ("--search-order", "speed", "--search-further", "off"), ("--search-order", "speed", "--search-budget", "0"),

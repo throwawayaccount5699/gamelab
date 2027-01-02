@@ -20,7 +20,8 @@ from collections import defaultdict
 from pathlib import Path
 
 from gamelab import paths
-from tools import run_cost
+from tests import test_hard_search, test_lineup_main as world
+from tools import lineup, lineup_seeds, run_cost
 
 DEFAULT = {"seeds": 3, "phase1_seeds": 1, "top": 20, "place": 3, "place_search": "squares", "place_top": 10,
            "place_moves": 100, "size": 5}
@@ -82,11 +83,33 @@ class CountTest(unittest.TestCase):
 
     def test_place_when_needed(self):
         c = run_cost.count(SHAPE, dict(DEFAULT, place_when="needed"))
-        for s, n in (("screen", 3895), ("search", 9900), ("artifact", 108)):
+        for s, n in (("screen", 3 * 3895), ("search", 9900), ("artifact", 108)):
             self.assertEqual((c[s]["battles"], c[s]["at_most"]), (0, n))
         self.assertEqual(c["team"]["battles"], 502)
         lines = run_cost.format_plan(c, run_cost.estimate(c, run_cost.REFERENCE_RATES, 8), 8, "reference")
         self.assertTrue(any(x.startswith("artifact: 0, or 108") for x in lines), lines)
+
+    def test_the_confirmations_are_bounded_and_in_no_time(self):  # OPT-82
+        opts = dict(DEFAULT, place_when="needed", lower=[4, 0], seed_from="records", seed_max=3, pet_search="squares", pet_top=2)
+        shape = dict(SHAPE, records=[8], record_teams=[5], pet_screen=[55] * 3)
+        c = run_cost.count(shape, opts)
+        each = 8 + 3 * 100 + 4 + 3895 + 33 * 100 + 9 * 100  # record, record-search, lower, screen, search, pet-search
+        self.assertEqual((c["confirm"]["battles"], c["confirm"]["at_most"]), (0, each * 10))
+        secs = run_cost.estimate(c, run_cost.REFERENCE_RATES, 8)
+        self.assertEqual(secs["sites"]["confirm"], (0, 0))
+        self.assertTrue(any(x.startswith(f"confirm: 0, or {each * 10:,} battles, no estimate (only") for x in run_cost.format_plan(c, secs, 8, "x")))
+        for other in (dict(opts, place_when="always"), dict(opts, place_search="all"), dict(opts, place=0)):
+            self.assertNotIn("confirm", run_cost.count(shape, other))
+
+    def test_battles_beside_a_phase_have_their_share_of_its_time(self):
+        now = [0.0]
+        prog = run_cost.Progress(interval=0, mono=lambda: now[0], wall=lambda: now[0])
+        prog.phase("screen", 9, tasks=4)
+        prog.tick(6)
+        prog.tick(2, site="confirm")
+        now[0] = 8.0
+        self.assertEqual(prog.cost()["sites"], {"screen": {"battles": 6, "seconds": 6.0, "tasks": 4},
+                                                "confirm": {"battles": 2, "seconds": 2.0, "tasks": 4}})
 
     def test_place_when_always_is_default(self):
         self.assertEqual(run_cost.count(SHAPE, dict(DEFAULT, place_when="always")), run_cost.count(SHAPE, DEFAULT))
@@ -306,7 +329,7 @@ class BoundAndHostTest(unittest.TestCase):
         self.assertEqual((c["screen"]["battles"], c["screen"]["at_most"]), (462, 1287))
         self.assertTrue(any(x.startswith("screen: 462 to 1,287 battles") for x in lines), lines)
         c, lines = self.lines_of(one, dict(opts, place_when="needed"))
-        self.assertTrue(any(x.startswith("screen: 0, or 1,287 battles") for x in lines), lines)
+        self.assertTrue(any(x.startswith("screen: 0, or 3,861 battles") for x in lines), lines)
         c, lines = self.lines_of(dict(one, screen_bound=True), opts)
         self.assertTrue(any(x.startswith("screen: at most 1,287 battles") for x in lines), lines)
         c = run_cost.count(dict(one, twin_teams=2), opts)["screen"]  # twins add to the upper count only
@@ -421,6 +444,22 @@ class StoredRuns(unittest.TestCase):
         return con.execute("SELECT run_id, options, argv FROM runs WHERE tool = 'lineup' AND finished_at IS NOT NULL"
                            " AND options IS NOT NULL AND json_extract(options, '$.search_budget') IS NULL").fetchall()
 
+    def ends_early(self, run_id, opts, played, teams, artifacts, recs, rec_teams):
+        """Whether a run fits `run_cost.count` whose stages end their placement at the first full win (OPT-82). Nothing tells how much of a
+        screen it left out, so its teams count with the most that a stage has room for: 13 squares, a camp pet of two units. The sites
+        `team` and `record` are exact as ever, the others at most."""
+        placed = sum(min(opts["place"], opts["top"], n) for n in teams)
+        shape = {"stages": len(teams), "teams": max(teams), "stage_teams": teams, "artifacts": artifacts, "records": recs, "record_teams": rec_teams,
+                 "screen": [max(math.comb(13, k) for k in range(14))] * placed, "twin_teams": placed,
+                 "pet_screen": [math.perm(13 - opts["size"], 2)] * placed}
+        c = run_cost.count(shape, {**opts, "lower": [lineup_seeds.LOWER] * len(teams) if opts["lower_formations"] == "on" else []})
+        check_record_sites(self, played, c, recs, opts, run_id)
+        most = {s: n["at_most"] * (2 if s in ("search", "pet-search", "record-search") else 1) for s, n in c.items()}  # idle workers play ahead
+        good = played["team"] == c["team"]["battles"] and all(n <= most.get(s, 0) for s, n in played.items())
+        if not good:
+            print(f"{run_id}: at most {most}, played {dict(played)}")
+        return good
+
     def matching(self, con, runs):
         """How many of `runs` played what `run_cost.count` says; prints each one that did not."""
         ok = runs_with_pets = runs_with_records = 0
@@ -450,6 +489,12 @@ class StoredRuns(unittest.TestCase):
                 ok += 1
                 continue
             stages = sorted(teams)
+            if "lower_formations" in opts:
+                for s in stages:  # each candidate is played exactly `seeds` times
+                    self.assertEqual(set(rec_units[s].values()) - {opts["seeds"]}, set(), f"{run_id}: record seeds")
+                ok += self.ends_early(run_id, opts, played, [len(teams[s]) for s in stages], max(len(arts[s]) for s in stages),
+                                      [len(rec_units[s]) for s in stages], [len(rec_teams[s]) for s in stages])
+                continue
             n_teams = {len(teams[s]) for s in stages}
             n_arts = {len(arts[s]) for s in stages} or {0}
             self.assertEqual((len(n_teams), len(n_arts)), (1, 1), f"{run_id}: stages differ")
@@ -553,6 +598,46 @@ class RealRunsTest(StoredRuns):
         if not runs:
             self.skipTest("no finished lineup run in the store")
         self.assertEqual(self.matching(con, runs), len(runs))
+
+
+class EarlyRunTest(StoredRuns):
+    """A run of the made-up world whose placement ends at its first full win (OPT-82), from the history it logs."""
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        losing = [[*u, None] for u in test_hard_search.LOSES]
+        doc = test_hard_search.Main().run_("--history", "on", "--place-moves", "60", "--seed-max", "0", env={"GAMELAB_HISTORY_DIR": tmp.name},
+                                           patches=[(lineup, "captures_digest", lambda *a: "d")],
+                                           setup=lambda _: world.store(("a", losing))(Path(tmp.name)))[2]
+        self.sites = doc["inputs"]["cost"]["sites"]
+        self.con = sqlite3.connect(Path(tmp.name) / "battles.db")
+        self.addCleanup(self.con.close)
+
+    def matches(self):
+        runs = self.finished_runs(self.con)
+        self.assertEqual(len(runs), 1)
+        return self.matching(self.con, runs) == 1
+
+    def more(self, site):
+        """One more battle of `site` than the run played, of a team that it has."""
+        self.con.execute("INSERT INTO sightings (battle_key, run_id, pid, seq, source, site, stage) SELECT battle_key, run_id, 0, 0, source, ?, stage "
+                         "FROM sightings LIMIT 1", (site,))
+
+    def test_it_is_judged_and_fits(self):
+        self.assertTrue({"team", "record", "screen", "confirm"} <= set(self.sites), self.sites)
+        self.assertTrue(self.matches())
+
+    def test_a_wrong_number_of_team_or_record_battles_is_refused(self):
+        self.more("team")
+        self.assertFalse(self.matches())
+        self.con.rollback()
+        self.more("record")
+        with self.assertRaises(AssertionError):
+            self.matches()
+
+    def test_more_than_the_most_is_refused(self):
+        self.more("swap")  # a site that this run does not have
+        self.assertFalse(self.matches())
 
 
 class TwinScreenTest(StoredRuns):

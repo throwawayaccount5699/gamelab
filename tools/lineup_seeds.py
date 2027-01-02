@@ -16,12 +16,14 @@ reason). So this module never references the main module's pool state.
 """
 import copy
 import hashlib
+import json
 import sqlite3
 from collections import namedtuple
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import quote
 
+from gamelab.push import LIMIT_SECS
 from gamelab.sim import search_key
 from tools import history, lineup, records
 
@@ -29,6 +31,7 @@ ROOT = Path(__file__).resolve().parent.parent
 SEED_FILES = ("tools/records.py", "tools/lineup_seeds.py")
 
 Candidate = namedtuple("Candidate", "team order slots pets sources")
+LOWER, LOWER_STAGES = 300, 10  # the formations of lower stages that a search tries (OPT-82), and of how many stages
 
 
 def pool_order(heroes, pool):
@@ -198,7 +201,7 @@ def _info(cs, cases):
 
 
 def score(ex, play_slots, search_rounds, prog, cands, cases, stages, rows, free, seeds, seed_max, budget, place_when,
-          later=0):
+          later=0, first=None, first_wins=None):
     """(scored, info): the candidates of `stages` played on their own squares and searched.
 
     One `ex.map(play_slots, ...)` over every candidate and seed of `stages` (tasks `(stage, group, rule, order, slots,
@@ -206,7 +209,9 @@ def score(ex, play_slots, search_rounds, prog, cands, cases, stages, rows, free,
     with result 1, the time of the won seeds, damage sum; a host error is a loss). Then the `seed_max` best candidates of each stage (ties to the earlier) start one local search over all
     the stage's squares `free[stage]` (the pet squares move too), all starts in one `search_rounds(ex, starts, prog,
     "record-search")` (phase `record-search`, `budget` placements each); a search result is taken only when its
-    score is greater. With `place_when` `needed`, a stage where a candidate wins every seed starts no search.
+    score is greater. With `place_when` `needed`, a stage where a candidate wins every seed starts no search. With a `lineup.Held` `first`
+    (OPT-82) the candidates that do play its battles, the best first (`first_wins`, of tools/lineup.py), and only one that holds
+    counts so; where none does, a search result takes the place of a candidate only when it holds.
     `rows` {stage: (group, rule, line, name)}, `cases` {stage: {case: n}}, `later` the battles still to come after the
     searches (progress only). `play_slots` and `search_rounds` are the ones of tools/lineup.py, passed in (module
     docstring). `scored` is {stage: [(candidate, slots, score, placements, battles)]} for the played stages, in
@@ -232,10 +237,16 @@ def score(ex, play_slots, search_rounds, prog, cands, cases, stages, rows, free,
             part = results[k:k + n]
             k += n
             scores[s].append(search_key.total((r[4], r[5], r[6]) for r in part))
+    wins_all = {s for s in play if any(sc.wins >= n for sc in scores[s])}
+    done = wins_all if place_when == "needed" else set()
+    if first:
+        done = first_wins(ex, [(s, *rows[s][:2], cands[s][i].order, cands[s][i].slots)
+                               for s in play for i in sorted(range(len(cands[s])), key=lambda i: scores[s][i], reverse=True)
+                               if scores[s][i].wins >= n], (), prog, first)[1]
     extra = {s: [0] * len(cands[s]) for s in play}
     starts, owner = [], []
     for s in play:
-        if seed_max <= 0 or (place_when == "needed" and any(sc.wins >= n for sc in scores[s])):
+        if seed_max <= 0 or s in done:
             continue
         best = sorted(range(len(cands[s])), key=lambda i: scores[s][i], reverse=True)[:seed_max]  # ties: the earlier
         for i in best:
@@ -247,7 +258,11 @@ def score(ex, play_slots, search_rounds, prog, cands, cases, stages, rows, free,
         prog.phase("record-search", len(starts) * (budget or 0) * n, later, len(starts) * n)
         for (s, i), (best_slots, tried) in zip(owner, search_rounds(ex, starts, prog, "record-search")):
             extra[s][i] = len(tried) - 1  # the start's own score was known
-            if tried[best_slots] > scores[s][i]:
+            if not tried:  # its first placement came after the win of its stage
+                extra[s][i] = 0
+                continue
+            worth = lineup.worth(first, s, cands[s][i].order, best_slots, tried[best_slots])
+            if worth > lineup.worth(first, s, cands[s][i].order, slots[s][i], scores[s][i]) and (worth[0] or not first or s not in wins_all):
                 slots[s][i], scores[s][i] = tuple(best_slots), tried[best_slots]
                 better[s] += 1
     scored = {}
@@ -264,20 +279,114 @@ def score(ex, play_slots, search_rounds, prog, cands, cases, stages, rows, free,
     return scored, info
 
 
-def won_stages(scored, n_seeds):
-    """The stages of `scored` where some candidate wins every one of `n_seeds` seeds (set)."""
-    return {s for s, es in scored.items() if n_seeds > 0 and any(e[2].wins >= n_seeds for e in es)}
+def won_stages(scored, n_seeds, first=None):
+    """The stages of `scored` where some candidate wins every one of `n_seeds` seeds, and holds when there is a `lineup.Held` (set)."""
+    return {s for s, es in scored.items() if n_seeds > 0 and any(
+        e[2].wins >= n_seeds and (not first or first.sure((s, tuple(e[0].order), tuple(e[1])))) for e in es)}
 
 
-def merge(ex, play_slots, prog, scored, placed, ranked, rows, tpl, seeds, info, later=0, free=None, fits=None):
+def seed_winners(db, uid, stage, seeds):
+    """[(units, artifact, mean seconds)] of the formations that won every search seed, `seeds` at the least, of one run of this uid
+    on a stage, whatever the state, pack or buff and wherever in the run: also in a square search. Not with a single upgrade
+    (site `flip`)."""
+    return [(json.loads(units), artifact, secs) for units, artifact, secs in db.execute(
+        "SELECT b.units, b.artifact_id, avg(b.battle_secs) FROM sightings s JOIN runs r USING (run_id) JOIN battles b USING (battle_key) "
+        "WHERE s.stage = ? AND s.site != 'flip' AND r.uid = ? AND b.uid = r.uid AND json_array_length(r.seed_list) >= ? "
+        "AND json_extract(r.options, '$.what_if') IS NULL AND b.seed IN (SELECT value FROM json_each(r.seed_list)) "
+        "GROUP BY s.run_id, b.units, b.artifact_id "
+        "HAVING min(b.result IS 1) AND count(DISTINCT b.seed) = json_array_length(r.seed_list)", (str(stage), uid, seeds))]
+
+
+def stage_winners(db, uid, stage, seeds, name):
+    """{name(units, artifact): seconds} of `seed_winners`, the fastest of equal names; what gets the name None is left out."""
+    found = {}
+    for units, artifact, secs in seed_winners(db, uid, stage, seeds):
+        i, secs = name(units, artifact), LIMIT_SECS if secs is None else secs
+        if i is not None:
+            found[i] = min(secs, found.get(i, secs))
+    return found
+
+
+def nearest_first(stages, winners, n_stages, most):
+    """The names that `winners(stage)` -> {name: seconds} gives for `stages`, in that order of the stages, then the fastest: `most` at
+    the most, of the first `n_stages` stages that have some."""
+    ids = {}
+    for s in stages:
+        if not n_stages or len(ids) >= most:
+            break
+        secs = winners(s)
+        n_stages -= bool(secs)
+        ids.update(dict.fromkeys(sorted(secs, key=lambda i: (secs[i], i))))
+    return list(ids)[:most]
+
+
+def lower_formations(lua, rows, tpl, free, owned, pool, uid, seeds, season, fits=None, path=None):
+    """({stage: [Candidate]}, {stage: how many were left out}) for the stages `rows` (OPT-82): the formations of `uid` that won every
+    search seed (`seeds` at the least) on a lower stage of the same line and season (`season(stage)`), on the squares where they won,
+    in the order of `nearest_first`. Left out: a hero not in `owned`, a square not in `free[stage]`, or other units than the team
+    has on this stage with this account (subordinates, pets). Empty without a store, and beside one that only spools. The store
+    is opened read-only. Adds the subordinates of their heroes to `tpl`, as `prepare` does.
+    shortcut: they play with the template's artifact, not the one they won with; give `Candidate` an artifact when many lose by it."""
+    base = history.history_dir(path, cli=True)
+    db = base / "battles.db"
+    if history._spool_only(base) or not db.is_file():
+        return {}, {}
+    out, left = {}, {}
+    con = sqlite3.connect(f"file:{quote(str(db))}?mode=ro", uri=True, timeout=60)
+    try:
+        lines = {}
+        for text, in con.execute("SELECT stages FROM runs WHERE uid = ?", (uid,)):
+            lines.update((int(s), line) for s, line in json.loads(text or "{}").items())
+        for stage, row in rows.items():
+            tpl_, bad = (fits or {}).get(stage, tpl), set()
+
+            def name(units, _):
+                order, slots = (tuple(u[1] for u in units if u[0] == "hero"), tuple(u[2] for u in units))
+                try:
+                    if not set(order) <= set(owned) or len(order) > len(tpl_["hero_slots"]):
+                        raise ValueError("not this account's team")
+                    lineup.add_config_subs(tpl, lua, order)
+                    subs = lineup.sub_tids(tpl_, order)
+                    pets = lineup.team_pets(lua, order, row[1], subs) if tpl_["pet_start"] else ()
+                    if [u[1] for u in units] != [*order, *subs, *pets]:
+                        raise ValueError("other units")
+                    lineup.check_slots(slots, free[stage], len(units))
+                except ValueError:
+                    bad.add((order, slots))
+                    return None
+                return Candidate(pool_order(order, pool), order, slots, tuple(pets), 1)
+            below = (s for s in sorted(lines, reverse=True)
+                     if s < stage and lines[s] == row[2] and season(s) == season(stage))
+            out[stage] = nearest_first(below, lambda s: stage_winners(con, uid, s, seeds, name), LOWER_STAGES, LOWER)
+            left[stage] = len(bad)
+    except sqlite3.OperationalError as e:
+        if "no such table" not in str(e):
+            raise
+        return {}, {}
+    finally:
+        con.close()
+    return out, left
+
+
+def lower_line(stage, i, n_seeds):
+    """The line of a stage's `lower` in a result: counts only."""
+    if not i["formations"]:
+        return f"lower stages, stage {stage}: no formation to try ({i['left_out']} left out)"
+    return (f"lower stages, stage {stage}: {i['tried']} of {i['formations']} formations played on the squares where they won "
+            f"({i['left_out']} left out: a hero, unit or square that this account or stage lacks); {i['won']} wins all {n_seeds} seeds; "
+            + (f"{i['unconfirmed']} won them too and did not hold on fresh ones; " if i.get("unconfirmed") else "") + f"{i['battles']} battles")
+
+
+def merge(ex, play_slots, prog, scored, placed, ranked, rows, tpl, seeds, info, later=0, free=None, fits=None, site="record-team",
+          first=None):
     """(placed2, ranked2, info2): the `scored` candidates merged into the placed rows `placed` [(stage, team, order,
     score, placements, slots, battles)] and the ranking `ranked` {stage: [(team, Score)]}.
 
-    Per team the best candidate (the first of equals). A regular row is replaced (order, score, slots) only by a
-    greater score; the team's candidates' placements and battles are added either way. A team without a row is
+    Per team the best candidate (the first of equals), by `lineup.worth` with the `lineup.Held` `first`: one that holds comes before a
+    greater score. A regular row is replaced (order, score, slots) only by a better one; the team's candidates' placements and battles are added either way. A team without a row is
     appended after the others when its best candidate wins at least 1 seed, else counted `lost` (no row, no battle).
     An appended team that is not in `ranked` plays the template's squares (`lineup.default_slots`) on every seed (site
-    `record-team`, phase `record-team`) and joins the ranking: sorted, the existing rows first on ties. With `free`
+    and phase `site`) and joins the ranking: sorted, the existing rows first on ties. With `free`
     ({stage: squares}) the template's squares are checked against the stage first (`lineup.check_slots`, as
     `search_squares` does): a team whose default squares do not fit (a config subordinate may sit off the stage) plays
     its best candidate's own order and squares instead, and `info[stage]["ranking_own"]` counts those rows and
@@ -299,7 +408,7 @@ def merge(ex, play_slots, prog, scored, placed, ranked, rows, tpl, seeds, info, 
         for team, es in teams.items():
             b = es[0]
             for e in es[1:]:
-                if e[2] > b[2]:
+                if lineup.worth(first, stage, e[0].order, *e[1:3]) > lineup.worth(first, stage, b[0].order, *b[1:3]):
                     b = e
             cand, slots, sc = b[:3]
             count, bat = sum(e[3] for e in es), sum(e[4] for e in es)
@@ -318,7 +427,7 @@ def merge(ex, play_slots, prog, scored, placed, ranked, rows, tpl, seeds, info, 
                     own[(stage, team)] = (cand.order, slots, len(cand.pets))
                 continue
             _, _, order, score_, cnt, sl, battles = placed2[j]
-            if sc > score_:
+            if lineup.worth(first, stage, cand.order, slots, sc) > lineup.worth(first, stage, order, sl, score_):
                 order, score_, sl = cand.order, sc, slots
                 inf["replaced"] += 1
                 inf["orders"].append(order)
@@ -339,10 +448,10 @@ def merge(ex, play_slots, prog, scored, placed, ranked, rows, tpl, seeds, info, 
                     order, sl = own_order, own_slots
                     own_rows.setdefault(s, []).append(t)
             play[(s, t)] = (order, sl)
-    tasks = [(s, rows[s][0], rows[s][1], *play[(s, t)], seed, "record-team")
+    tasks = [(s, rows[s][0], rows[s][1], *play[(s, t)], seed, site)
              for s, ts in unranked.items() for t in ts for seed in seeds]
     if tasks:
-        prog.phase("record-team", len(tasks), later, len(tasks))
+        prog.phase(site, len(tasks), later, len(tasks))
         results = list(prog.over(ex.map(play_slots, tasks, chunksize=4)))
         k = 0
         for s, ts in unranked.items():

@@ -428,9 +428,9 @@ class OpenSquares(unittest.TestCase):
         seen = []
         real = lineup.search_rounds
 
-        def spy(ex, starts, progress, site=None):
+        def spy(ex, starts, progress, site=None, first=False):
             seen.extend(starts)
-            return real(ex, starts, progress, site)
+            return real(ex, starts, progress, site, first)
         with mock.patch.object(lineup, "search_rounds", spy):
             ex, placed, free = self.go({(1, self.A): all13}, [self.A, (87, 92, 85, 86, 89)])
         mine = [t for t in ex.tasks if t[3] == self.A]
@@ -496,9 +496,9 @@ class OpenSquares(unittest.TestCase):
         seen = []
         real = lineup.search_rounds
 
-        def spy(ex, starts, progress, site=None):
+        def spy(ex, starts, progress, site=None, first=False):
             seen.extend(starts)
-            return real(ex, starts, progress, site)
+            return real(ex, starts, progress, site, first)
         free = lineup.front_to_back(CELLS, [q for q in range(1, 14) if q not in self.PET_START])
         ex = TwinSeeding.Ex()
         with mock.patch.object(lineup, "search_rounds", spy):
@@ -586,7 +586,7 @@ class TimedSquares(unittest.TestCase):
     def test_the_screen_starts_from_its_fastest_placements(self):
         seen = []
 
-        def spy(ex, starts, progress, site=None):
+        def spy(ex, starts, progress, site=None, first=False):
             seen.extend(starts)
             return [(st[4], {st[4]: st[8] if st[8] is not None else Score()}) for st in starts]
         with mock.patch.object(lineup, "search_rounds", spy):

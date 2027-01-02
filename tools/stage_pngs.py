@@ -104,7 +104,7 @@ def code_digest(root=ROOT):
 ACCOUNT_KEY_SKIP = ("login_ms", "login_capture", "template_ms", "template_capture")
 
 
-def result_key(stage, opts, buff, template_hash, digest, pack, code="", pets=True, account=None, seed=None):
+def result_key(stage, opts, buff, template_hash, digest, pack, code="", pets=True, account=None, seed=None, ended=()):
     """Short hash of everything that changes a stage's search result: `opts` (the result options of tools.lineup,
     {attribute: value}), `buff` ((id, level, mode) played: mode `none` is a regular line's removed buff, OPT-16), `pets` (the team has the
     template's pet units: the stage rule's UseCampPet), the template, the captures' roster digest, the pack and the
@@ -112,12 +112,15 @@ def result_key(stage, opts, buff, template_hash, digest, pack, code="", pets=Tru
     parts; OPT-17; without its login and template times and folders, ACCOUNT_KEY_SKIP, OPT-36: the heroes and
     artifacts are in `digest`), so saved results do not mix accounts or stale account state, and a fetch whose login
     changes nothing played keeps them. `seed` (OPT-26, `seed_key`) is the record formations
-    and their code under `--seed-from records`; None or {} leaves the key as it was."""
+    and their code under `--seed-from records`; None or {} leaves the key as it was. `ended` (OPT-82, `lineup.ended_hires`): the
+    heroes whose hire has ended, which decide the result under `--place-when needed` only."""
     doc = {"stage": stage, "opts": {k: opts[k] for k in sorted(opts)}, "buff": list(buff),
            "template": template_hash, "captures": digest, "pack": pack, "code": code,
            "account": account if not account else {k: v for k, v in account.items() if k not in ACCOUNT_KEY_SKIP}}
     if seed:
         doc["seed"] = seed
+    if ended and opts.get("place_when") == "needed":
+        doc["ended"] = list(ended)
     if not pets:  # the request differs (no camp pets, as the client's), though the engine ignores them: kept in the key
         doc["pets"] = False
     return hashlib.sha256(json.dumps(doc, sort_keys=True).encode()).hexdigest()[:12]
@@ -139,7 +142,8 @@ def _take(w, row, **more):
     """`w` gets the score of the saved row it is drawn with: wins, damage, and `ms` when the row has it (a run that
     ranked by time, OPT-65), plus `more`. A row without `ms` leaves `w` without one."""
     w.pop("ms", None)
-    w.update(more, wins=row["wins"], damage=row["damage"], **({"ms": row["ms"]} if "ms" in row else {}))
+    w.pop("confirm", None)
+    w.update(more, wins=row["wins"], damage=row["damage"], **{k: row[k] for k in ("ms", "confirm") if k in row})
 
 
 def _pets(row):
@@ -157,7 +161,8 @@ def winners(stage_doc, min_wins=1):
     placed score and the artifact phase's ranking (the template's on a tie), so a losing artifact is not drawn. The
     score is that of what is drawn, and a team qualifies when it has wins >= `min_wins`. Rows compare and sort by
     `search_key.row_key`: wins, then less `ms` when the rows have it, then damage; a file saved without `ms` ranks by
-    wins, then damage, as it always did."""
+    wins, then damage, as it always did. A row that held on fresh seeds (OPT-82) has `confirm`, comes before the others with its wins
+    and keeps its artifact."""
     out = []
     for r in stage_doc["ranking"]:
         w = {"team": r["team"], "order": r["team"], "slots": r.get("slots"), "artifact": None, "level": None,
@@ -319,6 +324,10 @@ def _context(args):
     played_data, parts = lineup.play_account(acc, args.account)
     account = lineup.account_info(acc, parts, played_data)
     lineup.print_account(account, acc["note"])
+    if line := lineup.unknown_hires(user, getattr(args, "ended_hires", None)):
+        print(line)
+        # the searches get the others only, so that none says it again; the result key holds no unknown hero anyway
+        args.ended_hires = ",".join(map(str, lineup.ended_hires(user, args.buff_date, None, args.ended_hires))) or "none"
     tpl_daily = phase_buff.template_buff(data.self.players[0].buffs)
     if args.buff_date == "now":  # one clock reading for the keys, the search and every drawing (an epoch is accepted)
         args.buff_date = str(int(time.time()))
@@ -337,7 +346,7 @@ def _context(args):
             sys.exit(str(e))
     return {"caps": caps, "account": account, "data": data, "tpl_daily": tpl_daily, "opts": opts,
             "tpl_hash": tpl_hash, "digest": digest, "pack": pack, "code": code, "record_forms": forms,
-            "name": acc["name"]}
+            "name": acc["name"], "user": user}
 
 
 def stage_infos(stages, args, ctx, shared=True):
@@ -357,12 +366,13 @@ def stage_infos(stages, args, ctx, shared=True):
             mode, buff, buff_text, _ = phase_buff.resolve(lua, args.buff_date, stage, ctx["tpl_daily"])
             group, rule, line, _ = lineup.stage_rows([stage], lua)[stage]
             pets = lineup.use_camp_pet(lua, rule)
+            ended = lineup.ended_hires(ctx.get("user"), args.buff_date, lua, getattr(args, "ended_hires", None))
         except ValueError as e:
             sys.exit(str(e))
         played = phase_buff.played(mode, buff, ctx["tpl_daily"])
         seed, found = seed_key(args, group, ctx.get("record_forms", [])), []
         for opts in (ctx["opts"], *full_opts(ctx["opts"])):
-            k = result_key(stage, opts, played, ctx["tpl_hash"], ctx["digest"], ctx["pack"], ctx["code"], pets, ctx["account"], seed)
+            k = result_key(stage, opts, played, ctx["tpl_hash"], ctx["digest"], ctx["pack"], ctx["code"], pets, ctx["account"], seed, ended)
             found.append((k, ensure_outside_repo(work_dir("lineup") / f"{stage}-{k}.json")))
         first = found if getattr(args, "part_asked", True) else [*found[1:], found[0]]  # a full result hides no part that was asked for
         k, path = next((f for f in first if f[1].is_file() and not args.rerun), found[0])

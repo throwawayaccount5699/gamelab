@@ -93,6 +93,7 @@ class Base(tlc.LadderBase):
         text = out.getvalue() + err.getvalue()
         for folder in (REPO_ROOT, self.root):  # a folder's name may hold a number of its own
             text = text.replace(str(folder), "")
+        text = re.sub(r"\b\d{4}-\d\d-\d\d\b", "", text)  # a date is no id
         big = [n for n in re.findall(r"\d+", text) if int(n) >= 1000]
         self.assertEqual(big, [], "an id was printed")
         return rc, out.getvalue(), err.getvalue()
@@ -127,6 +128,12 @@ class Run(Base):
         self.assertLess(out.index("to play:"), out.index("played: 3 stages, 9 battles in 1 passes"))
         self.assertEqual(sorted(self.played), sorted((s, A[0], x) for s in range(POS, POS + 3) for x in (7, 8, HELD[0])))
         self.assertEqual([p.name for p in self.plan_file.parent.iterdir()], ["plan.json"])
+
+    def test_a_host_error_is_not_reported_as_a_lost_test_battle(self):
+        self.store(won(2))
+        self.rule = lambda stage, hero, seed: None if (stage, seed) == (POS, 8) else 2 if (stage, seed) == (POS + 1, 8) else 1
+        out = self.run_(ahead=2)[1]
+        self.assertIn("a lineup lost a test battle on stage 6", out)
 
     def test_the_battles_are_logged_at_site_push_with_source_transfer(self):
         self.store(won(1))

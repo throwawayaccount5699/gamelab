@@ -121,13 +121,13 @@ class Rows(unittest.TestCase):
         self.assertNotIn("ms", r)
 
     def test_row_key_without_ms(self):
-        self.assertEqual(K.row_key({"wins": 2, "seeds": 3, "damage": 900}), (2, 0, 900))
+        self.assertEqual(K.row_key({"wins": 2, "seeds": 3, "damage": 900}), (2, False, 0, 900))
 
     def test_row_key_with_ms(self):
-        self.assertEqual(K.row_key({"wins": 2, "seeds": 3, "damage": 900, "ms": 81_200}), (2, -81_200, 900))
+        self.assertEqual(K.row_key({"wins": 2, "seeds": 3, "damage": 900, "ms": 81_200}), (2, False, -81_200, 900))
         fast, slow = K.row(Score(3, 60_000, 1), 3, True), K.row(Score(3, 90_000, 9), 3, True)
         self.assertGreater(K.row_key(fast), K.row_key(slow))
-        self.assertEqual(K.row_key(fast), Score(3, 60_000, 1).key())
+        self.assertEqual(K.row_key(fast), (3, False, -60_000, 1))  # as `Score.key`
 
     def test_secs(self):
         self.assertEqual(K.secs({"wins": 2, "seeds": 3, "damage": 900, "ms": 81_200}), 40.6)

@@ -56,7 +56,7 @@ class RealShape(unittest.TestCase):
 
     def test_standard_costs_more_than_quick(self):
         t = self.totals()
-        self.assertEqual(t["standard"][1], t["thorough"][1])
+        self.assertGreater(t["standard"][1], t["thorough"][1])  # at most: a screen may play every seed (OPT-82)
         self.assertLess(t["quick"][1], t["standard"][1])
 
     def test_generous_allowance_chooses_standard(self):

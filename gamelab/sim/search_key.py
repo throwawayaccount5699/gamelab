@@ -27,6 +27,9 @@ import dataclasses
 import functools
 
 KEY_TIME = "time"
+# OPT-82: a full win holds with so many wins of at most so many battles on fresh seeds, none of them one of the first `HOLD_SKIP` of
+# `rng.battle_seeds` (the test seeds and the measurements use those)
+HOLD_WINS, HOLD_BATTLES, HOLD_SKIP = 8, 10, 14
 
 
 @functools.total_ordering
@@ -69,9 +72,15 @@ def row(score, seeds, timed):
     return out
 
 
+def held(row):
+    """Whether a saved row won its battles on fresh seeds (`confirm`: {"wins", "seeds"}, OPT-82). A row without them did not."""
+    return row.get("confirm", {}).get("wins", 0) >= HOLD_WINS
+
+
 def row_key(row):
-    """What a saved row ranks by, larger is better. A row without `ms` ranks by (wins, damage), as it was saved."""
-    return (row["wins"], -row["ms"] if "ms" in row else 0, row["damage"])
+    """What a saved row ranks by, larger is better. A row without `ms` ranks by (wins, damage), as it was saved. Between equal wins one
+    that `held` comes first, so a faster one that only won the test seeds, or the same team with another artifact, does not pass it."""
+    return (row["wins"], held(row), -row["ms"] if "ms" in row else 0, row["damage"])
 
 
 def secs(row):

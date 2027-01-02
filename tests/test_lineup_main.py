@@ -29,46 +29,49 @@ from tests.test_lineup_history import FakeLua as HistoryLua
 from tests.test_lineup_squares import CELLS
 from tests.test_records import put_record
 
+# OPT-82 re-pinned every "out" digest (the estimates that the plan prints for quick and standard, whose screen now counts every seed as its most,
+# and, under `needed`, the line on lower stages). Of the documents only those of `needed` changed, and there only the
+# estimated seconds (`norm_doc` takes `lower` out): their searches find no full win.
 # SIM-23 re-pinned every digest of this file: phase 2 takes over the battles of phase 1, so the counts and the estimates that a document
 # and its output give are lower. Without them they were compared with the run before, in the five modes: equal. Before that:
 # OPT-31 steps 2 and 3 re-pinned all six (step 3: a pet of one unit leaves a start square to the heroes; step 2: the screen range follows the fewest pet units). Pinned before OPT-26 touched tools/; re-pinned ("out") for OPT-30 step 7: the default
 # --seed-from is records, which adds the record lines of an empty store to the output (the documents are unchanged).
 PINS = {
     ("always", "json"): "101d47790bc688d6",
-    ("always", "out"): "2c58241b660501ca",
-    ("needed", "json"): "57bf3e2e299f9923",
-    ("needed", "out"): "807575ffcbc819b3",
+    ("always", "out"): "0b5ebeb7f8037258",
+    ("needed", "json"): "d45fe451a649cb89",
+    ("needed", "out"): "13eb6ecd438e4281",
 }
 
 # origin/main's "out" pins: `--seed-from none` must reproduce them exactly (the old output, no record lines).
-NONE_OUT = {"always": "761d7aa2f554b608", "needed": "eec20b1972b78d3f"}
+NONE_OUT = {"always": "f683597f980c456b", "needed": "ab67f75b4d337a52"}
 
 # OPT-31 step 2: the values above before the plan's screen range followed the fewest pet units: a run with every team's
 # fewest pets at 2 (the template's two) must reproduce them.
 OPT29_PINS = {
     ("always", "json"): "69e5ceb188822200",
-    ("always", "out"): "beb45bad059f68fa",
-    ("needed", "json"): "e2b0af38d2d97e62",
-    ("needed", "out"): "df7371654bc24cef",
+    ("always", "out"): "20a3241eec8c7790",
+    ("needed", "json"): "103712a4839ebf41",
+    ("needed", "out"): "00c18205c02616c3",
 }
-OPT29_NONE_OUT = {"always": "a5c1f518de4e2f13", "needed": "200abf7e9b1d7cf7"}
+OPT29_NONE_OUT = {"always": "203507573a7bfb97", "needed": "e39d0df529be790f"}
 
 # OPT-65: every pin above is of a run before the time key. This fake world's battles take 0 ms, so a run ranked by
 # time orders as (wins, damage) did, and the pins must still hold once what the key added is taken out again
 # (`untimed`, `untimed_out`). The pins below are (document, output) of the same fake world computed before the
 # time key: the damage runs, and `--place-search all` / `swap`.
 BEFORE_KEY = {
-    ("damage", "squares"): ("108443920b724adf", "08b184e12f972d55"),
-    ("damage", "none"): ("108443920b724adf", "3a0a04b64cbdd3ca"),
-    ("damage", "all"): ("fe9ab394a80a59b7", "78d4722f4bc194b2"),
-    ("damage", "swap"): ("3043a6534c2f70f9", "25818dfaf4bdd139"),
-    ("win", "all"): ("9c6584a1154bf4d1", "aa6a70f778effa69"),
-    ("win", "swap"): ("1756c61d9a19b1c8", "1e788f1b5a1fcf8e"),
+    ("damage", "squares"): ("108443920b724adf", "3d1e027414586ef4"),
+    ("damage", "none"): ("108443920b724adf", "0ab49f68bf5e8399"),
+    ("damage", "all"): ("fe9ab394a80a59b7", "40b9e32878d2365f"),
+    ("damage", "swap"): ("3043a6534c2f70f9", "49968e585be6dbfe"),
+    ("win", "all"): ("9c6584a1154bf4d1", "2f5c08c93fa0819f"),
+    ("win", "swap"): ("1756c61d9a19b1c8", "ce88e8b8cb8bc61f"),
 }
 # OPT-70: (output, document, battle keys), the expected digests of a run on a field of 10 squares where every team fits
 # (`SmallField`).
-FITTED_BEFORE = ("b7b9602f122eb05d", "ed5abf65e576441e", "808c2fd434652fc2")
-PLAN_OUT = {"needed": "292b9ee117b5a4b8", "always": "58beef15d1c1eff0", "damage": "b39a46e6eb60f3d7"}
+FITTED_BEFORE = ("e6aa603a6d9f1404", "ed5abf65e576441e", "808c2fd434652fc2")
+PLAN_OUT = {"needed": "269498047a231408", "always": "b06792309389550f", "damage": "292f21b775779ab2"}
 
 SUBS = {}
 
@@ -227,6 +230,7 @@ def norm_doc(doc):
     doc = json.loads(json.dumps(doc))
     for st in doc["stages"].values():
         del st["start"]
+        st.pop("lower", None)  # OPT-82
         for row in st["ranking"]:
             assert ("slots" in row) == ("pets" in row)
             row.pop("slots", None), row.pop("pets", None)
@@ -308,10 +312,10 @@ class MainUnseeded(unittest.TestCase):
 
 # OPT-31 step 1: worlds that must not change (pinned before that step, `--seed-from none`): no pet, and two pets.
 UNCHANGED_PINS = {
-    ("none", "always"): ("e6576c5b9e4680a9", "f1912aabc457d605"),
-    ("none", "needed"): ("ee5e0fd19f3acb7d", "3863e3d12e5bc639"),
-    ("two", "always"): ("ed8260522a4a2547", "0b4e1e2f2413b398"),
-    ("two", "needed"): ("d57a313f712e15f7", "6c2984b7141a5038"),
+    ("none", "always"): ("e6576c5b9e4680a9", "2a3146bfe94bdffd"),
+    ("none", "needed"): ("28ab227ed8715fc1", "41a2ea5b54c29f9c"),
+    ("two", "always"): ("ed8260522a4a2547", "e329968d1c7dda21"),
+    ("two", "needed"): ("c67ffa58cfe9c9a4", "12ac6cefc18d4819"),
 }
 
 
@@ -509,9 +513,9 @@ class MainRecords(unittest.TestCase):
         seen = []
         real = lineup.search_rounds
 
-        def spy(ex, starts, progress, site=None):
+        def spy(ex, starts, progress, site=None, first=False):
             seen.extend((site, st[3], st[5]) for st in starts)
-            return real(ex, starts, progress, site)
+            return real(ex, starts, progress, site, first)
         real_pets = lineup.team_pets
         nopet = lambda lua, heroes, rule, subs=(): () if 5 in heroes else real_pets(lua, heroes, rule, subs)
         rc, _, doc = run(["--place-when", "always", *SEED], setup=store(("a", WIN), ("b", LOSE)),
@@ -536,9 +540,9 @@ class MainOpenSquares(unittest.TestCase):
         seen = []
         real, real_pets = lineup.search_rounds, lineup.team_pets
 
-        def spy(ex, starts, progress, site=None):
+        def spy(ex, starts, progress, site=None, first=False):
             seen.extend((site, st[3], len(st[5])) for st in starts)
-            return real(ex, starts, progress, site)
+            return real(ex, starts, progress, site, first)
         pets = lambda lua, heroes, rule, subs=(): () if nopet_if(heroes) else real_pets(lua, heroes, rule, subs)
         out = run(["--place-when", "always", *extra], patches=[(lineup, "search_rounds", spy), (lineup, "team_pets", pets)])
         return out, seen
@@ -574,9 +578,9 @@ class MainOpenSquares(unittest.TestCase):
         seen = []
         real = lineup.search_rounds
 
-        def spy(ex, starts, progress, site=None):
+        def spy(ex, starts, progress, site=None, first=False):
             seen.extend((site, len(st[5])) for st in starts)
-            return real(ex, starts, progress, site)
+            return real(ex, starts, progress, site, first)
         rc, text, _ = run(["--place-when", "always"], patches=[(lineup, "search_rounds", spy), (lineup, "team_pets", two)])
         self.assertEqual({n for site, n in seen if site is None}, {11})
         self.assertNotIn(LINE, text)

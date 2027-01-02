@@ -2,7 +2,7 @@
 
 Why: a run's options decide how many battles it plays, and a default run takes hours; the counts follow from the
 options alone, so they can be shown before it starts. Pure functions on numbers; this module never imports
-`tools.lineup` or `gamelab.sim` (the caller measures the shape from the account and the stage maps).
+`tools.lineup` or the engine of `gamelab.sim` (the caller measures the shape from the account and the stage maps).
 
 Count rules, each READ IN CODE tools/lineup.py `main` (the phase 1 and phase 2 maps, `to_place`, the artifact map),
 `search_squares` (screen, twin placements, starts) and `local_search` (the budget), and MEASURED against the finished
@@ -20,6 +20,13 @@ Count rules, each READ IN CODE tools/lineup.py `main` (the phase 1 and phase 2 m
               pet searches every square, known only after phase 2; the upper count also covers a team with a one-unit
               pet, OPT-31) the screen is a range: `battles` = sum(screen),
               `at_most` and `tasks` = sum(screen_open) + twins; without it, as before.
+              Under `place_when` "needed" a placement that wins the first seed plays the others too (OPT-82): at_most x seeds.
+    lower     (OPT-82) with squares under "needed", `opts["lower"]` (formations of lower stages per stage): at most
+              (sum + 1 a stage that has some) x seeds, the 1 being the winner's team on the template's squares.
+    confirm   (OPT-82) with squares under "needed": at most 10 (`search_key.HOLD_BATTLES`) for each placement of the sites `record`,
+              `record-search`, `lower`, `screen`, `search` and `pet-search`, and no twice. That is every one a full win which does not hold; most
+              lose a test seed and play none. So this site is in no total and in no time (`untimed`): with it `--fit` would compare bounds
+              of battles that are hardly ever played. They are in no history store (`lineup._log`).
     search    at most (1 + place_top) starts per placed team, each scoring at most place_moves placements of `seeds`
               battles (`local_search` raises BudgetSpent at `budget` scores); the real number is lower (starts can
               coincide, a search stops when nothing improves), so only `at_most` is known and `battles` is None. Workers that
@@ -38,7 +45,7 @@ Count rules, each READ IN CODE tools/lineup.py `main` (the phase 1 and phase 2 m
               seeds, `battles` None.
     artifact  placed teams x artifacts x seeds; `at_most` and `tasks` add sum(record_teams) x artifacts x seeds.
     place_when "needed" (OPT-28): placement and artifact battles are 0, or the full N when the team turns out to need
-              them: battles 0, at_most N. Absent or "always" plays them.
+              them: battles 0, at_most N (OPT-82: a stage ends at its first full win, so often far fewer). Absent or "always" plays them.
 
 Each site is `{battles, at_most, tasks}`: `tasks` is how many pool tasks the site hands out at once (a site cannot use
 more workers than that). `estimate` divides a site's battles x rate (worker-seconds a battle) by min(workers, tasks).
@@ -64,10 +71,11 @@ from pathlib import Path
 
 from gamelab import luajit
 from gamelab.paths import ensure_outside_repo
+from gamelab.sim.search_key import HOLD_BATTLES
 
 REFERENCE_WS = 1.1
-SITES = ("team", "record", "record-search", "screen", "search", "pet-screen", "pet-search", "record-team", "all", "swap",
-         "artifact")
+SITES = ("team", "record", "record-search", "lower", "screen", "search", "pet-screen", "pet-search", "record-team", "all", "swap",
+         "artifact", "confirm")
 REFERENCE_RATES = {s: REFERENCE_WS for s in SITES}
 TWIN_AT_MOST = 34
 SWAP_ORDERS = 25
@@ -84,7 +92,8 @@ def count(shape, opts):
     """Battles per site for a run of `shape` ({stages, teams, screen: [size per placed team], artifacts, twin_teams, pet_screen: [pet placements to screen per placed team,
     optional], stage_teams: [teams of each stage, optional: when a stage plays fewer than `teams`, OPT-70]})
     under `opts` (the result options of tools.lineup `RESULT_OPTIONS`; `place_when` may be absent = "always"; `further`: the most
-    battles that a search with a budget goes on with, 0 when absent)."""
+    battles that a search with a budget goes on with, 0 when absent; `lower`: the formations of lower stages to try per stage,
+    OPT-82)."""
     stages, teams = shape["stages"], shape["teams"]
     seeds, p1, top = opts["seeds"], opts["phase1_seeds"], opts["top"]
     place = opts.get("place", 0)
@@ -109,10 +118,14 @@ def count(shape, opts):
                 if seed_max > 0:
                     starts = sum(min(seed_max, n) for n in recs)
                     out["record-search"] = _site(None, starts * opts["place_moves"] * seeds, starts * seeds)
+            lower = [n for n in opts.get("lower", ()) if n] if needed else []
+            if lower:
+                n = (sum(lower) + len(lower)) * seeds  # and the winner's team on the template's squares
+                out["lower"] = _site(None, n, n)
             scr = sum(shape["screen"])
             scr_open = sum(shape.get("screen_open") or shape["screen"])
             scr_max = scr_open + TWIN_AT_MOST * shape.get("twin_teams", 0)
-            out["screen"] = _site(scr, scr_max, scr_max, bound=bool(shape.get("screen_bound")))
+            out["screen"] = _site(scr, scr_max * (seeds if needed else 1), scr_max, bound=bool(shape.get("screen_bound")))
             starts = placed * (1 + opts["place_top"])
             out["search"] = _site(None, starts * opts["place_moves"] * seeds, starts * seeds)  # a round plays starts x seeds tasks
             pets = shape.get("pet_screen")
@@ -128,6 +141,10 @@ def count(shape, opts):
         n_art = placed * shape["artifacts"] * seeds
         n_rec_art = rec_teams * shape["artifacts"] * seeds
         out["artifact"] = _site(n_art, n_art + n_rec_art, n_art + n_rec_art)
+        if needed and kind == "squares":
+            n = sum(c["at_most"] for s, c in out.items() if s in ("record", "record-search", "screen", "search", "pet-search")) // seeds
+            out["confirm"] = _site(0, (n + sum(lower)) * HOLD_BATTLES, out["screen"]["tasks"], untimed=True,
+                                   note="only placements that win every seed play them; their time is not estimated")
         if needed:  # "0, or N": nothing is played unless a team needs it
             for s in out:
                 if s != "team":
@@ -137,12 +154,14 @@ def count(shape, opts):
 
 def estimate(counts, rates, workers):
     """Seconds per site and in total: {"sites": {site: (low, high)}, "total": (low, high)}. low uses `battles` (an
-    unknown one counts 0), high `at_most`; a site's seconds = battles x rates[site] / min(workers, tasks)."""
+    unknown one counts 0), high `at_most`; a site's seconds = battles x rates[site] / min(workers, tasks), none when `untimed`."""
     sites, lo, hi = {}, 0.0, 0.0
     for s, c in counts.items():
         par = max(1, min(workers, c["tasks"]))
         a = (c["battles"] or 0) * rates[s] / par
         b = (c["at_most"] if c["at_most"] is not None else (c["battles"] or 0)) * rates[s] / par
+        if c.get("untimed"):
+            a = b = 0.0
         sites[s] = (a, b)
         lo, hi = lo + a, hi + b
     return {"sites": sites, "total": (lo, hi)}
@@ -216,7 +235,7 @@ def format_plan(counts, seconds, workers, source):
             n = f"{c['battles']:,} to {c['at_most']:,}"
         else:
             n = f"{c['battles']:,}"
-        t = _dur(hi) if lo == hi else f"{_dur(lo)} to {_dur(hi)}"
+        t = "no estimate" if c.get("untimed") else _dur(hi) if lo == hi else f"{_dur(lo)} to {_dur(hi)}"
         lines.append(f"{s}: {n} battles, {t}" + (f" ({c['note']})" if c.get("note") else ""))
     lo, hi = seconds["total"]
     lines.append(f"total: {_dur(lo)} to {_dur(hi)} on {workers} workers (rates: {source})")
@@ -287,7 +306,8 @@ def mmss(sec):
 
 class Progress:
     """Progress lines on stderr and the awake-time record of a run. `phase(name, total, later, tasks)` starts a phase
-    (the previous one ends); `tick(n)` counts n finished battles, writes at most one line every `interval` seconds
+    (the previous one ends); `tick(n)` counts n finished battles (with `site`: battles of another site that are played beside the phase, and get
+    their share of its time), writes at most one line every `interval` seconds
     (GAMELAB_PROGRESS_SECS, 0 = off) and looks for sleep: at every tick the wall clock is compared with the monotonic
     one, and wall time that ran more than SLEEP_GAP beyond monotonic since the last tick is one gap (its excess is
     added to `asleep`). Rates and times use the monotonic clock, which excludes sleep. `mono` and `wall` are injected
@@ -321,25 +341,29 @@ class Progress:
         m = self._look()
         self.name, self.total, self.later = name, total, later
         self.tasks = tasks if tasks is not None else total
-        self.done, self.start, self._said = 0, m, m
+        self.done, self.beside, self.start, self._said = 0, {}, m, m
 
     def end(self):
         if self.name is None:
             return
         m = self._look()
-        if self.done:
-            old = self.phases.get(self.name, {"battles": 0, "seconds": 0.0, "tasks": self.tasks})
-            old["battles"] += self.done
-            old["seconds"] += m - self.start
-            self.phases[self.name] = old
+        played = {self.name: self.done, **self.beside}
+        for name, n in played.items():
+            if n:
+                old = self.phases.setdefault(name, {"battles": 0, "seconds": 0.0, "tasks": self.tasks})
+                old["battles"] += n
+                old["seconds"] += (m - self.start) * n / sum(played.values())
         self.name = None
         if self._cr:
             self.stream.write("\n")
             self._cr = False
 
-    def tick(self, n=1):
+    def tick(self, n=1, site=None):
         m = self._look()
         if self.name is None:
+            return
+        if site:
+            self.beside[site] = self.beside.get(site, 0) + n
             return
         self.done += n
         if self.interval <= 0 or m - self._said < self.interval:
@@ -470,7 +494,8 @@ def sleep_line_for_plan(env=os.environ, platform_name=sys.platform, caffeinate="
 
 
 def total_battles(counts):
-    """(low, high) battles of a `count` result: `battles` (None = 0) to `at_most`."""
+    """(low, high) battles of a `count` result: `battles` (None = 0) to `at_most`, without the sites that no time is estimated for."""
+    counts = {s: c for s, c in counts.items() if not c.get("untimed")}
     lo = sum(c["battles"] or 0 for c in counts.values())
     hi = sum(c["at_most"] if c["at_most"] is not None else (c["battles"] or 0) for c in counts.values())
     return lo, hi

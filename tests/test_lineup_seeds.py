@@ -1001,11 +1001,11 @@ class SeedOptionsHistory(unittest.TestCase):
         with mock.patch.object(sp, "code_digest", return_value="c"), mock.patch.object(lineup, "pack_hash", return_value="p"):
             _, none_ns = _parse([])
             m0 = lineup._history_meta(acc, "t", "d", "backstage", (1, 2), none_ns, [1])["options"]
-            self.assertEqual(m0, {a: getattr(none_ns, a) for a in lineup.RESULT_OPTIONS})
+            self.assertEqual(m0, {**{a: getattr(none_ns, a) for a in lineup.RESULT_OPTIONS}, "lower_formations": "on"})
             _, rec = _parse(["--seed-from", "records", "--seed-max", "2"])
             m1 = lineup._history_meta(acc, "t", "d", "backstage", (1, 2), rec, [1])["options"]
             self.assertEqual({k: v for k, v in m1.items() if k not in ("seed_from", "seed_max")},
-                             {a: getattr(rec, a) for a in lineup.RESULT_OPTIONS})
+                             {**{a: getattr(rec, a) for a in lineup.RESULT_OPTIONS}, "lower_formations": "on"})
             self.assertEqual((m1["seed_from"], m1["seed_max"]), ("records", 2))
 
 

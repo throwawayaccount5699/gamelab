@@ -17,7 +17,8 @@ Rules (ours):
 - "Now" wins: from the newest recheck report whose engine and pack are the current ones, for the same file, stage, order,
   slots, artifact and level with a verdict kept, fewer, lost or more; else from `replays` when every battle key of the
   matched team has a row on the current engine and pack; else None. Saved wins are never shown as "now".
-- Best: highest rate (now wins when known, else saved wins, over the team's seeds), then a candidate saved with its
+- Best: highest rate (now wins when known, else saved wins, over the team's seeds), then one that held on fresh seeds
+  (`confirm`, `search_key.held`, OPT-82), then a candidate saved with its
   battle time (`ms`, OPT-65) before one saved without, then the lower time of a won battle (`search_key.secs`: `ms` over the saved wins it was summed over, never the "now" wins), then more
   saved damage, then the file name. A check confirms a rate; that a team has one lifts it over no other. Within one file the order is `search_key.row_key`'s (`winners`).
 - Match verdicts other than `matched` (and a file with no finished run, and a missing store) give a reason text and no
@@ -62,7 +63,8 @@ def _same_team(a, b):  # tools/stage_pngs.py
 def _take(w, row, **more):
     """Copy of tools.stage_pngs._take: `w` gets the score of a saved row, with `ms` only when the row has it."""
     w.pop("ms", None)
-    w.update(more, wins=row["wins"], damage=row["damage"], **({"ms": row["ms"]} if "ms" in row else {}))
+    w.pop("confirm", None)
+    w.update(more, wins=row["wins"], damage=row["damage"], **{k: row[k] for k in ("ms", "confirm") if k in row})
 
 
 def _pets(row):
@@ -583,7 +585,7 @@ class Site:
             cands = [dict(c, now=self._now(c["entry"], c["winner"])) for c in base]
             for c in cands:
                 c["rate"] = (c["now"]["wins"] if c["now"] else c["saved_wins"]) / (c["seeds"] or 1)
-            cands.sort(key=lambda c: (-c["rate"], c["ms"] is None,
+            cands.sort(key=lambda c: (-c["rate"], not search_key.held(c["winner"]), c["ms"] is None,
                                       search_key.secs(c["winner"]) or 0, -c["damage"], c["file"]))
             self._cands[stage] = (entries, cands)
         return self._cands[stage]

@@ -579,6 +579,9 @@ A record holds for one state of the code: the three digests (code, engine, pack)
   be the one FILE has; a setting left out counts with the tool's default. An option or an input of FILE without a rule,
   and a setting that FILE does not have, need the words. So write out:
   - all: `--acct` or `--uid`, and the captures (`--captures` for `tools.stage_pngs`);
+  - `tools.stage_pngs`, `tools.lineup --stage`, under `--place-when needed` (the default): `--ended-hires` (the `ended_hires` of FILE's
+    inputs, or `none`: FILE was made with the clock of its day, the run judges a date from 00:00 UTC), and `--lower-formations off`
+    where the squares are searched (not with `--place 0`, `--place-search swap` or `all`);
   - `tools.lineup --battle`: `--ults`;
   - `tools.raid`: `--pool`, and `--artifacts` (`none`, or the ones in FILE without the template's own).
 

@@ -2833,7 +2833,7 @@ class RefusalTest(RunBase):
                             "records": {"from": "records", "max": 3}, "buff": {"mode": "none"}, "template_hash": "t",
                             "cost": {}},
                  "stages": {"700": {"rule": 9, "ranking": [{"team": [1, 2, 3, 4, 5], "wins": 3}]}}}
-    SETTINGS = ["--acct", "nobody", "--effort", "quick", "--top", "3"]
+    SETTINGS = ["--acct", "nobody", "--effort", "quick", "--top", "3", "--lower-formations", "off", "--ended-hires", "none"]
     DAY = ["--buff-date", "auto@2026-12-20"]
     STAGE_RUN = ["700", *SETTINGS, *DAY, "--min-wins", "99", "--captures", "x/cap-b", "x/cap-a"]
     LINEUP_RUN = ["x/cap-a", "x/cap-b", "--stage", "700", *SETTINGS, *DAY]
@@ -2958,6 +2958,35 @@ class RefusalTest(RunBase):
         run = self.STAGE_RUN[:self.STAGE_RUN.index("--captures")]
         self.assertEqual(self.judged("tools.stage_pngs", run, self.STAGE_DOC), "the captures: name them")
         self.assertIn("--top is there twice", self.judged("tools.stage_pngs", [*self.STAGE_RUN, "--top=9"], self.STAGE_DOC))
+
+    def test_an_overlap_reads_no_formations_of_lower_stages(self):
+        """OPT-82: they come from the history store, which is another one on each machine."""
+        for module, run in (("tools.stage_pngs", self.STAGE_RUN), ("tools.lineup", self.LINEUP_RUN)):
+            def judged(change=None, module=module, run=run, **swap):
+                return self.judged(module, run, self.STAGE_DOC, change, **swap)
+            self.assertEqual(judged(), "")
+            for value in ("on", None):
+                self.assertEqual(judged(lower_formations=value), "--lower-formations: give off, the history store of the other machine is another")
+            for won in (0, 1):
+                off = judged(lambda doc, won=won: doc["stages"]["700"].update(lower={"formations": 4, "tried": 4, "won": won}))
+                self.assertEqual(off, "FILE tried formations of lower stages: make it again with --lower-formations off")
+            for option, field in (("place_when", "always"), ("place", 0), ("place_search", "swap"), ("place_search", "all")):
+                def never(doc, option=option, field=field):  # no such formation is played there, nor a record's without squares
+                    doc["inputs"][option] = field
+                    if option != "place_when":
+                        del doc["inputs"]["records"]
+                self.assertEqual(judged(never, lower_formations=None, **{option: str(field)}), "", (option, field))
+
+    def test_an_overlap_judges_the_hires_as_file_has_them(self):
+        """OPT-82: FILE was made with the clock of its day, the run judges a date from 00:00, so a hire can end between the two."""
+        for module, run in (("tools.stage_pngs", self.STAGE_RUN), ("tools.lineup", self.LINEUP_RUN)):
+            def judged(ended=None, module=module, run=run, **swap):
+                return self.judged(module, run, self.STAGE_DOC, lambda doc: ended and doc["inputs"].update(ended_hires=ended), **swap)
+            self.assertEqual((judged(), judged([3, 7], ended_hires="3,7")), ("", ""))
+            for ended, given in ((None, None), (None, "3"), ([3, 7], None), ([3, 7], "none"), ([3, 7], "3"), (3, "3")):
+                self.assertIn("--ended-hires: give", judged(ended, ended_hires=given), (ended, given))
+            always = lambda doc: doc["inputs"].update(place_when="always")  # noqa: E731  the hires decide nothing there
+            self.assertEqual(self.judged(module, run, self.STAGE_DOC, always, place_when="always", ended_hires=None), "")
 
     def test_an_overlap_of_a_search_with_an_order_and_a_budget(self):
         """SIM-23: the order, the budget and the engine of a file are compared, and a search of a part of the teams stands only for a run
