@@ -460,14 +460,12 @@ class SiteRebuildTest(unittest.TestCase):
     def test_a_child_that_cleans_up_within_the_grace_time_is_not_killed(self):
         code, out, _ = self.signalled(signal.SIGTERM, self.copy, """
             import os, signal, sys, time
-
-            def clean(signum, frame):
-                time.sleep(1.5)  # longer than one wait of the script
-                print("cleaned", flush=True)
-                sys.exit(1)
-            signal.signal(signal.SIGTERM, clean)
+            signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})  # no handler: its print could interrupt the one of "ready"
             print("ready", os.getpid(), os.getpid(), flush=True)
-            time.sleep(25)
+            signal.sigwait({signal.SIGTERM})
+            time.sleep(1.5)  # longer than one wait of the script
+            print("cleaned", flush=True)
+            sys.exit(1)
             """)
         self.assertEqual((code, out.splitlines()[0]), (143, "cleaned"), out)
 
